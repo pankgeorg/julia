@@ -758,7 +758,8 @@ function rewrite_apply_exprargs!(todo::Vector{Pair{Int,Any}},
 end
 
 # Returns `true` if every argument type that differs between `atype` and `compileable_atype`
-# belongs to an argument that `method` marks `@nospecialize` and is not a function type, e.g.
+# belongs to an argument that `method` marks `@nospecialize` and not as called (lowering
+# marks the first 8 arguments), and that is not a function type, e.g.
 # `Tuple{Type{BoundsError},Vector{Int},Int}` and `Tuple{Type{BoundsError},Any,Int}`.
 function widens_only_nospecialized_data(method::Method, @nospecialize(atype), @nospecialize(compileable_atype))
     params = (atype::DataType).parameters
@@ -769,6 +770,8 @@ function widens_only_nospecialized_data(method::Method, @nospecialize(atype), @n
         params[i] <: Function && return false
         i_arg = min(i - 1, nargs - 1) # the arguments of a trailing `args...` share its slot
         iszero(method.nospecialize & (1 << (i_arg - 1))) && return false
+        # a value that the method calls is dispatched on, like a function
+        i_arg <= 8 && !iszero(method.called & (1 << (i_arg - 1))) && return false
     end
     return true
 end

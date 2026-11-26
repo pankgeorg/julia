@@ -444,8 +444,9 @@ Parameters that control optimizer operation.
 - `opt_params.exact_concrete_invokes::Bool = false`\\
   If `true`, a call whose argument types are all concrete invokes the `MethodInstance` for
   exactly those types, unless `compilesig_invokes` would only widen arguments that the
-  method marks [`@nospecialize`](@ref) and that are not functions. `--trim` sets this, since
-  it can not dispatch dynamically inside a callee that was compiled for a wider signature.
+  method marks [`@nospecialize`](@ref) and not as called (among its first 8 arguments), and
+  that are not functions. `--trim` sets this, since it can not dispatch dynamically inside a
+  callee that was compiled for a wider signature.
 ---
 - `opt_params.assume_fatal_throw::Bool = false`\\
   If `true`, gives the optimizer license to assume that any `throw` is fatal and thus the

@@ -2414,6 +2414,17 @@ end
     Tuple{typeof(exact_concrete_invokes_apply),typeof(sin),Int}
 @test invoked_signature(x -> exact_concrete_invokes_apply(sin, 1), (Int,)) ==
     Tuple{typeof(exact_concrete_invokes_apply),typeof(sin),Int}
+# a `@nospecialize`d argument that the method calls is not data, even when it is not a function
+struct ExactConcreteInvokesCallable
+    offset::Int
+end
+(c::ExactConcreteInvokesCallable)(x) = x + c.offset
+@noinline exact_concrete_invokes_construct(@nospecialize(T), x) = (exact_concrete_invokes_ref[] = T(x); nothing)
+@test invoked_signature(x -> exact_concrete_invokes_construct(Float64, x), (Int,)) ==
+    Tuple{typeof(exact_concrete_invokes_construct),Core.TypeEgal{Float64},Int}
+@test invoked_signature(x -> exact_concrete_invokes_construct(ExactConcreteInvokesCallable(x), x), (Int,)) ==
+    Tuple{typeof(exact_concrete_invokes_construct),ExactConcreteInvokesCallable,Int}
+
 # https://github.com/JuliaLang/julia/issues/50612
 f50612(x) = UInt32(x)
 @test all(!isinvoke(:UInt32),get_code(f50612,Tuple{Char}))
