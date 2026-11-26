@@ -2395,7 +2395,25 @@ end
     Tuple{typeof(exact_concrete_invokes_varargs),Any,Vararg}
 @test invoked_signature(x -> exact_concrete_invokes_function(sin, x), (Int,)) ==
     Tuple{typeof(exact_concrete_invokes_function),typeof(sin),Int}
-
+# a `Type` and many trailing arguments that are only passed on, keyword arguments, `invoke`,
+# and a call with a constant argument
+@noinline exact_concrete_invokes_call(f, x) = (exact_concrete_invokes_ref[] = f(x); nothing)
+@noinline exact_concrete_invokes_type(T, x) = exact_concrete_invokes_call(T, x)
+@noinline exact_concrete_invokes_trailing(f, xs...) = exact_concrete_invokes_call(f, xs)
+@noinline exact_concrete_invokes_kwargs(f, x; y=1) = exact_concrete_invokes_call(f, x + y)
+@noinline exact_concrete_invokes_apply(f, x) = exact_concrete_invokes_call(f, x)
+@test invoked_signature(x -> exact_concrete_invokes_type(Float64, x), (Int,)) ==
+    Tuple{typeof(exact_concrete_invokes_type),Core.TypeEgal{Float64},Int}
+@test invoked_signature(x -> exact_concrete_invokes_trailing(sum, x, x, x, x), (Int,)) ==
+    Tuple{typeof(exact_concrete_invokes_trailing),typeof(sum),Int,Int,Int,Int}
+let sig = invoked_signature(x -> exact_concrete_invokes_kwargs(sin, x; y=2), (Int,))
+    # the keyword sorter or body: the function itself, then the positional arguments
+    @test collect(sig.parameters)[end-2:end] == Any[typeof(exact_concrete_invokes_kwargs), typeof(sin), Int]
+end
+@test invoked_signature(x -> @invoke(exact_concrete_invokes_apply(sin::Any, x::Any)), (Int,)) ==
+    Tuple{typeof(exact_concrete_invokes_apply),typeof(sin),Int}
+@test invoked_signature(x -> exact_concrete_invokes_apply(sin, 1), (Int,)) ==
+    Tuple{typeof(exact_concrete_invokes_apply),typeof(sin),Int}
 # https://github.com/JuliaLang/julia/issues/50612
 f50612(x) = UInt32(x)
 @test all(!isinvoke(:UInt32),get_code(f50612,Tuple{Char}))

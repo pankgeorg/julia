@@ -243,3 +243,46 @@ let roots = trim_on_load_roots()
     @test occursin("ParametricTrimOnLoad", desc.desc)
     @test !occursin("(::TrimOnLoad)", desc.desc)
 end
+
+# callbacks that are passed on before they are called, as in Tar and ArgTools: through a
+# recursion with keyword arguments, an `args...; kws...` forwarder, and a `Type` argument
+struct TrimTreeEntry
+    name::String
+    children::Vector{TrimTreeEntry}
+end
+function trim_walk_entry(callback::Function, predicate::Function, entry::TrimTreeEntry; depth::Int = 0)
+    predicate(entry) || return 0
+    return callback(entry, depth) + trim_walk_children(callback, predicate, entry; depth = depth + 1)
+end
+function trim_walk_children(callback::Function, predicate::Function, entry::TrimTreeEntry; depth::Int)
+    n = 0
+    for child in entry.children
+        n += trim_walk_entry(callback, predicate, child; depth)
+    end
+    return n
+end
+@noinline trim_forward_call(args...; kws...) = trim_forwarded(args...; kws...)
+@noinline trim_forwarded(f::Function, x::Int; scale::Int = 1) = f(x) * scale
+@noinline trim_convert_as(T::Type, x::Int) = trim_convert_inner(T, x)
+@noinline trim_convert_inner(T::Type, x::Int) = convert(T, x)
+function trim_callbacks()
+    leaf(name) = TrimTreeEntry(name, TrimTreeEntry[])
+    tree = TrimTreeEntry("a", [leaf("b"), TrimTreeEntry("c", [leaf("d")])])
+    total = Ref(0)
+    n = trim_walk_entry(entry -> entry.name != "b", tree) do entry, depth
+        total[] += depth
+        return 1
+    end
+    return (n, total[], trim_forward_call(abs, -n; scale = 2), trim_convert_as(Float64, n + 4))
+end
+
+let infos = typeinf_ext_toplevel(
+    Any[Base.method_instance(trim_callbacks, ())],
+    [Base.get_world_counter()],
+    TRIM_UNSAFE,
+    false,
+)[1]
+    errors, _ = get_verify_typeinf_trim(infos)
+    @test trim_callbacks() === (3, 3, 6, 7.0)
+    @test isempty(errors)
+end
