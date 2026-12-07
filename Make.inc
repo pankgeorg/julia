@@ -572,6 +572,10 @@ endif # OS Linux
 ifeq ($(OS), WASI)
 # No code generator in the module: Julia code runs from the image or in the interpreter.
 JULIACODEGEN := none
+override USE_CROSS_FLISP := 1
+# Host tools use their own configuration and share the target build's jobserver.
+host_make = env $(strip $(foreach v,$(.VARIABLES),$(if $(filter command,$(origin $(v))),-u $(call shell_escape,$(v))))) \
+	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
 else
 JULIACODEGEN := LLVM
 endif
