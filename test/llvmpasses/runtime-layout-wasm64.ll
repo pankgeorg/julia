@@ -11,6 +11,8 @@
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures' -S %s | FileCheck %s --check-prefix=TARGET
 
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='LowerPTLSPass<no-imaging>' -S %s | FileCheck %s --check-prefix=GETTER
+
 ; The layout constants were measured with Inputs/runtime-layout.c compiled for wasm64-unknown-wasip1.
 target triple = "wasm64-unknown-wasip1"
 target datalayout = "e-m:e-p:64:64-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:11:12:13:20"
@@ -40,6 +42,8 @@ declare { ptr addrspace(10), i32 } @produce_aggregate()
 declare void @foreign()
 declare ptr addrspace(20) @observe_ref(ptr addrspace(20))
 
+; GETTER-LABEL: define void @allocations(
+; GETTER: call ptr @{{i?}}jl_get_pgcstack()
 ; CHECK-LABEL: define void @allocations(
 ; CHECK: [[FRAME:%.*]] = alloca ptr, i32 4, align 16
 ; CHECK: call void @llvm.memset.p0.i64(ptr align 16 [[FRAME]], i8 0, i64 32, i1 false)

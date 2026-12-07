@@ -283,7 +283,7 @@ void LowerPTLS::fix_pgcstack_use(CallInst *pgcstack, Function *pgcstack_getter, 
         pgcstack->eraseFromParent();
     }
     else if (TargetTriple.isWasm()) {
-        auto getter = M->getOrInsertFunction("jl_get_pgcstack", pgcstack->getFunctionType());
+        auto getter = M->getOrInsertFunction(XSTR(jl_get_pgcstack), pgcstack->getFunctionType());
         pgcstack->setCalledFunction(getter);
         set_pgcstack_attrs(pgcstack);
     }
