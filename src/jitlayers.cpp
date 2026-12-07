@@ -1878,9 +1878,29 @@ void fixupTM(TargetMachine &TM) {
 
 llvm::DataLayout jl_create_datalayout(TargetMachine &TM) {
     // Mark our address spaces as non-integral
-    auto jl_data_layout = TM.createDataLayout();
-    jl_data_layout = DataLayout(jl_data_layout.getStringRepresentation() + "-ni:10:11:12:13");
-    return jl_data_layout;
+    auto layout = TM.createDataLayout();
+    if (!TM.getTargetTriple().isWasm())
+        return DataLayout(layout.getStringRepresentation() + "-ni:10:11:12:13");
+
+    // LLVM reserves AS10 for funcref. Julia uses it for tracked linear-memory
+    // pointers until GC lowering, so it must have the default pointer geometry.
+    SmallVector<StringRef, 16> specs;
+    StringRef(layout.getStringRepresentation()).split(specs, '-');
+    std::string result;
+    for (StringRef spec : specs) {
+        if (spec.starts_with("p10:") || spec.starts_with("ni:"))
+            continue;
+        result += spec;
+        result += '-';
+    }
+    result += "ni:10:11:12:13";
+    for (unsigned AS : layout.getNonStandardAddressSpaces()) {
+        if (AS < AddressSpace::FirstSpecial || AddressSpace::LastSpecial < AS) {
+            result += ':';
+            result += std::to_string(AS);
+        }
+    }
+    return DataLayout(result);
 }
 
 JuliaOJIT::JuliaOJIT()

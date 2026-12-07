@@ -13,6 +13,7 @@
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Value.h>
 #include "analyzer_annotations.h"
+#include "llvm-runtime-layout.h"
 
 struct JuliaPassContext;
 
@@ -46,6 +47,7 @@ struct JuliaPassContext {
 
     // Types derived from 'jl_value_t'.
     llvm::PointerType *T_prjlvalue;
+    JuliaRuntimeLayout layout;
 
     // TBAA metadata nodes.
     llvm::MDNode *tbaa_gcframe;
@@ -135,7 +137,7 @@ struct JuliaPassContext {
 
     // If `call` is a `julia.gc_alloc_memory` of a constant size whose data will be inline,
     // returns the size of the whole object.
-    std::optional<size_t> getInlineMemorySize(const llvm::CallInst *call) const;
+    std::optional<uint64_t> getInlineMemorySize(const llvm::CallInst *call) const;
 
 private:
     llvm::Module *module;

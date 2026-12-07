@@ -281,7 +281,7 @@ void Optimizer::optimizeAll()
                 has_ref = true;
                 // This can be relaxed a little based on hasload
                 // TODO: add support for hasaggr load/store
-                if (field.hasaggr || field.multiloc || field.size != sizeof(void*)) {
+                if (field.hasaggr || field.multiloc || field.size != pass.DL->getPointerSize(AddressSpace::Tracked)) {
                     has_refaggr = true;
                     break;
                 }
@@ -700,7 +700,7 @@ void Optimizer::initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, 
 bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
 {
     const DataLayout &DL = *pass.DL;
-    const uint64_t ptr_offset = offsetof(jl_genericmemory_t, ptr);
+    const uint64_t ptr_offset = pass.layout.memoryPointer;
     const uint64_t ptr_size = DL.getPointerSize();
     const uint64_t unknown = UINT64_MAX;
     auto overlaps = [&] (uint64_t offset, uint64_t size) {
@@ -728,7 +728,7 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
             }
             else if (auto store = dyn_cast<StoreInst>(user)) {
                 if (use.getOperandNo() != StoreInst::getPointerOperandIndex()) {
-                    if (offset == JL_GENERICMEMORY_INLINE_DATA_OFFSET)
+                    if (offset == pass.layout.memoryInlineOffset)
                         stored_data.insert(store);
                     else
                         stored_other = true;
@@ -815,7 +815,7 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
     // SSA from it are live when we run the allocation again.
     // It is now safe to promote the allocation to an entry block alloca.
     // Inherit alignment from the original allocation, with GC alignment as minimum.
-    Align align(std::max((unsigned)orig_inst->getRetAlign().valueOrOne().value(), (unsigned)JL_SMALL_BYTE_ALIGNMENT));
+    Align align = std::max(orig_inst->getRetAlign().valueOrOne(), Align(pass.layout.heapAlignment));
     // No debug info for prolog instructions
     IRBuilder<> prolog_builder(&F.getEntryBlock().front());
     AllocaInst *buff;
@@ -858,12 +858,12 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
         assert(!has_ref && (allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown);
         IRBuilder<> builder(orig_inst);
         auto T_int8 = builder.getInt8Ty();
-        auto length_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff, offsetof(jl_genericmemory_t, length));
-        builder.CreateAlignedStore(orig_inst->getArgOperand(3), length_field, Align(sizeof(void*)));
-        auto data = builder.CreateConstInBoundsGEP1_64(T_int8, buff, JL_GENERICMEMORY_INLINE_DATA_OFFSET);
+        auto length_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff, pass.layout.memoryLength);
+        builder.CreateAlignedStore(orig_inst->getArgOperand(3), length_field, DL.getPointerABIAlignment(0));
+        auto data = builder.CreateConstInBoundsGEP1_64(T_int8, buff, pass.layout.memoryInlineOffset);
         if (forwardMemoryData(orig_inst, data)) {
-            auto ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff, offsetof(jl_genericmemory_t, ptr));
-            builder.CreateAlignedStore(data, ptr_field, Align(sizeof(void*)));
+            auto ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff, pass.layout.memoryPointer);
+            builder.CreateAlignedStore(data, ptr_field, DL.getPointerABIAlignment(0));
         }
     }
     Instruction *new_inst = cast<Instruction>(ptr);
@@ -1124,7 +1124,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
     };
     SmallVector<SplitSlot,8> slots;
     // Inherit alignment from the original allocation, with GC alignment as minimum.
-    Align align(std::max((unsigned)orig_inst->getRetAlign().valueOrOne().value(), (unsigned)JL_SMALL_BYTE_ALIGNMENT));
+    Align align = std::max(orig_inst->getRetAlign().valueOrOne(), Align(pass.layout.heapAlignment));
     for (auto memop: use_info.memops) {
         auto offset = memop.first;
         auto &field = memop.second;
@@ -1341,7 +1341,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                                     val = ConstantExpr::getIntToPtr(val, JuliaType::get_pjlvalue_ty(builder.getContext()));
                                     ptr = ConstantExpr::getAddrSpaceCast(val, pass.T_prjlvalue);
                                 }
-                                StoreInst *store = builder.CreateAlignedStore(ptr, slot.slot, Align(sizeof(void*)));
+                                StoreInst *store = builder.CreateAlignedStore(ptr, slot.slot, pass.DL->getPointerABIAlignment(AddressSpace::Tracked));
                                 store->setOrdering(AtomicOrdering::NotAtomic);
                                 continue;
                             }
@@ -1382,7 +1382,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                 for (auto &slot: slots) {
                     if (!slot.isref)
                         continue;
-                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, Align(sizeof(void*)));
+                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, pass.DL->getPointerABIAlignment(AddressSpace::Tracked));
                     // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
                     ref->setOrdering(AtomicOrdering::NotAtomic);
                     operands.push_back(ref);
@@ -1412,7 +1412,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                 for (auto &slot: slots) {
                     if (!slot.isref)
                         continue;
-                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, Align(sizeof(void*)));
+                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, pass.DL->getPointerABIAlignment(AddressSpace::Tracked));
                     // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
                     ref->setOrdering(AtomicOrdering::NotAtomic);
                     operands.push_back(ref);
@@ -1430,7 +1430,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
             push_frame(user, offset);
         }
         else if (auto gep = dyn_cast<GetElementPtrInst>(user)) {
-            APInt apoffset(sizeof(void*) * 8, offset, true);
+            APInt apoffset(pass.DL->getIndexTypeSizeInBits(gep->getType()), offset, true);
             gep->accumulateConstantOffset(*pass.DL, apoffset);
             push_frame(gep, apoffset.getLimitedValue());
         }

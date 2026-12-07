@@ -276,6 +276,13 @@ static void set_target_specs(Module &M, ArrayRef<TargetSpec> specs) {
     M.addModuleFlag(Module::Error, "julia.mv.specs", MDTuple::get(M.getContext(), md));
 }
 
+static StringRef moduleTargetString(const Module &M, StringRef key)
+{
+    if (auto *value = dyn_cast_or_null<MDString>(M.getModuleFlag(key)))
+        return value->getString();
+    return {};
+}
+
 static void annotate_module_clones(Module &M) {
     auto TT = Triple(M.getTargetTriple());
     CallGraph CG(M);
@@ -289,6 +296,12 @@ static void annotate_module_clones(Module &M) {
     SmallVector<TargetSpec, 0> specs;
     if (auto maybe_specs = get_target_specs(M)) {
         specs = std::move(*maybe_specs);
+    } else if (TT.isWasm()) {
+        auto &spec = specs.emplace_back();
+        spec.base = 0;
+        spec.cpu_name = moduleTargetString(M, "julia.cpu");
+        spec.cpu_features = moduleTargetString(M, "julia.cpu.features");
+        set_target_specs(M, specs);
     } else {
         jl_clone_targets_t full = jl_get_llvm_clone_targets(jl_options.cpu_target);
         specs.reserve(full.nspecs);
@@ -303,6 +316,8 @@ static void annotate_module_clones(Module &M) {
         jl_free_clone_targets(&full);
         set_target_specs(M, specs);
     }
+    if (TT.isWasm() && specs.size() != 1)
+        report_fatal_error("Julia WebAssembly images require one CPU target");
     SmallVector<APInt, 0> clones(orig_funcs.size(), APInt(specs.size(), 0));
     BitVector subtarget_cloned(orig_funcs.size());
 

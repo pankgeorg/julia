@@ -55,8 +55,8 @@ static bool have_fp16(Function &F, const Triple &TT) {
     if (Attr.isValid())
         return Attr.getValueAsBool();
 
-    // llvm/llvm-project#97975: on some platforms, `half` uses excessive precision
-    if (TT.isPPC())
+    // Keep explicit half rounding on targets that promote half arithmetic.
+    if (TT.isPPC() || TT.isWasm())
         return false;
 
     return true;

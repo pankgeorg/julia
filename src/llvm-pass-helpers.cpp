@@ -13,6 +13,9 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
+#include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/MathExtras.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include "llvm-codegen-shared.h"
 #include "julia_internal.h"
@@ -20,6 +23,157 @@
 #include "llvm-pass-helpers.h"
 
 using namespace llvm;
+
+namespace {
+
+constexpr StringLiteral RuntimeLayoutFlag = "julia.runtime.layout";
+constexpr unsigned RuntimeLayoutVersion = 1;
+
+// GC frames and the tag word use the same word geometry as the default pointer.
+static_assert(offsetof(jl_gcframe_t, nroots) == 0 &&
+              offsetof(jl_gcframe_t, prev) == sizeof(void*) &&
+              sizeof(jl_gcframe_t) == 2 * sizeof(void*));
+static_assert(JL_GC_ENCODE_PUSHARGS(0) == 0 && JL_GC_ENCODE_PUSHARGS(1) == 4);
+static_assert(offsetof(jl_taggedvalue_t, header) == 0 && sizeof(jl_taggedvalue_t) == sizeof(void*));
+static_assert(GC_PERM_BITS == 15);
+
+constexpr JuliaRuntimeLayout nativeRuntimeLayout() {
+    return {
+        offsetof(jl_task_t, gcstack), offsetof(jl_task_t, ptls),
+        offsetof(jl_tls_states_t, safepoint), offsetof(jl_tls_states_t, gc_state),
+        sizeof(void*), JL_GC_STATE_SAFE, JL_GC_STATE_UNSAFE,
+        offsetof(jl_genericmemory_t, length), offsetof(jl_genericmemory_t, ptr),
+        sizeof(jl_genericmemory_t), JL_GENERICMEMORY_INLINE_DATA_OFFSET,
+        GC_MAX_SZCLASS, JL_HEAP_ALIGNMENT, sizeof(jl_taggedvalue_t),
+        GC_OLD_MARKED, GC_PERM_NOT_REMSET, GC_PERM | GC_MARKED,
+    };
+}
+
+// The fields following the version, triple and pointer size, in bitcode order.
+constexpr uint32_t JuliaRuntimeLayout::*LayoutFields[] = {
+    &JuliaRuntimeLayout::taskGCStack, &JuliaRuntimeLayout::taskPTLS,
+    &JuliaRuntimeLayout::tlsSafepoint, &JuliaRuntimeLayout::tlsGCState,
+    &JuliaRuntimeLayout::gcStateAlignment, &JuliaRuntimeLayout::gcStateSafe,
+    &JuliaRuntimeLayout::gcStateUnsafe, &JuliaRuntimeLayout::memoryLength,
+    &JuliaRuntimeLayout::memoryPointer, &JuliaRuntimeLayout::memorySize,
+    &JuliaRuntimeLayout::memoryInlineOffset, &JuliaRuntimeLayout::maxPoolPayload,
+    &JuliaRuntimeLayout::heapAlignment, &JuliaRuntimeLayout::tagSize,
+    &JuliaRuntimeLayout::oldMarked, &JuliaRuntimeLayout::permNotRemset,
+    &JuliaRuntimeLayout::permOrMarked,
+};
+
+uint32_t layoutInt(const MDNode &node, unsigned index) {
+    auto *value = mdconst::dyn_extract_or_null<ConstantInt>(node.getOperand(index));
+    if (!value || value->getBitWidth() != 32)
+        report_fatal_error("invalid Julia runtime layout integer");
+    return value->getZExtValue();
+}
+
+}
+
+JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
+    auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
+    if (!flag)
+        return nativeRuntimeLayout();
+    auto *node = dyn_cast<MDNode>(flag);
+    if (!node || node->getNumOperands() != 4 + std::size(LayoutFields) ||
+            layoutInt(*node, 0) != RuntimeLayoutVersion)
+        report_fatal_error("unsupported Julia runtime layout record");
+    auto *triple = dyn_cast_or_null<MDString>(node->getOperand(1));
+    const auto &DL = M.getDataLayout();
+    unsigned wordSize = layoutInt(*node, 2);
+    if (!triple || Triple(triple->getString()) != M.getTargetTriple() ||
+            DL.isDefault() || wordSize != DL.getPointerSize() ||
+            (wordSize != 4 && wordSize != 8) ||
+            (M.getTargetTriple().isWasm() && wordSize != (M.getTargetTriple().isArch64Bit() ? 8u : 4u)))
+        report_fatal_error("Julia runtime layout disagrees with module target or pointer size");
+    for (unsigned AS = AddressSpace::FirstSpecial; AS <= AddressSpace::LastSpecial; ++AS) {
+        if (DL.getPointerSize(AS) != wordSize ||
+                DL.getIndexSize(AS) != DL.getIndexSize(0) ||
+                DL.getPointerABIAlignment(AS) != DL.getPointerABIAlignment(0))
+            report_fatal_error("Julia GC pointer geometry disagrees with the default address space");
+    }
+    JuliaRuntimeLayout layout;
+    unsigned index = 3;
+    for (auto field : LayoutFields)
+        layout.*field = layoutInt(*node, index++);
+    layout.pools = dyn_cast_or_null<MDNode>(node->getOperand(index));
+    if (!layout.pools || layout.pools->getNumOperands() == 0 ||
+            layout.tagSize != wordSize || layout.memorySize < wordSize ||
+            layout.memoryLength > layout.memorySize - wordSize ||
+            layout.memoryPointer > layout.memorySize - wordSize ||
+            layout.memoryInlineOffset < layout.memorySize ||
+            layout.memoryInlineOffset > layout.maxPoolPayload ||
+            !isPowerOf2_32(layout.heapAlignment) || !isPowerOf2_32(layout.gcStateAlignment) ||
+            layout.gcStateSafe > UINT8_MAX || layout.gcStateUnsafe > UINT8_MAX ||
+            (layout.oldMarked | layout.permNotRemset | layout.permOrMarked) != GC_PERM_BITS)
+        report_fatal_error("invalid Julia runtime layout");
+#ifdef WITH_THIRD_PARTY_HEAP
+    report_fatal_error("Julia runtime layout requires the stock collector");
+#endif
+    return layout;
+}
+
+void addJuliaRuntimeLayout(Module &M) {
+#ifdef WITH_THIRD_PARTY_HEAP
+    report_fatal_error("Julia runtime layout requires the stock collector");
+#else
+    auto &C = M.getContext();
+    auto integer = [&](uint32_t n) { return ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), n)); };
+    auto layout = nativeRuntimeLayout();
+    layout.gcStateAlignment = alignof(decltype(jl_tls_states_t::gc_state));
+    SmallVector<Metadata *, 24> fields{
+        integer(RuntimeLayoutVersion), MDString::get(C, M.getTargetTriple().str()), integer(sizeof(void*))
+    };
+    for (auto field : LayoutFields)
+        fields.push_back(integer(layout.*field));
+
+    // Store the upper payload bound, object size and PTLS offset of each reachable pool.
+    SmallVector<Metadata *, 64> pools;
+    for (unsigned payload = 0; payload <= layout.maxPoolPayload;) {
+        int objectSize;
+        int offset = jl_gc_classify_pools(payload, &objectSize);
+        if (offset < 0 || objectSize < int(payload + layout.tagSize))
+            report_fatal_error("invalid Julia GC pool classification");
+        unsigned upperBound = objectSize - layout.tagSize;
+        pools.push_back(MDNode::get(C, {integer(upperBound), integer(objectSize), integer(offset)}));
+        payload = upperBound + 1;
+    }
+    fields.push_back(MDNode::get(C, pools));
+    M.addModuleFlag(Module::Error, RuntimeLayoutFlag, MDNode::get(C, fields));
+    getJuliaRuntimeLayout(M);
+#endif
+}
+
+int JuliaRuntimeLayout::classifyPool(uint64_t payload, int &objectSize) const {
+    if (!pools)
+        return jl_gc_classify_pools(payload, &objectSize);
+    if (payload > maxPoolPayload)
+        return -1;
+    int offset = -1;
+    uint32_t nextPayload = 0;
+    for (const auto &operand : pools->operands()) {
+        auto *pool = dyn_cast_or_null<MDNode>(operand);
+        if (!pool || pool->getNumOperands() != 3)
+            report_fatal_error("invalid Julia GC pool record");
+        uint32_t upperBound = layoutInt(*pool, 0);
+        uint32_t size = layoutInt(*pool, 1);
+        uint32_t poolOffset = layoutInt(*pool, 2);
+        if (upperBound < nextPayload || upperBound > maxPoolPayload ||
+                size < tagSize || size - tagSize != upperBound ||
+                size > INT_MAX || poolOffset > INT_MAX)
+            report_fatal_error("invalid Julia GC pool bounds");
+        nextPayload = upperBound + 1;
+        if (offset < 0 && payload <= upperBound) {
+            objectSize = size;
+            offset = poolOffset;
+        }
+    }
+    if (nextPayload - 1 != maxPoolPayload)
+        report_fatal_error("incomplete Julia GC pool layout");
+    return offset;
+}
+
 
 JuliaPassContext::JuliaPassContext()
     : T_prjlvalue(nullptr),
@@ -78,6 +232,7 @@ void JuliaPassContext::initAll(Module &M)
 
     // Construct derived types.
     T_prjlvalue = JuliaType::get_prjlvalue_ty(ctx);
+    layout = getJuliaRuntimeLayout(M);
 }
 
 llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
@@ -103,14 +258,14 @@ llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
     return nullptr;
 }
 
-std::optional<size_t> JuliaPassContext::getInlineMemorySize(const CallInst *call) const
+std::optional<uint64_t> JuliaPassContext::getInlineMemorySize(const CallInst *call) const
 {
     if (!alloc_memory_func || call->getCalledOperand() != alloc_memory_func)
         return std::nullopt;
     auto nbytes = dyn_cast<ConstantInt>(call->getArgOperand(1));
-    if (!nbytes || !jl_genericmemory_data_inline(nbytes->getZExtValue()))
+    if (!nbytes || nbytes->getZExtValue() > layout.maxPoolPayload - layout.memoryInlineOffset)
         return std::nullopt;
-    return JL_GENERICMEMORY_INLINE_DATA_OFFSET + nbytes->getZExtValue();
+    return layout.memoryInlineOffset + nbytes->getZExtValue();
 }
 
 llvm::Function *JuliaPassContext::getOrNull(
