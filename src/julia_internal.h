@@ -17,9 +17,16 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <uv.h>
+#ifdef JL_NO_LLVM
+typedef struct LLVMOpaqueContext *LLVMContextRef;
+typedef struct LLVMOpaqueModule *LLVMModuleRef;
+typedef struct LLVMOpaqueValue *LLVMValueRef;
+typedef struct LLVMOrcOpaqueThreadSafeModule *LLVMOrcThreadSafeModuleRef;
+#else
 #include <llvm-c/Types.h>
 #include <llvm-c/Orc.h>
 #include <llvm-version.h>
+#endif
 
 #define STR(x) #x
 #define XSTR(x) STR(x)
