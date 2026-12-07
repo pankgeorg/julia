@@ -51,6 +51,7 @@ using namespace llvm;
 #include <mutex>
 
 #include "jitlayers.h"
+#include "aotcompile.h"
 #include "llvm-runtime-layout.h"
 #include "passes.h"
 #include "serialize.h"
@@ -1579,12 +1580,6 @@ struct ShardTimers {
 };
 }  // anonymous namespace
 
-namespace {
-struct AOTOutputs {
-    SmallVector<char, 0> unopt, opt, obj, asm_;
-};
-}  // anonymous namespace
-
 static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf)
 {
     raw_svector_ostream OS(buf);
@@ -1602,14 +1597,14 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
     if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
-        jl_safe_printf("ERROR: target does not support generation of %s files\n",
-                       asm_ ? "assembly" : "object");
+        report_fatal_error(asm_ ? "target cannot emit assembly" : "target cannot emit objects");
     emitter.run(M);
 }
 
 // Perform the actual optimization and emission of the output files
 static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
-        bool unopt, bool opt, bool obj, bool asm_) {
+        bool unopt, bool opt, bool obj, bool asm_, int optlevel,
+        const OptimizationOptions &options) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
     auto TM = std::unique_ptr<TargetMachine>(
@@ -1621,7 +1616,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             SourceTM.getRelocationModel(),
             SourceTM.getCodeModel(),
             SourceTM.getOptLevel()));
-    fixupTM(*TM);
+    fixupTM(*TM, optlevel);
     if (unopt) {
         timers.unopt.startTimer();
         emit_bitcode(M, *TM, out.unopt);
@@ -1644,12 +1639,8 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
                 SourceTM.getRelocationModel(),
                 SourceTM.getCodeModel(),
                 SourceTM.getOptLevel()));
-        fixupTM(*PMTM);
-        auto options = OptimizationOptions::defaults(true, true);
-        options.sanitize_memory = jl_options.target_sanitize_memory;
-        options.sanitize_thread = jl_options.target_sanitize_thread;
-        options.sanitize_address = jl_options.target_sanitize_address;
-        NewPM optimizer{std::move(PMTM), getOptLevel(jl_options.opt_level), options};
+        fixupTM(*PMTM, optlevel);
+        NewPM optimizer{std::move(PMTM), getOptLevel(optlevel), options};
         {
             TimeTraceScope OptimizeScope("AOT Optimize", M.getModuleIdentifier());
             optimizer.run(M);
@@ -1670,31 +1661,31 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             // So for now we inject a definition of these functions that calls our runtime
             // functions. We do so after optimization to avoid cloning these functions.
             // Float16 conversion routines
-#if defined(_CPU_X86_64_) && defined(_OS_DARWIN_)
-            // LLVM 16 reverted to soft-float ABI for passing half on x86_64 Darwin
-            // https://github.com/llvm/llvm-project/commit/2bcf51c7f82ca7752d1bba390a2e0cb5fdd05ca9
-            injectCRTAlias(M, "__gnu_h2f_ieee", "julia_half_to_float",
-                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
-            injectCRTAlias(M, "__extendhfsf2", "julia_half_to_float",
-                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
-            injectCRTAlias(M, "__gnu_f2h_ieee", "julia_float_to_half",
-                    FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-            injectCRTAlias(M, "__truncsfhf2", "julia_float_to_half",
-                    FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-            injectCRTAlias(M, "__truncdfhf2", "julia_double_to_half",
-                    FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
-#else
-            injectCRTAlias(M, "__gnu_h2f_ieee", "julia__gnu_h2f_ieee",
-                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
-            injectCRTAlias(M, "__extendhfsf2", "julia__gnu_h2f_ieee",
-                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
-            injectCRTAlias(M, "__gnu_f2h_ieee", "julia__gnu_f2h_ieee",
-                    FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-            injectCRTAlias(M, "__truncsfhf2", "julia__gnu_f2h_ieee",
-                    FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-            injectCRTAlias(M, "__truncdfhf2", "julia__truncdfhf2",
-                    FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
-#endif
+            if (M.getTargetTriple().getArch() == Triple::x86_64 && M.getTargetTriple().isOSDarwin()) {
+                // LLVM 16 reverted to soft-float ABI for passing half on x86_64 Darwin
+                // https://github.com/llvm/llvm-project/commit/2bcf51c7f82ca7752d1bba390a2e0cb5fdd05ca9
+                injectCRTAlias(M, "__gnu_h2f_ieee", "julia_half_to_float",
+                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
+                injectCRTAlias(M, "__extendhfsf2", "julia_half_to_float",
+                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
+                injectCRTAlias(M, "__gnu_f2h_ieee", "julia_float_to_half",
+                        FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+                injectCRTAlias(M, "__truncsfhf2", "julia_float_to_half",
+                        FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+                injectCRTAlias(M, "__truncdfhf2", "julia_double_to_half",
+                        FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
+            } else {
+                injectCRTAlias(M, "__gnu_h2f_ieee", "julia__gnu_h2f_ieee",
+                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
+                injectCRTAlias(M, "__extendhfsf2", "julia__gnu_h2f_ieee",
+                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
+                injectCRTAlias(M, "__gnu_f2h_ieee", "julia__gnu_f2h_ieee",
+                        FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+                injectCRTAlias(M, "__truncsfhf2", "julia__gnu_f2h_ieee",
+                        FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+                injectCRTAlias(M, "__truncdfhf2", "julia__truncdfhf2",
+                        FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
+            }
 
             // BFloat16 conversion routines
             injectCRTAlias(M, "__truncsfbf2", "julia__truncsfbf2",
@@ -1725,6 +1716,24 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
     }
 
     return out;
+}
+
+static AOTOutputs add_output_impl(Module &M, TargetMachine &TM, ShardTimers &timers,
+                                  bool unopt, bool opt, bool obj, bool asm_)
+{
+    auto options = OptimizationOptions::defaults(true, true);
+    options.sanitize_memory = jl_options.target_sanitize_memory;
+    options.sanitize_thread = jl_options.target_sanitize_thread;
+    options.sanitize_address = jl_options.target_sanitize_address;
+    return add_output_impl(M, TM, timers, unopt, opt, obj, asm_, jl_options.opt_level, options);
+}
+
+AOTOutputs emitImageMember(Module &M, TargetMachine &TM, int optlevel,
+                           bool bitcode, bool object, bool assembly)
+{
+    ShardTimers timers;
+    return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
+                           OptimizationOptions::defaults(true, true));
 }
 
 // serialize module to bitcode
