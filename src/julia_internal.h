@@ -2500,6 +2500,16 @@ void jl_task_frame_noreturn(jl_task_t *ct) JL_CANSAFEPOINT;
 void scheduler_delete_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void surprise_wakeup(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
+// Frees the stack of a task the GC found unreachable. With wasm task switching
+// the execution suspended in such a task has frames on that stack until it
+// has retired, and the stack is freed then.
+#if defined(JL_TASK_SWITCH_WASM)
+int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
+#define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) \
+    do { if (!jl_wasm_orphan_task(t, stkbuf, bufsz)) _jl_free_stack(ptls, stkbuf, bufsz); } while (0)
+#else
+#define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) _jl_free_stack(ptls, stkbuf, bufsz)
+#endif
 JL_DLLEXPORT int jl_id_start_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 JL_DLLEXPORT int jl_id_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 jl_value_t *simple_union(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
