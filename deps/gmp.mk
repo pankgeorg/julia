@@ -26,9 +26,10 @@ GMP_CONFIGURE_OPTS += CFLAGS="-fPIC"
 endif
 
 ifeq ($(OS),WASI)
-# Portable C limbs of the target's `long` (32 or 64 bits), no assembly. errno.c
+# Portable C limbs of the target's `long` (32 or 64 bits), no assembly, and so no
+# fat binary whatever the build machine. errno.c
 # raises SIGFPE, which the WASI C library only emulates.
-GMP_CONFIGURE_OPTS += --disable-cxx --disable-shared --enable-static --disable-assembly
+GMP_CONFIGURE_OPTS += --disable-cxx --disable-shared --enable-static --disable-assembly --disable-fat
 GMP_CONFIGURE_OPTS += CFLAGS="-O2 -D_WASI_EMULATED_SIGNAL" LIBS="-lwasi-emulated-signal"
 endif
 
