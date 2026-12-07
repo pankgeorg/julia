@@ -55,6 +55,11 @@ typedef struct {
     void *address;
 } jl_static_symbol_t;
 
+// julia.h makes jl_egal a function-like macro; the exported function is
+// ijl_egal (jlapi.c)
+JL_DLLEXPORT int ijl_egal(jl_value_t *a, jl_value_t *b);
+#undef jl_egal
+#define jl_egal ijl_egal
 #define XX(name) { #name, (void*)&name },
 static const jl_static_symbol_t jl_static_exported_funcs[] = {
     JL_RUNTIME_EXPORTED_FUNCS(XX)
