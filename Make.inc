@@ -497,8 +497,20 @@ override DISABLE_LIBUNWIND := 1
 # The C library's libm: openlibm has no WASI port.
 USE_SYSTEM_LIBM := 1
 WASI_TOOLCHAIN_PREFIX := $(if $(WASI_TOOLCHAIN_BINDIR),$(WASI_TOOLCHAIN_BINDIR)/)
-ifeq (default,$(origin CC))
-CC := $(WASI_TOOLCHAIN_PREFIX)clang
+# CC and CXX name the Clang driver only; the target flags are added below whatever
+# the origin. A CC or CXX inherited from the environment names the build machine's
+# compiler and is ignored; one set in Make.user or on the command line is used.
+WASI_CC := $(if $(filter-out default environment,$(origin CC)),$(CC),$(WASI_TOOLCHAIN_PREFIX)clang)
+WASI_CXX := $(if $(filter-out default environment,$(origin CXX)),$(CXX),$(WASI_TOOLCHAIN_PREFIX)clang++)
+ifneq (,$(filter command override,$(origin CC)))
+override CC := $(WASI_CC)
+else
+CC := $(WASI_CC)
+endif
+ifneq (,$(filter command override,$(origin CXX)))
+override CXX := $(WASI_CXX)
+else
+CXX := $(WASI_CXX)
 endif
 else
 ifeq (,$(OS))
@@ -594,6 +606,14 @@ USEGCC := 0
 else
 USECLANG := 0
 USEGCC := 1
+endif
+ifeq ($(OS), WASI)
+ifneq ($(USECLANG),1)
+$(error "WASI targets need Clang; CC=$(CC) is not Clang")
+endif
+ifeq (,$(findstring clang,$(shell $(CXX) --version 2>/dev/null)))
+$(error "WASI targets need Clang; CXX=$(CXX) is not Clang")
+endif
 endif
 
 FC := $(CROSS_COMPILE)gfortran
@@ -718,8 +738,16 @@ ifeq ($(OS), WASI)
 # lowers setjmp/longjmp onto it, so that C, C++ and generated code unwind alike.
 WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
 	-mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false
-CC := $(WASI_TOOLCHAIN_PREFIX)clang $(WASI_TARGET_FLAGS)
-CXX := $(WASI_TOOLCHAIN_PREFIX)clang++ $(WASI_TARGET_FLAGS)
+ifneq (,$(filter command override,$(origin CC)))
+override CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
+else
+CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
+endif
+ifneq (,$(filter command override,$(origin CXX)))
+override CXX := $(WASI_CXX) $(WASI_TARGET_FLAGS)
+else
+CXX := $(WASI_CXX) $(WASI_TARGET_FLAGS)
+endif
 FC :=
 AR := $(WASI_TOOLCHAIN_PREFIX)llvm-ar
 AS := $(CC) -c
@@ -1579,7 +1607,7 @@ USE_BINARYBUILDER ?= 0
 endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
-FC_VERSION := $(if $(FC),$(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3))
+FC_VERSION := $(if $(filter-out -%,$(FC)),$(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3))
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC
