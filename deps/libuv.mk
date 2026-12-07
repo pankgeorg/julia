@@ -48,17 +48,27 @@ $(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
 endif
 
 ifeq ($(OS), WASI)
-# The WASI backend reaches the host through one import module. Its name must
-# be the runtime's (JL_WASM_HOST_MODULE in src/wasm-host.h).
-LIBUV_WASI_HOST_MODULE ?= julia_host
+# The WASI backend reaches the host through one import module, the runtime's
+# (JL_WASM_HOST_MODULE in src/wasm-host.h).
+LIBUV_WASI_HOST_MODULE := $(shell sed -n 's/^\#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' $(JULIAHOME)/src/wasm-host.h)
+ifeq ($(LIBUV_WASI_HOST_MODULE),)
+$(error src/wasm-host.h defines no JL_WASM_HOST_MODULE)
+endif
 
-$(SRCCACHE)/$(LIBUV_SRC_DIR)/libuv-wasi.patch-applied: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted | $(SRCDIR)/patches/libuv-wasi.patch
+# The patched source is a copy of the shared extraction, made again when the
+# patch changes.
+LIBUV_WASI_SRCDIR := $(BUILDDIR)/$(LIBUV_SRC_DIR)-wasi-src
+
+$(LIBUV_WASI_SRCDIR)/source-patched: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted $(SRCDIR)/patches/libuv-wasi.patch
+	rm -rf $(dir $@)
+	mkdir -p $(dir $@)
+	cp -R $(SRCCACHE)/$(LIBUV_SRC_DIR)/. $(dir $@)
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libuv-wasi.patch
 	echo 1 > $@
 
-$(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/libuv-wasi.patch-applied
+$(LIBUV_BUILDDIR)/build-configured: $(LIBUV_WASI_SRCDIR)/source-patched
 	mkdir -p $(dir $@)
-	cd $(dir $@) && $(CMAKE) $(dir $<) $(CMAKE_GENERATOR_COMMAND) $(CMAKE_COMMON) \
+	cd $(dir $@) && $(CMAKE) $(abspath $(LIBUV_WASI_SRCDIR)) $(CMAKE_GENERATOR_COMMAND) $(CMAKE_COMMON) \
 		-DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_SHARED=OFF -DBUILD_TESTING=OFF \
 		-DUV_WASI_HOST_MODULE=$(LIBUV_WASI_HOST_MODULE)
 	echo 1 > $@

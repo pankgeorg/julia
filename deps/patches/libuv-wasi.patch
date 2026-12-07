@@ -397,7 +397,7 @@ index 489b6aa1..a293ca15 100644
  
  static void uv__cpu_relax(void) {
 diff --git a/src/unix/core.c b/src/unix/core.c
-index cfd4c7a2..636460d2 100644
+index cfd4c7a2..71666891 100644
 --- a/src/unix/core.c
 +++ b/src/unix/core.c
 @@ -40,8 +40,10 @@
@@ -411,7 +411,18 @@ index cfd4c7a2..636460d2 100644
  #include <sys/utsname.h>
  #include <sys/time.h>
  #include <time.h> /* clock_gettime */
-@@ -983,7 +985,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
+@@ -427,6 +429,10 @@ int uv_run(uv_loop_t* loop, uv_run_mode mode) {
+ 
+     uv__metrics_inc_loop_count(loop);
+ 
++#if defined(__wasi__)
++    /* In these modes the caller may block, so the poller may suspend it. */
++    uv__wasi_may_suspend = mode != UV_RUN_NOWAIT;
++#endif
+     uv__io_poll(loop, timeout);
+ 
+     /* Process immediate callbacks (e.g. write_cb) a small fixed number of
+@@ -983,7 +989,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
    rusage->ru_stime.tv_sec = usage.ru_stime.tv_sec;
    rusage->ru_stime.tv_usec = usage.ru_stime.tv_usec;
  
@@ -420,7 +431,7 @@ index cfd4c7a2..636460d2 100644
    rusage->ru_maxrss = usage.ru_maxrss;
    rusage->ru_ixrss = usage.ru_ixrss;
    rusage->ru_idrss = usage.ru_idrss;
-@@ -1182,6 +1184,11 @@ return_buffer:
+@@ -1182,6 +1188,11 @@ return_buffer:
  }
  
  
@@ -432,7 +443,7 @@ index cfd4c7a2..636460d2 100644
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1284,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1288,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
  
    return 0;
  }
@@ -445,7 +456,7 @@ index cfd4c7a2..636460d2 100644
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1539,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1543,36 @@ int uv_cpumask_size(void) {
  #endif
  }
  
@@ -482,7 +493,7 @@ index cfd4c7a2..636460d2 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
  
-@@ -1682,6 +1720,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1724,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
  
    return 0;
  }
@@ -799,7 +810,7 @@ index 578a7edc..ed2b9cc6 100644
  #if defined(__GLIBC__) && !defined(__UCLIBC__)
 diff --git a/src/unix/wasi-getaddrinfo.c b/src/unix/wasi-getaddrinfo.c
 new file mode 100644
-index 00000000..7eff5741
+index 00000000..7518f63e
 --- /dev/null
 +++ b/src/unix/wasi-getaddrinfo.c
 @@ -0,0 +1,436 @@
@@ -959,16 +970,16 @@ index 00000000..7eff5741
 +
 +  req->addrinfo = NULL;
 +  if (status == 0) {
-+    buf = uv__malloc(size > 0 ? size : 1);
++    buf = size <= SIZE_MAX ? uv__malloc(size > 0 ? (size_t) size : 1) : NULL;
 +    if (buf == NULL) {
 +      uv__wasi_forget(req);
 +      status = UV_ENOMEM;
 +    } else {
 +      take.token = UV__WASI_TOKEN(req);
 +      r = uv__wasi_host_io(UV__WASI_OP_TAKE, &take, sizeof(take),
-+                           buf, size, 0);
++                           buf, (size_t) size, 0);
 +      if (r == 0)
-+        status = uv__wasi_addrinfo_parse(buf, size, &req->addrinfo);
++        status = uv__wasi_addrinfo_parse(buf, (size_t) size, &req->addrinfo);
 +      else
 +        status = r;
 +      uv__free(buf);
@@ -1241,10 +1252,10 @@ index 00000000..7eff5741
 +}
 diff --git a/src/unix/wasi-host.h b/src/unix/wasi-host.h
 new file mode 100644
-index 00000000..dd82fdbb
+index 00000000..479d430b
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,456 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1272,22 +1283,58 @@ index 00000000..dd82fdbb
 + * preview1. Everything else goes through three functions imported from one
 + * module, named by UV_WASI_HOST_MODULE:
 + *
-+ *   wait(deadline: u64, events: P, capacity: u32) -> i32
-+ *     Blocks until at least one event is available or the monotonic clock
-+ *     (the clock of WASI clock_time_get(MONOTONIC)) reaches `deadline` ns.
-+ *     deadline 0 never blocks; UINT64_MAX waits without a time limit.
-+ *     Writes up to `capacity` event records to `events` and returns their
-+ *     number, or a negated WASI errno. The host may suspend the caller.
++ *   poll(events: P, capacity: u32, token: u64) -> i32
++ *     Writes at most `capacity` (at least 1) event records to `events` and
++ *     returns their number, or a negated WASI errno. Never blocks.
++ *     With token 0 it is a loop poll, which receives every event except the
++ *     terminal events of synchronous operations. With a nonzero token it
++ *     receives only the terminal event of the synchronous operation started
++ *     with that token (capacity 1 suffices).
++ *
++ *   wait(deadline: u64, events: P, capacity: u32, token: u64) -> i32
++ *     As poll, but when there is no event it blocks until there is one or
++ *     the monotonic clock (that of WASI clock_time_get(MONOTONIC)) reaches
++ *     `deadline` ns, UINT64_MAX meaning no limit.
++ *
++ *   yield() -> ()
++ *     Lets the host's own event loop run once, then returns.
 + *
 + *   wake() -> ()
-+ *     Sets a sticky wake flag. The next wait returns a WAKE event at once.
++ *     Sets a sticky wake flag. The next loop poll returns a WAKE event at
++ *     once.
 + *
 + *   io(op: u32, req: P, req_len: P, res: P, res_cap: P, token: u64) -> i32
 + *     Starts operation `op` described by the record at `req`. Returns
 + *     0 when it completed and its result record is in `res`, 1 when it is
 + *     pending and exactly one terminal event carrying `token` will follow,
 + *     or a negated WASI errno. The host copies everything it needs from
-+ *     `req` (and the buffers it points to) before returning.
++ *     `req` (and the buffers it points to) before returning. With
++ *     UV__WASI_IO_SYNC set in `op` the operation is synchronous: its
++ *     terminal event goes only to a wait with the same token.
++ *
++ * Suspension. wait and yield are the imports of this module the host may
++ * make suspend the caller (with JSPI, every call of them is a suspension
++ * point), so they may be called only from an entry the host can suspend;
++ * poll, wake and io never suspend and may be called from any entry. libuv
++ * calls them only where it may block: wait in a loop poll of UV_RUN_DEFAULT
++ * or UV_RUN_ONCE with nothing ready, and for a synchronous operation the
++ * host has not completed yet (uv_tcp_bind, uv_udp_bind, uv_spawn, and
++ * uv_getaddrinfo or uv_getnameinfo without a callback); yield in a loop
++ * poll of UV_RUN_DEFAULT or UV_RUN_ONCE that has not let the host run for
++ * a millisecond, so that a loop that always has an event ready does not
++ * starve the host. A loop poll of UV_RUN_NOWAIT never suspends. Letting the
++ * host run while the module computes outside libuv is the business of the
++ * module's scheduler. (Preview1 imports that may wait, such as fd_read and
++ * poll_oneoff, are a separate matter of the host.)
++ *
++ * Executions. The module may run several executions (engine stacks) over
++ * one linear memory. The execution that makes a loop poll owns the poll
++ * until it returns; at most one loop poll blocks at a time, and a second
++ * blocking loop poll fails with -EBUSY. Synchronous waits are keyed by
++ * their tokens and may block alongside a loop poll and each other. While an
++ * execution is suspended others may run and move the linear stack pointer
++ * (__stack_pointer); the waiting execution restores its own value when
++ * the wait returns.
 + *
 + * P is a pointer or size of the target: i32 on wasm32, i64 on wasm64.
 + * Records are little endian; their fields have the widths given below, with
@@ -1308,8 +1355,15 @@ index 00000000..dd82fdbb
 +#define UV__WASI_IMPORT(name)                                                 \
 +  __attribute__((import_module(UV_WASI_HOST_MODULE), import_name(name)))
 +
++UV__WASI_IMPORT("poll")
++int32_t uv__wasi_host_poll(void* events, uint32_t capacity, uint64_t token);
 +UV__WASI_IMPORT("wait")
-+int32_t uv__wasi_host_wait(uint64_t deadline, void* events, uint32_t capacity);
++int32_t uv__wasi_host_wait_import(uint64_t deadline,
++                                  void* events,
++                                  uint32_t capacity,
++                                  uint64_t token);
++UV__WASI_IMPORT("yield")
++void uv__wasi_host_yield_import(void);
 +UV__WASI_IMPORT("wake")
 +void uv__wasi_host_wake(void);
 +UV__WASI_IMPORT("io")
@@ -1323,6 +1377,9 @@ index 00000000..dd82fdbb
 +#define UV__WASI_IO_DONE     0
 +#define UV__WASI_IO_PENDING  1
 +
++/* Set in io's op: the operation is synchronous (see wait). */
++#define UV__WASI_IO_SYNC     0x80000000u
++
 +/* Event record, 24 bytes. */
 +typedef struct {
 +  uint64_t token;
@@ -1332,11 +1389,12 @@ index 00000000..dd82fdbb
 +} uv__wasi_event_t;
 +
 +enum {
-+  /* token 0. The wake flag was set (value 0), or the host delivers signal
-+   * `value` (an interrupt). */
++  /* token 0, which no other event carries. The wake flag was set (value
++   * 0), or the host delivers signal `value` (an interrupt). */
 +  UV__WASI_EV_WAKE = 0,
-+  /* token = fd; value = UV__WASI_POLL_* bits now true for it. Level
-+   * triggered: reported by every wait while true and watched. */
++  /* token = fd + 1; value = UV__WASI_POLL_* bits now true for it. Level
++   * triggered: reported by every loop poll while true and watched, at most
++   * once per poll. */
 +  UV__WASI_EV_READY = 1,
 +  /* Terminal completion of a pending io call: status 0 or -errno; value is
 +   * op-specific (result size for TAKE, a descriptor, a count). */
@@ -1604,9 +1662,22 @@ index 00000000..dd82fdbb
 +
 +/* Guest side. */
 +
-+/* Submits op; when it pends, waits for its terminal event (other events
-+ * received meanwhile are kept for the loop). Returns 0 or a UV_E* error;
-+ * *value receives the terminal event's value. */
++/* Takes the events there are with poll; if none, and deadline is not 0,
++ * blocks in wait and restores the linear stack pointer the calling
++ * execution had (see Executions above). Aborts if the host returns more
++ * events than `capacity`. */
++int uv__wasi_host_wait(uint64_t deadline,
++                       void* events,
++                       uint32_t capacity,
++                       uint64_t token);
++
++/* Calls yield if the host has not run (in wait or yield) for a millisecond,
++ * restoring the linear stack pointer as uv__wasi_host_wait does. */
++void uv__wasi_host_yield(void);
++
++/* Submits op as a synchronous operation; when it pends, waits for its
++ * terminal event, which no loop poll receives. Returns 0 or a UV_E* error;
++ * *value receives the terminal event's value. Blocks (see Suspension). */
 +int uv__wasi_io_sync(uint32_t op,
 +                     const void* req,
 +                     size_t req_len,
@@ -1627,6 +1698,10 @@ index 00000000..dd82fdbb
 +/* Tokens of pending operations are guest addresses: of the uv_req_t for
 + * DONE events, of the uv_process_t for EXIT, of the uv_fs_event_t for FS. */
 +#define UV__WASI_TOKEN(p) ((uint64_t) (uintptr_t) (p))
++
++/* The token of readiness events for descriptor fd, and back. */
++#define UV__WASI_FD_TOKEN(fd) ((uint64_t) (uint32_t) (fd) + 1)
++#define UV__WASI_TOKEN_FD(token) ((int) ((token) - 1))
 +
 +/* Translation between libc and the wire. */
 +int uv__wasi_addr_from_sockaddr(uv__wasi_addr_t* out,
@@ -2188,10 +2263,10 @@ index 00000000..314ea8f5
 +}
 diff --git a/src/unix/wasi-syscalls.c b/src/unix/wasi-syscalls.c
 new file mode 100644
-index 00000000..e1db7db9
+index 00000000..d6eb892c
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.c
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,776 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2218,6 +2293,7 @@ index 00000000..e1db7db9
 +
 +#include <errno.h>
 +#include <fcntl.h>
++#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
 +#include <sys/stat.h>
@@ -2231,6 +2307,46 @@ index 00000000..e1db7db9
 +               "spawn record");
 +_Static_assert(offsetof(uv__wasi_spawn_req_t, exit_token) ==
 +               8 * sizeof(size_t) + 16, "spawn record");
++
++/* The linear stack pointer, a global of the module. */
++extern void* __attribute__((address_space(1))) __stack_pointer;
++
++int uv__wasi_may_suspend;
++
++/* When the host last ran its own event loop (in wait or yield). */
++static uint64_t uv__wasi_host_ran;
++
++__attribute__((noinline)) int uv__wasi_host_wait(uint64_t deadline,
++                                                 void* events,
++                                                 uint32_t capacity,
++                                                 uint64_t token) {
++  void* sp;
++  int r;
++
++  r = uv__wasi_host_poll(events, capacity, token);
++  if (r == 0 && deadline != 0) {
++    sp = __stack_pointer;
++    r = uv__wasi_host_wait_import(deadline, events, capacity, token);
++    __stack_pointer = sp;
++    uv__wasi_host_ran = uv__hrtime(UV_CLOCK_FAST);
++  }
++  if (r > (int) capacity)
++    abort();
++  return r;
++}
++
++
++__attribute__((noinline)) void uv__wasi_host_yield(void) {
++  void* sp;
++
++  if (uv__hrtime(UV_CLOCK_FAST) - uv__wasi_host_ran < 1000000)
++    return;
++  sp = __stack_pointer;
++  uv__wasi_host_yield_import();
++  __stack_pointer = sp;
++  uv__wasi_host_ran = uv__hrtime(UV_CLOCK_FAST);
++}
++
 +
 +/* Returns r, or -1 with errno set when r is a negated errno. */
 +static int uv__wasi_ret(int r) {
@@ -2633,13 +2749,35 @@ index 00000000..e1db7db9
 +}
 +
 +
++/* The total length of an iovec array, or -1 when it exceeds SSIZE_MAX (a
++ * transfer whose count cannot be returned). */
++static ssize_t uv__wasi_iov_total(const struct iovec* iov, size_t n) {
++  size_t total;
++  size_t i;
++
++  total = 0;
++  for (i = 0; i < n; i++) {
++    if (iov[i].iov_len > (size_t) SSIZE_MAX - total)
++      return -1;
++    total += iov[i].iov_len;
++  }
++  return (ssize_t) total;
++}
++
++
 +ssize_t uv__wasi_sendmsg(int fd, const struct msghdr* msg, int flags) {
 +  uv__wasi_sendto_req_t req;
 +  uint64_t count;
++  ssize_t total;
 +  int r;
 +
 +  if (msg->msg_controllen > 0) {
 +    errno = EOPNOTSUPP;
++    return -1;
++  }
++  total = uv__wasi_iov_total(msg->msg_iov, msg->msg_iovlen);
++  if (total < 0) {
++    errno = EINVAL;
 +    return -1;
 +  }
 +  r = uv__wasi_addr_from_sockaddr(&req.addr, msg->msg_name, msg->msg_namelen);
@@ -2652,6 +2790,10 @@ index 00000000..e1db7db9
 +  r = uv__wasi_io(UV__WASI_OP_SENDTO, &req, sizeof(req), &count, sizeof(count));
 +  if (r < 0)
 +    return uv__wasi_ret(r);
++  if (count > (uint64_t) total) {
++    errno = EIO;
++    return -1;
++  }
 +  return (ssize_t) count;
 +}
 +
@@ -2659,9 +2801,15 @@ index 00000000..e1db7db9
 +ssize_t uv__wasi_recvmsg(int fd, struct msghdr* msg, int flags) {
 +  uv__wasi_recvfrom_req_t req;
 +  uv__wasi_recvfrom_res_t res;
++  ssize_t total;
 +  size_t n;
 +  int r;
 +
++  total = uv__wasi_iov_total(msg->msg_iov, msg->msg_iovlen);
++  if (total < 0) {
++    errno = EINVAL;
++    return -1;
++  }
 +  req.fd = fd;
 +  req.flags = 0;
 +  req.iov = (uintptr_t) msg->msg_iov;
@@ -2669,6 +2817,10 @@ index 00000000..e1db7db9
 +  r = uv__wasi_io(UV__WASI_OP_RECVFROM, &req, sizeof(req), &res, sizeof(res));
 +  if (r < 0)
 +    return uv__wasi_ret(r);
++  if (res.count > (uint64_t) total) {
++    errno = EIO;
++    return -1;
++  }
 +  if (msg->msg_name != NULL) {
 +    n = msg->msg_namelen;
 +    uv__wasi_addr_to_sockaddr(&res.addr, msg->msg_name, &n);
@@ -2721,6 +2873,60 @@ index 00000000..e1db7db9
 +  if (r >= 0 && addrlen != NULL)
 +    *addrlen = msg.msg_namelen;
 +  return r;
++}
++
++
++/* Reads through the host interface, which does not suspend: the loop may
++ * read a stream from any entry. Only a read of a descriptor in blocking
++ * mode that finds nothing waits, in preview1's fd_read. */
++ssize_t uv__wasi_readv(int fd, const struct iovec* iov, int iovcnt) {
++  uv__wasi_recvfrom_req_t req;
++  uv__wasi_recvfrom_res_t res;
++  __wasi_fdstat_t st;
++  __wasi_size_t n;
++  ssize_t total;
++  int r;
++
++  if (iovcnt < 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  total = uv__wasi_iov_total(iov, (size_t) iovcnt);
++  if (total < 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  req.fd = fd;
++  req.flags = 0;
++  req.iov = (uintptr_t) iov;
++  req.iovcnt = (size_t) iovcnt;
++  r = uv__wasi_io(UV__WASI_OP_RECVFROM, &req, sizeof(req), &res, sizeof(res));
++  if (r == -EAGAIN &&
++      __wasi_fd_fdstat_get(fd, &st) == 0 &&
++      !(st.fs_flags & __WASI_FDFLAGS_NONBLOCK)) {
++    r = __wasi_fd_read(fd, (const __wasi_iovec_t*) iov, (size_t) iovcnt, &n);
++    if (r != 0) {
++      errno = r;
++      return -1;
++    }
++    return (ssize_t) n;
++  }
++  if (r < 0)
++    return uv__wasi_ret(r);
++  if (res.count > (uint64_t) total) {
++    errno = EIO;
++    return -1;
++  }
++  return (ssize_t) res.count;
++}
++
++
++ssize_t uv__wasi_read(int fd, void* buf, size_t len) {
++  struct iovec iov;
++
++  iov.iov_base = buf;
++  iov.iov_len = len;
++  return uv__wasi_readv(fd, &iov, 1);
 +}
 +
 +
@@ -2839,10 +3045,10 @@ index 00000000..e1db7db9
 +}
 diff --git a/src/unix/wasi-syscalls.h b/src/unix/wasi-syscalls.h
 new file mode 100644
-index 00000000..fc99d9f3
+index 00000000..18437090
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.h
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,270 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -3046,6 +3252,11 @@ index 00000000..fc99d9f3
 +                          struct sockaddr* addr,
 +                          socklen_t* addrlen);
 +int uv__wasi_shutdown(int fd, int how);
++/* Set by uv_run for the poll it is about to make: whether it may block. */
++extern int uv__wasi_may_suspend;
++
++ssize_t uv__wasi_read(int fd, void* buf, size_t len);
++ssize_t uv__wasi_readv(int fd, const struct iovec* iov, int iovcnt);
 +int uv__wasi_pipe(int fds[2]);
 +int uv__wasi_dup(int fd);
 +int uv__wasi_dup2(int fd, int newfd);
@@ -3070,6 +3281,8 @@ index 00000000..fc99d9f3
 +#define sendto uv__wasi_sendto
 +#define recvfrom uv__wasi_recvfrom
 +#define shutdown uv__wasi_shutdown
++#define read uv__wasi_read
++#define readv uv__wasi_readv
 +#define pipe uv__wasi_pipe
 +#define dup uv__wasi_dup
 +#define dup2 uv__wasi_dup2
@@ -3285,10 +3498,10 @@ index 00000000..6afa8a36
 +}
 diff --git a/src/unix/wasi.c b/src/unix/wasi.c
 new file mode 100644
-index 00000000..3844ac37
+index 00000000..b0263cf9
 --- /dev/null
 +++ b/src/unix/wasi.c
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,850 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -3315,9 +3528,9 @@ index 00000000..3844ac37
 + * The poller keeps libuv's watcher model: each uv__io_t's interest is sent
 + * to the host with POLL, and wait() reports readiness for watched
 + * descriptors, completions of pending io calls, child exits, file system
-+ * events and wake-ups. Events that belong to another loop, or that arrive
-+ * while uv__wasi_io_sync() waits for a specific completion, are kept in a
-+ * queue and delivered by the next poll of their loop.
++ * events and wake-ups. Events that belong to another loop are kept in a
++ * queue and delivered by the next poll of their loop. Synchronous
++ * operations wait for their own completion, which no poll receives.
 + */
 +
 +#include "uv.h"
@@ -3343,9 +3556,30 @@ index 00000000..3844ac37
 +static unsigned int uv__wasi_watched_size;
 +
 +
++/* An event kind no host sends: a batch entry made void. */
++#define UV__WASI_EV_VOID 0xffffffffu
++
++/* The batch uv__io_poll is dispatching, so that objects going away during
++ * a callback can void their entries in it. */
++static uv__wasi_event_t* uv__wasi_batch;
++static int uv__wasi_batch_len;
++
++
 +static void uv__wasi_keep(const uv__wasi_event_t* ev) {
 +  uv__wasi_event_t* p;
++  size_t i;
 +  size_t n;
++
++  /* Readiness is a level and a wake a flag: one kept copy of each holds. */
++  if (ev->kind == UV__WASI_EV_READY || ev->kind == UV__WASI_EV_WAKE)
++    for (i = 0; i < uv__wasi_kept_count; i++)
++      if (uv__wasi_kept[i].kind == ev->kind &&
++          uv__wasi_kept[i].token == ev->token &&
++          (ev->kind == UV__WASI_EV_READY ||
++           uv__wasi_kept[i].value == ev->value)) {
++        uv__wasi_kept[i].value = ev->value;
++        return;
++      }
 +
 +  if (uv__wasi_kept_count == uv__wasi_kept_size) {
 +    n = uv__wasi_kept_size ? 2 * uv__wasi_kept_size : 16;
@@ -3359,7 +3593,21 @@ index 00000000..3844ac37
 +}
 +
 +
-+/* Drops kept events for a token whose object is going away. */
++/* Voids the entries of the batch being dispatched that carry token with
++ * one of the kinds in mask (bits 1 << kind). */
++static void uv__wasi_void_batch(uint64_t token, unsigned int mask) {
++  int i;
++
++  for (i = 0; i < uv__wasi_batch_len; i++)
++    if (uv__wasi_batch[i].token == token &&
++        uv__wasi_batch[i].kind < 32 &&
++        (mask & (1u << uv__wasi_batch[i].kind)))
++      uv__wasi_batch[i].kind = UV__WASI_EV_VOID;
++}
++
++
++/* Drops the events for a token whose object is going away: at the host,
++ * kept, and in the batch being dispatched. */
 +void uv__wasi_forget(void* object) {
 +  struct { uint64_t token; } req;
 +  size_t i;
@@ -3373,6 +3621,9 @@ index 00000000..3844ac37
 +        uv__wasi_kept[i].kind == UV__WASI_EV_WAKE)
 +      uv__wasi_kept[j++] = uv__wasi_kept[i];
 +  uv__wasi_kept_count = j;
++  uv__wasi_void_batch(req.token,
++                      (1u << UV__WASI_EV_DONE) | (1u << UV__WASI_EV_EXIT) |
++                      (1u << UV__WASI_EV_FS));
 +}
 +
 +
@@ -3396,38 +3647,28 @@ index 00000000..3844ac37
 +                           size_t res_cap,
 +                           uint64_t token,
 +                           uint64_t* value) {
-+  uv__wasi_event_t events[UV__WASI_EVENTS];
-+  int found;
++  uv__wasi_event_t ev;
 +  int n;
-+  int i;
 +  int r;
 +
-+  r = uv__wasi_host_io(op, req, req_len, res, res_cap, token);
++  r = uv__wasi_host_io(op | UV__WASI_IO_SYNC, req, req_len, res, res_cap,
++                       token);
 +  if (r != UV__WASI_IO_PENDING) {
 +    if (value != NULL)
 +      *value = 0;
 +    return r;
 +  }
 +
-+  for (found = 0; !found;) {
-+    n = uv__wasi_host_wait(UINT64_MAX, events, UV__WASI_EVENTS);
-+    if (n < 0)
-+      return n;
-+    for (i = 0; i < n; i++) {
-+      if (!found &&
-+          events[i].kind == UV__WASI_EV_DONE &&
-+          events[i].token == token) {
-+        found = 1;
-+        r = events[i].status;
-+        if (value != NULL)
-+          *value = events[i].value;
-+      } else {
-+        uv__wasi_keep(&events[i]);
-+      }
-+    }
-+  }
-+
-+  return r;
++  do
++    n = uv__wasi_host_wait(UINT64_MAX, &ev, 1, token);
++  while (n == 0);
++  if (n < 0)
++    return n;
++  if (ev.token != token)
++    abort();
++  if (value != NULL)
++    *value = ev.value;
++  return ev.status;
 +}
 +
 +
@@ -3500,8 +3741,17 @@ index 00000000..3844ac37
 +
 +
 +void uv__platform_invalidate_fd(uv_loop_t* loop, int fd) {
++  size_t i;
++  size_t j;
++
 +  assert(fd >= 0);
 +  uv__wasi_watch(fd, 0);
++  for (i = 0, j = 0; i < uv__wasi_kept_count; i++)
++    if (uv__wasi_kept[i].kind != UV__WASI_EV_READY ||
++        uv__wasi_kept[i].token != UV__WASI_FD_TOKEN(fd))
++      uv__wasi_kept[j++] = uv__wasi_kept[i];
++  uv__wasi_kept_count = j;
++  uv__wasi_void_batch(UV__WASI_FD_TOKEN(fd), 1u << UV__WASI_EV_READY);
 +}
 +
 +
@@ -3560,7 +3810,7 @@ index 00000000..3844ac37
 +    return 0;
 +
 +  case UV__WASI_EV_READY:
-+    fd = (int) ev->token;
++    fd = UV__WASI_TOKEN_FD(ev->token);
 +    if (fd < 0 || (unsigned) fd >= loop->nwatchers ||
 +        loop->watchers[fd] == NULL) {
 +      if ((unsigned) fd < uv__wasi_watched_size && fd >= 0)
@@ -3623,6 +3873,7 @@ index 00000000..3844ac37
 +void uv__io_poll(uv_loop_t* loop, int timeout) {
 +  uv__loop_internal_fields_t* lfields;
 +  uv__wasi_event_t events[UV__WASI_EVENTS];
++  uv__wasi_event_t* outer_batch;
 +  uv__wasi_event_t ev;
 +  struct uv__queue* q;
 +  uv__io_t* w;
@@ -3630,6 +3881,8 @@ index 00000000..3844ac37
 +  uint64_t time_base;
 +  unsigned int fd;
 +  uv_loop_t* owner;
++  int outer_batch_len;
++  int may_suspend;
 +  int nevents;
 +  int user_timeout;
 +  int reset_timeout;
@@ -3639,6 +3892,8 @@ index 00000000..3844ac37
 +  int k;
 +
 +  lfields = uv__get_internal_fields(loop);
++  may_suspend = uv__wasi_may_suspend;
++  uv__wasi_may_suspend = 0;
 +
 +  while (!uv__queue_empty(&loop->watcher_queue)) {
 +    q = uv__queue_head(&loop->watcher_queue);
@@ -3705,15 +3960,27 @@ index 00000000..3844ac37
 +    else
 +      deadline = uv__hrtime(UV_CLOCK_PRECISE) + (uint64_t) timeout * 1000000;
 +
-+    k = uv__wasi_host_wait(deadline, events + n, UV__WASI_EVENTS - n);
-+    if (k < 0)
-+      abort();
-+    n += k;
++    if (may_suspend)
++      uv__wasi_host_yield();
++    if (n < UV__WASI_EVENTS) {
++      k = uv__wasi_host_wait(deadline, events + n, UV__WASI_EVENTS - n, 0);
++      if (k < 0)
++        abort();
++      n += k;
++    }
 +
 +    SAVE_ERRNO(uv__update_time(loop));
 +
++    /* A callback may run another loop, whose poll dispatches its own
++     * batch. */
++    outer_batch = uv__wasi_batch;
++    outer_batch_len = uv__wasi_batch_len;
++    uv__wasi_batch = events;
++    uv__wasi_batch_len = n;
 +    for (k = 0; k < n; k++) {
 +      ev = events[k];
++      if (ev.kind == UV__WASI_EV_VOID)
++        continue;
 +      owner = uv__wasi_event_loop(&ev);
 +      if (owner != NULL && owner != loop) {
 +        uv__wasi_keep(&ev);
@@ -3723,6 +3990,8 @@ index 00000000..3844ac37
 +      if (ev.kind == UV__WASI_EV_WAKE)
 +        nevents++;
 +    }
++    uv__wasi_batch = outer_batch;
++    uv__wasi_batch_len = outer_batch_len;
 +
 +    /* The async scan also runs the thread pool's completions. */
 +    if (loop->async_io_watcher.fd != -1 && uv__wasi_async_pending(loop)) {
