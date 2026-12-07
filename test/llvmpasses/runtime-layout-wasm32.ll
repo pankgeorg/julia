@@ -1,15 +1,20 @@
 ; This file is a part of Julia. License is MIT: https://julialang.org/license
 
-; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt),RemoveNI,function(LateLowerGCFrame,FinalLowerGC),LowerPTLSPass<imaging>,RemoveJuliaAddrspaces,function(DemoteFloat16)' -S %s -o %t.ll
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures,CheckJuliaRuntimeLayout,function(AllocOpt),RemoveNI,function(LateLowerGCFrame,FinalLowerGC),LowerPTLSPass<imaging>,RemoveJuliaAddrspaces,function(DemoteFloat16)' -S %s -o %t.ll
 ; RUN: FileCheck %s < %t.ll
-; RUN: llc -filetype=obj -mattr=+exception-handling,+tail-call -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.ll -o %t.o
+; RUN: llc -filetype=obj -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.ll -o %t.o
 ; RUN: llvm-readobj --file-headers %t.o | FileCheck %s --check-prefix=OBJECT
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='julia<level=2;dump_native>' -debug-pass-manager %s -o %t.opt.bc 2>&1 | FileCheck %s --check-prefix=ORDER
-; RUN: llc -filetype=obj -mattr=+exception-handling,+tail-call -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.opt.bc -o %t.opt.o
+; RUN: llc -filetype=obj -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.opt.bc -o %t.opt.o
 ; RUN: llvm-readobj --file-headers %t.opt.o | FileCheck %s --check-prefix=OBJECT
+; RUN: llvm-objdump -d %t.opt.o | FileCheck %s --check-prefix=SIMD
+; RUN: llvm-dis %t.opt.bc -o - | FileCheck %s --check-prefix=TARGET
 ; RUN: sed 's/!"wasm32-unknown-wasip1", i32 4/!"wasm32-unknown-wasip1", i32 8/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=MISMATCH
 
-; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures' -S %s | FileCheck %s --check-prefix=TARGET
+; RUN: sed '/^!98 =/s/+simd128/-simd128/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='julia<level=2;dump_native>' -disable-output 2>&1 | FileCheck %s --check-prefix=BADPROFILE
+; RUN: sed 's/!95 = !{!96}/!95 = !{!96, !96}/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning' -disable-output 2>&1 | FileCheck %s --check-prefix=BADTARGET
+; RUN: sed 's/, !93, !94/, !94/; s/, !90}/}/' %s | opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures' -S | FileCheck %s --check-prefix=TARGET
+; RUN: sed 's/!{!0, !92/!{!92/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=MISSING
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='LowerPTLSPass<no-imaging>' -S %s | FileCheck %s --check-prefix=NOIMAGE
 
@@ -20,6 +25,10 @@ target datalayout = "e-m:e-p:32:32-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:1
 ; CHECK: target datalayout = "{{.*}}-ni:1:20"
 ; CHECK: @jl_pgcstack_func_slot = external hidden global ptr
 ; CHECK: @jl_image_tls_offset = external hidden global i32
+; BADPROFILE: LLVM ERROR: Julia WebAssembly CPU flags disagree with the target specification
+; BADTARGET: LLVM ERROR: Julia WebAssembly images require one CPU target
+; MISSING: LLVM ERROR: Julia runtime layout record is required for a cross-target module
+; SIMD: i32x4.add
 ; MISMATCH: LLVM ERROR: Julia runtime layout disagrees with module target or pointer size
 ; OBJECT: Format: WASM
 ; OBJECT: Arch: wasm32
@@ -29,6 +38,11 @@ target datalayout = "e-m:e-p:32:32-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:1
 ; ORDER: Running pass: {{.*}}LoopVectorizePass
 
 @tag = external global i8, align 16
+
+; TARGET: @jl_fvar_count_0 = hidden {{(local_unnamed_addr )?}}constant i32 2
+; TARGET: @jl_fvar_ptrs_0 = hidden {{(local_unnamed_addr )?}}global [2 x ptr] [ptr @uses_simd, ptr @simd_add]
+@jl_fvars = global [2 x ptr] [ptr @uses_simd, ptr @simd_add]
+@jl_fvar_idxs = hidden constant [2 x i32] [i32 0, i32 1]
 
 declare ptr @julia.get_pgcstack()
 declare ptr @julia.get_pgcstack_or_new()
@@ -217,14 +231,27 @@ define i1 @uses_simd() {
   ret i1 %supported
 }
 
+define void @simd_add(ptr %out, ptr %a, ptr %b) {
+  %lhs = load <4 x i32>, ptr %a
+  %rhs = load <4 x i32>, ptr %b
+  %sum = add <4 x i32> %lhs, %rhs
+  store <4 x i32> %sum, ptr %out
+  ret void
+}
+
+; TARGET: attributes #{{[0-9]+}} = { {{.*}}"target-cpu"="generic" "target-features"="+exception-handling,+tail-call,+simd128"
 ; TARGET: !{i32 1, !"julia.mv.specs", ![[SPECS:[0-9]+]]}
 ; TARGET: ![[SPECS]] = !{![[SPEC:[0-9]+]]}
-; TARGET: ![[SPEC]] = !{!"generic", !"+simd128", i32 0, i32 0}
-!llvm.module.flags = !{!0, !90, !91, !92, !93}
-!90 = !{i32 1, !"julia.cpu", !"generic"}
-!91 = !{i32 1, !"julia.cpu.features", !"+simd128"}
+; TARGET: ![[SPEC]] = !{!"generic", !"+exception-handling,+tail-call,+simd128", i32 0, i32 0}
+!llvm.module.flags = !{!0, !92, !93, !94, !97, !98, !90}
 !92 = !{i32 1, !"julia.mv.enable", i32 1}
-!93 = !{i32 1, !"julia.mv.skipcloning", i32 1}
+!93 = !{i32 1, !"julia.mv.annotated", i32 1}
+!94 = !{i32 1, !"julia.mv.suffix", !"_0"}
+!97 = !{i32 1, !"julia.cpu", !"generic"}
+!98 = !{i32 1, !"julia.cpu.features", !"+exception-handling,+tail-call,+simd128"}
+!90 = !{i32 1, !"julia.mv.specs", !95}
+!95 = !{!96}
+!96 = !{!"generic", !"+exception-handling,+tail-call,+simd128", i32 0, i32 0}
 !0 = !{i32 1, !"julia.runtime.layout", !1}
 !1 = !{i32 1, !"wasm32-unknown-wasip1", i32 4, i32 128, i32 136, i32 16, i32 128, i32 1, i32 2, i32 0, i32 0, i32 4, i32 8, i32 16, i32 2028, i32 16, i32 4, i32 3, i32 4, i32 9, !2}
 !2 = !{!3, !4, !5, !6, !7, !8, !9, !10, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !21, !22, !23, !24, !25, !26, !27, !28, !29, !30, !31, !32, !33, !34, !35, !36, !37, !38, !39, !40, !41, !42, !43}

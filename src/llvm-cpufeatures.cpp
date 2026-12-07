@@ -113,16 +113,9 @@ namespace {
 struct STIBuilder {
     Triple TT;
     const Target *T = nullptr;
-    std::unique_ptr<TargetMachine> machine;
     StringMap<std::unique_ptr<MCSubtargetInfo>> cache;
 
     explicit STIBuilder(const Triple &TT) JL_NOTSAFEPOINT : TT(TT) {}
-
-    static StringRef moduleAttribute(const Module &M, StringRef name) {
-        if (auto *attribute = dyn_cast_or_null<MDString>(M.getModuleFlag(name)))
-            return attribute->getString();
-        return {};
-    }
 
     const MCSubtargetInfo *get(const Function &F) JL_NOTSAFEPOINT {
         if (!T) {
@@ -130,12 +123,7 @@ struct STIBuilder {
             T = TargetRegistry::lookupTarget("", TT, Err);
             if (!T)
                 return nullptr;
-            const Module &M = *F.getParent();
-            machine.reset(T->createTargetMachine(TT, moduleAttribute(M, "julia.cpu"),
-                moduleAttribute(M, "julia.cpu.features"), TargetOptions(), std::nullopt));
         }
-        if (machine)
-            return machine->getSubtargetImpl(F);
         StringRef CPU = F.getFnAttribute("target-cpu").getValueAsString();
         StringRef FS = F.getFnAttribute("target-features").getValueAsString();
         SmallString<256> key(CPU);
@@ -205,6 +193,13 @@ static bool lowerCPUFeatures(Module &M, const TargetMachine *TM) JL_NOTSAFEPOINT
 
 PreservedAnalyses CPUFeaturesPass::run(Module &M, ModuleAnalysisManager &AM)
 {
+    if (!TM && M.getTargetTriple().isWasm()) {
+        auto profile = getJuliaWasmTargetProfile(M);
+        auto machine = createJuliaWasmTargetMachine(M, profile, 2);
+        applyJuliaWasmTargetProfile(M, profile);
+        lowerCPUFeatures(M, machine.get());
+        return PreservedAnalyses::none();
+    }
     if (lowerCPUFeatures(M, TM))
         return PreservedAnalyses::allInSet<CFGAnalyses>();
     return PreservedAnalyses::all();

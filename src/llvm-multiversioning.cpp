@@ -28,6 +28,9 @@
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Support/CodeGen.h>
+#include <llvm/Target/TargetMachine.h>
 
 #include "julia.h"
 #include "julia_internal.h"
@@ -255,8 +258,25 @@ struct TargetSpec {
     }
 };
 
-static std::optional<SmallVector<TargetSpec, 0>> get_target_specs(Module &M) {
+static std::optional<SmallVector<TargetSpec, 0>> get_target_specs(const Module &M) {
     auto md = M.getModuleFlag("julia.mv.specs");
+    if (M.getTargetTriple().isWasm()) {
+        auto *targets = dyn_cast_or_null<MDTuple>(md);
+        if (!md && !M.getModuleFlag("julia.mv.annotated"))
+            return std::nullopt;
+        if (!targets || targets->getNumOperands() != 1)
+            report_fatal_error("Julia WebAssembly images require one CPU target");
+        auto *spec = dyn_cast_or_null<MDTuple>(targets->getOperand(0));
+        if (!spec || spec->getNumOperands() != 4 ||
+                !isa_and_nonnull<MDString>(spec->getOperand(0)) ||
+                !isa_and_nonnull<MDString>(spec->getOperand(1)))
+            report_fatal_error("invalid Julia WebAssembly target specification");
+        for (unsigned i : {2, 3}) {
+            auto *value = mdconst::dyn_extract_or_null<ConstantInt>(spec->getOperand(i));
+            if (!value || value->getBitWidth() != 32 || !value->isZero())
+                report_fatal_error("invalid Julia WebAssembly base target or clone flags");
+        }
+    }
     if (!md)
         return std::nullopt;
     auto tup = cast<MDTuple>(md);
@@ -278,8 +298,12 @@ static void set_target_specs(Module &M, ArrayRef<TargetSpec> specs) {
 
 static StringRef moduleTargetString(const Module &M, StringRef key)
 {
-    if (auto *value = dyn_cast_or_null<MDString>(M.getModuleFlag(key)))
+    if (auto *flag = M.getModuleFlag(key)) {
+        auto *value = dyn_cast<MDString>(flag);
+        if (!value)
+            report_fatal_error("invalid Julia WebAssembly target module flag");
         return value->getString();
+    }
     return {};
 }
 
@@ -299,8 +323,9 @@ static void annotate_module_clones(Module &M) {
     } else if (TT.isWasm()) {
         auto &spec = specs.emplace_back();
         spec.base = 0;
-        spec.cpu_name = moduleTargetString(M, "julia.cpu");
-        spec.cpu_features = moduleTargetString(M, "julia.cpu.features");
+        auto profile = getJuliaWasmTargetProfile(M);
+        spec.cpu_name = std::move(profile.cpu);
+        spec.cpu_features = std::move(profile.features);
         set_target_specs(M, specs);
     } else {
         jl_clone_targets_t full = jl_get_llvm_clone_targets(jl_options.cpu_target);
@@ -316,8 +341,6 @@ static void annotate_module_clones(Module &M) {
         jl_free_clone_targets(&full);
         set_target_specs(M, specs);
     }
-    if (TT.isWasm() && specs.size() != 1)
-        report_fatal_error("Julia WebAssembly images require one CPU target");
     SmallVector<APInt, 0> clones(orig_funcs.size(), APInt(specs.size(), 0));
     BitVector subtarget_cloned(orig_funcs.size());
 
@@ -1001,6 +1024,8 @@ void CloneCtx::fix_inst_uses()
 }
 
 void CloneCtx::finalize_orig_features() {
+    if (TT.isWasm())
+        return;
     for (auto F : orig_funcs) {
         add_features(F, specs[0]);
     }
@@ -1170,6 +1195,9 @@ static bool runMultiVersioning(Module &M, bool allow_bad_fvars)
         return false;
     }
 
+    if (M.getTargetTriple().isWasm())
+        applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
+
     // for opt testing purposes
     bool annotated = !!M.getModuleFlag("julia.mv.annotated");
     if (!annotated) {
@@ -1229,6 +1257,53 @@ static bool runMultiVersioning(Module &M, bool allow_bad_fvars)
 }
 
 } // anonymous namespace
+
+JuliaWasmTargetProfile getJuliaWasmTargetProfile(const Module &M)
+{
+    auto cpu = moduleTargetString(M, "julia.cpu");
+    auto features = moduleTargetString(M, "julia.cpu.features");
+    if (cpu.empty())
+        cpu = "generic";
+    if (auto specs = get_target_specs(M)) {
+        const auto &spec = specs->front();
+        StringRef specCPU = spec.cpu_name.empty() ? StringRef("generic") : StringRef(spec.cpu_name);
+        if ((M.getModuleFlag("julia.cpu") && cpu != specCPU) ||
+                (M.getModuleFlag("julia.cpu.features") && features != spec.cpu_features))
+            report_fatal_error("Julia WebAssembly CPU flags disagree with the target specification");
+        return {specCPU.str(), spec.cpu_features};
+    }
+    return {cpu.str(), features.str()};
+}
+
+void applyJuliaWasmTargetProfile(Module &M, const JuliaWasmTargetProfile &profile)
+{
+    for (auto &F : M) {
+        if (F.isDeclaration())
+            continue;
+        for (auto [key, value] : {std::pair{StringRef("target-cpu"), StringRef(profile.cpu)},
+                                 std::pair{StringRef("target-features"), StringRef(profile.features)}}) {
+            if (F.hasFnAttribute(key) && F.getFnAttribute(key).getValueAsString() != value)
+                report_fatal_error("function attributes disagree with the Julia WebAssembly target profile");
+            F.addFnAttr(key, value);
+        }
+    }
+}
+
+std::unique_ptr<TargetMachine> createJuliaWasmTargetMachine(
+    const Module &M, const JuliaWasmTargetProfile &profile, unsigned optlevel)
+{
+    const Triple &triple = M.getTargetTriple();
+    std::string error;
+    const Target *target = TargetRegistry::lookupTarget(triple, error);
+    if (!target)
+        report_fatal_error(Twine(error));
+    auto machine = std::unique_ptr<TargetMachine>(target->createTargetMachine(
+        triple, profile.cpu, profile.features, TargetOptions(), std::nullopt,
+        std::nullopt, CodeGenOpt::getLevel(optlevel).value()));
+    if (!machine)
+        report_fatal_error("cannot construct the Julia WebAssembly target machine");
+    return machine;
+}
 
 extern void multiversioning_preannotate(Module &M)
 {

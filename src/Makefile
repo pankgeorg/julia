@@ -70,7 +70,7 @@ SRCS := \
 	simplevector runtime_intrinsics precompile jloptions mtarraylist \
 	threading scheduler stackwalk static_exports \
 	method jlapi signal-handling safepoint timing subtype rtutils \
-	crc32c APInt processor ircode opaque_closure codegen-stubs coverage runtime_ccall engine \
+	crc32c APInt processor ircode opaque_closure codegen-stubs coverage runtime_ccall engine runtime-layout \
 	$(GC_SRCS)
 
 RT_LLVMLINK :=
@@ -387,6 +387,8 @@ $(BUILDDIR)/%.static.o: $(SRCDIR)/%.c $(HEADERS) | $(BUILDDIR)
 $(BUILDDIR)/%.static.dbg.obj: $(SRCDIR)/%.c $(HEADERS) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(DEBUGFLAGS) $(JCPPFLAGS) $(JCFLAGS) -c $< -o $@)
 $(addprefix $(BUILDDIR)/,$(CODEGEN_SRCS:=.o) $(CODEGEN_SRCS:=.dbg.obj)): $(SRCDIR)/llvm-runtime-layout.h
+
+$(addprefix $(BUILDDIR)/,runtime-layout.o runtime-layout.static.o runtime-layout.dbg.obj runtime-layout.static.dbg.obj llvm-pass-helpers.o llvm-pass-helpers.dbg.obj): $(SRCDIR)/runtime-layout.h
 
 $(BUILDDIR)/%.o: $(SRCDIR)/%.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)

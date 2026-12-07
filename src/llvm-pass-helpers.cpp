@@ -15,19 +15,22 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/MathExtras.h>
+#include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include "llvm-codegen-shared.h"
 #include "julia_internal.h"
 #include "julia_assert.h"
 #include "llvm-pass-helpers.h"
+#include "passes.h"
+#include "runtime-layout.h"
 
 using namespace llvm;
 
 namespace {
 
 constexpr StringLiteral RuntimeLayoutFlag = "julia.runtime.layout";
-constexpr unsigned RuntimeLayoutVersion = 1;
 
 // GC frames and the tag word use the same word geometry as the default pointer.
 static_assert(offsetof(jl_gcframe_t, nroots) == 0 &&
@@ -38,29 +41,25 @@ static_assert(offsetof(jl_taggedvalue_t, header) == 0 && sizeof(jl_taggedvalue_t
 static_assert(GC_PERM_BITS == 15);
 
 constexpr JuliaRuntimeLayout nativeRuntimeLayout() {
-    return {
-        offsetof(jl_task_t, gcstack), offsetof(jl_task_t, ptls),
-        offsetof(jl_tls_states_t, safepoint), offsetof(jl_tls_states_t, gc_state),
-        sizeof(void*), JL_GC_STATE_SAFE, JL_GC_STATE_UNSAFE,
-        offsetof(jl_genericmemory_t, length), offsetof(jl_genericmemory_t, ptr),
-        sizeof(jl_genericmemory_t), JL_GENERICMEMORY_INLINE_DATA_OFFSET,
-        GC_MAX_SZCLASS, JL_HEAP_ALIGNMENT, sizeof(jl_taggedvalue_t),
-        GC_OLD_MARKED, GC_PERM_NOT_REMSET, GC_PERM | GC_MARKED,
-    };
+#define LAYOUT_VALUE(name, value) value,
+    return {JL_RUNTIME_LAYOUT_FIELDS(LAYOUT_VALUE, sizeof(void*))};
+#undef LAYOUT_VALUE
 }
 
-// The fields following the version, triple and pointer size, in bitcode order.
 constexpr uint32_t JuliaRuntimeLayout::*LayoutFields[] = {
-    &JuliaRuntimeLayout::taskGCStack, &JuliaRuntimeLayout::taskPTLS,
-    &JuliaRuntimeLayout::tlsSafepoint, &JuliaRuntimeLayout::tlsGCState,
-    &JuliaRuntimeLayout::gcStateAlignment, &JuliaRuntimeLayout::gcStateSafe,
-    &JuliaRuntimeLayout::gcStateUnsafe, &JuliaRuntimeLayout::memoryLength,
-    &JuliaRuntimeLayout::memoryPointer, &JuliaRuntimeLayout::memorySize,
-    &JuliaRuntimeLayout::memoryInlineOffset, &JuliaRuntimeLayout::maxPoolPayload,
-    &JuliaRuntimeLayout::heapAlignment, &JuliaRuntimeLayout::tagSize,
-    &JuliaRuntimeLayout::oldMarked, &JuliaRuntimeLayout::permNotRemset,
-    &JuliaRuntimeLayout::permOrMarked,
+#define LAYOUT_FIELD(name, value) &JuliaRuntimeLayout::name,
+    JL_RUNTIME_LAYOUT_FIELDS(LAYOUT_FIELD, 0)
+#undef LAYOUT_FIELD
 };
+
+bool isRuntimeTarget(const Module &M) {
+    const Triple &target = M.getTargetTriple();
+    if (target.str().empty())
+        return true;
+    static const Triple host(sys::getProcessTriple());
+    return target.getArch() == host.getArch() && target.getSubArch() == host.getSubArch() &&
+           target.getOS() == host.getOS() && target.getEnvironment() == host.getEnvironment();
+}
 
 uint32_t layoutInt(const MDNode &node, unsigned index) {
     auto *value = mdconst::dyn_extract_or_null<ConstantInt>(node.getOperand(index));
@@ -73,11 +72,15 @@ uint32_t layoutInt(const MDNode &node, unsigned index) {
 
 JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
     auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
-    if (!flag)
+    if (!flag) {
+        const auto &DL = M.getDataLayout();
+        if (!isRuntimeTarget(M) || (!DL.isDefault() && DL.getPointerSize() != sizeof(void*)))
+            report_fatal_error("Julia runtime layout record is required for a cross-target module");
         return nativeRuntimeLayout();
+    }
     auto *node = dyn_cast<MDNode>(flag);
     if (!node || node->getNumOperands() != 4 + std::size(LayoutFields) ||
-            layoutInt(*node, 0) != RuntimeLayoutVersion)
+            layoutInt(*node, 0) != JL_RUNTIME_LAYOUT_VERSION)
         report_fatal_error("unsupported Julia runtime layout record");
     auto *triple = dyn_cast_or_null<MDString>(node->getOperand(1));
     const auto &DL = M.getDataLayout();
@@ -120,10 +123,13 @@ void addJuliaRuntimeLayout(Module &M) {
 #else
     auto &C = M.getContext();
     auto integer = [&](uint32_t n) { return ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), n)); };
+    if (!isRuntimeTarget(M))
+        report_fatal_error("Julia cannot emit a runtime layout record for a different target");
     auto layout = nativeRuntimeLayout();
-    layout.gcStateAlignment = alignof(decltype(jl_tls_states_t::gc_state));
+    if (M.getTargetTriple().isWasm())
+        layout.gcStateAlignment = alignof(decltype(jl_tls_states_t::gc_state));
     SmallVector<Metadata *, 24> fields{
-        integer(RuntimeLayoutVersion), MDString::get(C, M.getTargetTriple().str()), integer(sizeof(void*))
+        integer(JL_RUNTIME_LAYOUT_VERSION), MDString::get(C, M.getTargetTriple().str()), integer(sizeof(void*))
     };
     for (auto field : LayoutFields)
         fields.push_back(integer(layout.*field));
@@ -172,6 +178,46 @@ int JuliaRuntimeLayout::classifyPool(uint64_t payload, int &objectSize) const {
     if (nextPayload - 1 != maxPoolPayload)
         report_fatal_error("incomplete Julia GC pool layout");
     return offset;
+}
+
+
+PreservedAnalyses CheckJuliaRuntimeLayoutPass::run(Module &M, ModuleAnalysisManager &)
+{
+    if (!M.getTargetTriple().isOSWASI())
+        return PreservedAnalyses::all();
+    auto layout = getJuliaRuntimeLayout(M);
+    if (!layout.pools)
+        report_fatal_error("Julia WASI code requires a runtime layout record");
+
+    uint64_t hash = JL_RUNTIME_LAYOUT_HASH_INIT;
+    auto append = [&](uint32_t word) { hash = jl_hash_runtime_layout_word(hash, word); };
+    append(JL_RUNTIME_LAYOUT_VERSION);
+    append(M.getDataLayout().getPointerSize());
+    for (auto field : LayoutFields)
+        append(layout.*field);
+    int objectSize;
+    layout.classifyPool(0, objectSize);
+    for (const auto &operand : layout.pools->operands()) {
+        auto &pool = *cast<MDNode>(operand);
+        for (unsigned i = 0; i < 3; ++i)
+            append(layoutInt(pool, i));
+    }
+
+    auto &C = M.getContext();
+    auto *voidTy = Type::getVoidTy(C);
+    auto *i64Ty = Type::getInt64Ty(C);
+    auto *init = Function::Create(FunctionType::get(voidTy, false), GlobalValue::InternalLinkage,
+                                  "jl_verify_image_runtime_layout", M);
+    auto check = M.getOrInsertFunction("jl_check_runtime_layout", voidTy, i64Ty);
+    auto profile = getJuliaWasmTargetProfile(M);
+    init->addFnAttr("target-cpu", profile.cpu);
+    init->addFnAttr("target-features", profile.features);
+    IRBuilder<> builder(BasicBlock::Create(C, "entry", init));
+    builder.CreateCall(check, ConstantInt::get(i64Ty, hash));
+    builder.CreateRetVoid();
+    // Validate every linked object before WASI starts the image.
+    appendToGlobalCtors(M, init, 0);
+    return PreservedAnalyses::none();
 }
 
 
