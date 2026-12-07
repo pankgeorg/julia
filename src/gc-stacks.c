@@ -49,6 +49,27 @@ void free_stack(void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT
     jl_atomic_fetch_add_relaxed(&num_stack_mappings, -1);
 }
 
+#elif defined(_CPU_WASM_)
+// Linear memory has no guard pages: a task stack is plain memory, and
+// overflow must be caught by an explicit check against its low end.
+#ifndef MAP_FAILED
+#define MAP_FAILED NULL
+#endif
+static void *malloc_stack(size_t bufsz) JL_NOTSAFEPOINT
+{
+    void *stk = aligned_alloc(16, bufsz);
+    if (stk == NULL)
+        return MAP_FAILED;
+    jl_atomic_fetch_add_relaxed(&num_stack_mappings, 1);
+    return stk;
+}
+
+void free_stack(void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT
+{
+    free(stkbuf);
+    jl_atomic_fetch_add_relaxed(&num_stack_mappings, -1);
+}
+
 #else
 
 static void *malloc_stack(size_t bufsz) JL_NOTSAFEPOINT

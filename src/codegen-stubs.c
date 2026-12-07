@@ -62,8 +62,17 @@ JL_DLLEXPORT void jl_emit_codeinsts_to_jit_fallback(jl_code_instance_t **codeins
         jl_code_instance_t *codeinst = codeinsts[i];
         jl_code_info_t *src = srcs[i];
         jl_value_t *inferred = jl_atomic_load_relaxed(&codeinst->inferred);
+#if defined(_CPU_WASM_)
+        // An opaque closure's wrapper is asked for with no source (opaque_closure.c);
+        // without a code generator the closure is interpreted instead.
+        if (src == NULL)
+            continue;
+        if (inferred != NULL && jl_is_code_info(inferred))
+            continue;
+#else
         if (jl_is_code_info(inferred))
             continue;
+#endif
         if (jl_is_svec(src->edges)) {
             jl_gc_write_atomic(codeinst, codeinst->edges, jl_svec_t, (jl_svec_t*)src->edges, release);
         }

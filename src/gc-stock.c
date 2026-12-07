@@ -1266,7 +1266,7 @@ static void sweep_live_task_stacks(jl_ptls_t ptls2) JL_NOTSAFEPOINT
             size_t bufsz = t->ctx.bufsz;
             if (stkbuf) {
                 t->ctx.stkbuf = NULL;
-                _jl_free_stack(ptls2, stkbuf, bufsz);
+                jl_free_unreachable_task_stack(ptls2, t, stkbuf, bufsz);
             }
 #ifdef _COMPILER_TSAN_ENABLED_
             if (t->ctx.tsan_state) {

@@ -183,6 +183,9 @@ static jl_ast_context_t *jl_ast_ctx_enter(jl_module_t *m) JL_GLOBALLY_ROOTED JL_
         jl_init_ast_ctx(ctx);
     }
     ctx->module = m;
+#if defined(JL_TASK_SWITCH_WASM)
+    ctx->fl.c_stack_limit = jl_current_task->ptls->stack_limit;
+#endif
     return ctx;
 }
 

@@ -400,6 +400,13 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
     else if (jl_is_toplevel_only_expr(v)) {
         *has_defs = 1;
     }
+#if defined(_CPU_WASM_)
+    else if (head == jl_cfunction_sym || head == jl_foreigncall_sym) {
+        // the interpreter makes these calls, once their types are resolved
+        *needs_resolve = 1;
+        return;
+    }
+#else
     else if (head == jl_cfunction_sym) {
         *has_ccall = 1;
         return;
@@ -408,6 +415,7 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
         *has_ccall = 1;
         return;
     }
+#endif
     else if (head == jl_new_opaque_closure_sym || head == jl_foreignglobal_sym) {
         // the interpreter can run these, but only after definition effects are resolved
         *needs_resolve = 1;

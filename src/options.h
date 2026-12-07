@@ -109,6 +109,9 @@
 #if !defined(JL_STACK_SIZE)
 #if defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_MSAN_ENABLED_)
 #define JL_STACK_SIZE (64*1024*1024)
+#elif defined(_CPU_WASM_)
+// a wasm task's linear stack holds only the locals whose address is taken
+#define JL_STACK_SIZE (2*1024*1024)
 #elif defined(_P64)
 #define JL_STACK_SIZE (8*1024*1024)
 #else
@@ -161,6 +164,11 @@
 
 // TSAN doesn't like COPY_STACKS
 #if defined(_COMPILER_TSAN_ENABLED_) && defined(COPY_STACKS)
+#undef COPY_STACKS
+#endif
+
+// The wasm call stack is not in addressable memory, so it cannot be copied
+#if defined(_CPU_WASM_) && defined(COPY_STACKS)
 #undef COPY_STACKS
 #endif
 
