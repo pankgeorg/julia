@@ -23,10 +23,12 @@ PCRE_CONFIGURE_OPTS :=
 PCRE_MAKE_TARGETS :=
 PCRE_INSTALL_TARGETS := install
 ifeq ($(OS),WASI)
-# The library only: pcre2grep and pcre2test need processes and clocks WASI does not have.
+# The 8-bit library and its metadata only: pcre2grep and pcre2test need processes and
+# clocks WASI does not have, and Julia uses neither the POSIX wrapper nor pcre2-config.
 PCRE_CONFIGURE_OPTS += --disable-shared --enable-static --disable-pcre2grep-callout
 PCRE_MAKE_TARGETS := libpcre2-8.la
-PCRE_INSTALL_TARGETS := install-libLTLIBRARIES install-nodist_includeHEADERS install-pkgconfigDATA install-binSCRIPTS
+PCRE_INSTALL_TARGETS := install-libLTLIBRARIES install-nodist_includeHEADERS install-pkgconfigDATA \
+	lib_LTLIBRARIES=libpcre2-8.la pkgconfig_DATA=libpcre2-8.pc
 endif
 PCRE_INSTALL = MSYS2_ARG_CONV_EXCL="prefix=" $$(MAKE) -C $1 $(PCRE_INSTALL_TARGETS) $$(MAKE_COMMON) $3 DESTDIR="$2"
 
