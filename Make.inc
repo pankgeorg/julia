@@ -751,8 +751,10 @@ READELF := $(CROSS_COMPILE)readelf
 ifeq ($(OS), WASI)
 # Every object uses the standard encoding of WebAssembly exception handling and
 # lowers setjmp/longjmp onto it, so that C, C++ and generated code unwind alike.
+# No C or C++ call becomes a tail call: LLVM's wasm sibling-call lowering can pass a by-value argument from the caller's released frame.
 WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
-	-mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false
+	-mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
+	-fno-optimize-sibling-calls
 ifneq (,$(filter command override,$(origin CC)))
 override CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
 else

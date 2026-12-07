@@ -595,11 +595,16 @@ JL_DLLEXPORT int jl_effective_threads(void) JL_NOTSAFEPOINT
 
 static uv_once_t jl_precompile_jobserver_once = UV_ONCE_INIT;
 static uv_mutex_t jl_precompile_jobserver_lock;
+#ifndef _OS_WASI_
 static unsigned jl_precompile_jobserver_counter = 0;
+#endif
 static char jl_precompile_jobserver_name[64];
 #ifdef _OS_WINDOWS_
 static HANDLE jl_precompile_jobserver_sem = NULL;
 #define JL_PRECOMPILE_JOBSERVER_ACTIVE() (jl_precompile_jobserver_sem != NULL)
+#elif defined(_OS_WASI_)
+// WASI has no named semaphores, which the jobserver is shared through
+#define JL_PRECOMPILE_JOBSERVER_ACTIVE() 0
 #else
 #include <semaphore.h>
 static sem_t *jl_precompile_jobserver_sem = SEM_FAILED;
@@ -639,7 +644,7 @@ JL_DLLEXPORT const char *jl_precompile_jobserver_create(int ntokens) JL_NOTSAFEP
             }
             CloseHandle(sem);
         }
-#else
+#elif !defined(_OS_WASI_)
         unsigned counter = ++jl_precompile_jobserver_counter;
         // Name must start with '/' and stay short (macOS limits names to ~31 chars).
         snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
@@ -676,7 +681,7 @@ JL_DLLEXPORT void jl_precompile_jobserver_destroy(void) JL_NOTSAFEPOINT
         CloseHandle(jl_precompile_jobserver_sem);
         jl_precompile_jobserver_sem = NULL;
     }
-#else
+#elif !defined(_OS_WASI_)
     if (jl_precompile_jobserver_sem != SEM_FAILED) {
         sem_close(jl_precompile_jobserver_sem);
         sem_unlink(jl_precompile_jobserver_name);
@@ -700,7 +705,7 @@ JL_DLLEXPORT int jl_precompile_jobserver_acquire(void) JL_NOTSAFEPOINT
 #ifdef _OS_WINDOWS_
     else
         ret = WaitForSingleObject(jl_precompile_jobserver_sem, 0) == WAIT_OBJECT_0;
-#else
+#elif !defined(_OS_WASI_)
     else
         ret = sem_trywait(jl_precompile_jobserver_sem) == 0;
 #endif
@@ -716,7 +721,7 @@ JL_DLLEXPORT void jl_precompile_jobserver_release(void) JL_NOTSAFEPOINT
     if (JL_PRECOMPILE_JOBSERVER_ACTIVE()) {
 #ifdef _OS_WINDOWS_
         ReleaseSemaphore(jl_precompile_jobserver_sem, 1, NULL);
-#else
+#elif !defined(_OS_WASI_)
         sem_post(jl_precompile_jobserver_sem);
 #endif
     }

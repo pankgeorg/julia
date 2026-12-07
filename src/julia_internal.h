@@ -268,8 +268,19 @@ JL_DLLEXPORT void jl_exit_threaded_region(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
 int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT;
 #if defined(_OS_WASI_)
+// A symbol of the module: `signature` is a function's wasm type, NULL for
+// data or where it is unknown (static_exports.c)
+typedef struct {
+    void *address;
+    const char *signature;
+    int is_function;
+} jl_static_symbol_info_t;
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
-int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT;
+int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
+const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
+void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
+int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
+int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
 #endif
 
@@ -1084,7 +1095,7 @@ jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
 #if defined(_CPU_WASM_)
 // `ccall` and `@cfunction` in interpreted code, with evaluated operands
-#define JL_INTERP_CCALL_MAXARGS 6
+#define JL_INTERP_CCALL_MAXARGS 8
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
 JL_NORETURN jl_value_t *jl_interpret_cfunction(jl_value_t *fobj, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT;
