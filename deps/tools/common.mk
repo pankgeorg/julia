@@ -76,6 +76,8 @@ CMAKE_COMMON += -DCMAKE_RC_COMPILER="$$(which $(CROSS_COMPILE)windres)"
 endif
 
 ifeq ($(OS),WASI)
+# The archiver and symbol lister of the target toolchain, not the build machine's.
+CONFIGURE_COMMON += AR="$(AR)" RANLIB="$(RANLIB)" NM="$(WASI_TOOLCHAIN_PREFIX)llvm-nm"
 CMAKE_COMMON += -DCMAKE_SYSTEM_NAME=WASI -DCMAKE_SYSTEM_PROCESSOR=$(ARCH) -DBUILD_SHARED_LIBS=OFF
 endif
 
