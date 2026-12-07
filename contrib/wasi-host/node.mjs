@@ -416,6 +416,7 @@ class DatagramSocket extends Desc {
   sendto(addr, data) {
     const s = this.ensure();
     const buf = Buffer.from(data);
+    if (buf.length > (this.family === 'inet6' ? 65527 : 65507)) return -E.MSGSIZE;
     // A datagram handed over is sent even if the socket is closed next.
     const sent = () => { if (--this.sending === 0 && this.released) this.close(); };
     if (addr.family === null) {

@@ -12,11 +12,11 @@
 # Exits non-zero if a built test fails.
 
 set -u
-W=$1; SRC=$2; LIB=$3; OUT=$4
+W=$1; SRC=$(cd "$2" && pwd); LIB=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+mkdir -p "$4/obj"; OUT=$(cd "$4" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
-mkdir -p "$OUT/obj"
 : > "$OUT/excluded.txt"
-FLAGS="--target=wasm$W-wasip1 $CFLAGS -I$SRC/include -I$SRC/test -w"
+FLAGS="--target=wasm$W-wasip1 $CFLAGS -I$SRC/include -I$SRC/test -w -include $HERE/libuv-test-wasi.h"
 
 objs=()
 for f in "$SRC"/test/test-*.c; do
@@ -47,6 +47,10 @@ mkdir -p "$OUT/cwd"
 ln -sfn "$SRC/test" "$OUT/cwd/test"
 while read -r name timeout; do
   t=$(( timeout / 1000 * 3 + 5 ))
+  # The tests' fixed socket paths; a failed test leaves its socket behind.
+  for p in /tmp/uv-test-sock /tmp/uv-test-sock2 /tmp/uv-test-sock3; do
+    [ -S "$p" ] && [ -O "$p" ] && rm -f "$p"
+  done
   (cd "$OUT/cwd" && timeout $t "$NODE" "$HERE/../run.mjs" "$OUT/runner.wasm" "$name" > "../log-$name.txt" 2>&1)
   r=$?
   case $r in
