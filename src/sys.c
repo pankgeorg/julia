@@ -603,7 +603,7 @@ static char jl_precompile_jobserver_name[64];
 static HANDLE jl_precompile_jobserver_sem = NULL;
 #define JL_PRECOMPILE_JOBSERVER_ACTIVE() (jl_precompile_jobserver_sem != NULL)
 #elif defined(_OS_WASI_)
-// no processes and no named semaphores: there is never a jobserver
+// WASI has no named semaphores, which the jobserver is shared through
 #define JL_PRECOMPILE_JOBSERVER_ACTIVE() 0
 #else
 #include <semaphore.h>

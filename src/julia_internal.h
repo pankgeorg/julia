@@ -261,10 +261,19 @@ JL_DLLEXPORT void jl_exit_threaded_region(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
 int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT;
 #if defined(_OS_WASI_)
+// A symbol of the module: `signature` is a function's wasm type, NULL for
+// data or where it is unknown (static_exports.c)
+typedef struct {
+    void *address;
+    const char *signature;
+    int is_function;
+} jl_static_symbol_info_t;
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
-int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT;
-const char *jl_static_symbol_signature(const char *name) JL_NOTSAFEPOINT;
-int jl_has_linked_symbols(void) JL_NOTSAFEPOINT;
+int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
+const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
+void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
+int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
+int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
 #endif
 

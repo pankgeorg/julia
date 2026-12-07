@@ -258,11 +258,11 @@ static char jl_module_handle;
 JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
 {
 #if defined(_OS_WASI_)
-    // There is no dynamic loader: the one library is the statically linked
-    // module itself, which a NULL file name opens. A module linked with the
-    // table of its libraries' symbols opens as any library it contains.
+    // There is no dynamic loader: every library is linked into the module.
+    // A NULL file name opens the module, whose handle finds all their symbols;
+    // the name of a linked library opens a handle that finds only its own.
     (void)flags;
-    return filename == NULL || jl_has_linked_symbols() ? (void*)&jl_module_handle : NULL;
+    return filename == NULL ? (void*)&jl_module_handle : jl_linked_library_open(filename);
 #else
     dlopen_prototype dlopen_fptr = resolve_dlopen();
     if (dlopen_fptr == NULL)
@@ -301,7 +301,7 @@ static void jl_dlopen_throw(int err, const char *filename) {
     win32_formatmessage(err, reason, sizeof(reason));
 #elif defined(_OS_WASI_)
     (void)err;
-    const char *reason = "libraries are linked into the module and cannot be loaded at run time";
+    const char *reason = "no library of this name is linked into the module, and none can be loaded at run time";
 #else
     const char *reason = dlerror();
 #endif
@@ -328,7 +328,7 @@ int jl_dlclose(void *handle)
     }
     return !FreeLibrary((HMODULE) handle);
 #elif defined(_OS_WASI_)
-    return handle == (void*)&jl_module_handle ? 0 : -1;
+    return handle == (void*)&jl_module_handle || jl_linked_library_is_handle(handle) ? 0 : -1;
 #else
     if (!handle) {
         dlerror(); /* Reset error status. */
@@ -358,16 +358,17 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
     }
 #if defined(_OS_WASI_)
     handle = jl_dlopen(NULL, 0);
-    close = 0;
+    if (handle != NULL && close)
+        jl_dlclose(handle);
 #else
     if (path[0] == '\0') { // symbol is in the main executable
         handle = dlopen(NULL, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
     } else {
         handle = dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
     }
-#endif
     if (handle != NULL && close)
         dlclose(handle); // Undo ref count increment from `dlopen`
+#endif
 #endif
     return handle;
 }
@@ -530,9 +531,11 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
 #elif defined(_OS_WASI_)
-    // every library is linked into the module: `handle` names no namespace
+    // a library handle finds only that library's symbols: nothing records
+    // what it depends on
     (void)search_deps;
-    *value = jl_static_symbol_lookup(symbol);
+    jl_static_symbol_info_t info;
+    *value = jl_dlsym_info(handle, symbol, &info) ? info.address : NULL;
 #else
     *value = dlsym(handle, symbol);
 #endif
@@ -547,7 +550,8 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
      */
     symbol_found = *value != NULL;
 #if defined(_OS_WASI_)
-    const char *err = "the symbol is not linked into the module";
+    const char *err = handle == RTLD_DEFAULT || handle == (void*)&jl_module_handle
+        ? "the symbol is not linked into the module" : "the library does not define the symbol";
 #elif !defined(_OS_WINDOWS_)
     const char *err = "";
     if (!symbol_found) {
@@ -582,6 +586,20 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 
     return 1;
 }
+
+#if defined(_OS_WASI_)
+// The symbol `symbol` as jl_dlsym finds it through `handle`, with its kind and
+// wasm type from the same entry. RTLD_DEFAULT and the module handle find every
+// symbol of the module.
+int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT
+{
+    if (handle == RTLD_DEFAULT || handle == (void*)&jl_module_handle)
+        return jl_static_symbol_find(NULL, symbol, info);
+    if (jl_linked_library_is_handle(handle))
+        return jl_static_symbol_find(handle, symbol, info);
+    return 0;
+}
+#endif
 
 // Look for symbols in internal libraries
 JL_DLLEXPORT const char *jl_dlfind(const char *f_name)
