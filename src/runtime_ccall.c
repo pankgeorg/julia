@@ -664,7 +664,8 @@ static int jl_interp_ccall_arg(jl_value_t *t, jl_value_t *v, uint64_t *slot)
 // Runtime functions that Base and the compiler call with more arguments, or
 // other argument classes, than the adapters take, called directly. `kinds`
 // is the C prototype: 'a' an object (declared Any), 'i' int32_t, 'u' size_t
-// (UInt), 'w' uint32_t, 'd' double; the declared types must match it.
+// (UInt), 'w' uint32_t, 'd' double; the declared types must match it. A
+// function with `returns_object` returns a Julia object, the others nothing.
 JL_DLLEXPORT void jl_fill_codeinst(jl_code_instance_t *codeinst, jl_value_t *rettype, jl_value_t *exctype,
         jl_value_t *inferred_const, jl_value_t *inferred, int32_t const_flags, size_t min_world,
         size_t max_world, uint32_t effects, jl_value_t *analysis_results, double time_infer_total,
@@ -684,7 +685,7 @@ static jl_value_t *jl_interp_fill_codeinst(jl_value_t **args)
     jl_fill_codeinst((jl_code_instance_t*)JL_DA(0), JL_DA(1), JL_DA(2), JL_DA(3), JL_DA(4), JL_DI(5),
                      JL_DU(6), JL_DU(7), JL_DW(8), JL_DA(9), JL_DD(10), JL_DD(11), JL_DD(12),
                      (jl_debuginfo_t*)JL_DA(13), (jl_svec_t*)JL_DA(14));
-    return jl_nothing;
+    return NULL;
 }
 static jl_value_t *jl_interp_new_codeinst(jl_value_t **args)
 {
@@ -699,14 +700,17 @@ static jl_value_t *jl_interp_new_opaque_closure(jl_value_t **args)
         JL_DI(5), JL_DA(6), JL_DI(7), JL_DI(8), JL_DA(9), JL_DI(10), JL_DI(11));
 }
 
-static const struct {
-    const char *name;
+typedef struct {
+    void *function;
     const char *kinds;
+    int returns_object;
     jl_value_t *(*call)(jl_value_t **args);
-} jl_interp_direct_calls[] = {
-    {"jl_fill_codeinst", "aaaaaiuuwadddaa", jl_interp_fill_codeinst},
-    {"jl_new_codeinst", "aaaaaaiuuwaaa", jl_interp_new_codeinst},
-    {"jl_new_opaque_closure_from_code_info", "aaaaaiaiiaii", jl_interp_new_opaque_closure},
+} jl_interp_direct_call_t;
+
+static const jl_interp_direct_call_t jl_interp_direct_calls[] = {
+    {(void*)&jl_fill_codeinst, "aaaaaiuuwadddaa", 0, jl_interp_fill_codeinst},
+    {(void*)&jl_new_codeinst, "aaaaaaiuuwaaa", 1, jl_interp_new_codeinst},
+    {(void*)&jl_new_opaque_closure_from_code_info, "aaaaaiaiiaii", 1, jl_interp_new_opaque_closure},
 };
 
 static jl_datatype_t *jl_interp_direct_type(char kind) JL_NOTSAFEPOINT
@@ -720,27 +724,58 @@ static jl_datatype_t *jl_interp_direct_type(char kind) JL_NOTSAFEPOINT
     }
 }
 
-// The direct call for `name` with the declared types `at`, or NULL
-static jl_value_t *(*jl_interp_direct_call(const char *name, jl_value_t *at, jl_value_t **args))(jl_value_t **)
+// The direct call of the runtime function at `f`, or NULL
+static const jl_interp_direct_call_t *jl_interp_direct_call(void *f) JL_NOTSAFEPOINT
 {
-    size_t n = jl_svec_len(at);
     for (size_t k = 0; k < sizeof(jl_interp_direct_calls) / sizeof(jl_interp_direct_calls[0]); k++) {
-        const char *kinds = jl_interp_direct_calls[k].kinds;
-        if (strcmp(name, jl_interp_direct_calls[k].name) != 0)
-            continue;
-        if (strlen(kinds) != n)
-            jl_errorf("ccall: %s takes %d arguments, the call has %d", name, (int)strlen(kinds), (int)n);
-        for (size_t i = 0; i < n; i++) {
-            jl_datatype_t *t = jl_interp_direct_type(kinds[i]);
-            jl_value_t *declared = jl_svecref(at, i);
-            int ok = t == NULL ? declared == (jl_value_t*)jl_any_type
-                               : declared == (jl_value_t*)t && jl_typeis(args[i], t);
-            if (!ok)
-                jl_errorf("ccall: argument %d of %s does not have the type of its C parameter", (int)i + 1, name);
-        }
-        return jl_interp_direct_calls[k].call;
+        if (jl_interp_direct_calls[k].function == f)
+            return &jl_interp_direct_calls[k];
     }
     return NULL;
+}
+
+// The type an object result is declared to have (Any, Ref{T} or a type passed
+// as an object), or NULL if the declaration does not take an object.
+static jl_value_t *jl_interp_object_result_type(jl_value_t *rt) JL_NOTSAFEPOINT
+{
+    if (jl_is_abstract_ref_type(rt))
+        return jl_tparam0(jl_unwrap_unionall(rt));
+    return jl_interp_ccall_isboxed(rt) ? rt : NULL;
+}
+
+static jl_value_t *jl_interp_ccall_direct(const jl_interp_direct_call_t *d, const char *name, jl_value_t *rt,
+                                          jl_value_t *at, int gc_safe, jl_value_t **args)
+{
+    if (gc_safe)
+        jl_errorf("ccall: %s is a Julia runtime function and cannot be called gc_safe", name);
+    jl_value_t *declared = NULL;
+    if (rt != (jl_value_t*)jl_nothing_type) {
+        declared = d->returns_object ? jl_interp_object_result_type(rt) : NULL;
+        if (declared == NULL)
+            jl_errorf("ccall: %s returns %s, which the declared result type does not take", name,
+                      d->returns_object ? "an object" : "nothing");
+    }
+    size_t n = jl_svec_len(at);
+    if (strlen(d->kinds) != n)
+        jl_errorf("ccall: %s takes %d arguments, the call has %d", name, (int)strlen(d->kinds), (int)n);
+    for (size_t i = 0; i < n; i++) {
+        jl_datatype_t *t = jl_interp_direct_type(d->kinds[i]);
+        jl_value_t *ti = jl_svecref(at, i);
+        int ok = t == NULL ? ti == (jl_value_t*)jl_any_type
+                           : ti == (jl_value_t*)t && jl_typeis(args[i], t);
+        if (!ok)
+            jl_errorf("ccall: argument %d of %s does not have the type of its C parameter", (int)i + 1, name);
+    }
+    jl_value_t *r = d->call(args);
+    if (declared == NULL)
+        return jl_nothing;
+    JL_GC_PUSH1(&r);
+    if (r == NULL)
+        jl_errorf("ccall: %s returned NULL", name);
+    if (!jl_has_free_typevars(declared) && !jl_isa(r, declared))
+        jl_type_error("ccall result", declared, r);
+    JL_GC_POP();
+    return r;
 }
 
 // The name a foreigncall target refers to, or NULL for a pointer target.
@@ -753,6 +788,59 @@ static const char *jl_interp_ccall_name(jl_value_t *target)
     if (jl_is_string(target))
         return jl_string_data(target);
     return NULL;
+}
+
+// The function a foreigncall target refers to and its wasm type. A named
+// target is found as jl_lazy_load_and_lookup finds it, and its address, kind
+// and type are read from the same entry; a pointer target must be a function
+// of a linked library. A call whose type cannot be checked is an error.
+static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const char **sig)
+{
+#ifdef _OS_WASI_
+    if (name == NULL) {
+        if (!jl_is_cpointer(target))
+            jl_type_error("ccall", (jl_value_t*)jl_voidpointer_type, target);
+        void *f = jl_unbox_voidpointer(target);
+        if (f == NULL)
+            jl_error("ccall: null function pointer");
+        *sig = jl_linked_function_signature(f);
+        if (*sig == NULL)
+            jl_errorf("ccall in interpreted code: the function pointer %p is not a function of a linked library, so the call cannot be checked", f);
+        return f;
+    }
+    jl_value_t *lib_val = jl_is_tuple(target) && jl_nfields(target) == 2 ? jl_fieldref_noalloc(target, 1) : NULL;
+    void *handle;
+    JL_GC_PUSH1(&lib_val);
+    if (lib_val == NULL)
+        handle = jl_get_library(jl_dlfind(name));
+    else if (jl_is_symbol(lib_val))
+        handle = jl_get_library(jl_symbol_name((jl_sym_t*)lib_val));
+    else if (jl_is_string(lib_val))
+        handle = jl_get_library(jl_string_data(lib_val));
+    else if (jl_libdl_dlopen_func != NULL)
+        handle = jl_unbox_voidpointer(jl_apply_generic(jl_libdl_dlopen_func, &lib_val, 1));
+    else
+        jl_type_error("cglobal/ccall", (jl_value_t*)jl_symbol_type, lib_val);
+    JL_GC_POP();
+    jl_static_symbol_info_t info;
+    if (!jl_dlsym_info(handle, name, &info)) {
+        void *p;
+        jl_dlsym(handle, name, &p, 1, 1);
+        jl_errorf("could not load symbol \"%s\"", name);
+    }
+    if (!info.is_function)
+        jl_errorf("ccall: %s is data, not a function", name);
+    if (info.signature == NULL)
+        jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked", name);
+    if (info.address == NULL)
+        jl_error("ccall: null function pointer");
+    *sig = info.signature;
+    return info.address;
+#else
+    (void)target; (void)sig;
+    jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked",
+              name ? name : "a function pointer");
+#endif
 }
 
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
@@ -771,28 +859,22 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     if (cc_sym != jl_symbol("ccall") && cc_sym != jl_symbol("cdecl"))
         jl_errorf("ccall in interpreted code: calling convention %s is not supported",
                   jl_is_symbol(cc_sym) ? jl_symbol_name(cc_sym) : "?");
+    const char *name = jl_interp_ccall_name(target);
+    const char *what = name ? name : "a function pointer";
     // nreq is 0 for a fixed-arity callee, else the count of required
-    // arguments. With no variable arguments the call is made as fixed-arity
-    // (Base declares some fixed-arity callees this way); a variadic callee
-    // then fails the check of its wasm type, where the table has it.
-    if (nreq != 0 && nreq != ncargs) {
-        const char *name = jl_interp_ccall_name(target);
-        jl_errorf("ccall in interpreted code: %s is called with variable arguments, which is not supported",
-                  name ? name : "a function pointer");
-    }
-    if (!jl_is_cpointer(target)) {
-        const char *name = jl_interp_ccall_name(target);
-        jl_value_t *(*direct)(jl_value_t**) = name ? jl_interp_direct_call(name, at, args) : NULL;
-        if (direct != NULL) {
-            jl_value_t *r = direct(args);
-            return rt == (jl_value_t*)jl_nothing_type ? jl_nothing : r;
-        }
-    }
-    if (ncargs > JL_INTERP_CCALL_MAXARGS) {
-        const char *name = jl_interp_ccall_name(target);
+    // arguments. A call with no variable arguments is made as fixed-arity
+    // (Base declares some fixed-arity callees this way) once the callee's wasm
+    // type shows that it is.
+    if (nreq != 0 && nreq != ncargs)
+        jl_errorf("ccall in interpreted code: %s is called with variable arguments, which is not supported", what);
+    const char *sig;
+    void *f = jl_interp_ccall_resolve(target, name, &sig);
+    const jl_interp_direct_call_t *direct = jl_interp_direct_call(f);
+    if (direct != NULL)
+        return jl_interp_ccall_direct(direct, what, rt, at, gc_safe, args);
+    if (ncargs > JL_INTERP_CCALL_MAXARGS)
         jl_errorf("ccall in interpreted code: %s has %d arguments, at most %d are supported",
-                  name ? name : "a function pointer", (int)ncargs, JL_INTERP_CCALL_MAXARGS);
-    }
+                  what, (int)ncargs, JL_INTERP_CCALL_MAXARGS);
 
     uint64_t a[JL_INTERP_CCALL_MAXARGS + 1];
     unsigned mask = 0;
@@ -813,43 +895,23 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
         ret = cls == JL_CCA_CLASS_I32 ? 1 : 2;
     }
 
-    void *f;
-    int cret = ret; // the adapter's result class: the callee's where it is known
-    if (jl_is_cpointer(target)) {
-        f = jl_unbox_voidpointer(target);
-    }
-    else {
-#ifdef _OS_WASI_
-        const char *name = jl_interp_ccall_name(target);
-        if (name != NULL && jl_static_symbol_is_data(name))
-            jl_errorf("ccall: %s is data, not a function", name);
-#endif
-        jl_value_t *p = jl_lookup_foreignsymbol(target);
-        f = jl_unbox_voidpointer(p);
-#ifdef _OS_WASI_
-        // A call whose wasm type differs from the callee's traps. Where the
-        // callee's type is known, integers are passed and returned at its
-        // widths, as a native ABI passes them in registers; any other
-        // difference is rejected before the call.
-        const char *sig = name != NULL ? jl_static_symbol_signature(name) : NULL;
-        if (sig != NULL) {
-            char want[JL_INTERP_CCALL_MAXARGS + 2];
-            want[0] = ret == 0 ? 'v' : ret == 1 ? 'i' : 'j';
-            for (size_t i = 0; i < ncargs; i++)
-                want[i + 1] = (mask >> i) & 1 ? 'j' : 'i';
-            want[ncargs + 1] = '\0';
-            if (strlen(sig) != ncargs + 1 || strspn(sig + 1, "ij") != ncargs ||
-                strchr("vij", sig[0]) == NULL || (sig[0] == 'v' && ret != 0))
-                jl_errorf("ccall: %s has the wasm type %s, the call has %s", name, sig, want);
-            cret = sig[0] == 'v' ? 0 : sig[0] == 'i' ? 1 : 2;
-            mask = 0;
-            for (size_t i = 0; i < ncargs; i++)
-                mask |= (unsigned)(sig[i + 1] == 'j') << i;
-        }
-#endif
-    }
-    if (f == NULL)
-        jl_error("ccall: null function pointer");
+    // The declared wasm type must be the callee's: a call of another type
+    // traps. A result declared as nothing may be one the callee returns, which
+    // is then dropped, as C allows.
+    char want[JL_INTERP_CCALL_MAXARGS + 2];
+    want[0] = ret == 0 ? 'v' : ret == 1 ? 'i' : 'j';
+    for (size_t i = 0; i < ncargs; i++)
+        want[i + 1] = (mask >> i) & 1 ? 'j' : 'i';
+    want[ncargs + 1] = '\0';
+    size_t siglen = strlen(sig);
+    if (siglen == 0)
+        jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked", what);
+    if (sig[siglen - 1] == '.')
+        jl_errorf("ccall in interpreted code: %s is variadic, which is not supported", what);
+    int dropped = ret == 0 && (sig[0] == 'i' || sig[0] == 'j');
+    if (strcmp(sig + 1, want + 1) != 0 || (sig[0] != want[0] && !dropped))
+        jl_errorf("ccall: %s has the wasm type %s, the call has %s", what, sig, want);
+    int cret = sig[0] == 'v' ? 0 : sig[0] == 'i' ? 1 : 2;
     jl_ccall_adapter_t adapter = jl_cca_table[cret][((1u << ncargs) - 1) + mask];
 
     jl_task_t *ct = jl_current_task;
