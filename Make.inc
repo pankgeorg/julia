@@ -486,6 +486,20 @@ override OS := WINNT
 else ifneq (,$(findstring emscripten,$(XC_HOST)))
 override OS := emscripten
 override CROSS_COMPILE:=
+else ifneq (,$(findstring wasi,$(XC_HOST)))
+# WebAssembly with the WASI system interface, e.g. XC_HOST=wasm64-wasip1 or
+# wasm32-wasip1. Clang and LLVM's binary utilities are taken from
+# WASI_TOOLCHAIN_BINDIR (or PATH), the C library from WASI_SYSROOT (or the
+# compiler's default sysroot). Everything is linked statically into one module.
+override OS := WASI
+override CROSS_COMPILE:=
+override DISABLE_LIBUNWIND := 1
+# The C library's libm: openlibm has no WASI port.
+USE_SYSTEM_LIBM := 1
+WASI_TOOLCHAIN_PREFIX := $(if $(WASI_TOOLCHAIN_BINDIR),$(WASI_TOOLCHAIN_BINDIR)/)
+ifeq (default,$(origin CC))
+CC := $(WASI_TOOLCHAIN_PREFIX)clang
+endif
 else
 ifeq (,$(OS))
 $(error "unknown XC_HOST variable set, please set OS")
@@ -522,6 +536,9 @@ endif
 ifeq ($(OS), WINNT)
 fPIC :=
 EXE := .exe
+else ifeq ($(OS), WASI)
+fPIC :=
+EXE :=
 else
 fPIC := -fPIC
 EXE :=
@@ -540,7 +557,12 @@ USE_PERF_JITEVENTS ?= 0
 USE_INTEL_JITEVENTS ?= 0
 endif # OS Linux
 
+ifeq ($(OS), WASI)
+# No code generator in the module: Julia code runs from the image or in the interpreter.
+JULIACODEGEN := none
+else
 JULIACODEGEN := LLVM
+endif
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
@@ -690,6 +712,22 @@ LD := $(CROSS_COMPILE)ld
 RANLIB := $(CROSS_COMPILE)ranlib
 OBJCOPY := $(CROSS_COMPILE)objcopy
 READELF := $(CROSS_COMPILE)readelf
+
+ifeq ($(OS), WASI)
+# Every object uses the standard encoding of WebAssembly exception handling and
+# lowers setjmp/longjmp onto it, so that C, C++ and generated code unwind alike.
+WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
+	-mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false
+CC := $(WASI_TOOLCHAIN_PREFIX)clang $(WASI_TARGET_FLAGS)
+CXX := $(WASI_TOOLCHAIN_PREFIX)clang++ $(WASI_TARGET_FLAGS)
+FC :=
+AR := $(WASI_TOOLCHAIN_PREFIX)llvm-ar
+AS := $(CC) -c
+LD := $(WASI_TOOLCHAIN_PREFIX)wasm-ld
+RANLIB := $(WASI_TOOLCHAIN_PREFIX)llvm-ranlib
+OBJCOPY := $(WASI_TOOLCHAIN_PREFIX)llvm-objcopy
+READELF := $(WASI_TOOLCHAIN_PREFIX)llvm-readobj
+endif
 
 CPP_STDOUT = $(CPP) -P
 
@@ -1284,6 +1322,12 @@ OPENBLAS_DYNAMIC_ARCH:=1
 BINARY:=64
 endif
 
+ifeq ($(ARCH),wasm32)
+BINARY:=32
+else ifeq ($(ARCH),wasm64)
+BINARY:=64
+endif
+
 # Set MARCH-specific flags
 ifneq ($(MARCH),)
 CC += -march=$(MARCH)
@@ -1533,7 +1577,7 @@ USE_BINARYBUILDER ?= 0
 endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
-FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+FC_VERSION := $(if $(FC),$(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3))
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC
@@ -1621,9 +1665,12 @@ endif
 # Goals that only download or repackage sources never run the fortran compiler and are exempt.
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
+# WASI builds neither OpenBLAS nor SuiteSparse.
+ifneq ($(OS),WASI)
 ifeq ($(FC_VERSION),)
 ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
 $(error "Attempting to build OpenBLAS or SuiteSparse without a functioning fortran compiler!")
+endif
 endif
 endif
 endif
@@ -1656,7 +1703,7 @@ endif
 dsymutil = $(DSYMUTIL) -o $(or $(2),$(1).dSYM) $(1) && rm -rf $(or $(2),$(1).dSYM)/Contents/Resources/Relocations
 
 # shared library runtime paths
-ifneq (,$(filter $(OS),WINNT emscripten))
+ifneq (,$(filter $(OS),WINNT emscripten WASI))
   RPATH :=
   RPATH_ORIGIN :=
   RPATH_ESCAPED_ORIGIN :=
@@ -1738,6 +1785,14 @@ JLIBLDFLAGS += -Wl,-Bsymbolic-functions
 OSLIBS += -Wl,--no-as-needed -lpthread -lm -lc++abi -lc
 OSLIBS += -Wl,--whole-archive -lcompiler_rt -Wl,--no-whole-archive
 OSLIBS += -Wl,--export-dynamic,--as-needed,--version-script=$(BUILDROOT)/src/julia.expmap
+endif
+
+ifeq ($(OS), WASI)
+# WASI preview 1 has no signals, memory mapping, process clocks or process ids; the
+# C library emulates the parts the runtime uses. The main stack is 1 MiB of linear memory.
+JCPPFLAGS_COMMON += -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
+JLDFLAGS += -Wl,-z,stack-size=1048576
+OSLIBS += -lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks -lwasi-emulated-getpid
 endif
 
 ifeq ($(OS), Darwin)
