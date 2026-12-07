@@ -186,7 +186,12 @@ void (jl_longjmp)(jmp_buf _Buf, int _Value);
 #endif
 #define fl_setjmp(a) (jl_setjmp)((a))
 #define fl_longjmp(a, b) (jl_longjmp)((a), (b))
-#else // !_OS_WINDOWS_
+#elif defined(_OS_WASI_)
+// wasm lowers only setjmp and longjmp onto exception handling
+#define fl_jmp_buf jmp_buf
+#define fl_setjmp(a) setjmp((a))
+#define fl_longjmp(a, b) longjmp((a), (b))
+#else // !_OS_WINDOWS_ && !_OS_WASI_
 #define fl_jmp_buf sigjmp_buf
 #define fl_setjmp(a) sigsetjmp((a), 0)
 #define fl_longjmp(a, b) siglongjmp((a), (b))
