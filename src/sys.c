@@ -1238,6 +1238,44 @@ void jl_init_rand(void)
     srand(rngseed);
 }
 
+#ifdef _OS_WASI_
+// POSIX functions that Base and the runtime call by name and that the WASI C
+// library does not define. Weak, so that a C library defining them prevails.
+
+// WASI has no user database: the module runs as user 0.
+JL_DLLEXPORT __attribute__((weak)) uid_t getuid(void)
+{
+    return 0;
+}
+
+JL_DLLEXPORT __attribute__((weak)) uid_t geteuid(void)
+{
+    return 0;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int gethostname(char *name, size_t len)
+{
+    int r = uv_os_gethostname(name, &len);
+    if (r != 0) {
+        errno = r == UV_ENOBUFS ? ENAMETOOLONG : -r;
+        return -1;
+    }
+    return 0;
+}
+
+// times == NULL sets both times to now
+JL_DLLEXPORT __attribute__((weak)) int futimes(int fd, const struct timeval times[2])
+{
+    if (times == NULL)
+        return futimens(fd, NULL);
+    struct timespec ts[2] = {
+        { times[0].tv_sec, (long)times[0].tv_usec * 1000 },
+        { times[1].tv_sec, (long)times[1].tv_usec * 1000 },
+    };
+    return futimens(fd, ts);
+}
+#endif
+
 #ifdef __cplusplus
 }
 #endif

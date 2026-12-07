@@ -53,6 +53,13 @@ static char *jl_gc_try_alloc_pages_(int pg_cnt) JL_NOTSAFEPOINT
                                     MEM_RESERVE, PAGE_READWRITE);
     if (mem == NULL)
         return NULL;
+#elif defined(_OS_WASI_)
+    // Linear memory cannot be reserved without being committed, and the C
+    // library's emulated mmap returns memory only as aligned as malloc's.
+    char *mem = (char*)aligned_alloc(GC_PAGE_SZ, pages_sz);
+    if (mem == NULL)
+        return NULL;
+    memset(mem, 0, pages_sz);
 #else
     if (GC_PAGE_SZ > jl_page_size)
         pages_sz += GC_PAGE_SZ;
@@ -222,6 +229,8 @@ NOINLINE void jl_gc_free_page(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
     }
 #ifdef _OS_WINDOWS_
     VirtualFree(p, decommit_size, MEM_DECOMMIT);
+#elif defined(_OS_WASI_)
+    // linear memory cannot give pages back to the host
 #elif defined(MADV_FREE)
     static int supports_madv_free = 1;
 #ifdef _OS_DARWIN_

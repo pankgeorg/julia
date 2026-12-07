@@ -4023,6 +4023,10 @@ static char *jl_image_alloc_pages(size_t size)
                                     PAGE_READWRITE);
     }
     fail = !data;
+#elif defined(_OS_WASI_)
+    // the C library's emulated mmap returns memory only as aligned as malloc's
+    data = (char *)aligned_alloc(page_size, aligned_size);
+    fail = !data;
 #else
     data = (char *)mmap(NULL, aligned_size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -4099,12 +4103,15 @@ JL_DLLEXPORT void jl_image_unpack_zstd(void *handle, jl_image_buf_t *image) JL_C
 #ifdef _OS_WINDOWS_
     if (len)
         VirtualFree((void *)data, len, MEM_RELEASE);
+#elif defined(_OS_WASI_)
+    // the compressed image is in the module's data segment, which cannot be released
+    (void)len;
 #else
     munmap((void *)data, len);
 #endif
 }
 
-#if !defined(_OS_WINDOWS_) && defined(MADV_HUGEPAGE)
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_) && defined(MADV_HUGEPAGE)
 // Return the file offset of the end of the object section of a split .ji, or `size`
 // if the header cannot be read.
 static size_t jl_image_split_ji_objects_end(ios_t *s, size_t size) JL_CANSAFEPOINT
@@ -4207,7 +4214,8 @@ static size_t jl_image_read_split_ji(const char *ji_path, void *handle, char **d
         CloseHandle(map);
         if (!*dest)
             goto error;
-#elif defined(MADV_HUGEPAGE)
+#elif defined(MADV_HUGEPAGE) && !defined(_OS_WASI_)
+        // (linear memory has neither huge pages nor fixed mappings)
         // Relocation writes to every page of the object section, and in a private file
         // mapping each of those writes takes a copy-on-write fault, so read that part
         // into anonymous memory backed by huge pages. The sections after it are mostly

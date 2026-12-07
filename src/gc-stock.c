@@ -4311,7 +4311,8 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
     DWORD last_error = GetLastError();
 #endif
     size_t offs = 0;
-    #ifdef MADV_HUGEPAGE
+    // (linear memory has no huge pages)
+    #if defined(MADV_HUGEPAGE) && !defined(_OS_WASI_)
         void *b = NULL;
         if (allocsz >= 1u<<18u) {
             if (flags != NULL) {
