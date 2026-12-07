@@ -9,6 +9,8 @@
 ; RUN: llvm-readobj --file-headers %t.opt.o | FileCheck %s --check-prefix=OBJECT
 ; RUN: sed 's/!"wasm64-unknown-wasip1", i32 8/!"wasm64-unknown-wasip1", i32 4/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=MISMATCH
 
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures' -S %s | FileCheck %s --check-prefix=TARGET
+
 ; The layout constants were measured with Inputs/runtime-layout.c compiled for wasm64-unknown-wasip1.
 target triple = "wasm64-unknown-wasip1"
 target datalayout = "e-m:e-p:64:64-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:11:12:13:20"
@@ -71,7 +73,7 @@ entry:
   ret void
 }
 
-; CHECK-LABEL: define ptr @heap_memory(ptr swiftself "gcstack" %pgcstack)
+; CHECK-LABEL: define ptr @heap_memory(ptr swiftself "gcstack" %active)
 ; CHECK-NOT: @jl_pgcstack_func_slot
 ; CHECK: call {{.*}} @{{i?}}jl_gc_small_alloc(ptr {{.*}}, i32 1680, i32 2032,
 ; CHECK: getelementptr inbounds i8, ptr %mem, i64 16
@@ -202,7 +204,23 @@ define half @half_round(half %x, half %y) {
   ret half %result
 }
 
-!llvm.module.flags = !{!0}
+declare i1 @julia.cpu.supports.simd128()
+
+; TARGET-LABEL: define i1 @uses_simd()
+; TARGET-NEXT: ret i1 true
+define i1 @uses_simd() {
+  %supported = call i1 @julia.cpu.supports.simd128()
+  ret i1 %supported
+}
+
+; TARGET: !{i32 1, !"julia.mv.specs", ![[SPECS:[0-9]+]]}
+; TARGET: ![[SPECS]] = !{![[SPEC:[0-9]+]]}
+; TARGET: ![[SPEC]] = !{!"generic", !"+simd128", i32 0, i32 0}
+!llvm.module.flags = !{!0, !90, !91, !92, !93}
+!90 = !{i32 1, !"julia.cpu", !"generic"}
+!91 = !{i32 1, !"julia.cpu.features", !"+simd128"}
+!92 = !{i32 1, !"julia.mv.enable", i32 1}
+!93 = !{i32 1, !"julia.mv.skipcloning", i32 1}
 !0 = !{i32 1, !"julia.runtime.layout", !1}
 !1 = !{i32 1, !"wasm64-unknown-wasip1", i32 8, i32 160, i32 176, i32 16, i32 128, i32 1, i32 2, i32 0, i32 0, i32 8, i32 16, i32 16, i32 2024, i32 16, i32 8, i32 3, i32 4, i32 9, !2}
 !2 = !{!3, !4, !5, !6, !7, !8, !9, !10, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !21, !22, !23, !24, !25, !26, !27, !28, !29, !30, !31, !32, !33, !34, !35, !36, !37, !38, !39, !40, !41, !42, !43}
