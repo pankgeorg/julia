@@ -907,6 +907,15 @@ JL_DLLEXPORT void jl_task_metrics_disable(void)
  */
 JL_DLLEXPORT void jl_get_fenv_consts(int *ret)
 {
+#if defined(_CPU_WASM_)
+    // wasm keeps no exception flags and rounds to nearest only; the other
+    // rounding modes get distinct values, which fesetround rejects
+    ret[0] = ret[1] = ret[2] = ret[3] = ret[4] = 0;
+    ret[5] = FE_TONEAREST;
+    ret[6] = -1;
+    ret[7] = -2;
+    ret[8] = -3;
+#else
     ret[0] = FE_INEXACT;
     ret[1] = FE_UNDERFLOW;
     ret[2] = FE_OVERFLOW;
@@ -916,6 +925,7 @@ JL_DLLEXPORT void jl_get_fenv_consts(int *ret)
     ret[6] = FE_UPWARD;
     ret[7] = FE_DOWNWARD;
     ret[8] = FE_TOWARDZERO;
+#endif
 }
 
 // TODO: Windows binaries currently load msvcrt which doesn't have these C99 functions.
@@ -1107,7 +1117,7 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
     const char *env = getenv("JULIA_EXIT_WITH_PARENT_PID");
     if (env == NULL)
         return;
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     char *endptr;
     errno = 0;
     long parent = strtol(env, &endptr, 10);
@@ -1115,7 +1125,7 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
 #endif
     // don't pass the request on to our own children
     uv_os_unsetenv("JULIA_EXIT_WITH_PARENT_PID");
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     // detaching from rr re-executes us under another parent
     if (!valid || (jl_options.rr_detach && jl_running_under_rr(0)))
         return;

@@ -203,6 +203,48 @@ static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSA
     return v;
 }
 
+#if defined(_CPU_WASM_)
+// Expr(:foreigncall, target, rt, at, nreq, cc, args..., roots...)
+static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (nargs < 5)
+        jl_error("malformed foreigncall expression");
+    size_t ncargs = nargs - 5;
+    jl_value_t **vals;
+    JL_GC_PUSHARGS(vals, ncargs + 3);
+    jl_value_t *target = args[0];
+    if (jl_is_expr(target) && ((jl_expr_t*)target)->head == jl_tuple_sym) {
+        // (name, library), either part an expression
+        size_t nparts = jl_expr_nargs(target);
+        if (nparts < 1 || nparts > 2)
+            jl_error("ccall function name tuple must have one or two elements");
+        for (size_t i = 0; i < nparts; i++)
+            vals[1 + i] = eval_value(jl_exprarg(target, i), s);
+        vals[0] = jl_f_tuple(NULL, &vals[1], nparts);
+    }
+    else if (jl_is_quotenode(target)) {
+        vals[0] = jl_quotenode_value(target);
+    }
+    else {
+        vals[0] = eval_value(target, s);
+    }
+    vals[1] = eval_value(args[1], s);
+    vals[2] = eval_value(args[2], s);
+    JL_TYPECHK(ccall, long, args[3]);
+    size_t nreq = jl_unbox_long(args[3]);
+    JL_TYPECHK(ccall, quotenode, args[4]);
+    jl_value_t *cc = jl_quotenode_value(args[4]);
+    size_t nused = jl_is_svec(vals[2]) ? jl_svec_len((jl_svec_t*)vals[2]) : 0;
+    if (nused > ncargs)
+        jl_error("ccall: too few arguments");
+    for (size_t i = 0; i < nused; i++)
+        vals[3 + i] = eval_value(args[5 + i], s);
+    jl_value_t *r = jl_interpret_foreigncall(vals[0], vals[1], vals[2], nreq, cc, &vals[3], nused);
+    JL_GC_POP();
+    return r;
+}
+#endif
+
 static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
 {
     jl_code_info_t *src = s->src;
@@ -387,7 +429,11 @@ static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
         return eval_methoddef(ex, s);
     }
     else if (head == jl_foreigncall_sym) {
+#if defined(_CPU_WASM_)
+        return eval_foreigncall(args, nargs, s);
+#else
         jl_error("`ccall` requires the compiler");
+#endif
     }
     else if (head == jl_foreignglobal_sym) {
         assert(nargs == 1);
@@ -424,7 +470,14 @@ static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
         return r;
     }
     else if (head == jl_cfunction_sym) {
+#if defined(_CPU_WASM_)
+        // (type, callable, rt, at, cc), the types resolved with the definition
+        jl_value_t *fobj = eval_value(args[1], s);
+        JL_GC_PUSH1(&fobj);
+        jl_interpret_cfunction(fobj, args[2], args[3]);
+#else
         jl_error("`cfunction` requires the compiler");
+#endif
     }
     jl_errorf("unsupported or misplaced expression %s", jl_symbol_name(head));
     abort();
@@ -610,6 +663,9 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
     jl_handler_t __eh;
     size_t ns = jl_array_nrows(stmts);
     jl_task_t *ct = jl_current_task;
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_check_stack_limit(ct->ptls);
+#endif
     // Top-level coverage is recorded in jl_toplevel_eval_flex.
     int track_coverage = !toplevel && jl_options.code_coverage != JL_LOG_NONE &&
                          !jl_generating_output() && s->src->debuginfo != NULL;

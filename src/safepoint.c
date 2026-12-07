@@ -64,6 +64,8 @@ static void jl_safepoint_enable(int idx) JL_NOTSAFEPOINT
 #ifdef _OS_WINDOWS_
     DWORD old_prot;
     VirtualProtect(pageaddr, jl_page_size, PAGE_NOACCESS, &old_prot);
+#elif defined(_OS_WASI_)
+    (void)pageaddr;
 #else
     int r = mprotect(pageaddr, jl_page_size, PROT_NONE);
     (void)r; //if (r) perror("mprotect");
@@ -84,6 +86,8 @@ static void jl_safepoint_disable(int idx) JL_NOTSAFEPOINT
 #ifdef _OS_WINDOWS_
     DWORD old_prot;
     VirtualProtect(pageaddr, jl_page_size, PAGE_READONLY, &old_prot);
+#elif defined(_OS_WASI_)
+    (void)pageaddr;
 #else
     int r = mprotect(pageaddr, jl_page_size, PROT_READ);
     (void)r; //if (r) perror("mprotect");
@@ -99,6 +103,9 @@ void jl_safepoint_init(void)
     size_t pgsz = jl_getpagesize();
 #ifdef _OS_WINDOWS_
     char *addr = (char*)VirtualAlloc(NULL, pgsz * 4, MEM_COMMIT, PAGE_READONLY);
+#elif defined(_OS_WASI_)
+    // never protected: safepoints poll (julia_threads.h)
+    char *addr = (char*)calloc(4, pgsz);
 #else
     char *addr = (char*)mmap(0, pgsz * 4, PROT_READ,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

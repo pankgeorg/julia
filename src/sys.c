@@ -24,14 +24,18 @@
 // try secondary location for _SC_NPROCESSORS_ONLN, or for HW_AVAILCPU on BSDs
 #include <sys/sysctl.h>
 #endif
+#if !defined(_OS_WASI_)
 #include <sys/wait.h>
 #include <sys/ptrace.h>
+#endif
 #include <sys/mman.h>
 #include <dlfcn.h>
+#if !defined(_OS_WASI_)
 #include <grp.h>
 
 // For `struct termios`
 #include <termios.h>
+#endif
 #endif
 
 #ifndef _OS_WINDOWS_
@@ -45,7 +49,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/nlist.h>
 #include <sys/types.h> // for jl_raise_debugger
-#elif !defined(_OS_WINDOWS_)
+#elif !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 #include <link.h>
 #endif
 
@@ -305,7 +309,7 @@ JL_DLLEXPORT double jl_stat_ctime(char *statbuf)
 
 JL_DLLEXPORT unsigned long jl_getuid(void)
 {
-#ifdef _OS_WINDOWS_
+#if defined(_OS_WINDOWS_) || defined(_OS_WASI_)
     return -1;
 #else
     return getuid();
@@ -314,7 +318,7 @@ JL_DLLEXPORT unsigned long jl_getuid(void)
 
 JL_DLLEXPORT unsigned long jl_geteuid(void)
 {
-#ifdef _OS_WINDOWS_
+#if defined(_OS_WINDOWS_) || defined(_OS_WASI_)
     return -1;
 #else
     return geteuid();
@@ -738,7 +742,7 @@ JL_DLLEXPORT JL_STREAM *jl_stdout_stream(void) { return JL_STDOUT; }
 JL_DLLEXPORT JL_STREAM *jl_stderr_stream(void) { return JL_STDERR; }
 
 JL_DLLEXPORT int jl_termios_size(void) {
-#if defined(_OS_WINDOWS_)
+#if defined(_OS_WINDOWS_) || defined(_OS_WASI_)
     return 0;
 #else
     return sizeof(struct termios);
@@ -940,6 +944,9 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
     dl_iterate_phdr(&dlinfo_helper, &data);
     return data.result;
 
+#elif defined(_OS_WASI_)
+    // one module, with no file of its own to name
+
 #else // Linux, FreeBSD, ...
 
     struct link_map *map;
@@ -958,7 +965,7 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
     return NULL;
 }
 
-#if !defined(_OS_WINDOWS_) && !defined(__APPLE__) && !defined(__GLIBC__)
+#if !defined(_OS_WINDOWS_) && !defined(__APPLE__) && !defined(__GLIBC__) && !defined(_OS_WASI_)
 struct sym_phdr_query {
     uintptr_t   addr;
     const char *name;        // matched dlpi_name
@@ -1024,6 +1031,9 @@ JL_DLLEXPORT const char *jl_pathname_for_symbol(void *symbol) JL_NOTSAFEPOINT
     msan_unpoison(map, sizeof(struct link_map));
     msan_unpoison_string(map->l_name);
     return map->l_name; // the empty string for the main executable
+#elif defined(_OS_WASI_)
+    // everything is linked into the one module, which plays the main executable
+    return "";
 #else
     // Other libc: walk the program headers and test PT_LOAD containment.
     struct sym_phdr_query q = { (uintptr_t)symbol, NULL, 0, 0, 0 };
@@ -1062,6 +1072,8 @@ static int jl_symbol_in_executable(void *symbol) JL_NOTSAFEPOINT
     msan_unpoison(map, sizeof(struct link_map));
     msan_unpoison_string(map->l_name);
     return map->l_name[0] == '\0';
+#elif defined(_OS_WASI_)
+    return 1;
 #else
     // Other libc: dl_iterate_phdr reports the main program first.
     struct sym_phdr_query q = { (uintptr_t)symbol, NULL, 0, 0, 0 };
@@ -1106,6 +1118,13 @@ JL_DLLEXPORT int jl_dllist(jl_array_t *list)
     }
     free(hMods);
     return TRUE;
+}
+#elif defined(_OS_WASI_)
+// One module and no shared objects besides it.
+JL_DLLEXPORT int jl_dllist(jl_array_t *list)
+{
+    (void)list;
+    return 1;
 }
 #elif !defined(__APPLE__)
 struct dllist_data {

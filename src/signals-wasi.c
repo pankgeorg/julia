@@ -1,0 +1,135 @@
+// This file is a part of Julia. License is MIT: https://julialang.org/license
+
+// Signal handling on WASI, `#include`d by "signal-handling.c".
+//
+// A WASI module receives no asynchronous signals, takes no faults it can
+// recover from and runs one mutator thread. There is no signal-listener
+// thread, no handler and no other thread to suspend. Safepoints poll
+// (julia_threads.h) instead of faulting on a protected page, and an interrupt
+// requested by the host is delivered at the next poll.
+
+#include "wasm-host.h"
+
+extern JL_DLLEXPORT sig_atomic_t jl_signal_pending;
+
+// Set by the host through the "interrupt" export; read only by the mutator.
+static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
+
+JL_WASM_HOST_EXPORT("interrupt") void jl_wasm_interrupt(void)
+{
+    jl_wasm_interrupt_requested = 1;
+}
+
+// An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
+// and delivered at the next poll unless signals are deferred. Interrupts in
+// quick succession are delivered even then (jl_check_force_sigint).
+JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
+{
+    int force = 0;
+    if (jl_wasm_interrupt_requested) {
+        jl_wasm_interrupt_requested = 0;
+        if (!jl_ignore_sigint() && !jl_notify_signal_watchers(SIGINT)) {
+            if (exit_on_sigint)
+                jl_exit(130);
+            jl_safepoint_enable_sigint();
+            force = jl_check_force_sigint();
+        }
+    }
+    if (!jl_signal_pending || ptls->tid != 0)
+        return;
+    if (ptls->defer_signal && !force) {
+        jl_safepoint_defer_sigint();
+    }
+    else if (jl_safepoint_consume_sigint()) {
+        if (force)
+            jl_safe_printf("WARNING: Force throwing a SIGINT\n");
+        jl_clear_force_sigint();
+        jl_throw(jl_interrupt_exception);
+    }
+}
+
+static int jl_signal_watch_install(int sig)
+{
+    (void)sig;
+    return -ENOSYS;
+}
+
+static void jl_signal_watch_uninstall(int sig)
+{
+    (void)sig;
+}
+
+JL_DLLEXPORT int jl_signal_is_reserved(int sig)
+{
+    (void)sig;
+    return 0;
+}
+
+JL_DLLEXPORT int jl_sigrtmin(void)
+{
+    return -1;
+}
+
+JL_DLLEXPORT int jl_sigrtmax(void)
+{
+    return -1;
+}
+
+int jl_thread_suspend(int16_t tid, bt_context_t *ctx) JL_NOTSAFEPOINT
+{
+    (void)tid;
+    (void)ctx;
+    return 0;
+}
+
+void jl_thread_resume(int tid) JL_NOTSAFEPOINT
+{
+    (void)tid;
+}
+
+void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
+{
+    jl_atomic_exchange(&jl_exit_thread0_pending, 0);
+}
+
+JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks) JL_NOTSAFEPOINT
+{
+    (void)all_tasks;
+    return -2;
+}
+
+JL_DLLEXPORT void jl_profile_stop_timer(void) JL_NOTSAFEPOINT
+{
+}
+
+void jl_install_thread_signal_handler(jl_ptls_t ptls)
+{
+    (void)ptls;
+}
+
+void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT
+{
+    (void)parent;
+}
+
+void restore_signals(void)
+{
+}
+
+void jl_install_default_signal_handlers(void)
+{
+}
+
+JL_DLLEXPORT void jl_install_sigint_handler(void)
+{
+}
+
+JL_DLLEXPORT int jl_repl_raise_sigtstp(void)
+{
+    return 0;
+}
+
+JL_DLLEXPORT void jl_membarrier(void)
+{
+    jl_fence();
+}

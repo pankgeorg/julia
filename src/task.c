@@ -25,6 +25,9 @@
 #include <inttypes.h>
 #include "julia.h"
 #include "julia_internal.h"
+#if defined(JL_TASK_SWITCH_WASM)
+#include "wasm-host.h"
+#endif
 #include "builtin_proto.h"
 #include "threading.h"
 #include "julia_assert.h"
@@ -102,7 +105,7 @@ static inline void sanitizer_finish_switch_fiber(jl_ucontext_t *last, jl_ucontex
 #define MINSTKSZ 131072
 #endif
 
-#ifdef _COMPILER_ASAN_ENABLED_
+#if defined(_COMPILER_ASAN_ENABLED_) || defined(_OS_WASI_)
 #define ROOT_TASK_STACK_ADJUSTMENT 0
 #else
 #define ROOT_TASK_STACK_ADJUSTMENT 3000000
@@ -505,6 +508,9 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
     // set up global state for new task and clear global state for old task
     t->ptls = ptls;
     jl_atomic_store_relaxed(&ptls->current_task, t);
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_set_stack_limit(ptls, t);
+#endif
     JL_GC_PROMISE_ROOTED(t);
     jl_signal_fence();
     jl_set_pgcstack(&t->gcstack);
@@ -1416,6 +1422,161 @@ static void jl_start_fiber_swap(jl_ucontext_t *lastt, jl_ucontext_t *t)
 }
 #endif
 
+#if defined(JL_TASK_SWITCH_WASM)
+// A task runs on two stacks: its linear-memory stack (`stkbuf`), reached through
+// the `__stack_pointer` global, and an engine stack that only the host can
+// suspend and resume. An engine stack is an *execution*: one call of the export
+// "task_entry", named to the host by the address of its record. Starting an
+// execution costs far more than switching to one, so executions are pooled
+// apart from tasks: when its task ends, an execution runs the next task itself
+// if that task is new, and otherwise waits in the idle pool for one.
+extern void *__attribute__((address_space(1))) __stack_pointer;
+
+// The linear stack of an execution's own frames, which outlive its tasks
+#define JL_WASM_EXECUTION_STACK 2048
+// Executions beyond this many idle ones end instead of waiting
+#define JL_WASM_IDLE_MAX 65536
+
+struct _jl_wasm_execution_t {
+    jl_task_t *start;     // the new task to run when it next runs its loop
+    jl_task_t *next;      // the task to continue after the one that ended here
+    jl_wasm_execution_t *next_idle;
+    jmp_buf entry;        // in jl_wasm_execution_loop: where a task's end unwinds to
+    _Alignas(16) char stack[JL_WASM_EXECUTION_STACK];
+};
+
+static jl_wasm_execution_t jl_wasm_root_execution;
+static jl_wasm_execution_t *jl_wasm_current = &jl_wasm_root_execution;
+static jl_wasm_execution_t *jl_wasm_idle;
+static size_t jl_wasm_nidle;
+// An execution that has returned to the host; its record (holding the frames it
+// returned through) is freed once another execution runs.
+static jl_wasm_execution_t *jl_wasm_ended;
+
+static void jl_wasm_free_ended(void) JL_NOTSAFEPOINT
+{
+    if (jl_wasm_ended != NULL) {
+        free(jl_wasm_ended);
+        jl_wasm_ended = NULL;
+    }
+}
+
+// Suspends the running execution as `self` and continues `next`, starting it
+// if `start`. With `self` NULL the running execution ends instead: the call
+// returns at once, and the caller must return to the host.
+static NOINLINE void jl_wasm_switch(jl_wasm_execution_t *self, jl_wasm_execution_t *next, int start) JL_NOTSAFEPOINT
+{
+    void *sp = __stack_pointer;
+    jl_wasm_host_task_switch(self, next, start);
+    if (self == NULL)
+        return;
+    __stack_pointer = sp;
+    jl_wasm_current = self;
+    jl_wasm_free_ended();
+}
+
+// Continues the new task that `ctx_switch` made current, on an idle execution
+// or a new one.
+static void jl_wasm_switch_to_new(jl_wasm_execution_t *self, jl_task_t *t) JL_NOTSAFEPOINT
+{
+    jl_wasm_execution_t *e = jl_wasm_idle;
+    int start = e == NULL;
+    if (start) {
+        e = (jl_wasm_execution_t*)aligned_alloc(_Alignof(jl_wasm_execution_t), sizeof(jl_wasm_execution_t));
+        if (e == NULL) {
+            jl_safe_printf("fatal: out of memory for a task execution\n");
+            abort();
+        }
+        memset(e, 0, offsetof(jl_wasm_execution_t, stack));
+    }
+    else {
+        jl_wasm_idle = e->next_idle;
+        jl_wasm_nidle--;
+    }
+    e->start = t;
+    jl_wasm_switch(self, e, start);
+}
+
+static NOINLINE void jl_wasm_run_task(jl_task_t *t)
+{
+    __stack_pointer = (void*)(((uintptr_t)t->ctx.stkbuf + t->ctx.bufsz) & ~(uintptr_t)15);
+    start_task();
+}
+
+// Runs on the execution's own stack. A task's end longjmps back here, off the
+// frames of that task. Its linear stack has gone back to the pool already, but
+// nothing runs or allocates before the longjmp lands, so the frames it passes
+// are intact.
+static NOINLINE void jl_wasm_execution_loop(jl_wasm_execution_t *self)
+{
+    for (;;) {
+        if (!setjmp(self->entry)) {
+            jl_task_t *t = self->start;
+            self->start = NULL;
+            jl_wasm_run_task(t);
+        }
+        jl_task_t *next = self->next;
+        self->next = NULL;
+        if (!next->ctx.started) {
+            self->start = next;
+            continue;
+        }
+        if (jl_wasm_nidle >= JL_WASM_IDLE_MAX) {
+            jl_wasm_ended = self;
+            jl_wasm_switch(NULL, next->ctx.ctx->execution, 0);
+            return;
+        }
+        self->next_idle = jl_wasm_idle;
+        jl_wasm_idle = self;
+        jl_wasm_nidle++;
+        // resumed by jl_wasm_switch_to_new, with `start` set
+        jl_wasm_switch(self, next->ctx.ctx->execution, 0);
+    }
+}
+
+// Has no linear frame: the stack pointer is moved before anything uses it.
+JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *self)
+{
+    __stack_pointer = self->stack + sizeof(self->stack);
+    jl_wasm_current = self;
+    jl_wasm_free_ended();
+    jl_wasm_execution_loop(self);
+}
+
+// The task that ran on this execution has ended, and `ctx_switch` has made the
+// next one current.
+static void JL_NORETURN jl_wasm_task_ended(void) JL_NOTSAFEPOINT
+{
+    jl_wasm_execution_t *self = jl_wasm_current;
+    if (self == &jl_wasm_root_execution)
+        abort();
+    self->next = jl_current_task;
+    longjmp(self->entry, 1);
+}
+
+static void jl_swap_fiber(jl_ucontext_t *lastt, jl_ucontext_t *t)
+{
+    lastt->ctx->execution = jl_wasm_current;
+    jl_wasm_switch(jl_wasm_current, t->ctx->execution, 0);
+}
+static void jl_set_fiber(jl_ucontext_t *t)
+{
+    (void)t;
+    jl_wasm_task_ended();
+}
+static void jl_start_fiber_swap(jl_ucontext_t *lastt, jl_ucontext_t *t)
+{
+    (void)t;
+    lastt->ctx->execution = jl_wasm_current;
+    jl_wasm_switch_to_new(jl_wasm_current, jl_current_task);
+}
+static void jl_start_fiber_set(jl_ucontext_t *t)
+{
+    (void)t;
+    jl_wasm_task_ended();
+}
+#endif
+
 #if defined(JL_TASK_SWITCH_ASM)
 #ifdef _OS_WINDOWS_
 #error JL_TASK_SWITCH_ASM not defined in Windows
@@ -1595,6 +1756,9 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     }
     ptls->root_task = ct;
     jl_atomic_store_relaxed(&ptls->current_task, ct);
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_set_stack_limit(ptls, ct);
+#endif
     JL_GC_PROMISE_ROOTED(ct);
     jl_set_pgcstack(&ct->gcstack);
     assert(jl_current_task == ct);
