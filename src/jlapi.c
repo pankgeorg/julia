@@ -1146,6 +1146,11 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
  */
 JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTER_LEAVE
 {
+#ifdef _OS_WASI_
+    // the host enters the command so that it may suspend (wasm-host.h)
+    jl_wasm_set_root_suspendable(1);
+    jl_wasi_init_cwd();
+#endif
 #ifdef USE_TRACY
     if (getenv("JULIA_WAIT_FOR_TRACY"))
         while (!TracyCIsConnected) jl_cpu_pause(); // Wait for connection

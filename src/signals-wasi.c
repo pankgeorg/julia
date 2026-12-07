@@ -12,17 +12,20 @@
 
 extern JL_DLLEXPORT sig_atomic_t jl_signal_pending;
 
-// Set by the host through the "interrupt" export; read only by the mutator.
-static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
-
 // Nonzero from jl_install_sigint_handler, which runs only with
 // --handle-signals=yes once the runtime is up, until teardown begins. A
 // request made while it is zero stays pending.
 static int jl_wasm_sigint_open = 0;
 
+// Set by the host through the "interrupt" export; read only by the mutator.
+static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
+
+// It also ends a wait of the event loop, after which the scheduler polls.
 JL_WASM_HOST_EXPORT("interrupt") void jl_wasm_interrupt(void)
 {
     jl_wasm_interrupt_requested = 1;
+    if (jl_wasm_sigint_open)
+        jl_wake_libuv();
 }
 
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
@@ -34,8 +37,24 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
 // delivered only where a handler can catch it.
+// The host's event loop runs only while the module waits, so a computation
+// that does not wait lets it run every JL_WASM_HOST_YIELD_NS, so that an
+// interrupt and the host's own I/O are not held up. The clock is read every
+// JL_WASM_POLLS_PER_CLOCK polls.
+#define JL_WASM_HOST_YIELD_NS 20000000
+#define JL_WASM_POLLS_PER_CLOCK 256
+static uint32_t jl_wasm_polls;
+static uint64_t jl_wasm_last_yield;
+
 JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
 {
+    if (++jl_wasm_polls % JL_WASM_POLLS_PER_CLOCK == 0) {
+        uint64_t now = uv_hrtime();
+        if (now - jl_wasm_last_yield >= JL_WASM_HOST_YIELD_NS) {
+            jl_wasm_last_yield = now;
+            jl_wasm_yield_to_host();
+        }
+    }
     if (!jl_wasm_interrupt_requested && !jl_signal_pending)
         return;
     if (!jl_wasm_sigint_open || ptls->tid != 0)

@@ -283,6 +283,13 @@ int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
 int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
 #endif
+#if defined(_OS_WASI_)
+void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT;
+#endif
+#if defined(_CPU_WASM_)
+void jl_wasm_set_root_suspendable(int suspendable) JL_NOTSAFEPOINT;
+void jl_wasm_yield_to_host(void) JL_NOTSAFEPOINT;
+#endif
 
 //--------------------------------------------------
 // timers

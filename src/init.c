@@ -722,8 +722,27 @@ static void init_global_mutexes(void) JL_NOTSAFEPOINT {
     JL_MUTEX_INIT(&profile_show_peek_cond_lock, "profile_show_peek_cond_lock");
 }
 
+#ifdef _OS_WASI_
+// WASI has no working directory of its own: the C library starts at "/". The
+// host names the directory the module starts in by PWD, which is entered once,
+// before any relative path is resolved.
+void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT
+{
+    static int entered = 0;
+    if (entered)
+        return;
+    entered = 1;
+    const char *pwd = getenv("PWD");
+    if (pwd != NULL && pwd[0] == '/')
+        (void)chdir(pwd);
+}
+#endif
+
 JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 {
+#ifdef _OS_WASI_
+    jl_wasi_init_cwd();
+#endif
     // initialize many things, in no particular order
     // but generally running from simple platform things to optional
     // configuration features
