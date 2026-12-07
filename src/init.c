@@ -64,9 +64,11 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
 #  endif // _P64
 #elif defined(_OS_WASI_)
     (void)ismaster;
-    // the linker places the one linear-memory stack between these symbols
+    // the linker places the one linear-memory stack between these symbols,
+    // by default at address 0. A task whose stack starts at NULL counts as
+    // exited, so the lowest 16 bytes are left out of the root task's stack.
     extern char __stack_low[], __stack_high[];
-    *stack_lo = __stack_low;
+    *stack_lo = __stack_low + 16;
     *stack_hi = __stack_high;
 #else // !_OS_WINDOWS_
     // Only use pthread_*_np functions to get stack address for non-master

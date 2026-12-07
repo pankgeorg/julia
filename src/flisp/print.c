@@ -641,7 +641,9 @@ static void cvalue_printdata(fl_context_t *fl_ctx, ios_t *f, void *data,
             static volatile int init = 0;
             // XXX: use uv_once
             if (init == 0) {
-#if defined(RTLD_SELF)
+#if defined(_OS_WASI_)
+                // no symbol lookup in a statically linked module: print generically
+#elif defined(RTLD_SELF)
                 jl_static_print = (size_t (*)(ios_t*, void*))
                     (uintptr_t)dlsym(RTLD_SELF, "ijl_static_show");
 #elif defined(RTLD_DEFAULT)

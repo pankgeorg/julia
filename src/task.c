@@ -1617,17 +1617,21 @@ JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *s
     jl_wasm_execution_loop(self);
 }
 
-// The task that ran on this execution has ended, and `ctx_switch` has made the
-// next one current.
-static void JL_NORETURN jl_wasm_task_ended(void) JL_NOTSAFEPOINT
+// The task that ran on this execution has ended, and `ctx_switch` has made
+// `next` current.
+static void JL_NORETURN jl_wasm_task_ended(jl_task_t *next) JL_NOTSAFEPOINT
 {
     jl_wasm_execution_t *self = jl_wasm_current;
     if (self == &jl_wasm_root_execution)
         abort();
-    self->next = jl_current_task;
+    self->next = next;
     longjmp(self->entry, 1);
 }
 
+// Without copy stacks `t` is always the context of the task switched to.
+// That task is taken from `t`, not from jl_current_task: jl_get_pgcstack is
+// a const function, so a read in ctx_switch may reuse the value it had
+// before jl_set_pgcstack.
 static void jl_swap_fiber(jl_ucontext_t *lastt, jl_ucontext_t *t)
 {
     lastt->ctx->execution = jl_wasm_current;
@@ -1635,19 +1639,16 @@ static void jl_swap_fiber(jl_ucontext_t *lastt, jl_ucontext_t *t)
 }
 static void jl_set_fiber(jl_ucontext_t *t)
 {
-    (void)t;
-    jl_wasm_task_ended();
+    jl_wasm_task_ended(container_of(t, jl_task_t, ctx));
 }
 static void jl_start_fiber_swap(jl_ucontext_t *lastt, jl_ucontext_t *t)
 {
-    (void)t;
     lastt->ctx->execution = jl_wasm_current;
-    jl_wasm_switch_to_new(jl_wasm_current, jl_current_task);
+    jl_wasm_switch_to_new(jl_wasm_current, container_of(t, jl_task_t, ctx));
 }
 static void jl_start_fiber_set(jl_ucontext_t *t)
 {
-    (void)t;
-    jl_wasm_task_ended();
+    jl_wasm_task_ended(container_of(t, jl_task_t, ctx));
 }
 #endif
 
