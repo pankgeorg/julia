@@ -711,6 +711,19 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
 #endif
         jl_value_t *p = jl_lookup_foreignsymbol(target);
         f = jl_unbox_voidpointer(p);
+#ifdef _OS_WASI_
+        // a call whose wasm type differs from the callee's traps: reject it first
+        const char *sig = name != NULL ? jl_static_symbol_signature(name) : NULL;
+        if (sig != NULL) {
+            char want[JL_INTERP_CCALL_MAXARGS + 2];
+            want[0] = ret == 0 ? 'v' : ret == 1 ? 'i' : 'j';
+            for (size_t i = 0; i < ncargs; i++)
+                want[i + 1] = (mask >> i) & 1 ? 'j' : 'i';
+            want[ncargs + 1] = '\0';
+            if (strcmp(sig, want) != 0)
+                jl_errorf("ccall: %s has the wasm type %s, the call has %s", name, sig, want);
+        }
+#endif
     }
     if (f == NULL)
         jl_error("ccall: null function pointer");

@@ -263,6 +263,8 @@ int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT;
 #if defined(_OS_WASI_)
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
 int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT;
+const char *jl_static_symbol_signature(const char *name) JL_NOTSAFEPOINT;
+int jl_has_linked_symbols(void) JL_NOTSAFEPOINT;
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
 #endif
 

@@ -259,9 +259,10 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
 {
 #if defined(_OS_WASI_)
     // There is no dynamic loader: the one library is the statically linked
-    // module itself, which a NULL file name opens.
+    // module itself, which a NULL file name opens. A module linked with the
+    // table of its libraries' symbols opens as any library it contains.
     (void)flags;
-    return filename == NULL ? (void*)&jl_module_handle : NULL;
+    return filename == NULL || jl_has_linked_symbols() ? (void*)&jl_module_handle : NULL;
 #else
     dlopen_prototype dlopen_fptr = resolve_dlopen();
     if (dlopen_fptr == NULL)

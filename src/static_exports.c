@@ -74,6 +74,41 @@ static const jl_static_symbol_t jl_static_exported_data_symbols[] = {
 };
 #undef XX
 
+// The symbols of every library linked into the module, sorted by name as
+// strcmp orders them, if the link step emitted the table: `signature` is a
+// function's wasm type (the result, then each parameter: 'v' none, 'i' i32,
+// 'j' i64, 'f' f32, 'd' f64; a variadic function ends in '.'), NULL for data.
+typedef struct {
+    const char *name;
+    void *address;
+    const char *signature;
+} jl_linked_symbol_t;
+extern const jl_linked_symbol_t jl_linked_symbols[] __attribute__((weak));
+extern const size_t jl_linked_symbol_count __attribute__((weak));
+
+int jl_has_linked_symbols(void) JL_NOTSAFEPOINT
+{
+    return &jl_linked_symbol_count != NULL;
+}
+
+static const jl_linked_symbol_t *jl_find_linked_symbol(const char *name) JL_NOTSAFEPOINT
+{
+    if (!jl_has_linked_symbols())
+        return NULL;
+    size_t lo = 0, hi = jl_linked_symbol_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int order = strcmp(name, jl_linked_symbols[mid].name);
+        if (order == 0)
+            return &jl_linked_symbols[mid];
+        if (order < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return NULL;
+}
+
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT
 {
     size_t nfuncs = sizeof(jl_static_exported_funcs) / sizeof(jl_static_exported_funcs[0]);
@@ -91,7 +126,15 @@ void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT
         if (strcmp(jl_static_exported_data_names[i], name) == 0)
             return (void*)jl_static_exported_data_ptrs[i];
     }
-    return NULL;
+    const jl_linked_symbol_t *sym = jl_find_linked_symbol(name);
+    return sym ? sym->address : NULL;
+}
+
+// The wasm type of a linked function, or NULL if it is unknown
+const char *jl_static_symbol_signature(const char *name) JL_NOTSAFEPOINT
+{
+    const jl_linked_symbol_t *sym = jl_find_linked_symbol(name);
+    return sym ? sym->signature : NULL;
 }
 
 int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT
@@ -106,7 +149,8 @@ int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT
         if (strcmp(jl_static_exported_data_names[i], name) == 0)
             return 1;
     }
-    return 0;
+    const jl_linked_symbol_t *sym = jl_find_linked_symbol(name);
+    return sym != NULL && sym->signature == NULL;
 }
 #endif
 
