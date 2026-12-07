@@ -7,6 +7,7 @@
  * instead. Tests whose file was not built are declared weak and reported
  * with exit status 3. Status: 0 pass, 7 skip, 3 not built, other failure. */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,12 @@
 #define BENCHMARK_DECLARE(name) int run_benchmark_##name(void) __attribute__((weak));
 
 #include "test-list.h"
+
+__attribute__((weak)) int pipe(int fds[2]) {
+  (void) fds;
+  errno = ENOSYS;
+  return -1;
+}
 
 char executable_path[4096];
 

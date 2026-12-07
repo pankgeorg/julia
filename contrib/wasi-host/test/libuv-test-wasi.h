@@ -7,3 +7,6 @@
 #define getgid() 1000
 #define getegid() 1000
 #define pthread_kill(thread, sig) ((void) (thread), (void) (sig), -1)
+/* The wasm64 C library does not declare pipe(); libuv-runner.c defines it
+ * where the C library does not (it fails: preview1 cannot make pipes). */
+int pipe(int fds[2]);
