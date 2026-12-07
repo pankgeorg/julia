@@ -1581,7 +1581,8 @@ STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPO
 }
 extern void *__attribute__((address_space(1))) __stack_pointer;
 // At the recursive C entry points (interpreter, flisp, inference): a linear
-// stack has no guard page.
+// stack has no guard page. Interim until W3, which covers stack overflow in
+// compiled frames and checks interpreter frames before they are written.
 STATIC_INLINE void jl_check_stack_limit(jl_ptls_t ptls)
 {
     if ((char*)__stack_pointer < ptls->stack_limit)

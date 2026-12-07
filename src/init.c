@@ -451,7 +451,9 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
     return 0;
 }
 #elif defined(_OS_WASI_)
-// WASI preview1 cannot duplicate a descriptor: stdio is used as it is.
+// WASI preview1 cannot duplicate a descriptor: stdio is used as it is, so
+// closing a stdio stream closes the descriptor. Interim until W3, where the
+// event loop owns the stdio descriptors.
 static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
     *dupfd = fd;
     return 0;
@@ -495,7 +497,8 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         fd = CreateFile("NUL", readable ? FILE_GENERIC_READ : FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
 #elif defined(_OS_WASI_)
-        // (not on WASI, which cannot replace a descriptor: it is used as it is)
+        // (not on WASI, which cannot replace a descriptor: it is used as it is
+        // until W3, where the event loop owns the stdio descriptors)
 #else
         {
             int nullfd;

@@ -739,9 +739,10 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
 jl_value_t *jl_interpret_cfunction(jl_value_t *fobj, jl_value_t *rt, jl_value_t *at)
 {
     (void)fobj; (void)rt; (void)at;
-    // A C function that calls Julia needs code made for its signature: an
-    // adapter table in the other direction, plus a closure environment for
-    // callables that are not singletons.
+    // Removed by the W1 follow-up that adds callback adapters: a C function
+    // that calls Julia needs code made for its signature, an adapter table in
+    // the other direction plus a closure environment for callables that are
+    // not singletons.
     jl_error("`@cfunction` in interpreted code is not supported on this platform yet");
 }
 #endif
