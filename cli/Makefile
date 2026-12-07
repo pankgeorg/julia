@@ -18,6 +18,9 @@ LOADER_CFLAGS += -municode -mconsole -nostdlib -fno-stack-check -fno-stack-prote
 LOADER_LIBPATHS := -L$(build_private_libdir) $(LOADER_LIBPATHS)
 else ifeq ($(OS),Linux)
 LOADER_CFLAGS += -DGLIBCXX_LEAST_VERSION_SYMBOL=\"$(shell echo "$(CSL_NEXT_GLIBCXX_VERSION)" | cut -d'|' -f1 | sed 's/\\//g')\"
+else ifeq ($(OS),WASI)
+# the C library's emulated signals, memory mapping, clocks and process ids
+LOADER_CFLAGS += $(JCPPFLAGS)
 endif
 
 ifeq ($(OS),WINNT)
