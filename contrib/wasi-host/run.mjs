@@ -22,6 +22,7 @@ import { Kernel, Memory, ExitStatus } from './kernel.mjs';
 import { wasi } from './wasi.mjs';
 import { uvHost } from './uv.mjs';
 import { nodeSystem } from './node.mjs';
+import { juliaHost } from './julia.mjs';
 
 // Whether the module's memory (defined or imported) is a memory64.
 export function memoryIs64(bytes) {
@@ -118,28 +119,33 @@ async function main(argv) {
   const file = argv[0];
   if (!file) { process.stderr.write('usage: run.mjs [--module-name=NAME] [--trace] module.wasm [args...]\n'); return 2; }
   const env = { ...process.env, PWD: process.cwd() };
+  let done;
+  const finished = new Promise((resolve) => { done = resolve; });
+  const failed = (error) => {
+    if (error instanceof ExitStatus) return done(error.code);
+    process.stderr.write(`host: ${error?.stack ?? error}\n`);
+    done(1);
+  };
+  const julia = juliaHost({ fail: failed });
   let instance, sys;
   try {
-    ({ instance, sys } = instantiate(readFileSync(file), { args: [file, ...argv.slice(1)], env, moduleName, trace }));
+    const bytes = readFileSync(file);
+    ({ instance, sys } = instantiate(bytes, { args: [file, ...argv.slice(1)], env, moduleName, trace, hostExtra: julia.imports }));
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
   }
+  julia.attach(instance);
 
-  let done;
-  const finished = new Promise((resolve) => { done = resolve; });
   const start = WebAssembly.promising(instance.exports._start);
-  start().then(() => done(0), (error) => {
-    if (error instanceof ExitStatus) return done(error.code);
-    process.stderr.write(`host: ${error?.stack ?? error}\n`);
-    done(1);
-  });
+  start().then(() => done(0), failed);
   // The host's event loop emptied while the module still waits: nothing
   // can end that wait.
   const deadlock = () => { process.stderr.write('host: deadlock, the module waits for an event that cannot come\n'); done(1); };
   process.once('beforeExit', deadlock);
   const code = await finished;
   process.off('beforeExit', deadlock);
+  julia.detach();
   await sys.drainOutput();
   sys.resetTerminal();
   return code;
