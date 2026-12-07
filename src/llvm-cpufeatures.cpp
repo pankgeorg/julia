@@ -193,6 +193,13 @@ static bool lowerCPUFeatures(Module &M, const TargetMachine *TM) JL_NOTSAFEPOINT
 
 PreservedAnalyses CPUFeaturesPass::run(Module &M, ModuleAnalysisManager &AM)
 {
+    if (!TM && M.getTargetTriple().isWasm()) {
+        auto profile = getJuliaWasmTargetProfile(M);
+        auto machine = createJuliaWasmTargetMachine(M, profile, 2);
+        applyJuliaWasmTargetProfile(M, profile);
+        lowerCPUFeatures(M, machine.get());
+        return PreservedAnalyses::none();
+    }
     if (lowerCPUFeatures(M, TM))
         return PreservedAnalyses::allInSet<CFGAnalyses>();
     return PreservedAnalyses::all();

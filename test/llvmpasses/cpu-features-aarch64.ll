@@ -46,5 +46,17 @@ L2:                                               ; preds = %top
   ret half %5
 }
 
+; CHECK-LABEL: define i1 @fma_f16_without_attributes()
+; CHECK-NEXT: ret i1 false
+define i1 @fma_f16_without_attributes() {
+  %fma = call i1 @julia.cpu.have_fma.f16()
+  ret i1 %fma
+}
+
 attributes #0 = { "target-cpu"="generic" "target-features"="+neon,+fullfp16" }
 attributes #1 = { "target-cpu"="generic" "target-features"="+neon,-fullfp16" }
+
+
+!llvm.module.flags = !{!0, !1}
+!0 = !{i32 1, !"julia.cpu", !"generic"}
+!1 = !{i32 1, !"julia.cpu.features", !"+fullfp16"}

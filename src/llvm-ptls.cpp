@@ -38,7 +38,8 @@ namespace {
 struct LowerPTLS {
     LowerPTLS(Module &M, bool imaging_mode = false, bool tls_getters = false)
         : imaging_mode(imaging_mode), tls_getters(tls_getters), M(&M), TargetTriple(M.getTargetTriple()),
-          inline_tls(TargetTriple.isOSDarwin() ? TargetTriple.isAArch64() : (bool)jl_tls_elf_support)
+          inline_tls(TargetTriple.isOSDarwin() ? TargetTriple.isAArch64() :
+                     !TargetTriple.isWasm() && (bool)jl_tls_elf_support)
     {}
 
     bool run(bool *CFGModified);
@@ -199,16 +200,17 @@ void LowerPTLS::fix_pgcstack_use(CallInst *pgcstack, Function *pgcstack_getter, 
         if (CountTrackedPointers(pgcstack->getParent()->getParent()->getReturnType()).count == 0) {
             auto last_gc_state = PHINode::Create(Type::getInt8Ty(pgcstack->getContext()), 2, "", phi->getIterator());
             // if we called jl_adopt_thread, we must end this cfunction back in the safe-state
-            last_gc_state->addIncoming(ConstantInt::get(Type::getInt8Ty(M->getContext()), JL_GC_STATE_SAFE), slowTerm->getParent());
+            auto layout = getJuliaRuntimeLayout(*M);
+            last_gc_state->addIncoming(ConstantInt::get(Type::getInt8Ty(M->getContext()), layout.gcStateSafe), slowTerm->getParent());
             last_gc_state->addIncoming(prior, fastTerm->getParent());
             for (auto &BB : *pgcstack->getParent()->getParent()) {
                 if (isa<ReturnInst>(BB.getTerminator())) {
                     // Don't use emit_gc_safe_leave here, as that introduces a new BB while iterating BBs
                     builder.SetInsertPoint(BB.getTerminator());
                     Value *ptls = get_current_ptls_from_task(builder, get_current_task_from_pgcstack(builder, phi), tbaa_gcframe);
-                    unsigned offset = offsetof(jl_tls_states_t, gc_state);
+                    unsigned offset = layout.tlsGCState;
                     Value *gc_state = builder.CreateConstInBoundsGEP1_32(Type::getInt8Ty(builder.getContext()), ptls, offset, "gc_state");
-                    builder.CreateAlignedStore(last_gc_state, gc_state, Align(sizeof(void*)))->setOrdering(AtomicOrdering::Release);
+                    builder.CreateAlignedStore(last_gc_state, gc_state, Align(layout.gcStateAlignment))->setOrdering(AtomicOrdering::Release);
                     emit_gc_safepoint(builder, T_size, ptls, tbaa, true);
                 }
             }
@@ -280,6 +282,11 @@ void LowerPTLS::fix_pgcstack_use(CallInst *pgcstack, Function *pgcstack_getter, 
         pgcstack->replaceAllUsesWith(emit_pgcstack_tp(nullptr, pgcstack));
         pgcstack->eraseFromParent();
     }
+    else if (TargetTriple.isWasm()) {
+        auto getter = M->getOrInsertFunction(XSTR(jl_get_pgcstack), pgcstack->getFunctionType());
+        pgcstack->setCalledFunction(getter);
+        set_pgcstack_attrs(pgcstack);
+    }
     else {
         auto FT = FunctionType::get(Type::getVoidTy(pgcstack->getContext()), false);
         auto F = M->getOrInsertFunction("jl_get_pgcstack_resolved", FT).getCallee();
@@ -303,7 +310,6 @@ bool LowerPTLS::run(bool *CFGModified)
 
             FT_pgcstack_getter = pgcstack_getter->getFunctionType();
             if (TargetTriple.isOSDarwin()) {
-                assert(sizeof(jl_pgcstack_key_t) == sizeof(uintptr_t));
                 FT_pgcstack_getter = FunctionType::get(FT_pgcstack_getter->getReturnType(), {T_size}, false);
             }
             T_pgcstack_getter = PointerType::getUnqual(FT_pgcstack_getter->getContext());
