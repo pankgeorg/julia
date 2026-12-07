@@ -5,6 +5,14 @@
 
 #include <stdint.h>
 
+// GC frames and the tag word use the same word geometry as the default pointer.
+static_assert(offsetof(jl_gcframe_t, nroots) == 0 &&
+              offsetof(jl_gcframe_t, prev) == sizeof(void*) &&
+              sizeof(jl_gcframe_t) == 2 * sizeof(void*));
+static_assert(JL_GC_ENCODE_PUSHARGS(0) == 0 && JL_GC_ENCODE_PUSHARGS(1) == 4);
+static_assert(offsetof(jl_taggedvalue_t, header) == 0 && sizeof(jl_taggedvalue_t) == sizeof(void*));
+static_assert(GC_PERM_BITS == 15);
+
 #define JL_RUNTIME_LAYOUT_VERSION 1
 #define JL_RUNTIME_LAYOUT_FIELDS(X, gc_state_alignment) \
     X(taskGCStack, offsetof(jl_task_t, gcstack)) \

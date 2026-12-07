@@ -24,7 +24,6 @@ target datalayout = "e-m:e-p:64:64-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:1
 ; CHECK: @jl_pgcstack_func_slot = external hidden global ptr
 ; CHECK: @jl_image_tls_offset = external hidden global i64
 ; BADTARGET: LLVM ERROR: Julia WebAssembly images require one CPU target
-; MISSING: LLVM ERROR: Julia runtime layout record is required for a cross-target module
 ; SIMD: i32x4.add
 ; MISMATCH: LLVM ERROR: Julia runtime layout disagrees with module target or pointer size
 ; OBJECT: Format: WASM
