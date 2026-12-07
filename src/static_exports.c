@@ -179,6 +179,26 @@ const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT
     return NULL;
 }
 
+// The wasm type of the runtime's public function `name` at `address`: that of
+// the linked function at the address, which is usually linked under the
+// internal name (ijl_ for jl_).
+static const char *jl_public_function_signature(const char *name, void *address) JL_NOTSAFEPOINT
+{
+    char internal[256];
+    size_t n = strlen(name);
+    if (n + 2 <= sizeof(internal)) {
+        internal[0] = 'i';
+        memcpy(internal + 1, name, n + 1);
+        size_t nlibs = jl_nlinked_libraries();
+        for (size_t i = 0; i < nlibs; i++) {
+            const jl_linked_symbol_t *sym = jl_find_linked_symbol(&jl_linked_libraries.libraries[i], internal);
+            if (sym != NULL && sym->address == address && sym->signature != NULL)
+                return sym->signature;
+        }
+    }
+    return jl_linked_function_signature(address);
+}
+
 // The symbol `name` of the library with handle `library`, or with NULL of the
 // whole module: the runtime's public names, then every linked library in
 // order. A public function of the runtime has the wasm type of the linked
@@ -193,7 +213,7 @@ int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info
     for (size_t i = 0; i < nfuncs; i++) {
         if (strcmp(jl_static_exported_funcs[i].name, name) == 0) {
             info->address = jl_static_exported_funcs[i].address;
-            info->signature = jl_linked_function_signature(info->address);
+            info->signature = jl_public_function_signature(name, info->address);
             info->is_function = 1;
             return 1;
         }
