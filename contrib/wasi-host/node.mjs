@@ -358,6 +358,7 @@ class DatagramSocket extends Desc {
     this.opts = {};
     this.sending = 0;
     this.released = false;
+    this.unconnectedSends = null;
   }
   ensure() {
     if (this.sock !== null) return this.sock;
@@ -406,11 +407,18 @@ class DatagramSocket extends Desc {
     if (addr.family === null) {
       try { s.disconnect(); } catch { return -E.NOTCONN; }
       this.connected = null;
+      this.unconnectedSends = null;
       return 0;
     }
     if (this.connected !== null) return -E.ISCONN;
     this.connected = addr;
-    s.connect(addr.port, addr.address);
+    // Datagrams sent before Node completes the connection wait for it.
+    this.unconnectedSends = [];
+    s.connect(addr.port, addr.address, () => {
+      const q = this.unconnectedSends;
+      this.unconnectedSends = null;
+      for (const [buf, cb] of q) s.send(buf, cb);
+    });
     return 0;
   }
   sendto(addr, data) {
@@ -419,14 +427,20 @@ class DatagramSocket extends Desc {
     if (buf.length > (this.family === 'inet6' ? 65527 : 65507)) return -E.MSGSIZE;
     // A datagram handed over is sent even if the socket is closed next.
     const sent = () => { if (--this.sending === 0 && this.released) this.close(); };
-    if (addr.family === null) {
-      if (this.connected === null) return -E.DESTADDRREQ;
-      this.sending++;
-      s.send(buf, sent);
-    } else {
-      if (this.connected !== null) return -E.ISCONN;
-      this.sending++;
-      s.send(buf, addr.port, addr.address, sent);
+    try {
+      if (addr.family === null) {
+        if (this.connected === null) return -E.DESTADDRREQ;
+        this.sending++;
+        if (this.unconnectedSends) this.unconnectedSends.push([buf, sent]);
+        else s.send(buf, sent);
+      } else {
+        if (this.connected !== null) return -E.ISCONN;
+        this.sending++;
+        s.send(buf, addr.port, addr.address, sent);
+      }
+    } catch (e) {
+      this.sending--;
+      return -errnoOf(e);
     }
     return buf.length;
   }

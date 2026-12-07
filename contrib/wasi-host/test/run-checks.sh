@@ -50,7 +50,6 @@ for W in 64 32; do
   check "wasm$W t5-spawn" "$NODE" "$HOST" "$WORK/t5-spawn-$W.wasm"
   if [ $LIBUV_TESTS = 1 ]; then
     check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" $W "$LIBUV_SRC" "$lib" "$WORK/libuv-tests-$W"
-    [ -f "$WORK/libuv-tests-$W/results.txt" ] && awk '{print $2}' "$WORK/libuv-tests-$W/results.txt" | sed 's/(.*//' | sort | uniq -c
   fi
   cd "$WORK"
 done

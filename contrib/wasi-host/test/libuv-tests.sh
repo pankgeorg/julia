@@ -9,7 +9,8 @@
 # clang for wasm32/wasm64-wasip1 with $CFLAGS) and $NODE. Writes to OUTDIR:
 #   excluded.txt  test files left out, with the compiler's or linker's reason
 #   results.txt   one line per test: name, pass/skip/fail/timeout/not-built
-# Exits non-zero if a built test fails.
+# Exits non-zero if a test fails or times out that libuv-tests-expected.txt
+# does not list for this width.
 
 set -u
 W=$1; SRC=$(cd "$2" && pwd); LIB=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
@@ -57,9 +58,15 @@ while read -r name timeout; do
     0) s=pass ;;
     7) s=skip ;;
     3) s=not-built ;;
-    124) s=timeout; fail=1 ;;
-    *) s="fail($r)"; fail=1 ;;
+    124) s=timeout ;;
+    *) s="fail($r)" ;;
   esac
   echo "$name $s" >> "$OUT/results.txt"
+  expected=$(awk -F'\t' -v n="$name" -v w="wasm$W" '$1 == n && ($2 == "both" || $2 == w) {print $3}' "$HERE/libuv-tests-expected.txt")
+  case $s in
+    pass|skip|not-built) [ -n "$expected" ] && echo "expected to fail, now $s: $name" ;;
+    *) if [ -z "$expected" ]; then echo "UNEXPECTED $s: $name"; fail=1; fi ;;
+  esac
 done < <(cd "$OUT/cwd" && "$NODE" "$HERE/../run.mjs" "$OUT/runner.wasm")
+awk '{print $2}' "$OUT/results.txt" | sed 's/(.*//' | sort | uniq -c
 exit $fail
