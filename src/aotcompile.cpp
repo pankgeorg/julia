@@ -2453,7 +2453,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             // let the compiler know we are going to internalize a copy of this,
             // if it has a current usage with ExternalLinkage
             auto jl_small_typeof_copy = dataM.getGlobalVariable("jl_small_typeof");
-            if (jl_small_typeof_copy) {
+            if (jl_small_typeof_copy && !TheTriple.isOSWASI()) {
                 jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
                 jl_small_typeof_copy->setDSOLocal(true);
                 jl_small_typeof_copy->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
@@ -2525,12 +2525,15 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
             auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));
+            const bool shared_small_typeof = TheTriple.isOSWASI();
             auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
                                                         GlobalVariable::ExternalLinkage,
-                                                        Constant::getNullValue(AT),
+                                                        shared_small_typeof ? nullptr : Constant::getNullValue(AT),
                                                         "jl_small_typeof");
-            jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
-            jl_small_typeof_copy->setDSOLocal(true);
+            if (!shared_small_typeof) {
+                jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
+                jl_small_typeof_copy->setDSOLocal(true);
+            }
 
             // Create CPU target string constant.
             // Don't store "sysimage" keyword — store the actual resolved target string.
