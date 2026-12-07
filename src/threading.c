@@ -557,7 +557,12 @@ static int is_unloaded_image(void *image) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT jl_gcframe_t **jl_autoinit_and_adopt_thread(void) JL_CANSAFEPOINT_ENTER
 {
+#if defined(_CPU_WASM_)
+    // wasm has no return addresses; runtime and image share the one module
+    void *retaddr = NULL;
+#else
     void *retaddr = __builtin_extract_return_addr(__builtin_return_address(0));
+#endif
     if (!jl_is_initialized()) {
         void *handle = jl_find_dynamic_library_by_addr(retaddr, 0, 0);
         if (handle == NULL) {
@@ -645,7 +650,7 @@ static void jl_delete_thread(void *value)
     // allow the page root_task is on to be freed
     ptls->root_task = NULL;
     // try to free some state we do not need anymore
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     void *signal_stack = ptls->signal_stack;
     size_t signal_stack_size = ptls->signal_stack_size;
     if (signal_stack != NULL) {
@@ -935,6 +940,15 @@ void jl_init_threading(void)
         ngcthreads = 0;
     }
 
+#if defined(_OS_WASI_)
+    // WASI preview1 has no threads: one mutator, no interactive pool, and
+    // the mutator does all of the GC's marking and sweeping
+    nthreads = 1;
+    nthreadsi = 0;
+    jl_n_markthreads = 0;
+    jl_n_sweepthreads = 0;
+    ngcthreads = 0;
+#endif
     jl_all_tls_states_size = nthreads + nthreadsi + ngcthreads;
     jl_n_threads_per_pool = (int*)calloc_s(jl_n_threadpools * sizeof(int));
     jl_n_threads_per_pool[JL_THREADPOOL_ID_INTERACTIVE] = nthreadsi;

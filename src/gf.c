@@ -449,6 +449,9 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
     if (jl_typeinf_func == NULL)
         return NULL;
     jl_task_t *ct = jl_current_task;
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_check_stack_limit(ct->ptls);
+#endif
     if (ct->reentrant_timing & 0b1000) {
         // We must avoid attempting to re-enter inference here
         assert(0 && "attempted to enter inference while writing out image");

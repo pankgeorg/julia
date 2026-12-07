@@ -33,7 +33,9 @@
 #endif
 #define JL_STATIC_ALIAS(name) \
     __asm__(".globl " JL_ASM_SYM(#name) "\n.set " JL_ASM_SYM(#name) ", " JL_ASM_SYM("i" #name));
-#if defined(JL_LIBRARY_EXPORTS_INTERNAL) && !defined(_OS_DARWIN_)
+// A wasm object cannot hold an equate to a symbol it does not define, so
+// there the public names are bound when the module is linked.
+#if defined(JL_LIBRARY_EXPORTS_INTERNAL) && !defined(_OS_DARWIN_) && !defined(_CPU_WASM_)
 #include "jl_exported_funcs.inc"
 JL_RUNTIME_EXPORTED_FUNCS(JL_STATIC_ALIAS)
 #endif
@@ -46,7 +48,9 @@ JL_RUNTIME_EXPORTED_FUNCS(JL_STATIC_ALIAS)
 #include "jloptions.h"
 
 #include <setjmp.h>
-#ifndef _OS_WINDOWS_
+#if defined(_OS_WASI_)
+    #define jl_jmp_buf jmp_buf
+#elif !defined(_OS_WINDOWS_)
     #define jl_jmp_buf sigjmp_buf
 #else
     #include "win32_ucontext.h"
@@ -2710,7 +2714,9 @@ void (ijl_longjmp)(jmp_buf _Buf, int _Value);
 #define jl_setjmp(a,b) jl_setjmp(a)
 #define jl_longjmp(a,b) jl_longjmp(a,b)
 #endif
-#elif defined(_OS_EMSCRIPTEN_)
+#elif defined(_OS_EMSCRIPTEN_) || defined(_OS_WASI_)
+// wasm lowers only setjmp and longjmp, onto exception handling; there is no
+// signal mask to save
 #define jl_setjmp(a,b) setjmp(a)
 #define jl_longjmp(a,b) longjmp(a,b)
 #define jl_setjmp_f    setjmp

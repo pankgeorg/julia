@@ -62,6 +62,12 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     *stack_hi = (void**)__readfsdword(0x04); // Stack Base / Bottom of stack (high address)
     *stack_lo = (void**)__readfsdword(0x08); // Stack Limit / Ceiling of stack (low address)
 #  endif // _P64
+#elif defined(_OS_WASI_)
+    (void)ismaster;
+    // the linker places the one linear-memory stack between these symbols
+    extern char __stack_low[], __stack_high[];
+    *stack_lo = __stack_low;
+    *stack_hi = __stack_high;
 #else // !_OS_WINDOWS_
     // Only use pthread_*_np functions to get stack address for non-master
     // threads since it seems to return bogus values for master thread on Linux
@@ -213,6 +219,13 @@ JL_DLLEXPORT void jl_raise(int signo)
     // corresponding to a signal number, but this seems somewhat is uncommon on Windows
     TerminateProcess(GetCurrentProcess(), 3); // aka _exit
     abort(); // prior call does not return, because we passed GetCurrentProcess()
+#elif defined(_OS_WASI_)
+    // WASI has no signal masks; a signal is only ever raised in-process
+    signal(signo, SIG_DFL);
+    raise(signo);
+    if (signo == SIGABRT)
+        abort();
+    _exit(128 + signo);
 #else
     signal(signo, SIG_DFL);
     sigset_t sset;
@@ -230,6 +243,9 @@ static int jl_image_restored = 0;
 
 JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
+#ifdef _OS_WASI_
+    jl_wasm_sigint_close();
+#endif
     uv_tty_reset_mode();
 
     if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)
@@ -434,6 +450,14 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
 
     return 0;
 }
+#elif defined(_OS_WASI_)
+// WASI preview1 cannot duplicate a descriptor: stdio is used as it is, so
+// closing a stdio stream closes the descriptor. Interim until W3, where the
+// event loop owns the stdio descriptors.
+static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
+    *dupfd = fd;
+    return 0;
+}
 #else
 static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
     if ((*dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3)) == -1)
@@ -472,6 +496,9 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         CloseHandle(fd);
         fd = CreateFile("NUL", readable ? FILE_GENERIC_READ : FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+#elif defined(_OS_WASI_)
+        // (not on WASI, which cannot replace a descriptor: it is used as it is
+        // until W3, where the event loop owns the stdio descriptors)
 #else
         {
             int nullfd;
