@@ -25,5 +25,6 @@ try {
   else { process.stderr.write(`host: ${e?.stack ?? e}\n`); code = 1; }
 }
 clearInterval(timer);
+await sys.drainOutput();
 sys.resetTerminal();
 process.exit(code);

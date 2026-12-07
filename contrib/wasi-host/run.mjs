@@ -7,8 +7,10 @@
 // The module sees the host's standard streams as descriptors 0-2, the root
 // directory preopened as "/" (descriptor 3), and the host's environment
 // with PWD set to the host's working directory. Its libuv imports come from
-// the import module NAME (default "julia_host"). --trace logs each call of
-// that module to standard error.
+// the one import module, other than WASI's, that imports poll, wait, wake,
+// io or yield; its name is read from the module (--module-name only checks
+// it).
+// --trace logs each call of that module to standard error.
 //
 // Exit status: the module's, or 1 when the host detects a failure (a trap,
 // or a wait that nothing can end).
@@ -49,11 +51,30 @@ export function memoryIs64(bytes) {
   return false;
 }
 
-// Instantiates `bytes` and returns {instance, kernel, sys}. `extra` adds
-// import modules (for example the runtime's task switch).
-export function instantiate(bytes, { args, env, moduleName = 'julia_host', extra = {}, trace = false }) {
+const PREVIEW1 = 'wasi_snapshot_preview1';
+const HOST_NAMES = new Set(['poll', 'wait', 'wake', 'io', 'yield']);
+
+// The name of the import module through which `module` reaches the host
+// (null if it imports none of the host's functions). Throws if more than
+// one module does, or if the module is not `expected` (when given).
+export function hostModuleName(module, expected = null) {
+  const names = new Set();
+  for (const i of WebAssembly.Module.imports(module))
+    if (i.module !== PREVIEW1 && HOST_NAMES.has(i.name)) names.add(i.module);
+  if (names.size > 1) throw new Error(`host functions are imported from several modules: ${[...names].join(', ')}`);
+  const name = names.size === 1 ? [...names][0] : null;
+  if (expected !== null && name !== null && name !== expected)
+    throw new Error(`the module imports the host as "${name}", not "${expected}"`);
+  return name;
+}
+
+// Instantiates `bytes` and returns {instance, kernel, sys, is64,
+// moduleName}. `hostExtra` adds functions to the host import module (for
+// example the runtime's task switch); `extra` adds other import modules.
+export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
+  const name = hostModuleName(module, moduleName);
   let instance;
   const mem = new Memory(is64, () => instance.exports.memory);
   const kernel = new Kernel();
@@ -62,13 +83,16 @@ export function instantiate(bytes, { args, env, moduleName = 'julia_host', extra
   kernel.set(3, sys.preopen(kernel, '/'));
   const host = uvHost({ mem, kernel, sys, is64 });
   if (trace) traceHost(host);
-  const imports = {
-    wasi_snapshot_preview1: wasi({ mem, kernel, sys, args, env })(module),
-    [moduleName]: { ...host, ...(extra[moduleName] ?? {}) },
-  };
-  for (const [name, value] of Object.entries(extra)) if (name !== moduleName) imports[name] = value;
+  const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env })(module) };
+  if (name !== null) {
+    const provided = { ...host, ...hostExtra };
+    const missing = WebAssembly.Module.imports(module)
+      .filter((i) => i.module === name && !(i.name in provided)).map((i) => i.name);
+    if (missing.length > 0) throw new Error(`the host does not provide ${name}.${missing.join(`, ${name}.`)}`);
+    imports[name] = provided;
+  }
   instance = new WebAssembly.Instance(module, imports);
-  return { instance, kernel, sys, is64 };
+  return { instance, kernel, sys, is64, moduleName: name };
 }
 
 function traceHost(host) {
@@ -84,7 +108,7 @@ function traceHost(host) {
 }
 
 async function main(argv) {
-  let moduleName = 'julia_host';
+  let moduleName = null;
   let trace = false;
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
@@ -95,7 +119,13 @@ async function main(argv) {
   const file = argv[0];
   if (!file) { process.stderr.write('usage: run.mjs [--module-name=NAME] [--trace] module.wasm [args...]\n'); return 2; }
   const env = { ...process.env, PWD: process.cwd() };
-  const { instance, sys } = instantiate(readFileSync(file), { args: [file, ...argv.slice(1)], env, moduleName, trace });
+  let instance, sys;
+  try {
+    ({ instance, sys } = instantiate(readFileSync(file), { args: [file, ...argv.slice(1)], env, moduleName, trace }));
+  } catch (e) {
+    process.stderr.write(`host: ${e.message}\n`);
+    return 1;
+  }
 
   let done;
   const finished = new Promise((resolve) => { done = resolve; });
@@ -111,6 +141,7 @@ async function main(argv) {
   process.once('beforeExit', deadlock);
   const code = await finished;
   process.off('beforeExit', deadlock);
+  await sys.drainOutput();
   sys.resetTerminal();
   return code;
 }

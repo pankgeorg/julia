@@ -6,11 +6,27 @@
 // to every import name; arguments that are 64-bit in both widths
 // (timestamps, offsets, rights) are BigInt in both.
 //
-// fd_read and poll_oneoff may suspend the calling execution (JSPI) when they
-// must wait: a blocking read of a pipe, socket or terminal with no data, or a
-// sleep.
+// fd_read, sock_recv and poll_oneoff are suspending imports (JSPI): they wait
+// for a blocking read of a pipe, socket or terminal with no data, or a sleep,
+// and under JSPI every call of a suspending import needs a suspendable entry.
+// fd_write never waits (a write in blocking mode is taken whole), so it is a
+// plain import.
 
-import { E, FT, POLL, Desc, ExitStatus, errnoOf } from './kernel.mjs';
+import { E, FT, POLL, Desc, ExitStatus, errnoOf, unsigned } from './kernel.mjs';
+
+// File offsets are kept as Numbers: an offset or size past 2^53 - 1 is
+// refused with `errno` rather than rounded.
+const MAX_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
+const offset = (v, errno) => {
+  const o = BigInt.asUintN(64, BigInt(v));
+  return o > MAX_OFFSET ? -errno : Number(o);
+};
+// The position `delta` (an i64) from `base`, or -errno.
+export const seekTo = (base, delta) => {
+  const p = BigInt(base) + BigInt.asIntN(64, BigInt(delta));
+  if (p < 0n) return -E.INVAL;
+  return p > MAX_OFFSET ? -E.OVERFLOW : Number(p);
+};
 
 const RIGHTS_ALL = 0x1fffffffn;
 const R_READ = 1n << 1n;
@@ -75,8 +91,8 @@ export class FileDesc extends Desc {
     else if (whence === 2) {
       try { base = Number(this.sys.fs.fstatSync(this.nfd).size); } catch (e) { return -errnoOf(e); }
     } else return -E.INVAL;
-    const p = base + Number(offset);
-    if (p < 0) return -E.INVAL;
+    const p = seekTo(base, offset);
+    if (p < 0) return p;
     this.pos = p;
     return 0;
   }
@@ -89,7 +105,7 @@ export class FileDesc extends Desc {
 
 export function wasi({ mem, kernel, sys, args, env }) {
   const k = kernel;
-  const n = Number;
+  const n = unsigned;
   const enc = new TextEncoder();
   const argv = args.map((a) => enc.encode(`${a}\0`));
   const envv = Object.entries(env).map(([key, v]) => enc.encode(`${key}=${v}\0`));
@@ -177,15 +193,15 @@ export function wasi({ mem, kernel, sys, args, env }) {
     return k.retry(attempt);
   };
 
-  const writev = (d, iovs, count) => {
+  const writev = (d, iovs, count, all) => {
     const bufs = mem.iovecs(iovs, count);
-    if (bufs.length === 1) return d.write(mem.bytes(...bufs[0]));
+    if (bufs.length === 1) return d.write(mem.bytes(...bufs[0]), all);
     const parts = bufs.map(([ptr, len]) => mem.bytes(ptr, len));
     const total = parts.reduce((s, b) => s + b.length, 0);
     const tmp = new Uint8Array(total);
     let off = 0;
     for (const b of parts) { tmp.set(b, off); off += b.length; }
-    return d.write(tmp);
+    return d.write(tmp, all);
   };
 
   const finish = (r, out) => {
@@ -251,7 +267,10 @@ export function wasi({ mem, kernel, sys, args, env }) {
     },
     fd_filestat_set_size(fd, size) {
       const d = fileDesc(fd);
-      return d ? guard(() => (sys.fs.ftruncateSync(d.nfd, Number(size)), 0)) : E.BADF;
+      if (d === null) return E.BADF;
+      const len = offset(size, E.FBIG);
+      if (len < 0) return -len;
+      return guard(() => (sys.fs.ftruncateSync(d.nfd, len), 0));
     },
     fd_filestat_set_times(fd, atim, mtim, flags) {
       const d = fileDesc(fd);
@@ -262,15 +281,19 @@ export function wasi({ mem, kernel, sys, args, env }) {
         return E.SUCCESS;
       });
     },
-    fd_pread(fd, iovs, count, offset, out) {
+    fd_pread(fd, iovs, count, at, out) {
       const d = fileDesc(fd);
       if (d === null) return desc(fd) ? E.SPIPE : E.BADF;
-      return finish(transfer(iovs, count, (u8, done) => d.pread(u8, Number(offset) + done)), out);
+      const base = offset(at, E.OVERFLOW);
+      if (base < 0) return -base;
+      return finish(transfer(iovs, count, (u8, done) => (base + done + u8.length > Number.MAX_SAFE_INTEGER ? -E.OVERFLOW : d.pread(u8, base + done))), out);
     },
-    fd_pwrite(fd, iovs, count, offset, out) {
+    fd_pwrite(fd, iovs, count, at, out) {
       const d = fileDesc(fd);
       if (d === null) return desc(fd) ? E.SPIPE : E.BADF;
-      return finish(transfer(iovs, count, (u8, done) => d.pwrite(u8, Number(offset) + done)), out);
+      const base = offset(at, E.FBIG);
+      if (base < 0) return -base;
+      return finish(transfer(iovs, count, (u8, done) => (base + done + u8.length > Number.MAX_SAFE_INTEGER ? -E.FBIG : d.pwrite(u8, base + done))), out);
     },
     fd_prestat_get(fd, out) {
       const d = fileDesc(fd);
@@ -343,15 +366,13 @@ export function wasi({ mem, kernel, sys, args, env }) {
       mem.setU64(out, BigInt(d.pos));
       return E.SUCCESS;
     },
+    // Never waits, so that it need not suspend: a write in blocking mode
+    // is taken whole (see Desc.write).
     fd_write(fd, iovs, count, out) {
       const d = desc(fd);
       if (!d) return E.BADF;
       if (d instanceof FileDesc) return finish(transfer(iovs, count, (u8) => d.write(u8)), out);
-      const attempt = () => writev(d, iovs, count);
-      if (d.nonblock) return finish(attempt(), out);
-      const r = k.retry(attempt);
-      if (typeof r === 'number') return finish(r, out);
-      return r.then((v) => finish(v, out));
+      return finish(writev(d, iovs, count, !d.nonblock), out);
     },
 
     path_create_directory(fd, p, len) {
@@ -493,15 +514,12 @@ export function wasi({ mem, kernel, sys, args, env }) {
       return (async () => {
         for (;;) {
           const deadlines = subs.filter((s) => s.tag === 0).map((s) => s.deadline);
-          const waits = [k.changed()];
-          let timer;
+          let ms = Infinity;
           if (deadlines.length > 0) {
             const first = deadlines.reduce((x, y) => (x < y ? x : y));
-            const ms = Math.max(0, Math.ceil(Number(first - sys.monotonicNs()) / 1e6));
-            waits.push(new Promise((resolve) => { timer = setTimeout(resolve, ms); }));
+            ms = Math.max(0, Math.ceil(Number(first - sys.monotonicNs()) / 1e6));
           }
-          await Promise.race(waits);
-          clearTimeout(timer);
+          await k.until(ms);
           const r = check();
           if (r.length > 0) return emit(r);
         }
@@ -548,7 +566,7 @@ export function wasi({ mem, kernel, sys, args, env }) {
   };
 
   // Imports for `module`, wrapping those that may wait in Suspending.
-  const suspending = new Set(['fd_read', 'fd_write', 'poll_oneoff', 'sock_recv']);
+  const suspending = new Set(['fd_read', 'poll_oneoff', 'sock_recv']);
   return (module) => {
     const imports = {};
     for (const { module: mod, name, kind } of WebAssembly.Module.imports(module)) {

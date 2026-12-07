@@ -4,12 +4,13 @@
 // src/unix/wasi-host.h. Records are little-endian with explicit widths;
 // pointers and sizes inside records are the module's width.
 //
-// wait() suspends the calling execution (JSPI) until an event is available
-// or its deadline passes. A probe (deadline 0) lets the host's own event
-// loop run at most once per millisecond, so a module that polls in a loop
-// still receives I/O.
+// wait() and yield() are suspending imports (JSPI): every call of them is a
+// suspension point, so libuv calls wait only to block, after poll() found
+// nothing, and yield only from a loop poll that may block. poll, wake and io
+// never suspend and may be called from an export that was not made
+// suspendable. The host never suspends the module on its own.
 
-import { E, POLL, KIND, PipeEnd } from './kernel.mjs';
+import { E, POLL, KIND, PipeEnd, unsigned } from './kernel.mjs';
 
 const OP = {
   SOCKET: 1, BIND: 2, LISTEN: 3, CONNECT: 4, GETSOCKNAME: 5, GETPEERNAME: 6,
@@ -20,6 +21,8 @@ const OP = {
 };
 const EV = { WAKE: 0, READY: 1, DONE: 2, EXIT: 3, FS: 4 };
 const DONE = 0, PENDING = 1;
+const IO_SYNC = 0x80000000;
+const FOREVER = 0xffffffffffffffffn;
 const EVENT_SIZE = 24;
 const ADDR_SIZE = 144;
 const AF = { 0: null, 1: 'inet', 2: 'inet6', 3: 'local' };
@@ -69,16 +72,20 @@ function ipv6String(b) {
 export function uvHost({ mem, kernel, sys, is64 }) {
   const k = kernel;
   const S = mem.S;
-  const queue = [];                // events not yet returned by wait
+  const queue = [];                // events for loop polls, not yet returned
   const watches = new Map();       // fd -> UV__WASI_POLL_* bits
   const results = new Map();       // token -> [Uint8Array] for TAKE
   const ops = new Map();           // token -> the pending operation
   const watchers = new Map();      // token -> fs watcher
+  const syncOps = new Set();       // tokens of pending synchronous operations
+  const syncDone = new Map();      // token -> terminal event of one of them
   let woken = false;
-  let lastYield = sys.now();
+  let polling = false;             // a loop poll is blocked
 
   const emit = (token, kind, status, value) => {
-    queue.push({ token, kind, status, value: BigInt(value) });
+    const ev = { token, kind, status, value: BigInt(value) };
+    if (kind === EV.DONE && syncOps.delete(token)) syncDone.set(token, ev);
+    else queue.push(ev);
     k.notify();
   };
   // Starts an operation that completes later; returns its finisher, which
@@ -127,17 +134,13 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       const d = k.get(fd);
       if (!d) continue;
       const bits = d.poll() & (mask | POLL.ERR | POLL.HUP);
-      if (bits) out.push({ token: BigInt(fd), kind: EV.READY, status: 0, value: BigInt(bits) });
+      if (bits) out.push({ token: BigInt(fd) + 1n, kind: EV.READY, status: 0, value: BigInt(bits) });
     }
     return out;
   };
 
-  const collect = (events, cap) => {
-    const out = [];
-    if (woken) { woken = false; out.push({ token: 0n, kind: EV.WAKE, status: 0, value: 0n }); }
-    while (out.length < cap && queue.length > 0) out.push(queue.shift());
-    for (const ev of ready()) if (out.length < cap) out.push(ev);
-    let p = Number(events);
+  const store = (events, out) => {
+    let p = unsigned(events);
     for (const ev of out) {
       mem.setU64(p, ev.token);
       mem.setU32(p + 8, ev.kind);
@@ -148,33 +151,63 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     return out.length;
   };
 
-  const yieldToHost = () => new Promise((resolve) => sys.setImmediate(resolve));
+  // At most `cap` events for a loop poll; what does not fit stays.
+  const collect = (events, cap) => {
+    const out = [];
+    if (woken && out.length < cap) { woken = false; out.push({ token: 0n, kind: EV.WAKE, status: 0, value: 0n }); }
+    while (out.length < cap && queue.length > 0) out.push(queue.shift());
+    for (const ev of ready()) if (out.length < cap) out.push(ev);
+    return store(events, out);
+  };
 
-  function wait(deadline, events, cap) {
+  // The terminal event of the synchronous operation `token`, if it came.
+  const collectSync = (events, token) => {
+    const ev = syncDone.get(token);
+    if (ev === undefined) return 0;
+    syncDone.delete(token);
+    return store(events, [ev]);
+  };
+
+  // Resolves when something may have changed or `deadline` passed.
+  const until = (deadline) => {
+    if (deadline === FOREVER) return k.until(Infinity);
+    return k.until(Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6)));
+  };
+
+  // The events there are now: a loop poll's (token 0) or a synchronous
+  // operation's.
+  const taker = (events, cap, token) => {
+    token = BigInt.asUintN(64, token);
+    cap = unsigned(cap);
+    if (cap < 1) return null;
+    return token === 0n ? () => collect(events, cap) : () => collectSync(events, token);
+  };
+
+  function poll(events, cap, token) {
+    const take = taker(events, cap, token);
+    return take === null ? -E.INVAL : take();
+  }
+
+  function wait(deadline, events, cap, token) {
     deadline = BigInt.asUintN(64, deadline);
-    cap = Number(cap);
-    const now = sys.now();
-    const due = now - lastYield >= 1;
-    const n = collect(events, cap);
-    if (deadline === 0n || n > 0) {
-      if (!due) return n;
-      lastYield = now;
-      if (n > 0) return yieldToHost().then(() => n);
-      return yieldToHost().then(() => collect(events, cap));
+    token = BigInt.asUintN(64, token);
+    const take = taker(events, cap, token);
+    if (take === null) return -E.INVAL;
+    const n = take();
+    if (n > 0 || deadline === 0n) return n;
+    if (token === 0n) {
+      if (polling) return -E.BUSY;
+      polling = true;
     }
     return (async () => {
-      for (;;) {
-        const waits = [k.changed()];
-        let timer;
-        if (deadline !== 0xffffffffffffffffn) {
-          const ms = Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6));
-          waits.push(new Promise((resolve) => { timer = sys.setTimeout(resolve, ms); }));
+      try {
+        for (;;) {
+          await until(deadline);
+          const m = take();
+          if (m > 0 || (deadline !== FOREVER && sys.monotonicNs() >= deadline)) return m;
         }
-        await Promise.race(waits);
-        sys.clearTimeout(timer);
-        lastYield = sys.now();
-        const m = collect(events, cap);
-        if (m > 0 || (deadline !== 0xffffffffffffffffn && sys.monotonicNs() >= deadline)) return m;
+      } finally {
+        if (token === 0n) polling = false;
       }
     })();
   }
@@ -183,6 +216,9 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     woken = true;
     k.notify();
   }
+
+  // Lets the host's event loop run once; suspends the caller.
+  const yieldToHost = () => new Promise((resolve) => sys.setImmediate(resolve));
 
   const sock = (fd) => {
     const d = k.get(fd);
@@ -482,6 +518,8 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   function forget(token) {
     ops.delete(token);
     results.delete(token);
+    syncOps.delete(token);
+    syncDone.delete(token);
     const w = watchers.get(token);
     if (w) { watchers.delete(token); w.close(); }
     for (let i = queue.length - 1; i >= 0; i--) {
@@ -490,15 +528,25 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   }
 
   function io(op, req, reqLen, res, resCap, token) {
-    const h = handlers[op];
+    const h = handlers[(op & ~IO_SYNC) >>> 0];
     if (!h) return -E.NOSYS;
-    return h(Number(req), Number(res), BigInt.asUintN(64, token), Number(resCap));
+    token = BigInt.asUintN(64, token);
+    const sync = (op & IO_SYNC) !== 0;
+    if (sync) {
+      if (token === 0n || syncOps.has(token) || syncDone.has(token)) return -E.INVAL;
+      syncOps.add(token);
+    }
+    const r = h(unsigned(req), unsigned(res), token, unsigned(resCap));
+    if (sync && r !== PENDING) syncOps.delete(token);
+    return r;
   }
 
   return {
+    poll,
     wait: new WebAssembly.Suspending(wait),
     wake,
     io,
+    yield: new WebAssembly.Suspending(yieldToHost),
   };
 }
 

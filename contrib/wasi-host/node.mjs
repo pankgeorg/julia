@@ -15,10 +15,14 @@ import child_process from 'node:child_process';
 import process from 'node:process';
 
 import { E, FT, POLL, KIND, Desc, PipeEnd, errnoOf } from './kernel.mjs';
-import { FileDesc } from './wasi.mjs';
+import { FileDesc, seekTo } from './wasi.mjs';
 
 const HIGH_WATER = 65536;
 const WRITE_CAPACITY = 1 << 20;
+// Output to a standard stream the host could not write yet (the stream
+// would block) is queued up to this many bytes and written from a timer.
+const STDIO_QUEUE = 65536;
+const STDIO_RETRY_MS = [1, 2, 5, 10, 20, 50];
 const PENDING = 1;
 
 // Signal numbers as the module's libc defines them (Linux's).
@@ -59,7 +63,9 @@ class Inbox {
 
 // Descriptors 0, 1 and 2: the host's own. Terminals, pipes and sockets are
 // read through a stream (so reading never blocks the host); files and other
-// devices are read directly.
+// devices are read directly. Writes to a terminal, pipe or socket never
+// wait: what the stream does not take at once is queued (STDIO_QUEUE bytes
+// at most, reported writable while there is room) and retried from a timer.
 export class Stdio extends Desc {
   constructor(kernel, nfd) {
     let st = null;
@@ -82,6 +88,12 @@ export class Stdio extends Desc {
     this.inbox = new Inbox();
     this.eof = false;
     this.err = 0;
+    this.outq = [];
+    this.outSize = 0;
+    this.outErr = 0;
+    this.retry = 0;
+    this.timer = null;
+    this.drained = [];
   }
   startStream() {
     if (this.stream !== null) return;
@@ -113,19 +125,69 @@ export class Stdio extends Desc {
     if (this.eof) return 0;
     return -E.AGAIN;
   }
-  write(u8) {
+  write(u8, all = false) {
     if (!this.canWrite) return -E.BADF;
-    let off = 0;
-    while (off < u8.length) {
-      try {
-        off += fs.writeSync(this.nfd, u8, off, u8.length - off, this.direct ? this.pos : null);
-      } catch (e) {
-        if (e.code === 'EAGAIN') continue;
-        return off > 0 ? off : -errnoOf(e);
+    if (this.direct) {
+      let off = 0;
+      while (off < u8.length) {
+        try {
+          off += fs.writeSync(this.nfd, u8, off, u8.length - off, this.pos);
+        } catch (e) {
+          return off > 0 ? off : -errnoOf(e);
+        }
       }
+      if (this.pos !== null) this.pos += off;
+      return off;
     }
-    if (this.direct && this.pos !== null) this.pos += off;
-    return off;
+    if (this.outErr) return -this.outErr;
+    let off = 0;
+    if (this.outSize === 0) {
+      try { off = fs.writeSync(this.nfd, u8, 0, u8.length, null); } catch (e) {
+        if (e.code !== 'EAGAIN') return -errnoOf(e);
+      }
+      if (off === u8.length) return off;
+    }
+    const m = all ? u8.length - off : Math.min(STDIO_QUEUE - this.outSize, u8.length - off);
+    if (m > 0) {
+      this.outq.push(u8.slice(off, off + m));
+      this.outSize += m;
+      this.scheduleFlush();
+    }
+    return off + m > 0 ? off + m : -E.AGAIN;
+  }
+  scheduleFlush() {
+    if (this.timer !== null) return;
+    const ms = STDIO_RETRY_MS[Math.min(this.retry, STDIO_RETRY_MS.length - 1)];
+    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, ms);
+  }
+  flush() {
+    while (this.outq.length > 0) {
+      const head = this.outq[0];
+      let n;
+      try { n = fs.writeSync(this.nfd, head, 0, head.length, null); } catch (e) {
+        if (e.code === 'EAGAIN') break;
+        this.outErr = errnoOf(e);
+        this.outq = [];
+        this.outSize = 0;
+        break;
+      }
+      this.retry = 0;
+      this.outSize -= n;
+      if (n === head.length) this.outq.shift();
+      else this.outq[0] = head.subarray(n);
+    }
+    if (this.outq.length > 0) {
+      this.retry++;
+      this.scheduleFlush();
+    } else {
+      for (const resolve of this.drained.splice(0)) resolve();
+    }
+    this.k.notify();
+  }
+  // Resolves once queued output is written (or failed).
+  drain() {
+    if (this.outSize === 0) return Promise.resolve();
+    return new Promise((resolve) => this.drained.push(resolve));
   }
   seek(offset, whence) {
     if (this.kind !== KIND.FILE || this.filetype !== FT.FILE) return -E.SPIPE;
@@ -134,8 +196,8 @@ export class Stdio extends Desc {
     else if (whence === 2) base = Number(fs.fstatSync(this.nfd).size);
     else if (this.pos !== null) base = this.pos;
     else return -E.SPIPE;
-    const p = base + Number(offset);
-    if (p < 0) return -E.INVAL;
+    const p = seekTo(base, offset);
+    if (p < 0) return p;
     this.pos = p;
     return 0;
   }
@@ -150,7 +212,10 @@ export class Stdio extends Desc {
         if (this.eof && this.inbox.size === 0) bits |= POLL.HUP;
       }
     }
-    if (this.canWrite) bits |= POLL.OUT;
+    if (this.canWrite) {
+      if (this.outErr) bits |= POLL.ERR;
+      else if (this.outSize < STDIO_QUEUE) bits |= POLL.OUT;
+    }
     return bits;
   }
   nread() { return this.inbox.size; }
@@ -277,11 +342,11 @@ class StreamSocket extends Desc {
     if (this.state === 'connected') return -E.AGAIN;
     return -E.NOTCONN;
   }
-  write(u8) {
+  write(u8, all = false) {
     if (this.state !== 'connected') return this.state === 'failed' ? -E.PIPE : -E.NOTCONN;
     if (this.err) return -this.err;
     if (this.writeEnded || this.socket.destroyed) return -E.PIPE;
-    if (this.socket.writableLength >= WRITE_CAPACITY) return -E.AGAIN;
+    if (!all && this.socket.writableLength >= WRITE_CAPACITY) return -E.AGAIN;
     this.socket.write(Buffer.from(u8));
     return u8.length;
   }
@@ -338,8 +403,21 @@ class StreamSocket extends Desc {
     if (opt === 5 || opt === 6) return this.opts[opt] ?? 65536;
     return this.opts[opt] ?? 0;
   }
+  // Like a kernel after close(): bytes the socket accepted are still sent,
+  // then the connection is shut down; what arrives afterwards is dropped.
   release() {
-    if (this.socket !== null) this.socket.destroy();
+    const s = this.socket;
+    if (s !== null) {
+      s.removeAllListeners('data');
+      s.on('error', () => {});
+      if (this.state === 'connected' && !s.destroyed && !s.writableFinished) {
+        s.resume();
+        s.once('finish', () => s.destroy());
+        s.end();
+      } else {
+        s.destroy();
+      }
+    }
     if (this.server !== null) this.server.close();
     for (const s of this.acceptq) s.destroy();
     this.acceptq = [];
@@ -509,13 +587,16 @@ function dnsError(e) {
 
 export function nodeSystem() {
   const signalListeners = new Map();
+  const stdios = [];
   return {
     fs,
     monotonicNs: () => process.hrtime.bigint(),
     cpuNs: () => { const u = process.cpuUsage(); return BigInt(u.user + u.system) * 1000n; },
     now: () => performance.now(),
     setTimeout, clearTimeout, setImmediate,
-    stdio: (kernel, nfd) => new Stdio(kernel, nfd),
+    stdio: (kernel, nfd) => { const d = new Stdio(kernel, nfd); stdios.push(d); return d; },
+    // Resolves once output queued for the standard streams is written.
+    drainOutput: () => Promise.all(stdios.map((d) => d.drain())),
     preopen: (kernel, path) => {
       const d = new FileDesc({ fs }, fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY), path, FT.DIR);
       d.preopen = path;

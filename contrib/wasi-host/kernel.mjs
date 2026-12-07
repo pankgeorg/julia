@@ -47,9 +47,18 @@ export class ExitStatus extends Error {
   constructor(code) { super(`exit ${code}`); this.code = code; }
 }
 
+// A pointer or size argument of an import as an unsigned Number: wasm32
+// passes i32 (a Number, negative from 2 GiB up), wasm64 passes i64 (a
+// signed BigInt).
+export const unsigned = (v) => {
+  if (typeof v === 'bigint') return Number(BigInt.asUintN(64, v));
+  return v < 0 ? v + 4294967296 : v;
+};
+
 // Linear memory at either width. Pointer and size arguments of imports are
 // BigInt on wasm64 and Number on wasm32; `size_t` and pointers stored in
-// memory are 8 or 4 bytes. Records are little-endian.
+// memory are 8 or 4 bytes. Records are little-endian. Every address taken
+// here goes through `unsigned`, so arguments may be passed as received.
 export class Memory {
   constructor(is64, memory) {
     this.is64 = is64;
@@ -59,35 +68,36 @@ export class Memory {
   get buffer() { return this.memory().buffer; }
   get dv() { return new DataView(this.memory().buffer); }
   get u8() { return new Uint8Array(this.memory().buffer); }
-  bytes(p, n) { return new Uint8Array(this.memory().buffer, Number(p), Number(n)); }
+  bytes(p, n) { return new Uint8Array(this.memory().buffer, unsigned(p), unsigned(n)); }
   copy(p, n) { return this.bytes(p, n).slice(); }
-  u8at(p) { return this.dv.getUint8(Number(p)); }
-  u16(p) { return this.dv.getUint16(Number(p), true); }
-  u32(p) { return this.dv.getUint32(Number(p), true); }
-  i32(p) { return this.dv.getInt32(Number(p), true); }
-  u64(p) { return this.dv.getBigUint64(Number(p), true); }
-  i64(p) { return this.dv.getBigInt64(Number(p), true); }
-  f64(p) { return this.dv.getFloat64(Number(p), true); }
+  u8at(p) { return this.dv.getUint8(unsigned(p)); }
+  u16(p) { return this.dv.getUint16(unsigned(p), true); }
+  u32(p) { return this.dv.getUint32(unsigned(p), true); }
+  i32(p) { return this.dv.getInt32(unsigned(p), true); }
+  u64(p) { return this.dv.getBigUint64(unsigned(p), true); }
+  i64(p) { return this.dv.getBigInt64(unsigned(p), true); }
+  f64(p) { return this.dv.getFloat64(unsigned(p), true); }
   size(p) { return this.is64 ? Number(this.u64(p)) : this.u32(p); }
-  setU8(p, v) { this.dv.setUint8(Number(p), v); }
-  setU16(p, v) { this.dv.setUint16(Number(p), v, true); }
-  setU32(p, v) { this.dv.setUint32(Number(p), v >>> 0, true); }
-  setI32(p, v) { this.dv.setInt32(Number(p), v | 0, true); }
-  setU64(p, v) { this.dv.setBigUint64(Number(p), BigInt.asUintN(64, BigInt(v)), true); }
-  setF64(p, v) { this.dv.setFloat64(Number(p), v, true); }
+  setU8(p, v) { this.dv.setUint8(unsigned(p), v); }
+  setU16(p, v) { this.dv.setUint16(unsigned(p), v, true); }
+  setU32(p, v) { this.dv.setUint32(unsigned(p), v >>> 0, true); }
+  setI32(p, v) { this.dv.setInt32(unsigned(p), v | 0, true); }
+  setU64(p, v) { this.dv.setBigUint64(unsigned(p), BigInt.asUintN(64, BigInt(v)), true); }
+  setF64(p, v) { this.dv.setFloat64(unsigned(p), v, true); }
   setSize(p, v) { if (this.is64) this.setU64(p, v); else this.setU32(p, v); }
   str(p, n) { return new TextDecoder().decode(this.bytes(p, n)); }
   cstr(p) {
     const u8 = this.u8;
-    let e = Number(p);
+    const b = unsigned(p);
+    let e = b;
     while (u8[e] !== 0) e++;
-    return new TextDecoder().decode(u8.subarray(Number(p), e));
+    return new TextDecoder().decode(u8.subarray(b, e));
   }
   // An array of {pointer, size} pairs.
   iovecs(p, count) {
     const out = [];
     for (let i = 0; i < Number(count); i++) {
-      const base = Number(p) + i * 2 * this.S;
+      const base = unsigned(p) + i * 2 * this.S;
       out.push([this.size(base), this.size(base + this.S)]);
     }
     return out;
@@ -95,7 +105,7 @@ export class Memory {
   // A NULL-terminated or counted array of C strings.
   cstrs(p, count) {
     const out = [];
-    for (let i = 0; i < count; i++) out.push(this.cstr(this.size(Number(p) + i * this.S)));
+    for (let i = 0; i < count; i++) out.push(this.cstr(this.size(unsigned(p) + i * this.S)));
     return out;
   }
 }
@@ -113,19 +123,21 @@ export class Desc {
   }
   // Bytes read into `u8`, or -errno; -E.AGAIN when nothing is there yet.
   read(u8) { return -E.BADF; }
-  // Bytes taken from `u8`, or -errno; -E.AGAIN when full.
-  write(u8) { return -E.BADF; }
+  // Bytes taken from `u8`, or -errno; -E.AGAIN when full. With `all` (a
+  // write in blocking mode) a stream takes every byte, past its capacity,
+  // rather than make the writer wait.
+  write(u8, all = false) { return -E.BADF; }
   poll() { return 0; }
   nread() { return 0; }
   release() {}
 }
 
 // Waiting for any change of state. Sources call notify(); waiters await
-// changed() and look again.
+// changed() or until() and look again.
 export class Kernel {
   constructor() {
     this.fds = [];
-    this.waiters = [];
+    this.waiters = new Set();
   }
   get(fd) { return fd >= 0 ? this.fds[fd] : undefined; }
   alloc(desc, from = 0) {
@@ -164,11 +176,25 @@ export class Kernel {
   }
   notify() {
     const w = this.waiters;
-    if (w.length === 0) return;
-    this.waiters = [];
+    if (w.size === 0) return;
+    this.waiters = new Set();
     for (const resolve of w) resolve();
   }
-  changed() { return new Promise((resolve) => this.waiters.push(resolve)); }
+  changed() { return new Promise((resolve) => this.waiters.add(resolve)); }
+  // Resolves at the next notify() or after `ms` milliseconds (Infinity: no
+  // limit), whichever comes first; neither outlives the promise.
+  until(ms) {
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = () => {
+        if (timer !== null) clearTimeout(timer);
+        this.waiters.delete(done);
+        resolve();
+      };
+      this.waiters.add(done);
+      if (ms !== Infinity) timer = setTimeout(done, ms);
+    });
+  }
   // Calls `attempt` until it returns something other than -E.AGAIN, waiting
   // for a change between attempts. Returns the value or a promise of it.
   retry(attempt) {
@@ -244,11 +270,11 @@ export class PipeEnd extends Desc {
     if (this.peer) this.k.notify();
     return n;
   }
-  write(u8) {
+  write(u8, all = false) {
     if (!this.canWrite) return -E.BADF;
     const p = this.peer;
     if (p === null || p.released) return -E.PIPE;
-    const room = PIPE_CAPACITY - p.backlog();
+    const room = all ? u8.length : PIPE_CAPACITY - p.backlog();
     if (room <= 0) return -E.AGAIN;
     const n = Math.min(room, u8.length);
     p.deliver(u8.slice(0, n));
