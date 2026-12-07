@@ -854,6 +854,7 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
         initializeAlloca(builder, buff, allockind);
     }
     if (orig_inst->getCalledOperand() == pass.alloc_memory_func) {
+        const auto &DL = *pass.DL;
         // Initialize the header like the allocation would have; the data was zeroed above.
         assert(!has_ref && (allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown);
         IRBuilder<> builder(orig_inst);
