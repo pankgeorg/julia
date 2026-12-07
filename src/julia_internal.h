@@ -17,7 +17,7 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <uv.h>
-#ifdef _OS_WASI_
+#ifdef JL_NO_LLVM
 typedef struct LLVMOpaqueContext *LLVMContextRef;
 typedef struct LLVMOpaqueModule *LLVMModuleRef;
 typedef struct LLVMOpaqueValue *LLVMValueRef;

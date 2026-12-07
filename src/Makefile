@@ -150,7 +150,7 @@ HEADERS := $(PUBLIC_HEADERS) $(addprefix $(SRCDIR)/,julia_internal.h options.h t
 PUBLIC_HEADERS += $(addprefix $(SRCDIR)/,julia_gcext.h)
 PUBLIC_HEADER_TARGETS := $(addprefix $(build_includedir)/julia/,$(notdir $(PUBLIC_HEADERS)) $(UV_HEADERS))
 
-ifneq ($(OS),WASI)
+ifeq ($(USE_LLVM),1)
 LLVM_LDFLAGS := $(shell $(LLVM_CONFIG_HOST) --ldflags)
 LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG_HOST) --cxxflags)
 LLVM_CFLAGS := $(shell $(LLVM_CONFIG_HOST) --cflags)
@@ -168,6 +168,7 @@ ifeq ($(shell $(LLVM_CONFIG_HOST) --assertion-mode),OFF)
 LLVM_CXXFLAGS += -DNDEBUG
 endif
 else
+FLAGS_COMMON += -DJL_NO_LLVM
 JCXXFLAGS_COMMON += -fno-exceptions
 endif
 
@@ -205,7 +206,7 @@ endif # JULIACODEGEN == LLVM
 
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
 CG_LLVMLINK := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(CG_LLVMLINK))
-ifneq ($(OS),WASI)
+ifeq ($(USE_LLVM),1)
 RT_LLVM_LINK_ARGS := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(shell $(LLVM_CONFIG_HOST) --libs $(RT_LLVM_LIBS) --system-libs --link-static))
 RT_LLVMLINK += $(LLVM_LDFLAGS) $(RT_LLVM_LINK_ARGS)
 endif
@@ -307,6 +308,8 @@ all: debug release
 
 .PHONY: release debug
 ifeq ($(OS),WASI)
+HOST_FLISP_BOOT := $(FLISPDIR)/flisp.boot
+HEADERS += $(FLISP_DEP_HEADERS)
 release debug: %: libjulia-internal-% regenerate-compile_commands
 else
 release debug: %: libjulia-internal-% libjulia-codegen-% regenerate-compile_commands
@@ -315,7 +318,7 @@ endif
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
-ifneq ($(OS),WASI)
+ifeq ($(USE_LLVM),1)
 LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
 endif
 
@@ -504,14 +507,14 @@ $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvmcalltest.cpp $(LLV
 .PHONY: julia_flisp.boot.inc.phony
 julia_flisp.boot.inc.phony: $(BUILDDIR)/julia_flisp.boot.inc
 
-$(BUILDDIR)/julia_flisp.boot.inc: $(BUILDDIR)/julia_flisp.boot $(FLISP_EXECUTABLE_release)
+$(BUILDDIR)/julia_flisp.boot.inc: $(BUILDDIR)/julia_flisp.boot $(FLISP_EXECUTABLE_release) $(HOST_FLISP_BOOT)
 	@$(call PRINT_FLISP, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	  $(call spawn,$(FLISP_EXECUTABLE_release)) $(call cygpath_w,$(SRCDIR)/bin2hex.scm) < $< > $$TMPFILE; \
 	  mv $$TMPFILE $@)
 
 $(BUILDDIR)/julia_flisp.boot: $(addprefix $(SRCDIR)/,jlfrontend.scm flisp/aliases.scm flisp/profile.scm \
 		julia-parser.scm julia-syntax.scm match.scm utils.scm ast.scm macroexpand.scm mk_julia_flisp_boot.scm) \
-		$(FLISP_EXECUTABLE_release)
+		$(FLISP_EXECUTABLE_release) $(HOST_FLISP_BOOT)
 	@$(call PRINT_FLISP, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	  $(call spawn,$(FLISP_EXECUTABLE_release)) \
 		$(call cygpath_w,$(SRCDIR)/mk_julia_flisp_boot.scm) $(call cygpath_w,$(dir $<)) $(notdir $<) $(call cygpath_w,$$TMPFILE); \
@@ -587,16 +590,21 @@ $(addprefix $(BUILDDIR)/,runtime_intrinsics.o runtime_intrinsics.dbg.obj runtime
 ifeq ($(OS),WASI)
 SUPPORT_INPUTS := $(wildcard $(addprefix $(SRCDIR)/support/,*.h *.c *.inc)) $(SRCDIR)/support/Makefile
 FLISP_INPUTS := $(wildcard $(addprefix $(SRCDIR)/flisp/,*.h *.c)) $(SRCDIR)/flisp/Makefile
+HOST_FLISP_PREFIX := $(build_prefix)/host
+HOST_FLISP_HEADERS := $(call libuv_headers,$(HOST_FLISP_PREFIX)/include) $(HOST_FLISP_PREFIX)/include/utf8proc.h
 
-$(BUILDDIR)/support/libsupport.a $(BUILDDIR)/support/libsupport-debug.a: $(SUPPORT_INPUTS)
+$(BUILDDIR)/support/libsupport.a $(BUILDDIR)/support/libsupport-debug.a: $(SUPPORT_INPUTS) $(FLISP_DEP_HEADERS)
 	$(MAKE) -C $(SRCDIR)/support BUILDDIR='$(abspath $(BUILDDIR)/support)' '$(abspath $@)'
 
-$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/flisp/libflisp-debug.a: $(BUILDDIR)/flisp/libflisp%.a: $(FLISP_INPUTS) $(BUILDDIR)/support/libsupport%.a
+$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/flisp/libflisp-debug.a: $(BUILDDIR)/flisp/libflisp%.a: $(FLISP_INPUTS) $(FLISP_DEP_HEADERS) $(BUILDDIR)/support/libsupport%.a
 	$(MAKE) -C $(SRCDIR)/flisp BUILDDIR='$(abspath $(BUILDDIR)/flisp)' '$(abspath $@)'
 
-$(FLISP_EXECUTABLE_release): $(FLISP_INPUTS) $(SUPPORT_INPUTS) $(SRCDIR)/flisp/flisp.boot \
-		$(build_prefix)/host/lib/libuv.a $(build_prefix)/host/lib/libutf8proc.a
-	+$(host_make) -C $(BUILDDIR)/flisp host/flisp HOSTCC="$(HOSTCC)" HOSTCXX="$(HOSTCXX)" XC_HOST="$(XC_HOST)"
+$(HOST_FLISP_BOOT): $(SRCDIR)/flisp/flisp.boot
+	$(MAKE) -C $(BUILDDIR)/flisp BUILDDIR=. host/flisp.boot
+
+$(FLISP_EXECUTABLE_release): $(FLISP_INPUTS) $(SUPPORT_INPUTS) $(HOST_FLISP_HEADERS) \
+		$(HOST_FLISP_PREFIX)/lib/libuv.a $(HOST_FLISP_PREFIX)/lib/libutf8proc.a | $(HOST_FLISP_BOOT)
+	$(MAKE) -C $(BUILDDIR)/flisp BUILDDIR=. host/flisp$(BUILD_EXE)
 else
 $(BUILDDIR)/support/libsupport.a: $(addprefix $(SRCDIR)/support/,*.h *.c *.S *.inc) $(SRCDIR)/support/*.c
 	$(MAKE) -C $(SRCDIR)/support BUILDDIR='$(abspath $(BUILDDIR)/support)'

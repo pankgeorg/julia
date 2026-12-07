@@ -28,8 +28,8 @@ LLT_BUILDDIR := $(BUILDDIR)/$(LLTDIR)
 endif
 
 HEADERS := $(wildcard *.h) $(LIBUV_INC)/uv.h $(wildcard $(LLTDIR)/*.h) $(wildcard $(LLTDIR)/*.inc)
-ifeq ($(BUILDING_HOST_TOOLS),1)
-HEADERS := $(wildcard $(SRCDIR)/*.h $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.inc) $(LIBUV_INC)/uv.h $(UTF8PROC_INC)/utf8proc.h
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(BUILDING_HOST_TOOLS)))
+HEADERS := $(wildcard $(SRCDIR)/*.h $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.inc) $(FLISP_DEP_HEADERS)
 endif
 
 OBJS := $(SRCS:%.c=$(BUILDDIR)/%.o)
@@ -90,7 +90,7 @@ $(LLT_debug): $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.c
 	$(MAKE) -C $(NATIVE_BUILDDIR)/$(LLTDIR) $(subst $(abspath $(NATIVE_BUILDDIR)/$(LLTDIR))/,,$(abspath $(LLT_debug)))
 
 ifeq ($(BUILDING_HOST_TOOLS),1)
-$(LLT_release) $(LLT_debug): $(wildcard $(LLTSRCDIR)/*.inc) $(LLTSRCDIR)/Makefile $(LIBUV_INC)/uv.h $(UTF8PROC_INC)/utf8proc.h
+$(LLT_release) $(LLT_debug): $(wildcard $(LLTSRCDIR)/*.inc) $(LLTSRCDIR)/Makefile $(FLISP_DEP_HEADERS)
 endif
 
 $(BUILDDIR)/$(LIBTARGET)-debug.a: $(DOBJS) | $(BUILDDIR)
@@ -135,12 +135,12 @@ $(BUILDDIR)/host/Makefile:
 	@printf "%s\n" 'include $(SRCDIR)/Makefile' >> $@
 
 ifeq ($(OS),WASI)
-.PHONY: host/$(EXENAME)
-$(BUILDDIR)/host/$(EXENAME): $(BUILDDIR)/host/Makefile | $(BUILDDIR)/host/flisp.boot
-	$(MAKE) -C $(BUILDDIR)/host $(EXENAME) XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)"
+.PHONY: $(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE)
+$(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE): $(BUILDDIR)/host/Makefile | $(BUILDDIR)/host/flisp.boot
+	+$(host_make) -C $(BUILDDIR)/host $(EXENAME)$(BUILD_EXE) XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)"
 else
-$(BUILDDIR)/host/$(EXENAME): $(BUILDDIR)/host/Makefile | ${BUILDDIR}/host/flisp.boot
-	$(MAKE) -C $(BUILDDIR)/host $(EXENAME)
+$(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE): $(BUILDDIR)/host/Makefile | $(BUILDDIR)/host/flisp.boot
+	$(MAKE) -C $(BUILDDIR)/host $(EXENAME)$(BUILD_EXE)
 endif
 
 

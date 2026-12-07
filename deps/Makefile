@@ -257,7 +257,7 @@ ifeq ($(OS),WASI)
 .PHONY: install-host-flisp-deps
 install: install-host-flisp-deps
 install-host-flisp-deps:
-	+$(host_make) BUILDING_HOST_TOOLS=1 XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)" USE_BINARYBUILDER=0 \
+	+$(host_make) BUILDING_HOST_TOOLS=1 XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)" USE_BINARYBUILDER_LIBUV=0 \
 		SRCCACHE="$(abspath $(BUILDDIR)/host/srccache)" install-libuv install-utf8proc
 endif
 version-check: $(addprefix version-check-, $(DEP_LIBS_STAGED))

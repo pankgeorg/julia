@@ -2,7 +2,7 @@
 
 #include "platform.h"
 
-#ifndef _OS_WASI_
+#ifndef JL_NO_LLVM
 #include <llvm/Config/llvm-config.h>
 #include "julia_assert.h"
 
