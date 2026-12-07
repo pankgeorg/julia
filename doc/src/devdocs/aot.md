@@ -76,3 +76,53 @@ Part of the multiversioning pass creates a number of global arrays of all of the
 ### Setting Up Julia State
 
 The loader then uses the global variables and functions produced from loading native code to set up Julia runtime core data structures in the current process. This setup involves adding types and methods to the Julia runtime, and making the cached native code available for use by other Julia functions and the interpreter. For package images, each method must be validated, in that the global method table's state must match the state that the package image was compiled for. In particular, if a different set of methods exists at the load time compared to compile time of the package image, the method must be invalidated and recompiled on first use. This is necessary to ensure that execution semantics remain the same regardless of if a package was precompiled or if the code was directly executed. System images do not need to perform this validation, since the global method table is empty at load time. Thus, system images have faster load times than package images.
+
+## Emitting a code image on a host
+
+`make julia-image` builds an optional tool in `usr/bin` with the host's LLVM-enabled Julia build.
+The tool uses the codegen library's AOT pipeline and backend emission path. It initializes LLVM
+without starting Julia or creating a JIT. For WebAssembly, the host LLVM build needs the
+WebAssembly backend.
+
+```sh
+julia-image emit wasm32-wasip1 generic '+exception-handling,+tail-call' 2 1 input.a image object bitcode
+julia-image verify image/manifest.json
+contrib/link-wasm-image.sh julia-image wasm-ld wasm32 image/manifest.json image.o
+```
+
+The `emit` arguments are the triple, CPU, LLVM feature string, optimization level (0–3),
+debug level (0–2), input archive, new output directory and one or more output kinds
+(`object`, `bitcode`, `assembly`). Write `-` for an empty feature string. The supported cross
+triples are wasm32 and wasm64 WASI preview 1. Same-target native emission uses the supplied
+profile and the default AOT compiler settings. Supply the LLVM version, optimization level,
+debug level and resolved target profile used to create the input. WebAssembly emission uses
+static relocation, the small code model, standard WebAssembly exception handling, SjLj and
+tail calls.
+
+Use the self-contained `--output-unopt-bc` archive from `jl_dump_native`. Its order is
+`text_unopt#0.bc` through `text_unopt#N.bc`, then `metadata_unopt.bc` and `sysimg_unopt.bc`.
+The producer assigns fvar and gvar ordinals, preannotates multiversioning and partitions the
+text before writing the archive. Every WebAssembly member carries the target triple, Julia
+IR DataLayout, runtime-layout record and matching CPU/features. The tool preserves the image
+payload bytes embedded in `sysimg` and accepts that member with a split image checksum and
+unpacker. Pass the split heap to the image loader alongside the linked image.
+
+WebAssembly object output finishes by writing `manifest.json`. Version 1 has a `header`
+object with the normalized target triple, pointer width in bits, a 16-digit hexadecimal
+runtime-layout fingerprint, codegen profile, tool version and LLVM version. The `members`
+array contains the object basenames and lowercase SHA-256 digests in archive order.
+Each relocatable object also carries a `julia.image.member` custom section containing its
+zero-based index, total member count and the compact header JSON, joined by `:` and terminated
+by a newline. The verifier checks the ordered filenames and hashes, the object binding and
+the priority-zero constructor's fingerprint. On success it prints the verified basenames
+in linker order. An interrupted or failed emission can leave member files in the new output
+directory. A successful object emission publishes the manifest after all members are written.
+
+The link script checks the manifest and passes the verified members in order to `wasm-ld -r`.
+The resulting relocatable image object is an input to the final link with the target runtime
+and imports. Keep the image symbols and constructors reachable in that link. Before restoring
+Julia state, the loader must run WASI startup (or reactor initialization) so the constructors
+can compare the recorded layout against the linked runtime. It must also check the heap and
+image pairing through the unpacker and checksum. The per-object hashes cover the inputs to the
+link. A loader that distributes a final linked module can bind that module to the verified
+object manifest with a separate digest of the linked module.

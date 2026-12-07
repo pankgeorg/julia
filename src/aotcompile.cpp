@@ -1645,6 +1645,9 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             TimeTraceScope OptimizeScope("AOT Optimize", M.getModuleIdentifier());
             optimizer.run(M);
         }
+        // Julia's tracked pointers have been lowered, so the backend owns AS10 again.
+        if (M.getTargetTriple().isWasm())
+            M.setDataLayout(TM->createDataLayout());
         assert(!verifyLLVMIR(M));
         bool inject_aliases = false;
         for (auto &F : M.functions()) {
@@ -1661,9 +1664,9 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             // So for now we inject a definition of these functions that calls our runtime
             // functions. We do so after optimization to avoid cloning these functions.
             // Float16 conversion routines
-            if (M.getTargetTriple().getArch() == Triple::x86_64 && M.getTargetTriple().isOSDarwin()) {
-                // LLVM 16 reverted to soft-float ABI for passing half on x86_64 Darwin
-                // https://github.com/llvm/llvm-project/commit/2bcf51c7f82ca7752d1bba390a2e0cb5fdd05ca9
+            const Triple &triple = M.getTargetTriple();
+            if (triple.isWasm() || (triple.getArch() == Triple::x86_64 && triple.isOSDarwin())) {
+                // The backend's half libcalls pass the integer representation.
                 injectCRTAlias(M, "__gnu_h2f_ieee", "julia_half_to_float",
                         FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
                 injectCRTAlias(M, "__extendhfsf2", "julia_half_to_float",
@@ -1705,7 +1708,14 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
     if (obj) {
         timers.obj.startTimer();
         TimeTraceScope EmitScope("AOT Emit Object", M.getModuleIdentifier());
-        emit_native(M, *TM, out.obj, false);
+        // WebAssembly emission records target features in the input module.
+        if (asm_ && M.getTargetTriple().isWasm()) {
+            auto objectModule = CloneModule(M);
+            emit_native(*objectModule, *TM, out.obj, false);
+        }
+        else {
+            emit_native(M, *TM, out.obj, false);
+        }
         timers.obj.stopTimer();
     }
 
@@ -2206,6 +2216,35 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
+Expected<std::unique_ptr<TargetMachine>> createAOTTargetMachine(
+    const Triple &TheTriple, StringRef CPU, StringRef Features, TargetOptions Options, int optlevel)
+{
+    std::optional<Reloc::Model> RelocModel;
+    if (TheTriple.isOSLinux() || TheTriple.isOSFreeBSD() || TheTriple.isOSOpenBSD()) {
+        RelocModel = Reloc::PIC_;
+    }
+
+    CodeModel::Model CMModel = CodeModel::Small;
+    if (TheTriple.isPPC() || TheTriple.isRISCV() ||
+        (TheTriple.isX86() && TheTriple.isArch64Bit() && TheTriple.isOSLinux())) {
+        // On PPC the small model is limited to 16bit offsets. For very large images the small code model
+        CMModel = CodeModel::Medium; //  isn't good enough on x86 so use Medium, it has no cost because only the image goes in .ldata
+    }
+    if (TheTriple.isWasm()) {
+        RelocModel = Reloc::Static;
+        Options.ExceptionModel = ExceptionHandling::Wasm;
+    }
+    std::string error;
+    const Target *target = TargetRegistry::lookupTarget(TheTriple, error);
+    if (!target)
+        return createStringError(inconvertibleErrorCode(), error);
+    auto machine = std::unique_ptr<TargetMachine>(target->createTargetMachine(
+        TheTriple, CPU, Features, Options, RelocModel, CMModel, CodeGenOptLevelFor(optlevel)));
+    if (!machine)
+        return createStringError(inconvertibleErrorCode(), "cannot construct the AOT target machine");
+    return machine;
+}
+
 static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
@@ -2233,30 +2272,12 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             Str += "10.14.0";
         TheTriple.setOSName(Str);
     }
-    std::optional<Reloc::Model> RelocModel;
-    if (TheTriple.isOSLinux() || TheTriple.isOSFreeBSD() || TheTriple.isOSOpenBSD()) {
-        RelocModel = Reloc::PIC_;
-    }
-
-    CodeModel::Model CMModel = CodeModel::Small;
-    if (TheTriple.isPPC() || TheTriple.isRISCV() ||
-        (TheTriple.isX86() && TheTriple.isArch64Bit() && TheTriple.isOSLinux())) {
-        // On PPC the small model is limited to 16bit offsets. For very large images the small code model
-        CMModel = CodeModel::Medium; //  isn't good enough on x86 so use Medium, it has no cost because only the image goes in .ldata
-    }
     std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
     if (TheTriple.isRISCV())
         Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
-    std::unique_ptr<TargetMachine> SourceTM(
-        jl_ExecutionEngine->getTarget().createTargetMachine(
-            TheTriple,
-            jl_ExecutionEngine->getTargetCPU(),
-            Features,
-            jl_ExecutionEngine->getTargetOptions(),
-            RelocModel,
-            CMModel,
-            CodeGenOptLevelFor(jl_options.opt_level) // respect the command-line -O flag
-            ));
+    auto SourceTM = cantFail(createAOTTargetMachine(TheTriple,
+        jl_ExecutionEngine->getTargetCPU(), Features, jl_ExecutionEngine->getTargetOptions(),
+        jl_options.opt_level));
     fixupTM(*SourceTM);
     auto DL = jl_create_datalayout(*SourceTM);
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
@@ -2316,9 +2337,16 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                                      GlobalVariable::ExternalLinkage,
                                      checksum_val, "jl_system_image_checksum"), TheTriple);
 
-        auto unpack =
-            new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true,
-                               GlobalVariable::ExternalLinkage, nullptr, unpack_func);
+        Constant *unpack;
+        if (TheTriple.isWasm()) {
+            auto *ptr = PointerType::getUnqual(Context);
+            auto *type = FunctionType::get(Type::getVoidTy(Context), {ptr, ptr}, false);
+            unpack = Function::Create(type, GlobalValue::ExternalLinkage, unpack_func, sysimgM);
+        }
+        else {
+            unpack = new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true,
+                                        GlobalValue::ExternalLinkage, nullptr, unpack_func);
+        }
         addComdat(new GlobalVariable(sysimgM, PointerType::getUnqual(Context), true,
                                      GlobalVariable::ExternalLinkage, unpack,
                                      "jl_image_unpack"),

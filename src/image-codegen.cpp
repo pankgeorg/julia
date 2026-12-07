@@ -10,7 +10,6 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/MCSubtargetInfo.h>
-#include <llvm/MC/TargetRegistry.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/FileOutputBuffer.h>
@@ -18,6 +17,7 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/Support/JSON.h>
+#include <llvm/Support/LEB128.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/TargetSelect.h>
@@ -71,7 +71,7 @@ std::string objectHash(StringRef contents)
 
 std::string memberBinding(const json::Value &header, size_t index, size_t count)
 {
-    return formatv("{0}:{1}:{2}", index, count, header).str();
+    return formatv("{0}:{1}:{2}\n", index, count, header).str();
 }
 
 bool isWasiP1(const Triple &triple)
@@ -86,7 +86,7 @@ bool hasWasmFeature(const object::WasmObjectFile &object, StringRef name)
     });
 }
 
-void verifyObject(MemoryBufferRef input, unsigned width, StringRef binding)
+void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, StringRef binding)
 {
     using namespace object;
     StringRef name = input.getBufferIdentifier();
@@ -105,15 +105,28 @@ void verifyObject(MemoryBufferRef input, unsigned width, StringRef binding)
         }
     }
     require(bindings == 1, name + ": expected one Julia image member section");
-    SmallVector<bool, 8> checks;
-    for (const auto &symbol : object->symbols()) {
-        const auto &info = object->getWasmSymbol(symbol);
-        checks.push_back(info.isTypeFunction() && info.isDefined() &&
-                         info.Info.Name == "jl_verify_image_runtime_layout");
+    SmallVector<const WasmSymbol *, 8> symbols;
+    for (const auto &symbol : object->symbols())
+        symbols.push_back(&object->getWasmSymbol(symbol));
+    const WasmSymbol *constructor = nullptr;
+    for (const wasm::WasmInitFunc &init : object->linkingData().InitFunctions) {
+        require(init.Symbol < symbols.size(), name + ": invalid init function index");
+        const WasmSymbol *symbol = symbols[init.Symbol];
+        if (init.Priority == 0 && symbol->isTypeFunction() && symbol->isDefined() &&
+                symbol->Info.Name == "jl_verify_image_runtime_layout") {
+            require(!constructor, name + ": duplicate runtime-layout constructor");
+            constructor = symbol;
+        }
     }
-    require(llvm::any_of(object->linkingData().InitFunctions, [&](const wasm::WasmInitFunc &init) {
-        return init.Priority == 0 && init.Symbol < checks.size() && checks[init.Symbol];
-    }), name + ": missing runtime-layout constructor");
+    require(constructor, name + ": missing runtime-layout constructor");
+    auto index = constructor->Info.ElementIndex - object->getNumImportedFunctions();
+    require(index < object->functions().size(), name + ": invalid runtime-layout constructor index");
+    auto body = object->functions()[index].Body;
+    require(body.size() > 1 && body.front() == wasm::WASM_OPCODE_I64_CONST,
+            name + ": runtime-layout constructor is missing its fingerprint constant");
+    const char *error = nullptr;
+    uint64_t constant = decodeSLEB128(body.data() + 1, nullptr, body.end(), &error);
+    require(!error && constant == fingerprint, name + ": runtime-layout constructor fingerprint does not match manifest");
 }
 
 void verifyManifest(StringRef manifest)
@@ -131,7 +144,8 @@ void verifyManifest(StringRef manifest)
     Triple triple(fields->getString("triple").value_or(""));
     require(isWasiP1(triple) && width == (triple.isArch64Bit() ? 64 : 32), "invalid manifest target");
     auto fingerprint = fields->getString("runtime_layout_fingerprint").value_or("");
-    require(fingerprint.size() == 16 && llvm::all_of(fingerprint, isHexDigit),
+    uint64_t hash;
+    require(fingerprint.size() == 16 && !fingerprint.getAsInteger(16, hash),
             "invalid manifest runtime-layout fingerprint");
     require(fields->getObject("profile") && fields->getString("tool") && fields->getString("llvm"),
             "incomplete manifest header");
@@ -147,27 +161,56 @@ void verifyManifest(StringRef manifest)
         auto object = check(errorOrToExpected(MemoryBuffer::getFile(path)));
         require(member->getString("sha256") == StringRef(objectHash(object->getBuffer())),
                 Twine(name) + ": object hash does not match manifest");
-        verifyObject(object->getMemBufferRef(), width, memberBinding(*header, index, members->size()));
+        verifyObject(object->getMemBufferRef(), width, hash, memberBinding(*header, index, members->size()));
         names.push_back(std::move(name));
     }
     for (const auto &name : names)
         outs() << name << '\n';
 }
 
-std::unique_ptr<TargetMachine> createImageMachine(const Triple &triple, StringRef cpu,
-                                                  StringRef features, unsigned optlevel)
+void validateTargetFeatures(const TargetMachine &machine, StringRef features)
 {
-    std::string error;
-    const Target *target = TargetRegistry::lookupTarget(triple, error);
-    require(target, error);
-    std::unique_ptr<MCSubtargetInfo> subtarget(target->createMCSubtargetInfo(triple, cpu, features));
-    require(subtarget && subtarget->isCPUStringValid(cpu), "unknown target CPU: " + cpu);
-    auto machine = std::unique_ptr<TargetMachine>(target->createTargetMachine(
-        triple, cpu, features, TargetOptions(),
-        triple.isOSBinFormatELF() ? std::optional(Reloc::PIC_) : std::nullopt,
-        CodeModel::Small, CodeGenOptLevelFor(optlevel)));
-    require(machine != nullptr, "cannot construct target machine");
-    return machine;
+    const auto &subtarget = machine.getMCSubtargetInfo();
+    require(subtarget.isCPUStringValid(machine.getTargetCPU()),
+            "unknown target CPU: " + machine.getTargetCPU());
+    SmallVector<StringRef, 16> flags;
+    features.split(flags, ',', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+    for (StringRef flag : flags) {
+        require(flag.starts_with('+') || flag.starts_with('-'), "expected signed target feature: " + flag);
+        auto available = subtarget.getAllProcessorFeatures();
+        auto match = llvm::lower_bound(available, flag.drop_front());
+        require(match != available.end() && match->key() == flag.drop_front(), "unknown target feature: " + flag);
+    }
+}
+
+void validateMember(const Module &M, size_t index, size_t count, StringRef name)
+{
+    auto enabled = [&](StringRef flag) {
+        auto *value = mdconst::dyn_extract_or_null<ConstantInt>(M.getModuleFlag(flag));
+        return value && value->isOne();
+    };
+    if (index < count - 2) {
+        auto *suffix = dyn_cast_or_null<MDString>(M.getModuleFlag("julia.mv.suffix"));
+        require(enabled("julia.mv.enable") && enabled("julia.mv.annotated") &&
+                    M.getModuleFlag("julia.mv.specs"), name + ": expected preannotated text shard");
+        require(suffix && suffix->getString() == ("_" + Twine(index)).str() &&
+                    M.getNamedGlobal("jl_fvars") && M.getNamedGlobal("jl_fvar_idxs"),
+                name + ": text shard suffix or fvar tables are missing or inconsistent");
+        return;
+    }
+    require(!M.getModuleFlag("julia.mv.enable"), name + ": unexpected multiversioning in non-text member");
+    if (index == count - 2) {
+        auto *global = M.getNamedGlobal("jl_image_header");
+        auto *header = global && global->hasInitializer() ? dyn_cast<ConstantDataArray>(global->getInitializer()) : nullptr;
+        require(header && header->getElementType()->isIntegerTy(32) && header->getNumElements() == 4 &&
+                    header->getElementAsInteger(0) == 1 && header->getElementAsInteger(1) == count - 2 &&
+                    M.getNamedGlobal("jl_image_pointers"),
+                name + ": image header disagrees with archive shard count");
+    }
+    else {
+        require(M.getNamedGlobal("jl_system_image_checksum") && M.getNamedGlobal("jl_image_unpack"),
+                name + ": missing image checksum or unpacker");
+    }
 }
 
 void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsigned optlevel,
@@ -175,11 +218,17 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                  bool bitcode, bool object, bool assembly)
 {
     const bool wasm = triple.isWasm();
-    require(wasm ? isWasiP1(triple) : triple == Triple(sys::getProcessTriple()),
+    const Triple host(sys::getProcessTriple());
+    const bool native = triple.getArch() == host.getArch() && triple.getSubArch() == host.getSubArch() &&
+        triple.getOS() == host.getOS() && triple.getEnvironment() == host.getEnvironment() &&
+        triple.getObjectFormat() == host.getObjectFormat();
+    require(wasm ? isWasiP1(triple) : native,
             "expected a same-target native triple or a wasm32/wasm64 WASI preview 1 triple");
     if (wasm) {
         SmallVector<StringRef, 16> flags;
         features.split(flags, ',');
+        require(!llvm::is_contained(flags, triple.isArch64Bit() ? "-memory64" : "+memory64"),
+                "WebAssembly memory64 feature disagrees with requested target");
         for (StringRef feature : {StringRef("exception-handling"), StringRef("tail-call")}) {
             require(llvm::is_contained(flags, ("+" + feature).str()) &&
                     !llvm::is_contained(flags, ("-" + feature).str()),
@@ -199,7 +248,8 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
 #endif
     jl_init_llvm_codegen_options(debuglevel, wasm ? 128 : nativeFPConvertBits,
                                  ArrayRef(args).take_front(wasm ? 3 : 1), nullptr);
-    auto machine = createImageMachine(triple, cpu, features, optlevel);
+    auto machine = check(createAOTTargetMachine(triple, cpu, features, TargetOptions(), optlevel));
+    validateTargetFeatures(*machine, features);
     auto dataLayout = jl_create_datalayout(*machine);
 
     auto source = check(errorOrToExpected(MemoryBuffer::getFile(input)));
@@ -230,10 +280,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
         require(module->getTargetTriple() == triple, name + ": module triple disagrees with requested target");
         require(module->getDataLayout() == dataLayout, name + ": data layout disagrees with requested target");
         require(!verifyModule(*module, &errs()), name + ": invalid LLVM IR");
-        if (index < inputs.size() - 2) {
-            require(module->getModuleFlag("julia.mv.annotated") && module->getModuleFlag("julia.mv.specs"),
-                    name + ": expected preannotated text shard");
-        }
+        validateMember(*module, index, inputs.size(), name);
 
         std::string binding;
         if (wasm) {
@@ -277,7 +324,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             auto filename = stem + ".o";
             StringRef bytes(outputs.obj.data(), outputs.obj.size());
             if (wasm) {
-                verifyObject(MemoryBufferRef(bytes, filename), dataLayout.getPointerSizeInBits(), binding);
+                verifyObject(MemoryBufferRef(bytes, filename), dataLayout.getPointerSizeInBits(), *fingerprint, binding);
                 manifestMembers.push_back(json::Object{{"name", filename}, {"sha256", objectHash(bytes)}});
             }
             writeOutput(directory, filename, bytes);
