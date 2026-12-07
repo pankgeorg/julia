@@ -1,6 +1,30 @@
-# libuv's own tests that fail under the WASI backend and the Node host, with
-# the reason. Format: test<TAB>widths (both, wasm32, wasm64)<TAB>reason.
-# libuv-tests.sh fails on any failure or timeout not listed here.
+# libuv's own tests under the WASI backend and the Node host.
+#
+# "tests N": the runner must list N tests (libuv's test-list.h at the pin).
+# "file:test-x<TAB>widths<TAB>reason": a test file that is not built (the
+# compiler or linker refuses it); its tests report not-built.
+# "test<TAB>widths<TAB>reason": a test that fails or times out.
+# widths: both, wasm32 or wasm64. libuv-tests.sh fails on a failure,
+# timeout or unbuilt file not listed here for the width.
+tests 439
+file:test-eintr-handling	both	needs kill(), which WASI preview1 has not
+file:test-emfile	both	needs setrlimit (struct rlimit), which WASI preview1 has not
+file:test-iouring-pollhup	wasm64	needs dup(), which the wasm64 C library does not declare
+file:test-ipc-send-recv	both	needs SOMAXCONN from <sys/socket.h>, which WASI preview1 has not
+file:test-pipe-bind-error	both	needs SOMAXCONN from <sys/socket.h>, which WASI preview1 has not
+file:test-pipe-close-stdout-read-stdin	both	needs <sys/wait.h> (fork), which WASI preview1 has not
+file:test-pipe-sendmsg	both	needs socketpair(), which WASI preview1 has not
+file:test-poll	both	needs socket(), which WASI preview1 has not
+file:test-poll-close	both	needs socket(), which WASI preview1 has not
+file:test-poll-multiple-handles	both	needs socket(), which WASI preview1 has not
+file:test-poll-oob	both	needs MSG_OOB, which WASI preview1 has not
+file:test-signal-multiple-loops	both	needs kill(), which WASI preview1 has not
+file:test-spawn	both	needs <sys/wait.h> (fork), which WASI preview1 has not
+file:test-tcp-oob	both	needs MSG_OOB, which WASI preview1 has not
+file:test-tcp-open	both	needs socket(), which WASI preview1 has not
+file:test-thread-priority	both	needs pthread_getschedparam, which the WASI C library has not
+file:test-udp-open	both	needs socket(), which WASI preview1 has not
+file:test-watcher-cross-stop	both	needs setrlimit (struct rlimit), which WASI preview1 has not
 async	both	needs uv_thread_create (no threads: ENOSYS)
 async_null_cb	both	needs uv_thread_create (no threads: ENOSYS)
 barrier_1	both	needs uv_thread_create (no threads: ENOSYS)
@@ -71,8 +95,8 @@ tcp_ref3	both	needs a helper process (echo server) that the in-process runner do
 tcp_ref4	both	needs a helper process (echo server) that the in-process runner does not start
 tcp_rst	both	needs a helper process (echo server) that the in-process runner does not start
 tcp_shutdown_after_write	both	needs a helper process (echo server) that the in-process runner does not start
-tcp_try_write_error	both	a write after the peer closed gives EAGAIN, not EPIPE/ECONNRESET (not investigated)
-tcp_write_cancel	both	the host accepts every write at once, so there is no queued write to cancel (times out)
+tcp_try_write_error	both	host: Node learns of a reset only on its own event loop, and the test calls uv_try_write in a loop inside a close callback without returning to it; Linux learns at once because loopback answers inside the write call. The writes end with EAGAIN once the host buffer is full
+tcp_write_cancel	both	host: the test needs 16 KiB socket buffers (SO_SNDBUF, SO_RCVBUF) to keep writes queued, and Node's net.Socket cannot set them; the loopback buffers take all 1.6 MB, so every write has completed when uv_cancel runs and no ECANCELED comes (times out)
 tcp_write_fail	both	needs a helper process (echo server) that the in-process runner does not start
 tcp_write_in_a_row	both	the host accepts every write at once: write_queue_size never grows
 tcp_writealot	both	needs a helper process (echo server) that the in-process runner does not start
@@ -94,7 +118,6 @@ udp_connect	both	fails at test-udp-connect.c:134 with ENOTCONN (not investigated
 udp_multicast_interface	both	multicast options are not implemented (ENOPROTOOPT)
 udp_multicast_join	both	multicast membership is not implemented (ENOPROTOOPT)
 udp_no_autobind	both	option setters on an unbound UDP socket give ENOPROTOOPT, not EBADF
-udp_recv_in_a_row	both	the second read in a row returns 0 bytes, 10 expected (not investigated)
 we_get_signal	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signal_one_shot	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signals	both	raise() is the C library's emulation and terminates: it does not reach the host

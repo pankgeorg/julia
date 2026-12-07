@@ -36,6 +36,12 @@ for W in 64 32; do
     $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" -o "$WORK/$t-$W.wasm" \
       "$lib" $LDFLAGS $LIBS || failed+=("build $t-$W")
   done
+  $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/t6-abi.c" -o "$WORK/t6-abi-$W.wasm" \
+    "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS || failed+=("build t6-abi-$W")
+  $CC --target=wasm$W-wasip1 $CFLAGS "$HERE/t7-module.c" -o "$WORK/t7-module-$W.wasm" \
+    $LDFLAGS $LIBS || failed+=("build t7-module-$W")
+  $CC --target=wasm$W-wasip1 $CFLAGS -DSECOND_MODULE='"third_host"' "$HERE/t7-module.c" \
+    -o "$WORK/t7-two-$W.wasm" $LDFLAGS $LIBS || failed+=("build t7-two-$W")
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W"
   check "wasm$W t1-loop" "$NODE" "$HERE/driver.mjs" "$WORK/t1-loop-$W.wasm"
@@ -45,9 +51,21 @@ for W in 64 32; do
   check "wasm$W t3-tty from and to files" bash -c \
     "'$NODE' '$HOST' '$WORK/t3-tty-$W.wasm' file file < in.txt > out.txt; s=\$?; cat out.txt; [ \$s = 0 ] && grep -q 'read 108894 bytes' out.txt"
   check "wasm$W t3-tty from and to pipes" bash -c \
-    "set -o pipefail; seq 1 20000 | '$NODE' '$HOST' '$WORK/t3-tty-$W.wasm' pipe pipe | tee out.txt; grep -q 'read 108894 bytes' out.txt"
+    "set -o pipefail; seq 1 20000 | '$NODE' '$HOST' '$WORK/t3-tty-$W.wasm' pipe pipe | tee out.txt && grep -q 'read 108894 bytes' out.txt"
   check "wasm$W t4-net" "$NODE" "$HOST" "$WORK/t4-net-$W.wasm"
   check "wasm$W t5-spawn" "$NODE" "$HOST" "$WORK/t5-spawn-$W.wasm"
+  for mode in nowait stack capacity steal restart waiters tcpclose; do
+    check "wasm$W t6-abi $mode" bash -c \
+      "set -o pipefail; printf 'x\\n' | '$NODE' '$HERE/abi-driver.mjs' '$HERE/..' '$WORK/t6-abi-$W.wasm' $mode"
+  done
+  check "wasm$W t6-abi stdout to a pipe nobody reads yet" \
+    python3 "$HERE/backpressure.py" "$NODE" "$HERE/.." "$WORK/t6-abi-$W.wasm"
+  check "wasm$W t7-module: the host module's name is the module's" bash -c \
+    "set -o pipefail; '$NODE' '$HOST' '$WORK/t7-module-$W.wasm' | tee out.txt && grep -q 'ok module name' out.txt"
+  check "wasm$W t7-module: a module that names two host modules is refused" bash -c \
+    "! '$NODE' '$HOST' '$WORK/t7-two-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
+  check "wasm$W t7-module: --module-name must match the module" bash -c \
+    "! '$NODE' '$HOST' --module-name=julia_host '$WORK/t7-module-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"julia_host\"' err.txt"
   if [ $LIBUV_TESTS = 1 ]; then
     check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" $W "$LIBUV_SRC" "$lib" "$WORK/libuv-tests-$W"
   fi
