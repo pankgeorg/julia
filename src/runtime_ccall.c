@@ -481,7 +481,6 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
 // JL_INTERP_CCALL_MAXARGS arguments, returning nothing (V), i32 (I) or i64 (L).
 // Floating-point and aggregate arguments and results, and variadic callees,
 // need classes this table does not have.
-#define JL_INTERP_CCALL_MAXARGS 6
 
 typedef uint64_t (*jl_ccall_adapter_t)(void *f, const uint64_t *a) JL_CANSAFEPOINT;
 
@@ -557,56 +556,109 @@ static int jl_interp_ccall_is_float(jl_value_t *t) JL_NOTSAFEPOINT
            t == (jl_value_t*)jl_float32_type || t == (jl_value_t*)jl_float64_type;
 }
 
-// The class of a value of C type `t` passed or returned by value, or -1. An
-// object that is not stored inline is passed as a pointer to it.
-static int jl_interp_ccall_class(jl_value_t *t) JL_NOTSAFEPOINT
+// Types the C ABI passes as a pointer to the Julia object, as in
+// _julia_struct_to_llvm: kinds, abstract and union types, arrays, memory and
+// objects of opaque layout. Other struct types, mutable or not, are aggregates.
+static int jl_interp_ccall_isboxed(jl_value_t *t) JL_NOTSAFEPOINT
 {
-    if (!jl_is_datatype(t) || !jl_is_concrete_type(t) || !jl_datatype_isinlinealloc((jl_datatype_t*)t, 0))
+    if (t == (jl_value_t*)jl_any_type || jl_is_kind(t) || jl_is_uniontype(t))
+        return 1;
+    if (!jl_is_datatype(t))
+        return 0;
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    if (jl_is_abstracttype(dt) || jl_is_array_type(dt) || jl_is_genericmemory_type(dt))
+        return 1;
+    return jl_is_structtype(dt) && dt->layout && jl_is_layout_opaque(dt->layout);
+}
+
+enum { JL_CCA_KIND_INT, JL_CCA_KIND_PTR, JL_CCA_KIND_BOXED };
+
+// The class of a C value of Julia type `t` and how it is represented, or -1
+// for a type no adapter accepts: floating point, aggregates, and integers
+// wider than 64 bits.
+static int jl_interp_ccall_class(jl_value_t *t, int *kind) JL_NOTSAFEPOINT
+{
+    if (jl_is_cpointer_type(t)) {
+        *kind = JL_CCA_KIND_PTR;
         return JL_CCA_CLASS_PTR;
-    if (!jl_is_primitivetype(t) || jl_interp_ccall_is_float(t))
+    }
+    if (jl_is_primitivetype(t) && jl_is_concrete_type(t) && !jl_interp_ccall_is_float(t)) {
+        *kind = JL_CCA_KIND_INT;
+        size_t sz = jl_datatype_size(t);
+        if (sz == 1 || sz == 2 || sz == 4)
+            return JL_CCA_CLASS_I32;
+        if (sz == 8)
+            return JL_CCA_CLASS_I64;
         return -1;
-    size_t sz = jl_datatype_size(t);
-    if (sz <= 4)
-        return JL_CCA_CLASS_I32;
-    if (sz == 8)
-        return JL_CCA_CLASS_I64;
+    }
+    if (jl_interp_ccall_isboxed(t)) {
+        *kind = JL_CCA_KIND_BOXED;
+        return JL_CCA_CLASS_PTR;
+    }
     return -1;
 }
 
 static void JL_NORETURN jl_interp_ccall_unsupported(const char *what, jl_value_t *t)
 {
+    jl_value_t *u = jl_unwrap_unionall(t);
+    if (!jl_is_datatype(u))
+        jl_errorf("ccall in interpreted code: %s of a type with unknown parameters is not supported", what);
     jl_errorf("ccall in interpreted code: %s of type %s is not supported", what,
-              jl_symbol_name(((jl_datatype_t*)jl_unwrap_unionall(t))->name->name));
+              jl_symbol_name(((jl_datatype_t*)u)->name->name));
 }
 
 static int jl_interp_ccall_arg(jl_value_t *t, jl_value_t *v, uint64_t *slot)
 {
     if (jl_is_abstract_ref_type(t)) {
-        // Ref{T}: the converted argument is a Ptr, or the object itself
-        *slot = jl_is_cpointer(v) ? (uint64_t)(uintptr_t)jl_unbox_voidpointer(v) : (uint64_t)(uintptr_t)v;
+        // the lowered argument of a Ref{T} parameter is the Ptr unsafe_convert made
+        if (!jl_is_cpointer(v))
+            jl_type_error("ccall argument", (jl_value_t*)jl_voidpointer_type, v);
+        *slot = (uint64_t)(uintptr_t)jl_unbox_voidpointer(v);
         return JL_CCA_CLASS_PTR;
     }
-    int cls = jl_interp_ccall_class(t);
+    int kind;
+    int cls = jl_interp_ccall_class(t, &kind);
     if (cls < 0)
         jl_interp_ccall_unsupported("an argument", t);
-    if (!jl_is_concrete_type(t) || !jl_datatype_isinlinealloc((jl_datatype_t*)t, 0)) {
+    int checkable = !jl_has_free_typevars(t);
+    if (kind == JL_CCA_KIND_BOXED) {
+        if (checkable && !jl_isa(v, t))
+            jl_type_error("ccall argument", t, v);
         *slot = (uint64_t)(uintptr_t)v;
+        return cls;
+    }
+    if (kind == JL_CCA_KIND_PTR) {
+        if (checkable ? !jl_isa(v, t) : !jl_is_cpointer(v))
+            jl_type_error("ccall argument", t, v);
+        *slot = (uint64_t)(uintptr_t)jl_unbox_voidpointer(v);
         return cls;
     }
     if (!jl_isa(v, t))
         jl_type_error("ccall argument", t, v);
-    size_t sz = jl_datatype_size(t);
     const void *p = jl_data_ptr(v);
     int sgn = jl_subtype(t, (jl_value_t*)jl_signed_type);
-    switch (sz) {
+    switch (jl_datatype_size(t)) {
     case 1: *slot = sgn ? (uint64_t)(int64_t)*(const int8_t*)p : *(const uint8_t*)p; break;
     case 2: *slot = sgn ? (uint64_t)(int64_t)*(const int16_t*)p : *(const uint16_t*)p; break;
     case 4: *slot = *(const uint32_t*)p; break;
-    case 8: *slot = *(const uint64_t*)p; break;
-    default: jl_interp_ccall_unsupported("an argument", t);
+    default: *slot = *(const uint64_t*)p; break;
     }
     return cls;
 }
+
+#ifdef _OS_WASI_
+// The name a foreigncall target refers to, or NULL for a pointer target.
+static const char *jl_interp_ccall_name(jl_value_t *target)
+{
+    if (jl_is_tuple(target) && jl_nfields(target) >= 1)
+        target = jl_fieldref_noalloc(target, 0);
+    if (jl_is_symbol(target))
+        return jl_symbol_name((jl_sym_t*)target);
+    if (jl_is_string(target))
+        return jl_string_data(target);
+    return NULL;
+}
+#endif
 
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs)
@@ -619,35 +671,49 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     int gc_safe = jl_is_tuple(cc) && jl_unbox_bool(jl_get_nth_field_noalloc(cc, 2));
     if (cc_sym == jl_symbol("llvmcall"))
         jl_error("`llvmcall` requires the compiler");
-    if (nreq != ncargs)
+    if (cc_sym != jl_symbol("ccall") && cc_sym != jl_symbol("cdecl"))
+        jl_errorf("ccall in interpreted code: calling convention %s is not supported",
+                  jl_is_symbol(cc_sym) ? jl_symbol_name(cc_sym) : "?");
+    // nreq is 0 for a fixed-arity callee, else the count of required arguments
+    if (nreq != 0)
         jl_error("ccall in interpreted code: variadic functions are not supported");
     if (ncargs > JL_INTERP_CCALL_MAXARGS)
         jl_errorf("ccall in interpreted code: at most %d arguments are supported", JL_INTERP_CCALL_MAXARGS);
-    void *f;
-    if (jl_is_cpointer(target)) {
-        f = jl_unbox_voidpointer(target);
-    }
-    else {
-        jl_value_t *p = jl_lookup_foreignsymbol(target);
-        f = jl_unbox_voidpointer(p);
-    }
-    if (f == NULL)
-        jl_error("ccall: null function pointer");
 
     uint64_t a[JL_INTERP_CCALL_MAXARGS + 1];
     unsigned mask = 0;
     for (size_t i = 0; i < ncargs; i++)
         mask |= (unsigned)jl_interp_ccall_arg(jl_svecref(at, i), args[i], &a[i]) << i;
     int ret;
+    int rkind = JL_CCA_KIND_BOXED;
     if (rt == (jl_value_t*)jl_nothing_type) {
         ret = 0;
     }
+    else if (jl_is_abstract_ref_type(rt)) {
+        ret = JL_CCA_CLASS_PTR == JL_CCA_CLASS_I32 ? 1 : 2;
+    }
     else {
-        int cls = jl_interp_ccall_class(rt);
-        if (cls < 0)
+        int cls = jl_interp_ccall_class(rt, &rkind);
+        if (cls < 0 || (rkind != JL_CCA_KIND_BOXED && jl_has_free_typevars(rt)))
             jl_interp_ccall_unsupported("a result", rt);
         ret = cls == JL_CCA_CLASS_I32 ? 1 : 2;
     }
+
+    void *f;
+    if (jl_is_cpointer(target)) {
+        f = jl_unbox_voidpointer(target);
+    }
+    else {
+#ifdef _OS_WASI_
+        const char *name = jl_interp_ccall_name(target);
+        if (name != NULL && jl_static_symbol_is_data(name))
+            jl_errorf("ccall: %s is data, not a function", name);
+#endif
+        jl_value_t *p = jl_lookup_foreignsymbol(target);
+        f = jl_unbox_voidpointer(p);
+    }
+    if (f == NULL)
+        jl_error("ccall: null function pointer");
     jl_ccall_adapter_t adapter = jl_cca_table[ret][((1u << ncargs) - 1) + mask];
 
     jl_task_t *ct = jl_current_task;
@@ -660,7 +726,7 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
 
     if (ret == 0)
         return jl_nothing;
-    if (!jl_is_concrete_type(rt) || !jl_datatype_isinlinealloc((jl_datatype_t*)rt, 0)) {
+    if (rkind == JL_CCA_KIND_BOXED) {
         jl_value_t *v = (jl_value_t*)(uintptr_t)r;
         if (v == NULL)
             jl_error("ccall: a result of object type is NULL");

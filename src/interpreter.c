@@ -204,42 +204,86 @@ static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSA
 }
 
 #if defined(_CPU_WASM_)
+// A ccall type with the static parameters of the running method substituted,
+// as codegen does before it lowers the call.
+static jl_value_t *foreigncall_type_in_env(jl_value_t *t, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (s->mi == NULL || !jl_is_method(s->mi->def.method) || s->sparam_vals == NULL ||
+            jl_svec_len(s->sparam_vals) == 0)
+        return t;
+    jl_value_t *sig = s->mi->def.method->sig;
+    if (!jl_is_unionall(sig) || !jl_has_typevar_from_unionall(t, (jl_unionall_t*)sig))
+        return t;
+    return jl_instantiate_type_in_env(t, (jl_unionall_t*)sig, jl_svec_data(s->sparam_vals));
+}
+
 // Expr(:foreigncall, target, rt, at, nreq, cc, args..., roots...)
 static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
 {
     if (nargs < 5)
         jl_error("malformed foreigncall expression");
-    size_t ncargs = nargs - 5;
-    jl_value_t **vals;
-    JL_GC_PUSHARGS(vals, ncargs + 3);
-    jl_value_t *target = args[0];
-    if (jl_is_expr(target) && ((jl_expr_t*)target)->head == jl_tuple_sym) {
-        // (name, library), either part an expression
-        size_t nparts = jl_expr_nargs(target);
-        if (nparts < 1 || nparts > 2)
-            jl_error("ccall function name tuple must have one or two elements");
-        for (size_t i = 0; i < nparts; i++)
-            vals[1 + i] = eval_value(jl_exprarg(target, i), s);
-        vals[0] = jl_f_tuple(NULL, &vals[1], nparts);
-    }
-    else if (jl_is_quotenode(target)) {
-        vals[0] = jl_quotenode_value(target);
-    }
-    else {
-        vals[0] = eval_value(target, s);
-    }
-    vals[1] = eval_value(args[1], s);
-    vals[2] = eval_value(args[2], s);
     JL_TYPECHK(ccall, long, args[3]);
     size_t nreq = jl_unbox_long(args[3]);
     JL_TYPECHK(ccall, quotenode, args[4]);
     jl_value_t *cc = jl_quotenode_value(args[4]);
-    size_t nused = jl_is_svec(vals[2]) ? jl_svec_len((jl_svec_t*)vals[2]) : 0;
-    if (nused > ncargs)
+    jl_value_t *target = NULL, *rt = NULL, *at = NULL;
+    JL_GC_PUSH3(&target, &rt, &at);
+    jl_value_t *tex = args[0];
+    if (jl_is_expr(tex) && ((jl_expr_t*)tex)->head == jl_tuple_sym) {
+        // (name, library), either part an expression
+        size_t nparts = jl_expr_nargs(tex);
+        if (nparts < 1 || nparts > 2)
+            jl_error("ccall function name tuple must have one or two elements");
+        jl_value_t *parts[2] = {NULL, NULL};
+        JL_GC_PUSH2(&parts[0], &parts[1]);
+        for (size_t i = 0; i < nparts; i++)
+            parts[i] = eval_value(jl_exprarg(tex, i), s);
+        target = jl_f_tuple(NULL, parts, nparts);
+        JL_GC_POP();
+    }
+    else if (jl_is_quotenode(tex)) {
+        target = jl_quotenode_value(tex);
+    }
+    else {
+        target = eval_value(tex, s);
+    }
+    rt = eval_value(args[1], s);
+    rt = foreigncall_type_in_env(rt, s);
+    at = eval_value(args[2], s);
+    JL_TYPECHK(ccall, simplevector, at);
+    size_t ncargs = jl_svec_len((jl_svec_t*)at);
+    if (ncargs > nargs - 5)
         jl_error("ccall: too few arguments");
-    for (size_t i = 0; i < nused; i++)
-        vals[3 + i] = eval_value(args[5 + i], s);
-    jl_value_t *r = jl_interpret_foreigncall(vals[0], vals[1], vals[2], nreq, cc, &vals[3], nused);
+    if (ncargs > JL_INTERP_CCALL_MAXARGS)
+        jl_errorf("ccall in interpreted code: at most %d arguments are supported", JL_INTERP_CCALL_MAXARGS);
+    int copied = 0;
+    for (size_t i = 0; i < ncargs; i++) {
+        jl_value_t *ti = jl_svecref(at, i);
+        jl_value_t *ti_env = foreigncall_type_in_env(ti, s);
+        if (ti_env != ti) {
+            if (!copied) {
+                JL_GC_PUSH1(&ti_env);
+                at = (jl_value_t*)jl_svec_copy((jl_svec_t*)at);
+                JL_GC_POP();
+                copied = 1;
+            }
+            jl_svecset(at, i, ti_env);
+        }
+    }
+    // the operands after the arguments only keep objects alive across the
+    // call; an integer there is a placeholder, as in codegen
+    size_t nops = nargs - 5;
+    jl_check_stack_limit(jl_current_task->ptls);
+    jl_value_t **vals;
+    JL_GC_PUSHARGS(vals, nops);
+    for (size_t i = 0; i < nops; i++) {
+        jl_value_t *op = args[5 + i];
+        if (i >= ncargs && jl_is_long(op))
+            continue;
+        vals[i] = eval_value(op, s);
+    }
+    jl_value_t *r = jl_interpret_foreigncall(target, rt, at, nreq, cc, vals, ncargs);
+    JL_GC_POP();
     JL_GC_POP();
     return r;
 }

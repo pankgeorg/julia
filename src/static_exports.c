@@ -90,6 +90,21 @@ void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT
     }
     return NULL;
 }
+
+int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT
+{
+    size_t nsyms = sizeof(jl_static_exported_data_symbols) / sizeof(jl_static_exported_data_symbols[0]);
+    for (size_t i = 0; i < nsyms; i++) {
+        if (strcmp(jl_static_exported_data_symbols[i].name, name) == 0)
+            return 1;
+    }
+    size_t ndata = sizeof(jl_static_exported_data_names) / sizeof(jl_static_exported_data_names[0]);
+    for (size_t i = 0; i < ndata; i++) {
+        if (strcmp(jl_static_exported_data_names[i], name) == 0)
+            return 1;
+    }
+    return 0;
+}
 #endif
 
 #endif // JL_LIBRARY_STATIC

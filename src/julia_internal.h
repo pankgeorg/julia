@@ -262,6 +262,7 @@ JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
 int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT;
 #if defined(_OS_WASI_)
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
+int jl_static_symbol_is_data(const char *name) JL_NOTSAFEPOINT;
 #endif
 
 //--------------------------------------------------
@@ -1075,6 +1076,7 @@ jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
 #if defined(_CPU_WASM_)
 // `ccall` and `@cfunction` in interpreted code, with evaluated operands
+#define JL_INTERP_CCALL_MAXARGS 6
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
 JL_NORETURN jl_value_t *jl_interpret_cfunction(jl_value_t *fobj, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT;
