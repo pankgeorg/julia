@@ -486,11 +486,11 @@ override OS := WINNT
 else ifneq (,$(findstring emscripten,$(XC_HOST)))
 override OS := emscripten
 override CROSS_COMPILE:=
-else ifneq (,$(findstring wasi,$(XC_HOST)))
-# WebAssembly with the WASI system interface, e.g. XC_HOST=wasm64-wasip1 or
-# wasm32-wasip1. Clang and LLVM's binary utilities are taken from
-# WASI_TOOLCHAIN_BINDIR (or PATH), the C library from WASI_SYSROOT (or the
-# compiler's default sysroot). Everything is linked statically into one module.
+else ifneq (,$(filter wasm32-wasip1 wasm64-wasip1,$(XC_HOST)))
+# WebAssembly with the WASI preview 1 system interface. Clang and LLVM's binary
+# utilities are taken from WASI_TOOLCHAIN_BINDIR (or PATH), the C library from
+# WASI_SYSROOT (or the compiler's default sysroot). Everything is linked
+# statically into one module.
 override OS := WASI
 override CROSS_COMPILE:=
 override DISABLE_LIBUNWIND := 1
@@ -1322,10 +1322,12 @@ OPENBLAS_DYNAMIC_ARCH:=1
 BINARY:=64
 endif
 
+ifeq ($(OS),WASI)
 ifeq ($(ARCH),wasm32)
 BINARY:=32
 else ifeq ($(ARCH),wasm64)
 BINARY:=64
+endif
 endif
 
 # Set MARCH-specific flags
