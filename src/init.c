@@ -243,6 +243,9 @@ static int jl_image_restored = 0;
 
 JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
+#ifdef _OS_WASI_
+    jl_wasm_sigint_close();
+#endif
     uv_tty_reset_mode();
 
     if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)

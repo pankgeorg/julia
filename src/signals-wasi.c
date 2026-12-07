@@ -15,16 +15,34 @@ extern JL_DLLEXPORT sig_atomic_t jl_signal_pending;
 // Set by the host through the "interrupt" export; read only by the mutator.
 static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
 
+// Nonzero from jl_install_sigint_handler, which runs only with
+// --handle-signals=yes once the runtime is up, until teardown begins. A
+// request made while it is zero stays pending.
+static int jl_wasm_sigint_open = 0;
+
 JL_WASM_HOST_EXPORT("interrupt") void jl_wasm_interrupt(void)
 {
     jl_wasm_interrupt_requested = 1;
 }
 
+void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
+{
+    jl_wasm_sigint_open = 0;
+}
+
 // An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
 // and delivered at the next poll unless signals are deferred. Interrupts in
-// quick succession are delivered even then (jl_check_force_sigint).
+// quick succession are delivered even then (jl_check_force_sigint). It is
+// delivered only where a handler can catch it.
 JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
 {
+    if (!jl_wasm_interrupt_requested && !jl_signal_pending)
+        return;
+    if (!jl_wasm_sigint_open || ptls->tid != 0)
+        return;
+    jl_task_t *ct = jl_current_task;
+    if (ct == NULL || ct->eh == NULL)
+        return;
     int force = 0;
     if (jl_wasm_interrupt_requested) {
         jl_wasm_interrupt_requested = 0;
@@ -35,7 +53,7 @@ JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
             force = jl_check_force_sigint();
         }
     }
-    if (!jl_signal_pending || ptls->tid != 0)
+    if (!jl_signal_pending)
         return;
     if (ptls->defer_signal && !force) {
         jl_safepoint_defer_sigint();
@@ -122,6 +140,7 @@ void jl_install_default_signal_handlers(void)
 
 JL_DLLEXPORT void jl_install_sigint_handler(void)
 {
+    jl_wasm_sigint_open = 1;
 }
 
 JL_DLLEXPORT int jl_repl_raise_sigtstp(void)
