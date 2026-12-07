@@ -29,7 +29,7 @@ get_group	both	WASI has no user database (ENOSYS)
 get_passwd	both	WASI has no user database (ENOSYS)
 get_passwd2	both	WASI has no user database (ENOSYS)
 getsockname_tcp	both	the local port of a connecting TCP socket reads as 0 (likely: Node assigns it only when it connects)
-iouring_pollhup	both	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
+iouring_pollhup	wasm32	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
 ip6_addr_link_local	both	no interface table: uv_if_indextoname returns the index as the name
 ip6_invalid_interface	both	no interface table: an unknown interface name is not rejected
 ipc_heavy_traffic_deadlock_bug	both	spawns the test runner itself as a child; the in-process runner has no helper mode
@@ -95,7 +95,6 @@ udp_multicast_interface	both	multicast options are not implemented (ENOPROTOOPT)
 udp_multicast_join	both	multicast membership is not implemented (ENOPROTOOPT)
 udp_no_autobind	both	option setters on an unbound UDP socket give ENOPROTOOPT, not EBADF
 udp_recv_in_a_row	both	the second read in a row returns 0 bytes, 10 expected (not investigated)
-udp_sendmmsg_error	both	a connected UDP send to a closed port is not reported as ECONNREFUSED (Node does not surface ICMP errors)
 we_get_signal	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signal_one_shot	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signals	both	raise() is the C library's emulation and terminates: it does not reach the host
