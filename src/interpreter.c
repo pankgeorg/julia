@@ -254,8 +254,6 @@ static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter
     size_t ncargs = jl_svec_len((jl_svec_t*)at);
     if (ncargs > nargs - 5)
         jl_error("ccall: too few arguments");
-    if (ncargs > JL_INTERP_CCALL_MAXARGS)
-        jl_errorf("ccall in interpreted code: at most %d arguments are supported", JL_INTERP_CCALL_MAXARGS);
     int copied = 0;
     for (size_t i = 0; i < ncargs; i++) {
         jl_value_t *ti = jl_svecref(at, i);

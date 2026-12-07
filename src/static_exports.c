@@ -130,10 +130,17 @@ void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT
     return sym ? sym->address : NULL;
 }
 
-// The wasm type of a linked function, or NULL if it is unknown
+// The wasm type of a linked function, or NULL if it is unknown. A runtime
+// function may be linked only under its internal name (ijl_ for jl_).
 const char *jl_static_symbol_signature(const char *name) JL_NOTSAFEPOINT
 {
     const jl_linked_symbol_t *sym = jl_find_linked_symbol(name);
+    if (sym == NULL && strncmp(name, "jl_", 3) == 0 && strlen(name) < 256) {
+        char internal[257];
+        internal[0] = 'i';
+        strcpy(internal + 1, name);
+        sym = jl_find_linked_symbol(internal);
+    }
     return sym ? sym->signature : NULL;
 }
 
