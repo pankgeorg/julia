@@ -150,6 +150,7 @@ HEADERS := $(PUBLIC_HEADERS) $(addprefix $(SRCDIR)/,julia_internal.h options.h t
 PUBLIC_HEADERS += $(addprefix $(SRCDIR)/,julia_gcext.h)
 PUBLIC_HEADER_TARGETS := $(addprefix $(build_includedir)/julia/,$(notdir $(PUBLIC_HEADERS)) $(UV_HEADERS))
 
+ifeq ($(USE_LLVM),1)
 LLVM_LDFLAGS := $(shell $(LLVM_CONFIG_HOST) --ldflags)
 LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG_HOST) --cxxflags)
 LLVM_CFLAGS := $(shell $(LLVM_CONFIG_HOST) --cflags)
@@ -165,6 +166,10 @@ endif
 # llvm-config --cxxflags does not return -DNDEBUG
 ifeq ($(shell $(LLVM_CONFIG_HOST) --assertion-mode),OFF)
 LLVM_CXXFLAGS += -DNDEBUG
+endif
+else
+FLAGS_COMMON += -DJL_NO_LLVM
+JCXXFLAGS_COMMON += -fno-exceptions
 endif
 
 ifeq ($(JULIACODEGEN),LLVM)
@@ -201,8 +206,10 @@ endif # JULIACODEGEN == LLVM
 
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
 CG_LLVMLINK := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(CG_LLVMLINK))
+ifeq ($(USE_LLVM),1)
 RT_LLVM_LINK_ARGS := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(shell $(LLVM_CONFIG_HOST) --libs $(RT_LLVM_LIBS) --system-libs --link-static))
 RT_LLVMLINK += $(LLVM_LDFLAGS) $(RT_LLVM_LINK_ARGS)
+endif
 ifeq ($(OS), WINNT)
 RT_LLVMLINK += -luuid -lole32
 endif
@@ -300,12 +307,20 @@ default: $(JULIA_BUILD_MODE) # contains either "debug" or "release"
 all: debug release
 
 .PHONY: release debug
+ifeq ($(OS),WASI)
+HOST_FLISP_BOOT := $(FLISPDIR)/flisp.boot
+HEADERS += $(FLISP_DEP_HEADERS)
+release debug: %: libjulia-internal-% regenerate-compile_commands
+else
 release debug: %: libjulia-internal-% libjulia-codegen-% regenerate-compile_commands
+endif
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
+ifeq ($(USE_LLVM),1)
 LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
+endif
 
 # Generate the DTrace header file, while also renaming the macros from
 # JULIA_ to JL_PROBE to clearly delinate them.
@@ -492,14 +507,14 @@ $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvmcalltest.cpp $(LLV
 .PHONY: julia_flisp.boot.inc.phony
 julia_flisp.boot.inc.phony: $(BUILDDIR)/julia_flisp.boot.inc
 
-$(BUILDDIR)/julia_flisp.boot.inc: $(BUILDDIR)/julia_flisp.boot $(FLISP_EXECUTABLE_release)
+$(BUILDDIR)/julia_flisp.boot.inc: $(BUILDDIR)/julia_flisp.boot $(FLISP_EXECUTABLE_release) $(HOST_FLISP_BOOT)
 	@$(call PRINT_FLISP, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	  $(call spawn,$(FLISP_EXECUTABLE_release)) $(call cygpath_w,$(SRCDIR)/bin2hex.scm) < $< > $$TMPFILE; \
 	  mv $$TMPFILE $@)
 
 $(BUILDDIR)/julia_flisp.boot: $(addprefix $(SRCDIR)/,jlfrontend.scm flisp/aliases.scm flisp/profile.scm \
 		julia-parser.scm julia-syntax.scm match.scm utils.scm ast.scm macroexpand.scm mk_julia_flisp_boot.scm) \
-		$(FLISP_EXECUTABLE_release)
+		$(FLISP_EXECUTABLE_release) $(HOST_FLISP_BOOT)
 	@$(call PRINT_FLISP, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	  $(call spawn,$(FLISP_EXECUTABLE_release)) \
 		$(call cygpath_w,$(SRCDIR)/mk_julia_flisp_boot.scm) $(call cygpath_w,$(dir $<)) $(notdir $<) $(call cygpath_w,$$TMPFILE); \
@@ -572,6 +587,25 @@ $(addprefix $(BUILDDIR)/,APInt.o APInt.dbg.obj APInt.static.o APInt.static.dbg.o
 $(addprefix $(BUILDDIR)/,runtime_intrinsics.o runtime_intrinsics.dbg.obj runtime_intrinsics.static.o runtime_intrinsics.static.dbg.obj): $(SRCDIR)/processor.h
 
 # archive library file rules
+ifeq ($(OS),WASI)
+SUPPORT_INPUTS := $(wildcard $(addprefix $(SRCDIR)/support/,*.h *.c *.inc)) $(SRCDIR)/support/Makefile
+FLISP_INPUTS := $(wildcard $(addprefix $(SRCDIR)/flisp/,*.h *.c)) $(SRCDIR)/flisp/Makefile
+HOST_FLISP_PREFIX := $(build_prefix)/host
+HOST_FLISP_HEADERS := $(call libuv_headers,$(HOST_FLISP_PREFIX)/include) $(HOST_FLISP_PREFIX)/include/utf8proc.h
+
+$(BUILDDIR)/support/libsupport.a $(BUILDDIR)/support/libsupport-debug.a: $(SUPPORT_INPUTS) $(FLISP_DEP_HEADERS)
+	$(MAKE) -C $(SRCDIR)/support BUILDDIR='$(abspath $(BUILDDIR)/support)' '$(abspath $@)'
+
+$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/flisp/libflisp-debug.a: $(BUILDDIR)/flisp/libflisp%.a: $(FLISP_INPUTS) $(FLISP_DEP_HEADERS) $(BUILDDIR)/support/libsupport%.a
+	$(MAKE) -C $(SRCDIR)/flisp BUILDDIR='$(abspath $(BUILDDIR)/flisp)' '$(abspath $@)'
+
+$(HOST_FLISP_BOOT): $(SRCDIR)/flisp/flisp.boot
+	$(MAKE) -C $(BUILDDIR)/flisp BUILDDIR=. host/flisp.boot
+
+$(FLISP_EXECUTABLE_release): $(FLISP_INPUTS) $(SUPPORT_INPUTS) $(HOST_FLISP_HEADERS) \
+		$(HOST_FLISP_PREFIX)/lib/libuv.a $(HOST_FLISP_PREFIX)/lib/libutf8proc.a | $(HOST_FLISP_BOOT)
+	$(MAKE) -C $(BUILDDIR)/flisp BUILDDIR=. host/flisp$(BUILD_EXE)
+else
 $(BUILDDIR)/support/libsupport.a: $(addprefix $(SRCDIR)/support/,*.h *.c *.S *.inc) $(SRCDIR)/support/*.c
 	$(MAKE) -C $(SRCDIR)/support BUILDDIR='$(abspath $(BUILDDIR)/support)'
 
@@ -589,6 +623,7 @@ $(BUILDDIR)/flisp/libflisp.a: $(addprefix $(SRCDIR)/flisp/,*.h *.c) $(BUILDDIR)/
 
 $(BUILDDIR)/flisp/libflisp-debug.a: $(addprefix $(SRCDIR)/,flisp/*.h flisp/*.c) $(BUILDDIR)/support/libsupport-debug.a $(BUILDDIR)/julia.expmap
 	$(MAKE) -C $(SRCDIR)/flisp debug BUILDDIR='$(abspath $(BUILDDIR)/flisp)'
+endif
 
 $(BUILDDIR)/julia_version.h: $(JULIAHOME)/VERSION
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
@@ -635,8 +670,13 @@ $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_MINOR_SHLIB_EXT): $(BUILDDI
 # Fold in the support archives, so consumers only add the sysimage object and
 # the external libraries (libunwind, zstd, ...); `-l` system
 # libraries are left to the consumer.
+ifeq ($(OS),WASI)
+STATIC_LIBS := $(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/support/libsupport.a
+STATIC_DEBUG_LIBS := $(BUILDDIR)/flisp/libflisp-debug.a $(BUILDDIR)/support/libsupport-debug.a
+else
 STATIC_LIBS := $(filter %.a,$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/support/libsupport.a $(LIBUV) $(LIBUTF8PROC) $(LIBTARGET_PARSING))
 STATIC_DEBUG_LIBS := $(filter %.a,$(BUILDDIR)/flisp/libflisp-debug.a $(BUILDDIR)/support/libsupport-debug.a $(LIBUV) $(LIBUTF8PROC) $(LIBTARGET_PARSING))
+endif
 # $(1): objects, $(2): archives to fold in
 ifeq ($(OS),Darwin)
 static_archive = libtool -static -o $@ $(1) $(2)
@@ -651,6 +691,10 @@ $(build_libdir)/libjulia-internal-debug.a: $(STATIC_DOBJS) $(STATIC_DEBUG_LIBS)
 	@rm -rf $@
 	@$(call PRINT_LINK, $(call static_archive,$(STATIC_DOBJS),$(STATIC_DEBUG_LIBS)))
 
+ifeq ($(OS),WASI)
+libjulia-internal-release: $(build_libdir)/libjulia-internal.a
+libjulia-internal-debug: $(build_libdir)/libjulia-internal-debug.a
+else
 ifneq ($(OS), WINNT)
 $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_SHLIB_EXT) $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_SHLIB_EXT): $(build_shlibdir)/libjulia-internal%.$(JL_MAJOR_SHLIB_EXT): \
 		$(build_shlibdir)/libjulia-internal%.$(JL_MAJOR_MINOR_SHLIB_EXT)
@@ -665,6 +709,7 @@ libjulia-internal-debug: $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_SH
 endif
 libjulia-internal-release: $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_MINOR_SHLIB_EXT) $(build_libdir)/libjulia-internal.a
 libjulia-internal-debug: $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_MINOR_SHLIB_EXT) $(build_libdir)/libjulia-internal-debug.a
+endif
 libjulia-internal-debug libjulia-internal-release: $(PUBLIC_HEADER_TARGETS)
 
 ifneq ($(USE_SYSTEM_LMDB),1)

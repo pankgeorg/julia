@@ -571,9 +571,24 @@ endif # OS Linux
 
 ifeq ($(OS), WASI)
 # No code generator in the module: Julia code runs from the image or in the interpreter.
-JULIACODEGEN := none
+JULIACODEGEN ?= none
+USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
+override USE_CROSS_FLISP := 1
+# Host tools use their own configuration and share the target build's jobserver.
+host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \
+	CPPFLAGS CFLAGS CXXFLAGS FFLAGS FCFLAGS ASFLAGS LDFLAGS CXXLDFLAGS LDLIBS LIBS \
+	JL_CPPFLAGS JL_CFLAGS JL_CXXFLAGS JL_LDFLAGS JLDFLAGS JLIBLDFLAGS \
+	CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX \
+	PKG_CONFIG PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH \
+	WASI_SYSROOT WASI_TOOLCHAIN_BINDIR MAKEOVERRIDES GNUMAKEFLAGS
+host_make = env $(addprefix -u ,$(host_make_unset)) \
+	$(strip $(foreach v,$(filter-out $(host_make_unset),$(.VARIABLES)),\
+		$(if $(filter command,$(origin $(v))),-u $(call shell_escape,$(v))))) \
+	$(addprefix -u ,$(filter USE_BINARYBUILDER USE_BINARYBUILDER_%,$(.VARIABLES))) \
+	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
 else
 JULIACODEGEN := LLVM
+USE_LLVM ?= 1
 endif
 
 # flag for disabling assertions
@@ -1578,6 +1593,9 @@ else
   LIBUTF8PROC := $(build_libdir)/libutf8proc.a
   UTF8PROC_INC := $(build_includedir)
 endif
+
+libuv_headers = $(1)/uv.h $(wildcard $(1)/uv/*.h)
+FLISP_DEP_HEADERS = $(call libuv_headers,$(LIBUV_INC)) $(UTF8PROC_INC)/utf8proc.h
 
 LIBTARGET_PARSING := $(build_libdir)/libtarget_parsing.a
 
