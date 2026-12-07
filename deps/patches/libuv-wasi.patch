@@ -1252,10 +1252,10 @@ index 00000000..7518f63e
 +}
 diff --git a/src/unix/wasi-host.h b/src/unix/wasi-host.h
 new file mode 100644
-index 00000000..479d430b
+index 00000000..87ea97dd
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,455 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1283,21 +1283,17 @@ index 00000000..479d430b
 + * preview1. Everything else goes through three functions imported from one
 + * module, named by UV_WASI_HOST_MODULE:
 + *
-+ *   poll(events: P, capacity: u32, token: u64) -> i32
-+ *     Writes at most `capacity` (at least 1) event records to `events` and
-+ *     returns their number, or a negated WASI errno. Never blocks.
-+ *     With token 0 it is a loop poll, which receives every event except the
-+ *     terminal events of synchronous operations. With a nonzero token it
-+ *     receives only the terminal event of the synchronous operation started
-+ *     with that token (capacity 1 suffices).
-+ *
 + *   wait(deadline: u64, events: P, capacity: u32, token: u64) -> i32
-+ *     As poll, but when there is no event it blocks until there is one or
++ *     Writes at most `capacity` (at least 1) event records to `events` and
++ *     returns their number, or a negated WASI errno. With token 0 it is a
++ *     loop poll, which receives every event except the terminal events of
++ *     synchronous operations. With a nonzero token it receives only the
++ *     terminal event of the synchronous operation started with that token
++ *     (capacity 1 suffices). With deadline 0 it lets the host's own event
++ *     loop run once, then returns the events there are, possibly none.
++ *     Otherwise, when there is no event, it blocks until there is one or
 + *     the monotonic clock (that of WASI clock_time_get(MONOTONIC)) reaches
 + *     `deadline` ns, UINT64_MAX meaning no limit.
-+ *
-+ *   yield() -> ()
-+ *     Lets the host's own event loop run once, then returns.
 + *
 + *   wake() -> ()
 + *     Sets a sticky wake flag. The next loop poll returns a WAKE event at
@@ -1310,19 +1306,23 @@ index 00000000..479d430b
 + *     or a negated WASI errno. The host copies everything it needs from
 + *     `req` (and the buffers it points to) before returning. With
 + *     UV__WASI_IO_SYNC set in `op` the operation is synchronous: its
-+ *     terminal event goes only to a wait with the same token.
++ *     terminal event goes only to a wait or EVENTS with the same token.
++ *     The operation UV__WASI_OP_EVENTS takes the events there are without
++ *     waiting, by wait's rules for `token`: `res` receives at most
++ *     res_cap / 24 (at least 1) event records, and io returns their number.
 + *
-+ * Suspension. wait and yield are the imports of this module the host may
-+ * make suspend the caller (with JSPI, every call of them is a suspension
-+ * point), so they may be called only from an entry the host can suspend;
-+ * poll, wake and io never suspend and may be called from any entry. libuv
-+ * calls them only where it may block: wait in a loop poll of UV_RUN_DEFAULT
-+ * or UV_RUN_ONCE with nothing ready, and for a synchronous operation the
-+ * host has not completed yet (uv_tcp_bind, uv_udp_bind, uv_spawn, and
-+ * uv_getaddrinfo or uv_getnameinfo without a callback); yield in a loop
-+ * poll of UV_RUN_DEFAULT or UV_RUN_ONCE that has not let the host run for
-+ * a millisecond, so that a loop that always has an event ready does not
-+ * starve the host. A loop poll of UV_RUN_NOWAIT never suspends. Letting the
++ * Suspension. wait is the one import of this module the host may make
++ * suspend the caller (with JSPI, every call of it is a suspension point,
++ * even one that finds an event ready), so it may be called only from an
++ * entry the host can suspend; wake and io, EVENTS included, never suspend
++ * and may be called from any entry. libuv takes the events there are with
++ * EVENTS and calls wait only where it may block: in a loop poll of
++ * UV_RUN_DEFAULT or UV_RUN_ONCE with nothing ready, and for a synchronous
++ * operation the host has not completed yet (uv_tcp_bind, uv_udp_bind,
++ * uv_spawn, and uv_getaddrinfo or uv_getnameinfo without a callback); and
++ * with deadline 0 in a loop poll of UV_RUN_DEFAULT or UV_RUN_ONCE that has
++ * not let the host run for a millisecond, so that a loop that always has
++ * an event ready does not starve the host. A loop poll of UV_RUN_NOWAIT never suspends. Letting the
 + * host run while the module computes outside libuv is the business of the
 + * module's scheduler. (Preview1 imports that may wait, such as fd_read and
 + * poll_oneoff, are a separate matter of the host.)
@@ -1330,7 +1330,7 @@ index 00000000..479d430b
 + * Executions. The module may run several executions (engine stacks) over
 + * one linear memory. The execution that makes a loop poll owns the poll
 + * until it returns; at most one loop poll blocks at a time, and a second
-+ * blocking loop poll fails with -EBUSY. Synchronous waits are keyed by
++ * blocking loop poll (deadline not 0) fails with -EBUSY. Synchronous waits are keyed by
 + * their tokens and may block alongside a loop poll and each other. While an
 + * execution is suspended others may run and move the linear stack pointer
 + * (__stack_pointer); the waiting execution restores its own value when
@@ -1355,15 +1355,11 @@ index 00000000..479d430b
 +#define UV__WASI_IMPORT(name)                                                 \
 +  __attribute__((import_module(UV_WASI_HOST_MODULE), import_name(name)))
 +
-+UV__WASI_IMPORT("poll")
-+int32_t uv__wasi_host_poll(void* events, uint32_t capacity, uint64_t token);
 +UV__WASI_IMPORT("wait")
 +int32_t uv__wasi_host_wait_import(uint64_t deadline,
 +                                  void* events,
 +                                  uint32_t capacity,
 +                                  uint64_t token);
-+UV__WASI_IMPORT("yield")
-+void uv__wasi_host_yield_import(void);
 +UV__WASI_IMPORT("wake")
 +void uv__wasi_host_wake(void);
 +UV__WASI_IMPORT("io")
@@ -1520,7 +1516,9 @@ index 00000000..479d430b
 +  /* {token u64} -> {} ; no further events carry token, and a result kept
 +   * for it is released. For objects that go away (a closed process
 +   * handle, a stopped watch). */
-+  UV__WASI_OP_FORGET = 29
++  UV__WASI_OP_FORGET = 29,
++  /* {} -> event records (see io above); returns their number. */
++  UV__WASI_OP_EVENTS = 30
 +};
 +
 +enum {
@@ -1662,7 +1660,7 @@ index 00000000..479d430b
 +
 +/* Guest side. */
 +
-+/* Takes the events there are with poll; if none, and deadline is not 0,
++/* Takes the events there are with EVENTS; if none, and deadline is not 0,
 + * blocks in wait and restores the linear stack pointer the calling
 + * execution had (see Executions above). Aborts if the host returns more
 + * events than `capacity`. */
@@ -1671,9 +1669,10 @@ index 00000000..479d430b
 +                       uint32_t capacity,
 +                       uint64_t token);
 +
-+/* Calls yield if the host has not run (in wait or yield) for a millisecond,
-+ * restoring the linear stack pointer as uv__wasi_host_wait does. */
-+void uv__wasi_host_yield(void);
++/* If the host has not run (in wait) for a millisecond, calls wait with
++ * deadline 0 for a loop poll and returns the events it gave, restoring the
++ * linear stack pointer as uv__wasi_host_wait does; otherwise returns 0. */
++int uv__wasi_host_yield(void* events, uint32_t capacity);
 +
 +/* Submits op as a synchronous operation; when it pends, waits for its
 + * terminal event, which no loop poll receives. Returns 0 or a UV_E* error;
@@ -2263,10 +2262,10 @@ index 00000000..314ea8f5
 +}
 diff --git a/src/unix/wasi-syscalls.c b/src/unix/wasi-syscalls.c
 new file mode 100644
-index 00000000..d6eb892c
+index 00000000..6c1d2fd3
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.c
-@@ -0,0 +1,776 @@
+@@ -0,0 +1,786 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2313,7 +2312,7 @@ index 00000000..d6eb892c
 +
 +int uv__wasi_may_suspend;
 +
-+/* When the host last ran its own event loop (in wait or yield). */
++/* When the host last ran its own event loop (in wait). */
 +static uint64_t uv__wasi_host_ran;
 +
 +__attribute__((noinline)) int uv__wasi_host_wait(uint64_t deadline,
@@ -2323,7 +2322,12 @@ index 00000000..d6eb892c
 +  void* sp;
 +  int r;
 +
-+  r = uv__wasi_host_poll(events, capacity, token);
++  r = uv__wasi_host_io(UV__WASI_OP_EVENTS,
++                       NULL,
++                       0,
++                       events,
++                       (size_t) capacity * sizeof(uv__wasi_event_t),
++                       token);
 +  if (r == 0 && deadline != 0) {
 +    sp = __stack_pointer;
 +    r = uv__wasi_host_wait_import(deadline, events, capacity, token);
@@ -2336,15 +2340,20 @@ index 00000000..d6eb892c
 +}
 +
 +
-+__attribute__((noinline)) void uv__wasi_host_yield(void) {
++__attribute__((noinline)) int uv__wasi_host_yield(void* events,
++                                                  uint32_t capacity) {
 +  void* sp;
++  int r;
 +
 +  if (uv__hrtime(UV_CLOCK_FAST) - uv__wasi_host_ran < 1000000)
-+    return;
++    return 0;
 +  sp = __stack_pointer;
-+  uv__wasi_host_yield_import();
++  r = uv__wasi_host_wait_import(0, events, capacity, 0);
 +  __stack_pointer = sp;
 +  uv__wasi_host_ran = uv__hrtime(UV_CLOCK_FAST);
++  if (r > (int) capacity)
++    abort();
++  return r;
 +}
 +
 +
@@ -3498,10 +3507,10 @@ index 00000000..6afa8a36
 +}
 diff --git a/src/unix/wasi.c b/src/unix/wasi.c
 new file mode 100644
-index 00000000..b0263cf9
+index 00000000..da8755b5
 --- /dev/null
 +++ b/src/unix/wasi.c
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,857 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -3960,9 +3969,16 @@ index 00000000..b0263cf9
 +    else
 +      deadline = uv__hrtime(UV_CLOCK_PRECISE) + (uint64_t) timeout * 1000000;
 +
-+    if (may_suspend)
-+      uv__wasi_host_yield();
-+    if (n < UV__WASI_EVENTS) {
++    /* One take from the host per poll, so that it reports a descriptor's
++     * readiness at most once: what the yield gave, or else the wait's. */
++    k = 0;
++    if (may_suspend && n < UV__WASI_EVENTS) {
++      k = uv__wasi_host_yield(events + n, UV__WASI_EVENTS - n);
++      if (k < 0)
++        abort();
++      n += k;
++    }
++    if (k == 0 && n < UV__WASI_EVENTS) {
 +      k = uv__wasi_host_wait(deadline, events + n, UV__WASI_EVENTS - n, 0);
 +      if (k < 0)
 +        abort();

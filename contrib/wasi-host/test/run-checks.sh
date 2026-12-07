@@ -22,6 +22,9 @@ WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
 export W3_NODE="$NODE" W3_HOST="$HOST"
+# The runtime's host import module, as deps/libuv.mk reads it.
+MODULE=$(sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' "$HERE/../../../src/wasm-host.h")
+[ -n "$MODULE" ] || { echo "src/wasm-host.h defines no JL_WASM_HOST_MODULE"; exit 1; }
 failed=()
 
 check() { # name command...
@@ -65,7 +68,7 @@ for W in 64 32; do
   check "wasm$W t7-module: a module that names two host modules is refused" bash -c \
     "! '$NODE' '$HOST' '$WORK/t7-two-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
   check "wasm$W t7-module: --module-name must match the module" bash -c \
-    "! '$NODE' '$HOST' --module-name=julia_host '$WORK/t7-module-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"julia_host\"' err.txt"
+    "! '$NODE' '$HOST' --module-name=$MODULE '$WORK/t7-module-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
   if [ $LIBUV_TESTS = 1 ]; then
     check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" $W "$LIBUV_SRC" "$lib" "$WORK/libuv-tests-$W"
   fi

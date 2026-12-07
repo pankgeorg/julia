@@ -7,9 +7,8 @@
 // The module sees the host's standard streams as descriptors 0-2, the root
 // directory preopened as "/" (descriptor 3), and the host's environment
 // with PWD set to the host's working directory. Its libuv imports come from
-// the one import module, other than WASI's, that imports poll, wait, wake,
-// io or yield; its name is read from the module (--module-name only checks
-// it).
+// the one import module, other than WASI's, that imports wait, wake or io;
+// its name is read from the module (--module-name only checks it).
 // --trace logs each call of that module to standard error.
 //
 // Exit status: the module's, or 1 when the host detects a failure (a trap,
@@ -52,7 +51,7 @@ export function memoryIs64(bytes) {
 }
 
 const PREVIEW1 = 'wasi_snapshot_preview1';
-const HOST_NAMES = new Set(['poll', 'wait', 'wake', 'io', 'yield']);
+const HOST_NAMES = new Set(['wait', 'wake', 'io']);
 
 // The name of the import module through which `module` reaches the host
 // (null if it imports none of the host's functions). Throws if more than

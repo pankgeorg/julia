@@ -4,11 +4,11 @@
 // src/unix/wasi-host.h. Records are little-endian with explicit widths;
 // pointers and sizes inside records are the module's width.
 //
-// wait() and yield() are suspending imports (JSPI): every call of them is a
-// suspension point, so libuv calls wait only to block, after poll() found
-// nothing, and yield only from a loop poll that may block. poll, wake and io
-// never suspend and may be called from an export that was not made
-// suspendable. The host never suspends the module on its own.
+// wait() is the one suspending import (JSPI): every call of it is a
+// suspension point, so libuv calls it only to block, after io(EVENTS) found
+// nothing, or with deadline 0 to let the host run from a loop poll that may
+// block. wake and io never suspend and may be called from an export that was
+// not made suspendable. The host never suspends the module on its own.
 
 import { E, POLL, KIND, PipeEnd, unsigned } from './kernel.mjs';
 
@@ -18,6 +18,7 @@ const OP = {
   KILL: 13, GETADDRINFO: 14, GETNAMEINFO: 15, TAKE: 16, CANCEL: 17, POLL: 18,
   FDINFO: 19, TTY_MODE: 20, TTY_SIZE: 21, SIGNAL: 22, FS_WATCH: 23,
   FS_UNWATCH: 24, SYSINFO: 25, DUP: 26, SHUTDOWN: 27, NREAD: 28, FORGET: 29,
+  EVENTS: 30,
 };
 const EV = { WAKE: 0, READY: 1, DONE: 2, EXIT: 3, FS: 4 };
 const DONE = 0, PENDING = 1;
@@ -183,18 +184,14 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     return token === 0n ? () => collect(events, cap) : () => collectSync(events, token);
   };
 
-  function poll(events, cap, token) {
-    const take = taker(events, cap, token);
-    return take === null ? -E.INVAL : take();
-  }
-
   function wait(deadline, events, cap, token) {
     deadline = BigInt.asUintN(64, deadline);
     token = BigInt.asUintN(64, token);
     const take = taker(events, cap, token);
     if (take === null) return -E.INVAL;
+    if (deadline === 0n) return yieldToHost().then(take);
     const n = take();
-    if (n > 0 || deadline === 0n) return n;
+    if (n > 0) return n;
     if (token === 0n) {
       if (polling) return -E.BUSY;
       polling = true;
@@ -212,13 +209,13 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     })();
   }
 
+  // Lets the host's event loop run once.
+  const yieldToHost = () => new Promise((resolve) => sys.setImmediate(resolve));
+
   function wake() {
     woken = true;
     k.notify();
   }
-
-  // Lets the host's event loop run once; suspends the caller.
-  const yieldToHost = () => new Promise((resolve) => sys.setImmediate(resolve));
 
   const sock = (fd) => {
     const d = k.get(fd);
@@ -513,6 +510,10 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       return DONE;
     },
     [OP.FORGET](req) { forget(mem.u64(req)); return DONE; },
+    [OP.EVENTS](req, res, token, resCap) {
+      const take = taker(res, Math.floor(resCap / EVENT_SIZE), token);
+      return take === null ? -E.INVAL : take();
+    },
   };
 
   function forget(token) {
@@ -532,6 +533,7 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     if (!h) return -E.NOSYS;
     token = BigInt.asUintN(64, token);
     const sync = (op & IO_SYNC) !== 0;
+    if (sync && (op & ~IO_SYNC) === OP.EVENTS) return -E.INVAL;
     if (sync) {
       if (token === 0n || syncOps.has(token) || syncDone.has(token)) return -E.INVAL;
       syncOps.add(token);
@@ -541,13 +543,7 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     return r;
   }
 
-  return {
-    poll,
-    wait: new WebAssembly.Suspending(wait),
-    wake,
-    io,
-    yield: new WebAssembly.Suspending(yieldToHost),
-  };
+  return { wait: new WebAssembly.Suspending(wait), wake, io };
 }
 
 export { KIND };
