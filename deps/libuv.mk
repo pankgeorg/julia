@@ -19,26 +19,7 @@ ifneq ($(CLDFLAGS)$(SANITIZE_LDFLAGS),)
 $(LIBUV_BUILDDIR)/build-configured: LDFLAGS:=$(LDFLAGS) $(CLDFLAGS) $(SANITIZE_LDFLAGS)
 endif
 
-ifeq ($(OS), WASI)
-# The WASI backend reaches the host through one import module. Its name must
-# be the runtime's (JL_WASM_HOST_MODULE in src/wasm-host.h).
-LIBUV_WASI_HOST_MODULE ?= julia_host
-
-$(SRCCACHE)/$(LIBUV_SRC_DIR)/libuv-wasi.patch-applied: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libuv-wasi.patch
-	echo 1 > $@
-
-$(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/libuv-wasi.patch-applied
-	mkdir -p $(dir $@)
-	cd $(dir $@) && $(CMAKE) $(dir $<) $(CMAKE_GENERATOR_COMMAND) $(CMAKE_COMMON) \
-		-DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_SHARED=OFF -DBUILD_TESTING=OFF \
-		-DUV_WASI_HOST_MODULE=$(LIBUV_WASI_HOST_MODULE)
-	echo 1 > $@
-
-$(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
-	$(MAKE) -C $(dir $<) $(UV_MFLAGS)
-	echo 1 > $@
-else ifeq ($(OS), emscripten)
+ifeq ($(OS), emscripten)
 $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted
 	mkdir -p $(dir $@)
 	cd $(dir $@) && cmake -E env \
@@ -51,7 +32,7 @@ $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracte
 $(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
 	emmake $(MAKE) -C $(dir $<) $(UV_MFLAGS)
 	echo 1 > $@
-else
+else ifneq ($(OS), WASI)
 $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted
 	touch -c $(SRCCACHE)/$(LIBUV_SRC_DIR)/aclocal.m4 # touch a few files to prevent autogen from getting called
 	touch -c $(SRCCACHE)/$(LIBUV_SRC_DIR)/Makefile.in
@@ -59,6 +40,27 @@ $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracte
 	mkdir -p $(dir $@)
 	cd $(dir $@) && \
 	$(dir $<)/configure --with-pic $(CONFIGURE_COMMON) $(UV_FLAGS)
+	echo 1 > $@
+
+$(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
+	$(MAKE) -C $(dir $<) $(UV_MFLAGS)
+	echo 1 > $@
+endif
+
+ifeq ($(OS), WASI)
+# The WASI backend reaches the host through one import module. Its name must
+# be the runtime's (JL_WASM_HOST_MODULE in src/wasm-host.h).
+LIBUV_WASI_HOST_MODULE ?= julia_host
+
+$(SRCCACHE)/$(LIBUV_SRC_DIR)/libuv-wasi.patch-applied: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted | $(SRCDIR)/patches/libuv-wasi.patch
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libuv-wasi.patch
+	echo 1 > $@
+
+$(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/libuv-wasi.patch-applied
+	mkdir -p $(dir $@)
+	cd $(dir $@) && $(CMAKE) $(dir $<) $(CMAKE_GENERATOR_COMMAND) $(CMAKE_COMMON) \
+		-DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_SHARED=OFF -DBUILD_TESTING=OFF \
+		-DUV_WASI_HOST_MODULE=$(LIBUV_WASI_HOST_MODULE)
 	echo 1 > $@
 
 $(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
