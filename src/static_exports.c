@@ -50,6 +50,9 @@ JL_RUNTIME_EXPORTED_FUNCS(JL_STATIC_ALIAS)
 #include "julia_gcext.h"
 #include "jl_exported_funcs.inc"
 
+// No loader library: its public copy of the small-typeof table (cli/jl_exports.h).
+JL_DLLEXPORT jl_datatype_t *jl_small_typeof[(jl_max_tags << 4) / sizeof(jl_datatype_t*)];
+
 typedef struct {
     const char *name;
     void *address;

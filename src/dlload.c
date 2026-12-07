@@ -175,6 +175,9 @@ int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT
 {
 #if defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_) || defined(_COMPILER_MSAN_ENABLED_)
     return 1;
+#elif defined(_OS_WASI_)
+    (void)recheck;
+    return 0;
 #else
     static _Atomic(int) detected_ = -1;
     int detected = jl_atomic_load_relaxed(&detected_);
@@ -295,6 +298,9 @@ static void jl_dlopen_throw(int err, const char *filename) {
 #ifdef _OS_WINDOWS_
     char reason[256];
     win32_formatmessage(err, reason, sizeof(reason));
+#elif defined(_OS_WASI_)
+    (void)err;
+    const char *reason = "libraries are linked into the module and cannot be loaded at run time";
 #else
     const char *reason = dlerror();
 #endif
@@ -320,6 +326,8 @@ int jl_dlclose(void *handle)
         return -1;
     }
     return !FreeLibrary((HMODULE) handle);
+#elif defined(_OS_WASI_)
+    return handle == (void*)&jl_module_handle ? 0 : -1;
 #else
     if (!handle) {
         dlerror(); /* Reset error status. */
