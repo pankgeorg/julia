@@ -15,7 +15,6 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/MathExtras.h>
-#include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
@@ -44,13 +43,9 @@ constexpr uint32_t JuliaRuntimeLayout::*LayoutFields[] = {
 #undef LAYOUT_FIELD
 };
 
-bool isRuntimeTarget(const Module &M) {
-    const Triple &target = M.getTargetTriple();
-    if (target.str().empty())
-        return true;
-    static const Triple host(sys::getProcessTriple());
-    return target.getArch() == host.getArch() && target.getSubArch() == host.getSubArch() &&
-           target.getOS() == host.getOS() && target.getEnvironment() == host.getEnvironment();
+bool hasNativePointerSize(const Module &M) {
+    const auto &DL = M.getDataLayout();
+    return DL.isDefault() || DL.getPointerSize() == sizeof(void*);
 }
 
 uint32_t layoutInt(const MDNode &node, unsigned index) {
@@ -65,8 +60,8 @@ uint32_t layoutInt(const MDNode &node, unsigned index) {
 JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
     auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
     if (!flag) {
-        const auto &DL = M.getDataLayout();
-        if (!isRuntimeTarget(M) || (!DL.isDefault() && DL.getPointerSize() != sizeof(void*)))
+        // Only WebAssembly and modules with a different pointer size require an explicit runtime layout.
+        if (M.getTargetTriple().isWasm() || !hasNativePointerSize(M))
             report_fatal_error("Julia runtime layout record is required for a cross-target module");
         return nativeRuntimeLayout();
     }
@@ -115,7 +110,12 @@ void addJuliaRuntimeLayout(Module &M) {
 #else
     auto &C = M.getContext();
     auto integer = [&](uint32_t n) { return ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), n)); };
-    if (!isRuntimeTarget(M))
+#ifdef _CPU_WASM_
+    constexpr bool runtimeIsWasm = true;
+#else
+    constexpr bool runtimeIsWasm = false;
+#endif
+    if (!hasNativePointerSize(M) || (M.getTargetTriple().isWasm() && !runtimeIsWasm))
         report_fatal_error("Julia cannot emit a runtime layout record for a different target");
     auto layout = nativeRuntimeLayout();
     if (M.getTargetTriple().isWasm())

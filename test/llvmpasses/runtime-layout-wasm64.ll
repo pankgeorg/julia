@@ -13,6 +13,7 @@
 
 ; RUN: sed 's/!95 = !{!96}/!95 = !{!96, !96}/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning' -disable-output 2>&1 | FileCheck %s --check-prefix=BADTARGET
 ; RUN: sed 's/, !93, !94/, !94/; s/, !90}/}/' %s | opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures' -S | FileCheck %s --check-prefix=TARGET
+; RUN: sed 's/!{!0, !92/!{!92/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=MISSING
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='LowerPTLSPass<no-imaging>' -S %s | FileCheck %s --check-prefix=NOIMAGE
 
@@ -24,6 +25,7 @@ target datalayout = "e-m:e-p:64:64-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:1
 ; CHECK: @jl_pgcstack_func_slot = external hidden global ptr
 ; CHECK: @jl_image_tls_offset = external hidden global i64
 ; BADTARGET: LLVM ERROR: Julia WebAssembly images require one CPU target
+; MISSING: LLVM ERROR: Julia runtime layout record is required for a cross-target module
 ; SIMD: i32x4.add
 ; MISMATCH: LLVM ERROR: Julia runtime layout disagrees with module target or pointer size
 ; OBJECT: Format: WASM
