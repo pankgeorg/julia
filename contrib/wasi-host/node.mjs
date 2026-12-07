@@ -1,0 +1,697 @@
+// This file is a part of Julia. License is MIT: https://julialang.org/license
+
+// The Node backend of the host: the module's standard streams, sockets,
+// child processes, name resolution, signals, terminals, file watching and
+// system information. This is the only file that uses Node APIs; a browser
+// host provides another object of the same shape.
+
+import fs from 'node:fs';
+import net from 'node:net';
+import dgram from 'node:dgram';
+import dns from 'node:dns';
+import os from 'node:os';
+import tty from 'node:tty';
+import child_process from 'node:child_process';
+import process from 'node:process';
+
+import { E, FT, POLL, KIND, Desc, PipeEnd, errnoOf } from './kernel.mjs';
+import { FileDesc } from './wasi.mjs';
+
+const HIGH_WATER = 65536;
+const WRITE_CAPACITY = 1 << 20;
+const PENDING = 1;
+
+// Signal numbers as the module's libc defines them (Linux's).
+export const SIGNALS = [
+  null, 'SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGILL', 'SIGTRAP', 'SIGABRT', 'SIGBUS', 'SIGFPE',
+  'SIGKILL', 'SIGUSR1', 'SIGSEGV', 'SIGUSR2', 'SIGPIPE', 'SIGALRM', 'SIGTERM', 'SIGSTKFLT',
+  'SIGCHLD', 'SIGCONT', 'SIGSTOP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU', 'SIGURG', 'SIGXCPU',
+  'SIGXFSZ', 'SIGVTALRM', 'SIGPROF', 'SIGWINCH', 'SIGIO', 'SIGPWR', 'SIGSYS',
+];
+const signalNumber = (name) => { const i = SIGNALS.indexOf(name); return i > 0 ? i : 0; };
+
+const u8of = (buf) => new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+const familyOf = (address, fam) => {
+  if (fam === 'IPv6' || fam === 6) return 'inet6';
+  if (fam === 'IPv4' || fam === 4) return 'inet';
+  return net.isIP(address) === 6 ? 'inet6' : 'inet';
+};
+const anyAddress = (family) => (family === 'inet6' ? '::' : '0.0.0.0');
+
+// A queue of received chunks with a high-water mark on a pausable source.
+class Inbox {
+  constructor() { this.chunks = []; this.size = 0; }
+  push(chunk) { this.chunks.push(chunk); this.size += chunk.length; }
+  take(u8) {
+    let n = 0;
+    while (n < u8.length && this.chunks.length > 0) {
+      const head = this.chunks[0];
+      const m = Math.min(head.length, u8.length - n);
+      u8.set(head.subarray(0, m), n);
+      n += m;
+      if (m === head.length) this.chunks.shift();
+      else this.chunks[0] = head.subarray(m);
+    }
+    this.size -= n;
+    return n;
+  }
+}
+
+// Descriptors 0, 1 and 2: the host's own. Terminals, pipes and sockets are
+// read through a stream (so reading never blocks the host); files and other
+// devices are read directly.
+export class Stdio extends Desc {
+  constructor(kernel, nfd) {
+    let st = null;
+    try { st = fs.fstatSync(nfd); } catch {}
+    const isTTY = tty.isatty(nfd);
+    let kind = KIND.UNKNOWN, filetype = FT.UNKNOWN;
+    if (isTTY) { kind = KIND.TTY; filetype = FT.CHAR; }
+    else if (st?.isFile()) { kind = KIND.FILE; filetype = FT.FILE; }
+    else if (st?.isFIFO()) { kind = KIND.PIPE; }
+    else if (st?.isSocket()) { kind = KIND.LOCAL; filetype = FT.STREAM; }
+    else if (st?.isCharacterDevice()) { kind = KIND.FILE; filetype = FT.CHAR; }
+    super(kind, filetype);
+    this.k = kernel;
+    this.nfd = nfd;
+    this.canRead = nfd === 0;
+    this.canWrite = nfd !== 0;
+    this.direct = st === null || st.isFile() || (!isTTY && st.isCharacterDevice());
+    this.pos = null;
+    this.stream = null;
+    this.inbox = new Inbox();
+    this.eof = false;
+    this.err = 0;
+  }
+  startStream() {
+    if (this.stream !== null) return;
+    const s = this.stream = process.stdin;
+    s.on('data', (c) => {
+      this.inbox.push(u8of(c));
+      if (this.inbox.size >= HIGH_WATER) s.pause();
+      this.k.notify();
+    });
+    s.on('end', () => { this.eof = true; this.k.notify(); });
+    s.on('error', (e) => { this.err = errnoOf(e); this.k.notify(); });
+  }
+  read(u8) {
+    if (!this.canRead) return -E.BADF;
+    if (this.direct) {
+      try {
+        const n = fs.readSync(this.nfd, u8, 0, u8.length, this.pos);
+        if (this.pos !== null) this.pos += n;
+        return n;
+      } catch (e) { return -errnoOf(e); }
+    }
+    this.startStream();
+    if (this.inbox.size > 0) {
+      const n = this.inbox.take(u8);
+      if (this.inbox.size < HIGH_WATER && this.stream.isPaused()) this.stream.resume();
+      return n;
+    }
+    if (this.err) return -this.err;
+    if (this.eof) return 0;
+    return -E.AGAIN;
+  }
+  write(u8) {
+    if (!this.canWrite) return -E.BADF;
+    let off = 0;
+    while (off < u8.length) {
+      try {
+        off += fs.writeSync(this.nfd, u8, off, u8.length - off, this.direct ? this.pos : null);
+      } catch (e) {
+        if (e.code === 'EAGAIN') continue;
+        return off > 0 ? off : -errnoOf(e);
+      }
+    }
+    if (this.direct && this.pos !== null) this.pos += off;
+    return off;
+  }
+  seek(offset, whence) {
+    if (this.kind !== KIND.FILE || this.filetype !== FT.FILE) return -E.SPIPE;
+    let base;
+    if (whence === 0) base = 0;
+    else if (whence === 2) base = Number(fs.fstatSync(this.nfd).size);
+    else if (this.pos !== null) base = this.pos;
+    else return -E.SPIPE;
+    const p = base + Number(offset);
+    if (p < 0) return -E.INVAL;
+    this.pos = p;
+    return 0;
+  }
+  stat() { return fs.fstatSync(this.nfd, { bigint: true }); }
+  poll() {
+    let bits = 0;
+    if (this.canRead) {
+      if (this.direct) bits |= POLL.IN;
+      else {
+        this.startStream();
+        if (this.inbox.size > 0 || this.eof || this.err) bits |= POLL.IN;
+        if (this.eof && this.inbox.size === 0) bits |= POLL.HUP;
+      }
+    }
+    if (this.canWrite) bits |= POLL.OUT;
+    return bits;
+  }
+  nread() { return this.inbox.size; }
+}
+
+// A TCP or local stream socket. States: new, bound (a server is listening at
+// the host but connections are not accepted yet), listening, connecting,
+// failed, connected.
+class StreamSocket extends Desc {
+  constructor(kernel, family, socket = null) {
+    super(family === 'local' ? KIND.LOCAL : KIND.TCP, FT.STREAM);
+    this.k = kernel;
+    this.family = family;
+    this.state = 'new';
+    this.server = null;
+    this.socket = null;
+    this.acceptq = [];
+    this.inbox = new Inbox();
+    this.eof = false;
+    this.err = 0;
+    this.soError = 0;
+    this.writeEnded = false;
+    this.opts = {};
+    this.peerPath = '';
+    if (socket !== null) this.attach(socket, 'connected');
+  }
+  attach(sock, state) {
+    this.socket = sock;
+    this.state = state;
+    sock.on('data', (c) => {
+      this.inbox.push(u8of(c));
+      if (this.inbox.size >= HIGH_WATER) sock.pause();
+      this.k.notify();
+    });
+    sock.on('end', () => { this.eof = true; this.k.notify(); });
+    sock.on('error', (e) => {
+      if (this.state === 'connecting') { this.soError = errnoOf(e); this.state = 'failed'; }
+      else this.err = errnoOf(e);
+      this.k.notify();
+    });
+    sock.on('drain', () => this.k.notify());
+    sock.on('close', () => { this.eof = true; this.k.notify(); });
+    if (state === 'connecting') {
+      sock.on('connect', () => { this.state = 'connected'; this.applyOpts(); this.k.notify(); });
+    } else {
+      this.applyOpts();
+      sock.resume();
+    }
+  }
+  applyOpts() {
+    const s = this.socket;
+    if (s === null || this.family === 'local') return;
+    if (9 in this.opts) s.setNoDelay(this.opts[9] !== 0);
+    if (3 in this.opts) s.setKeepAlive(this.opts[3] !== 0, (this.opts[10] ?? 0) * 1000);
+  }
+  makeServer() {
+    const server = net.createServer({ pauseOnConnect: true });
+    server.on('connection', (s) => { this.acceptq.push(s); this.k.notify(); });
+    return server;
+  }
+  listenOptions(addr) {
+    if (this.family === 'local') return { path: addr.path };
+    return { host: addr.address, port: addr.port, ipv6Only: !!this.opts[14], exclusive: true, backlog: 511 };
+  }
+  bind(addr, done) {
+    if (this.state !== 'new') return -E.INVAL;
+    if (addr.family !== this.family) return -E.AFNOSUPPORT;
+    const server = this.server = this.makeServer();
+    const onError = (e) => { this.server = null; done(-errnoOf(e)); };
+    server.once('error', onError);
+    server.once('listening', () => {
+      server.off('error', onError);
+      server.on('error', () => {});
+      this.state = 'bound';
+      done(0);
+    });
+    server.listen(this.listenOptions(addr));
+    return PENDING;
+  }
+  listen() {
+    if (this.state === 'listening') return 0;
+    if (this.state === 'bound') { this.state = 'listening'; this.k.notify(); return 0; }
+    if (this.state !== 'new' || this.family === 'local') return -E.INVAL;
+    this.server = this.makeServer();
+    this.server.on('error', () => {});
+    this.server.listen({ host: anyAddress(this.family), port: 0, backlog: 511 });
+    this.state = 'listening';
+    return 0;
+  }
+  accept() {
+    if (this.state !== 'listening') return -E.INVAL;
+    if (this.acceptq.length === 0) return -E.AGAIN;
+    return new StreamSocket(this.k, this.family, this.acceptq.shift());
+  }
+  connect(addr) {
+    if (this.state === 'connecting') return -E.ALREADY;
+    if (this.state === 'connected') return -E.ISCONN;
+    if (addr.family !== this.family) return -E.AFNOSUPPORT;
+    let options;
+    if (this.family === 'local') {
+      options = { path: addr.path };
+      this.peerPath = addr.path;
+    } else {
+      options = { host: addr.address, port: addr.port, family: this.family === 'inet6' ? 6 : 4 };
+      if (this.state === 'bound') {
+        const local = this.server.address();
+        this.server.close();
+        this.server = null;
+        options.localAddress = local.address;
+        options.localPort = local.port;
+      }
+    }
+    this.attach(net.connect(options), 'connecting');
+    return -E.INPROGRESS;
+  }
+  read(u8) {
+    if (this.inbox.size > 0) {
+      const n = this.inbox.take(u8);
+      if (this.inbox.size < HIGH_WATER && this.socket.isPaused()) this.socket.resume();
+      return n;
+    }
+    if (this.err) return -this.err;
+    if (this.eof) return 0;
+    if (this.state === 'connected') return -E.AGAIN;
+    return -E.NOTCONN;
+  }
+  write(u8) {
+    if (this.state !== 'connected') return this.state === 'failed' ? -E.PIPE : -E.NOTCONN;
+    if (this.err) return -this.err;
+    if (this.writeEnded || this.socket.destroyed) return -E.PIPE;
+    if (this.socket.writableLength >= WRITE_CAPACITY) return -E.AGAIN;
+    this.socket.write(Buffer.from(u8));
+    return u8.length;
+  }
+  poll() {
+    switch (this.state) {
+      case 'listening': return this.acceptq.length > 0 ? POLL.IN : 0;
+      case 'failed': return POLL.OUT | POLL.ERR;
+      case 'connected': {
+        let bits = 0;
+        if (this.inbox.size > 0 || this.eof || this.err) bits |= POLL.IN;
+        if (this.err) bits |= POLL.ERR;
+        else if (!this.writeEnded && !this.socket.destroyed && this.socket.writableLength < WRITE_CAPACITY) bits |= POLL.OUT;
+        if (this.eof && this.inbox.size === 0 && (this.writeEnded || this.socket.destroyed)) bits |= POLL.HUP;
+        return bits;
+      }
+      default: return 0;
+    }
+  }
+  nread() { return this.inbox.size; }
+  shutdown(how) {
+    if (this.socket === null || this.state !== 'connected') return -E.NOTCONN;
+    if (how & 2) { this.writeEnded = true; this.socket.end(); }
+    return 0;
+  }
+  sockname() {
+    if (this.family === 'local') {
+      const a = this.server?.address();
+      return { family: 'local', path: typeof a === 'string' ? a : '' };
+    }
+    if (this.server !== null) {
+      const a = this.server.address();
+      if (a) return { family: familyOf(a.address, a.family), address: a.address, port: a.port };
+    }
+    if (this.socket !== null && this.socket.localAddress) {
+      return { family: familyOf(this.socket.localAddress), address: this.socket.localAddress, port: this.socket.localPort };
+    }
+    return { family: this.family, address: anyAddress(this.family), port: 0 };
+  }
+  peername() {
+    if (this.socket === null || this.state !== 'connected') return -E.NOTCONN;
+    if (this.family === 'local') return { family: 'local', path: this.peerPath };
+    if (!this.socket.remoteAddress) return -E.NOTCONN;
+    return { family: familyOf(this.socket.remoteAddress), address: this.socket.remoteAddress, port: this.socket.remotePort };
+  }
+  setopt(opt, value) {
+    this.opts[opt] = value;
+    if (opt === 9 || opt === 3) this.applyOpts();
+    return 0;
+  }
+  getopt(opt) {
+    if (opt === 1) { const v = this.soError; this.soError = 0; return v; }
+    if (opt === 7) return 1;
+    if (opt === 8) return this.state === 'listening' ? 1 : 0;
+    if (opt === 5 || opt === 6) return this.opts[opt] ?? 65536;
+    return this.opts[opt] ?? 0;
+  }
+  release() {
+    if (this.socket !== null) this.socket.destroy();
+    if (this.server !== null) this.server.close();
+    for (const s of this.acceptq) s.destroy();
+    this.acceptq = [];
+  }
+}
+
+class DatagramSocket extends Desc {
+  constructor(kernel, family) {
+    super(KIND.UDP, FT.DGRAM);
+    this.k = kernel;
+    this.family = family;
+    this.sock = null;
+    this.msgs = [];
+    this.bound = false;
+    this.connected = null;
+    this.opts = {};
+  }
+  ensure() {
+    if (this.sock !== null) return this.sock;
+    const s = this.sock = dgram.createSocket({
+      type: this.family === 'inet6' ? 'udp6' : 'udp4',
+      reuseAddr: !!this.opts[2],
+      ipv6Only: !!this.opts[14],
+    });
+    s.on('message', (m, r) => {
+      if (this.msgs.length < 1024) this.msgs.push([u8of(m), r]);
+      this.k.notify();
+    });
+    s.on('error', () => this.k.notify());
+    s.once('listening', () => { this.bound = true; this.applyOpts(); this.k.notify(); });
+    return s;
+  }
+  applyOpts() {
+    const s = this.sock;
+    if (s === null || !this.bound) return;
+    const o = this.opts;
+    try {
+      if (4 in o) s.setBroadcast(o[4] !== 0);
+      if (11 in o) s.setTTL(o[11]);
+      if (12 in o) s.setMulticastTTL(o[12]);
+      if (13 in o) s.setMulticastLoopback(o[13] !== 0);
+      if (5 in o) s.setSendBufferSize(o[5]);
+      if (6 in o) s.setRecvBufferSize(o[6]);
+    } catch {}
+  }
+  bind(addr, done) {
+    if (this.bound) return -E.INVAL;
+    if (addr.family !== this.family) return -E.AFNOSUPPORT;
+    const s = this.ensure();
+    const onError = (e) => done(-errnoOf(e));
+    s.once('error', onError);
+    s.bind({ port: addr.port, address: addr.address, exclusive: !this.opts[2] }, () => {
+      s.off('error', onError);
+      this.bound = true;
+      this.applyOpts();
+      done(0);
+    });
+    return PENDING;
+  }
+  connect(addr) {
+    const s = this.ensure();
+    if (addr.family === null) {
+      try { s.disconnect(); } catch { return -E.NOTCONN; }
+      this.connected = null;
+      return 0;
+    }
+    if (this.connected !== null) return -E.ISCONN;
+    this.connected = addr;
+    s.connect(addr.port, addr.address);
+    return 0;
+  }
+  sendto(addr, data) {
+    const s = this.ensure();
+    const buf = Buffer.from(data);
+    if (addr.family === null) {
+      if (this.connected === null) return -E.DESTADDRREQ;
+      s.send(buf, () => {});
+    } else {
+      if (this.connected !== null) return -E.ISCONN;
+      s.send(buf, addr.port, addr.address, () => {});
+    }
+    return buf.length;
+  }
+  recvfrom(u8) {
+    if (this.msgs.length === 0) return -E.AGAIN;
+    const [m, r] = this.msgs.shift();
+    const n = Math.min(m.length, u8.length);
+    u8.set(m.subarray(0, n));
+    return { count: n, truncated: m.length > u8.length,
+             addr: { family: familyOf(r.address, r.family), address: r.address, port: r.port } };
+  }
+  read(u8) { const r = this.recvfrom(u8); return typeof r === 'number' ? r : r.count; }
+  write(u8) { return this.sendto({ family: null }, u8); }
+  poll() { return (this.msgs.length > 0 ? POLL.IN : 0) | POLL.OUT; }
+  nread() { return this.msgs.length > 0 ? this.msgs[0][0].length : 0; }
+  shutdown() { return -E.NOTCONN; }
+  sockname() {
+    try {
+      const a = this.sock.address();
+      return { family: familyOf(a.address, a.family), address: a.address, port: a.port };
+    } catch { return { family: this.family, address: anyAddress(this.family), port: 0 }; }
+  }
+  peername() {
+    try {
+      const a = this.sock.remoteAddress();
+      return { family: familyOf(a.address, a.family), address: a.address, port: a.port };
+    } catch { return -E.NOTCONN; }
+  }
+  setopt(opt, value) { this.opts[opt] = value; this.applyOpts(); return 0; }
+  getopt(opt) {
+    if (opt === 7) return 2;
+    if (opt === 1) return 0;
+    if ((opt === 5 || opt === 6) && this.bound) {
+      try { return opt === 5 ? this.sock.getSendBufferSize() : this.sock.getRecvBufferSize(); } catch {}
+    }
+    return this.opts[opt] ?? (opt === 5 || opt === 6 ? 212992 : 0);
+  }
+  release() { if (this.sock !== null) try { this.sock.close(); } catch {} }
+}
+
+const SERVICES = {
+  echo: 7, discard: 9, daytime: 13, ftp: 21, ssh: 22, telnet: 23, smtp: 25,
+  domain: 53, http: 80, pop3: 110, ntp: 123, imap: 143, https: 443,
+};
+
+// Wire values of name resolution (wasi-host.h).
+const EAI = { NONAME: -1001, AGAIN: -1002, FAIL: -1003, FAMILY: -1004, SERVICE: -1005, NODATA: -1006 };
+const AI = { PASSIVE: 1, CANONNAME: 2, NUMERICHOST: 4, V4MAPPED: 8, ALL: 16, ADDRCONFIG: 32, NUMERICSERV: 64 };
+const NI = { NUMERICHOST: 1, NUMERICSERV: 2, NOFQDN: 4, NAMEREQD: 8, DGRAM: 16 };
+const SOCK = { STREAM: 1, DGRAM: 2 };
+
+function dnsError(e) {
+  switch (e?.code) {
+    case 'ENOTFOUND': case 'ENONAME': return EAI.NONAME;
+    case 'EAI_AGAIN': case 'ETIMEOUT': return EAI.AGAIN;
+    case 'ENODATA': return EAI.NODATA;
+    case 'EAI_FAMILY': return EAI.FAMILY;
+    default: return EAI.FAIL;
+  }
+}
+
+export function nodeSystem() {
+  const signalListeners = new Map();
+  return {
+    fs,
+    monotonicNs: () => process.hrtime.bigint(),
+    cpuNs: () => { const u = process.cpuUsage(); return BigInt(u.user + u.system) * 1000n; },
+    now: () => performance.now(),
+    setTimeout, clearTimeout, setImmediate,
+    stdio: (kernel, nfd) => new Stdio(kernel, nfd),
+    preopen: (kernel, path) => {
+      const d = new FileDesc({ fs }, fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY), path, FT.DIR);
+      d.preopen = path;
+      d.canWrite = false;
+      return d;
+    },
+
+    socket(kernel, family, type) {
+      if (type === SOCK.STREAM) return new StreamSocket(kernel, family);
+      if (type === SOCK.DGRAM && family !== 'local') return new DatagramSocket(kernel, family);
+      return -E.PROTONOSUPPORT;
+    },
+
+    // Starts a child. `stdio[i]` is null (ignore) or a descriptor. Calls
+    // started(status, pid) once, then exited(code, signum) if it started.
+    spawn(kernel, req, started, exited) {
+      const stdio = req.stdio.map((d, i) => {
+        if (d === null) return 'ignore';
+        if (d instanceof PipeEnd) return 'pipe';
+        if (typeof d.nfd === 'number') return d.nfd;
+        if (d instanceof StreamSocket && d.socket !== null) return d.socket;
+        return 'ignore';
+      });
+      const env = req.env === null ? process.env : Object.fromEntries(req.env.map((kv) => {
+        const i = kv.indexOf('=');
+        return i < 0 ? [kv, ''] : [kv.slice(0, i), kv.slice(i + 1)];
+      }));
+      const options = {
+        argv0: req.argv[0] ?? req.file, cwd: req.cwd, env, stdio,
+        detached: req.detached, windowsHide: req.hide, windowsVerbatimArguments: req.verbatim,
+      };
+      if (req.uid !== null) options.uid = req.uid;
+      if (req.gid !== null) options.gid = req.gid;
+      let child;
+      try {
+        child = child_process.spawn(req.file, req.argv.slice(1), options);
+      } catch (e) {
+        queueMicrotask(() => started(-errnoOf(e), 0));
+        return;
+      }
+      let spawned = false;
+      child.once('spawn', () => { spawned = true; started(0, child.pid); });
+      child.once('error', (e) => { if (!spawned) started(-errnoOf(e), 0); });
+      child.once('exit', (code, signal) => { if (spawned) exited(code ?? 0, signal ? signalNumber(signal) : 0); });
+      req.stdio.forEach((d, i) => {
+        if (!(d instanceof PipeEnd)) return;
+        const s = child.stdio[i];
+        if (!s) return;
+        kernel.ref(d);
+        let open = 0;
+        const done = () => { if (--open === 0) kernel.unref(d); };
+        s.on('error', () => {});
+        if (d.canRead && (i === 0 || i > 2) && s.writable) {
+          open++;
+          d.sink = (c) => s.write(Buffer.from(c));
+          d.sinkBacklog = () => s.writableLength;
+          s.on('drain', () => kernel.notify());
+          const chunks = d.queue;
+          d.queue = [];
+          d.queued = 0;
+          for (const c of chunks) d.sink(c);
+          d.onEof = () => s.end();
+          if (d.eof) s.end();
+          s.on('close', done);
+        }
+        if (d.canWrite && i !== 0 && s.readable) {
+          open++;
+          s.on('data', (c) => { if (!d.writeAll(u8of(c))) s.pause(); });
+          if (d.peer) d.peer.onDrain = () => { if (s.isPaused()) s.resume(); };
+          s.on('end', () => d.shutdownWrite());
+          s.on('close', done);
+        }
+        if (open === 0) kernel.unref(d);
+      });
+    },
+
+    kill(pid, signum) {
+      const name = signum === 0 ? 0 : SIGNALS[signum];
+      if (name === undefined || name === null) return -E.INVAL;
+      try { process.kill(pid, name); return 0; } catch (e) { return -errnoOf(e); }
+    },
+
+    // Calls back with {canon, entries: [{socktype, addr}]} or a wire EAI code.
+    getaddrinfo({ node, service, flags, family, socktype }, cb) {
+      let port = 0;
+      if (service !== null && service !== '') {
+        if (/^\d+$/.test(service)) port = Number(service);
+        else if (flags & AI.NUMERICSERV) return cb(EAI.NONAME);
+        else if (service in SERVICES) port = SERVICES[service];
+        else return cb(EAI.SERVICE);
+        if (port > 65535) return cb(EAI.SERVICE);
+      }
+      const types = socktype ? [socktype] : [SOCK.STREAM, SOCK.DGRAM];
+      const fam = family === 1 ? 4 : family === 2 ? 6 : 0;
+      const finish = (addrs) => {
+        const entries = [];
+        for (const a of addrs) {
+          const f = net.isIP(a) === 6 ? 'inet6' : 'inet';
+          for (const t of types) entries.push({ socktype: t, addr: { family: f, address: a, port } });
+        }
+        if (entries.length === 0) return cb(EAI.NONAME);
+        cb({ canon: (flags & AI.CANONNAME) && node ? node : '', entries });
+      };
+      if (node === null || node === '') {
+        const both = (flags & AI.PASSIVE) ? ['0.0.0.0', '::'] : ['127.0.0.1', '::1'];
+        return finish(both.filter((a) => fam === 0 || net.isIP(a) === fam));
+      }
+      const ip = net.isIP(node);
+      if (ip !== 0) {
+        if (fam !== 0 && fam !== ip) {
+          if (fam === 6 && ip === 4 && (flags & AI.V4MAPPED)) return finish([`::ffff:${node}`]);
+          return cb(EAI.NONAME);
+        }
+        return finish([node]);
+      }
+      if (flags & AI.NUMERICHOST) return cb(EAI.NONAME);
+      let hints = 0;
+      if (flags & AI.ADDRCONFIG) hints |= dns.ADDRCONFIG;
+      if (fam === 6 && (flags & AI.V4MAPPED)) hints |= dns.V4MAPPED;
+      if (fam === 6 && (flags & AI.ALL)) hints |= dns.ALL;
+      dns.lookup(node, { all: true, family: fam, hints, order: 'verbatim' }, (err, list) => {
+        if (err) return cb(dnsError(err));
+        finish(list.map((x) => x.address));
+      });
+    },
+
+    // Calls back with {host, service} or a wire EAI code.
+    getnameinfo({ addr, flags }, cb) {
+      const numericHost = addr.address;
+      const numericServ = String(addr.port);
+      if ((flags & NI.NUMERICHOST) && (flags & NI.NUMERICSERV)) {
+        return queueMicrotask(() => cb({ host: numericHost, service: numericServ }));
+      }
+      dns.lookupService(addr.address, addr.port, (err, host, service) => {
+        if (err) {
+          if (flags & NI.NAMEREQD) return cb(EAI.NONAME);
+          return cb({ host: numericHost, service: numericServ });
+        }
+        if (flags & NI.NUMERICHOST) host = numericHost;
+        if (flags & NI.NUMERICSERV) service = numericServ;
+        if (flags & NI.NOFQDN) host = host.split('.')[0];
+        cb({ host, service });
+      });
+    },
+
+    signal(signum, on, deliver) {
+      const name = SIGNALS[signum];
+      if (!name || name === 'SIGKILL' || name === 'SIGSTOP') return -E.INVAL;
+      if (on) {
+        if (signalListeners.has(signum)) return 0;
+        const f = () => deliver(signum);
+        try { process.on(name, f); } catch (e) { return -errnoOf(e); }
+        signalListeners.set(signum, f);
+      } else {
+        const f = signalListeners.get(signum);
+        if (f) process.off(name, f);
+        signalListeners.delete(signum);
+      }
+      return 0;
+    },
+
+    ttyMode(desc, mode) {
+      if (!(desc instanceof Stdio) || desc.kind !== KIND.TTY) return -E.NOTTY;
+      if (!process.stdin.isTTY) return -E.NOTTY;
+      process.stdin.setRawMode(mode !== 0);
+      return 0;
+    },
+    ttySize(desc) {
+      if (!(desc instanceof Stdio) || desc.kind !== KIND.TTY) return -E.NOTTY;
+      const order = desc.nfd === 2 ? [2, 1] : [1, 2];
+      for (const n of order) {
+        const s = n === 1 ? process.stdout : process.stderr;
+        if (tty.isatty(n) && s.isTTY) {
+          const [cols, rows] = s.getWindowSize();
+          return { cols, rows };
+        }
+      }
+      return -E.NOTTY;
+    },
+    resetTerminal() {
+      if (process.stdin.isTTY && process.stdin.isRaw) process.stdin.setRawMode(false);
+    },
+
+    watch(path, recursive, cb) {
+      try {
+        const w = fs.watch(path, { recursive, persistent: true, encoding: 'buffer' }, (type, name) => {
+          cb(0, type === 'rename' ? 1 : 2, name ? u8of(name) : null);
+        });
+        w.on('error', (e) => cb(-errnoOf(e), 0, null));
+        return w;
+      } catch (e) { return -errnoOf(e); }
+    },
+
+    sysinfo(is64) {
+      const total = os.totalmem();
+      return {
+        pid: process.pid, ppid: process.ppid, ncpu: os.availableParallelism(), pageSize: 65536,
+        total, free: os.freemem(),
+        constrained: is64 ? 16 * 2 ** 30 : 4 * 2 ** 30,
+        rss: process.memoryUsage.rss(), uptimeMs: Math.round(os.uptime() * 1000),
+        loadavg: os.loadavg(), hostname: os.hostname(),
+      };
+    },
+  };
+}
