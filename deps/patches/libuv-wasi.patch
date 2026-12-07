@@ -1623,7 +1623,7 @@ index 00000000..dd82fdbb
 +#endif /* UV_WASI_HOST_H_ */
 diff --git a/src/unix/wasi-process.c b/src/unix/wasi-process.c
 new file mode 100644
-index 00000000..946a25f7
+index 00000000..a626607f
 --- /dev/null
 +++ b/src/unix/wasi-process.c
 @@ -0,0 +1,320 @@
@@ -1835,14 +1835,14 @@ index 00000000..946a25f7
 +  req.file = (uintptr_t) options->file;
 +  req.argv = (uintptr_t) options->args;
 +  req.argc = uv__process_count(options->args);
-+  req.env = (uintptr_t) options->env;
-+  req.envc = uv__process_count(options->env);
++  /* As execvp: without options->env the child gets this program's
++   * environment, which may differ from the host process's. */
++  req.env = (uintptr_t) (options->env != NULL ? options->env : environ);
++  req.envc = uv__process_count((char**) req.env);
 +  req.cwd = (uintptr_t) cwd;
 +  req.stdio = (uintptr_t) stdio;
 +  req.stdio_count = stdio_count;
-+  req.flags = 0;
-+  if (options->env != NULL)
-+    req.flags |= UV__WASI_SPAWN_ENV;
++  req.flags = UV__WASI_SPAWN_ENV;
 +  if (options->flags & UV_PROCESS_DETACHED)
 +    req.flags |= UV__WASI_SPAWN_DETACHED;
 +  if (options->flags & (UV_PROCESS_WINDOWS_HIDE |

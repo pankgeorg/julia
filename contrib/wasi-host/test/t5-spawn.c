@@ -131,17 +131,21 @@ static void test_env_cwd(void) {
   OK("environment and working directory");
 }
 
-static void test_relative_cwd(void) {
+static void test_inherited_env_cwd(void) {
+  static const char set[] = "set in the module\n";
   child_t c;
-  char* argv[] = { "pwd", NULL };
+  char* argv[] = { "/bin/sh", "-c", "echo \"$W3INHERIT\"; pwd", NULL };
   char cwd[1024];
   size_t n = sizeof(cwd);
 
+  CHECK_EQ(setenv("W3INHERIT", "set in the module", 1), 0);
   CHECK_EQ(uv_cwd(cwd, &n), 0);
   CHECK_EQ(run(&c, argv, NULL, NULL, NULL), 0);
   CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
-  CHECK(strncmp(c.buf, cwd, n) == 0 && c.buf[n] == '\n');
-  OK("the child starts in the module's working directory");
+  CHECK(strncmp(c.buf, set, sizeof(set) - 1) == 0);
+  CHECK(strncmp(c.buf + sizeof(set) - 1, cwd, n) == 0 &&
+        c.buf[sizeof(set) - 1 + n] == '\n');
+  OK("the child inherits the module's environment and working directory");
 }
 
 static void kill_timer_cb(uv_timer_t* t) {
@@ -237,7 +241,7 @@ int main(int argc, char** argv) {
   test_echo();
   test_cat();
   test_env_cwd();
-  test_relative_cwd();
+  test_inherited_env_cwd();
   test_kill();
   test_missing();
   test_inherit();
