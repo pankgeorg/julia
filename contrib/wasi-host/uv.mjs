@@ -1,0 +1,549 @@
+// This file is a part of Julia. License is MIT: https://julialang.org/license
+
+// The libuv import module: wait, wake and io, as declared by libuv's
+// src/unix/wasi-host.h. Records are little-endian with explicit widths;
+// pointers and sizes inside records are the module's width.
+//
+// wait() is the one suspending import (JSPI): every call of it is a
+// suspension point, so libuv calls it only to block, after io(EVENTS) found
+// nothing, or with deadline 0 to let the host run from a loop poll that may
+// block. wake and io never suspend and may be called from an export that was
+// not made suspendable. The host never suspends the module on its own.
+
+import { E, POLL, KIND, PipeEnd, unsigned } from './kernel.mjs';
+
+const OP = {
+  SOCKET: 1, BIND: 2, LISTEN: 3, CONNECT: 4, GETSOCKNAME: 5, GETPEERNAME: 6,
+  SETSOCKOPT: 7, GETSOCKOPT: 8, SENDTO: 9, RECVFROM: 10, PIPE: 11, SPAWN: 12,
+  KILL: 13, GETADDRINFO: 14, GETNAMEINFO: 15, TAKE: 16, CANCEL: 17, POLL: 18,
+  FDINFO: 19, TTY_MODE: 20, TTY_SIZE: 21, SIGNAL: 22, FS_WATCH: 23,
+  FS_UNWATCH: 24, SYSINFO: 25, DUP: 26, SHUTDOWN: 27, NREAD: 28, FORGET: 29,
+  EVENTS: 30,
+};
+const EV = { WAKE: 0, READY: 1, DONE: 2, EXIT: 3, FS: 4 };
+const DONE = 0, PENDING = 1;
+const IO_SYNC = 0x80000000;
+const FOREVER = 0xffffffffffffffffn;
+const EVENT_SIZE = 24;
+const ADDR_SIZE = 144;
+const AF = { 0: null, 1: 'inet', 2: 'inet6', 3: 'local' };
+const AF_WIRE = { inet: 1, inet6: 2, local: 3 };
+const NO_ID = 0xffffffff;
+
+function ipv4Bytes(s) { return s.split('.').map(Number); }
+
+function ipv6Bytes(s) {
+  s = s.split('%')[0];
+  let tail = [];
+  const v4 = s.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const b = ipv4Bytes(v4[1]);
+    tail = [(b[0] << 8) | b[1], (b[2] << 8) | b[3]];
+    s = s.slice(0, -v4[1].length);
+    if (s.endsWith(':') && !s.endsWith('::')) s = s.slice(0, -1);
+  }
+  const [head, rest] = s.includes('::') ? s.split('::') : [s, null];
+  const parse = (x) => (x === '' ? [] : x.split(':').map((h) => parseInt(h, 16)));
+  const h = parse(head);
+  const r = rest === null ? [] : parse(rest);
+  const fill = 8 - h.length - r.length - tail.length;
+  const words = h.concat(new Array(rest === null ? 0 : fill).fill(0), r, tail);
+  const out = new Uint8Array(16);
+  words.forEach((w, i) => { out[2 * i] = w >> 8; out[2 * i + 1] = w & 255; });
+  return out;
+}
+
+function ipv6String(b) {
+  const w = [];
+  for (let i = 0; i < 16; i += 2) w.push((b[i] << 8) | b[i + 1]);
+  if (w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff) return `::ffff:${b[12]}.${b[13]}.${b[14]}.${b[15]}`;
+  let best = -1, len = 0;
+  for (let i = 0; i < 8;) {
+    if (w[i] !== 0) { i++; continue; }
+    let j = i;
+    while (j < 8 && w[j] === 0) j++;
+    if (j - i > len && j - i > 1) { best = i; len = j - i; }
+    i = j;
+  }
+  const hex = (a) => a.map((x) => x.toString(16)).join(':');
+  if (best < 0) return hex(w);
+  return `${hex(w.slice(0, best))}::${hex(w.slice(best + len))}`;
+}
+
+export function uvHost({ mem, kernel, sys, is64 }) {
+  const k = kernel;
+  const S = mem.S;
+  const queue = [];                // events for loop polls, not yet returned
+  const watches = new Map();       // fd -> UV__WASI_POLL_* bits
+  const results = new Map();       // token -> [Uint8Array] for TAKE
+  const ops = new Map();           // token -> the pending operation
+  const watchers = new Map();      // token -> fs watcher
+  const syncOps = new Set();       // tokens of pending synchronous operations
+  const syncDone = new Map();      // token -> terminal event of one of them
+  let woken = false;
+  let polling = false;             // a loop poll is blocked
+
+  const emit = (token, kind, status, value) => {
+    const ev = { token, kind, status, value: BigInt(value) };
+    if (kind === EV.DONE && syncOps.delete(token)) syncDone.set(token, ev);
+    else queue.push(ev);
+    k.notify();
+  };
+  // Starts an operation that completes later; returns its finisher, which
+  // does nothing once the operation was cancelled or forgotten.
+  const begin = (token) => {
+    const op = { token };
+    ops.set(token, op);
+    return (status, value = 0, result = null) => {
+      if (ops.get(token) !== op) return;
+      ops.delete(token);
+      if (result !== null) results.set(token, [result]);
+      emit(token, EV.DONE, status, value);
+    };
+  };
+
+  const readAddr = (p) => {
+    p = Number(p);
+    const family = AF[mem.u16(p)] ?? null;
+    const a = { family, port: mem.u16(p + 2), flowinfo: mem.u32(p + 4), scope_id: mem.u32(p + 8) };
+    if (family === 'inet') a.address = Array.from(mem.bytes(p + 12, 4)).join('.');
+    else if (family === 'inet6') a.address = ipv6String(mem.bytes(p + 12, 16));
+    else if (family === 'local') a.path = mem.str(p + 32, Math.min(mem.u32(p + 28), 112));
+    return a;
+  };
+  const addrBytes = (a) => {
+    const out = new Uint8Array(ADDR_SIZE);
+    const v = new DataView(out.buffer);
+    if (!a || !a.family) return out;
+    v.setUint16(0, AF_WIRE[a.family], true);
+    if (a.family === 'local') {
+      const path = new TextEncoder().encode(a.path ?? '').subarray(0, 111);
+      v.setUint32(28, path.length, true);
+      out.set(path, 32);
+      return out;
+    }
+    v.setUint16(2, a.port ?? 0, true);
+    if (a.family === 'inet') out.set(ipv4Bytes(a.address), 12);
+    else out.set(ipv6Bytes(a.address), 12);
+    return out;
+  };
+  const writeAddr = (p, a) => mem.u8.set(addrBytes(a), Number(p));
+
+  const ready = () => {
+    const out = [];
+    for (const [fd, mask] of watches) {
+      const d = k.get(fd);
+      if (!d) continue;
+      const bits = d.poll() & (mask | POLL.ERR | POLL.HUP);
+      if (bits) out.push({ token: BigInt(fd) + 1n, kind: EV.READY, status: 0, value: BigInt(bits) });
+    }
+    return out;
+  };
+
+  const store = (events, out) => {
+    let p = unsigned(events);
+    for (const ev of out) {
+      mem.setU64(p, ev.token);
+      mem.setU32(p + 8, ev.kind);
+      mem.setI32(p + 12, ev.status);
+      mem.setU64(p + 16, ev.value);
+      p += EVENT_SIZE;
+    }
+    return out.length;
+  };
+
+  // At most `cap` events for a loop poll; what does not fit stays.
+  const collect = (events, cap) => {
+    const out = [];
+    if (woken && out.length < cap) { woken = false; out.push({ token: 0n, kind: EV.WAKE, status: 0, value: 0n }); }
+    while (out.length < cap && queue.length > 0) out.push(queue.shift());
+    for (const ev of ready()) if (out.length < cap) out.push(ev);
+    return store(events, out);
+  };
+
+  // The terminal event of the synchronous operation `token`, if it came.
+  const collectSync = (events, token) => {
+    const ev = syncDone.get(token);
+    if (ev === undefined) return 0;
+    syncDone.delete(token);
+    return store(events, [ev]);
+  };
+
+  // Resolves when something may have changed or `deadline` passed.
+  const until = (deadline) => {
+    if (deadline === FOREVER) return k.until(Infinity);
+    return k.until(Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6)));
+  };
+
+  // The events there are now: a loop poll's (token 0) or a synchronous
+  // operation's.
+  const taker = (events, cap, token) => {
+    token = BigInt.asUintN(64, token);
+    cap = unsigned(cap);
+    if (cap < 1) return null;
+    return token === 0n ? () => collect(events, cap) : () => collectSync(events, token);
+  };
+
+  function wait(deadline, events, cap, token) {
+    deadline = BigInt.asUintN(64, deadline);
+    token = BigInt.asUintN(64, token);
+    const take = taker(events, cap, token);
+    if (take === null) return -E.INVAL;
+    if (deadline === 0n) return yieldToHost().then(take);
+    const n = take();
+    if (n > 0) return n;
+    if (token === 0n) {
+      if (polling) return -E.BUSY;
+      polling = true;
+    }
+    return (async () => {
+      try {
+        for (;;) {
+          await until(deadline);
+          const m = take();
+          if (m > 0 || (deadline !== FOREVER && sys.monotonicNs() >= deadline)) return m;
+        }
+      } finally {
+        if (token === 0n) polling = false;
+      }
+    })();
+  }
+
+  // Lets the host's event loop run once.
+  const yieldToHost = () => new Promise((resolve) => sys.setImmediate(resolve));
+
+  function wake() {
+    woken = true;
+    k.notify();
+  }
+
+  const sock = (fd) => {
+    const d = k.get(fd);
+    if (!d) return -E.BADF;
+    if (typeof d.connect !== 'function') return -E.NOTSOCK;
+    return d;
+  };
+
+  const handlers = {
+    [OP.SOCKET](req, res) {
+      const family = AF[mem.u32(req)];
+      if (!family) return -E.AFNOSUPPORT;
+      const d = sys.socket(k, family, mem.u32(req + 4));
+      if (typeof d === 'number') return d;
+      mem.setI32(res, k.alloc(d));
+      return DONE;
+    },
+    [OP.BIND](req, res, token) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      return d.bind(readAddr(req + 8), begin(token));
+    },
+    [OP.LISTEN](req) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      if (typeof d.listen !== 'function') return -E.NOTSUP;
+      return d.listen(mem.i32(req + 4));
+    },
+    [OP.CONNECT](req) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      return d.connect(readAddr(req + 8));
+    },
+    [OP.GETSOCKNAME](req, res) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      writeAddr(res, d.sockname());
+      return DONE;
+    },
+    [OP.GETPEERNAME](req, res) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      const a = d.peername();
+      if (typeof a === 'number') return a;
+      writeAddr(res, a);
+      return DONE;
+    },
+    [OP.SETSOCKOPT](req) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      return d.setopt(mem.u32(req + 4), Number(mem.i64(req + 8)));
+    },
+    [OP.GETSOCKOPT](req, res) {
+      const d = sock(mem.i32(req));
+      if (typeof d === 'number') return d;
+      mem.setU64(res, BigInt(d.getopt(mem.u32(req + 4))));
+      return DONE;
+    },
+    [OP.SENDTO](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      const iov = mem.iovecs(mem.size(req + 152), mem.size(req + 152 + S));
+      const total = iov.reduce((s, [, len]) => s + len, 0);
+      const data = new Uint8Array(total);
+      let off = 0;
+      for (const [p, len] of iov) { data.set(mem.bytes(p, len), off); off += len; }
+      const addr = readAddr(req + 8);
+      let r;
+      if (typeof d.sendto === 'function') r = d.sendto(addr, data);
+      else if (addr.family === null) r = d.write(data);
+      else r = -E.ISCONN;
+      if (r < 0) return r;
+      mem.setU64(res, BigInt(r));
+      return DONE;
+    },
+    [OP.RECVFROM](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      const iov = mem.iovecs(mem.size(req + 8), mem.size(req + 8 + S));
+      const total = iov.reduce((s, [, len]) => s + len, 0);
+      const tmp = new Uint8Array(total);
+      let r = typeof d.recvfrom === 'function' ? d.recvfrom(tmp) : d.read(tmp);
+      if (typeof r === 'number') {
+        if (r < 0) return r;
+        r = { count: r, truncated: false, addr: null };
+      }
+      let off = 0;
+      for (const [p, len] of iov) {
+        if (off >= r.count) break;
+        const m = Math.min(len, r.count - off);
+        mem.u8.set(tmp.subarray(off, off + m), p);
+        off += m;
+      }
+      const p = Number(res);
+      mem.setU64(p, BigInt(r.count));
+      mem.setU32(p + 8, r.truncated ? 1 : 0);
+      mem.setU32(p + 12, 0);
+      writeAddr(p + 16, r.addr);
+      return DONE;
+    },
+    [OP.PIPE](req, res) {
+      const [a, b] = PipeEnd.pair(k, (mem.u32(req) & 1) !== 0);
+      mem.setI32(res, k.alloc(a));
+      mem.setI32(Number(res) + 4, k.alloc(b));
+      return DONE;
+    },
+    [OP.SPAWN](req, res, token) {
+      const p = Number(req);
+      const ptr = (i) => mem.size(p + i * S);
+      const argc = ptr(2), envc = ptr(4), count = ptr(7);
+      const flags = mem.u32(p + 8 * S);
+      const uid = mem.u32(p + 8 * S + 4), gid = mem.u32(p + 8 * S + 8);
+      const exitToken = mem.u64(p + 8 * S + 16);
+      const stdio = [];
+      for (let i = 0; i < count; i++) {
+        const q = ptr(6) + i * 8;
+        if (mem.u32(q) === 0) { stdio.push(null); continue; }
+        const d = k.get(mem.i32(q + 4));
+        if (!d) return -E.BADF;
+        stdio.push(d);
+      }
+      const spec = {
+        file: mem.cstr(ptr(0)),
+        argv: mem.cstrs(ptr(1), argc),
+        env: (flags & 2) ? mem.cstrs(ptr(3), envc) : null,
+        cwd: ptr(5) ? mem.cstr(ptr(5)) : undefined,
+        stdio,
+        detached: (flags & 1) !== 0, hide: (flags & 4) !== 0, verbatim: (flags & 8) !== 0,
+        uid: uid === NO_ID ? null : uid, gid: gid === NO_ID ? null : gid,
+      };
+      const finish = begin(token);
+      const exitOp = {};
+      ops.set(exitToken, exitOp);
+      sys.spawn(k, spec, (status, pid) => {
+        if (status !== 0 && ops.get(exitToken) === exitOp) ops.delete(exitToken);
+        finish(status, pid);
+      }, (code, signum) => {
+        if (ops.get(exitToken) !== exitOp) return;
+        ops.delete(exitToken);
+        emit(exitToken, EV.EXIT, code, signum);
+      });
+      return PENDING;
+    },
+    [OP.KILL](req) { return sys.kill(mem.i32(req), mem.i32(req + 4)); },
+    [OP.GETADDRINFO](req, res, token) {
+      const p = Number(req);
+      const str = (ptrAt, lenAt) => (mem.size(p + ptrAt) ? mem.str(mem.size(p + ptrAt), mem.size(p + lenAt)) : null);
+      const spec = {
+        node: str(0, S), service: str(2 * S, 3 * S),
+        flags: mem.i32(p + 4 * S), family: mem.u32(p + 4 * S + 4),
+        socktype: mem.u32(p + 4 * S + 8), protocol: mem.u32(p + 4 * S + 12),
+      };
+      const finish = begin(token);
+      sys.getaddrinfo(spec, (r) => {
+        if (typeof r === 'number') return finish(r);
+        const canon = new TextEncoder().encode(r.canon);
+        const head = 8 + ((canon.length + 7) & ~7);
+        const out = new Uint8Array(head + r.entries.length * (8 + ADDR_SIZE));
+        const v = new DataView(out.buffer);
+        v.setUint32(0, r.entries.length, true);
+        v.setUint32(4, canon.length, true);
+        out.set(canon, 8);
+        r.entries.forEach((e, i) => {
+          const q = head + i * (8 + ADDR_SIZE);
+          v.setUint32(q, e.socktype, true);
+          v.setUint32(q + 4, e.socktype === 2 ? 17 : 6, true);
+          out.set(addrBytes(e.addr), q + 8);
+        });
+        finish(0, out.length, out);
+      });
+      return PENDING;
+    },
+    [OP.GETNAMEINFO](req, res, token) {
+      const spec = { flags: mem.i32(req), addr: readAddr(Number(req) + 8) };
+      if (spec.addr.family !== 'inet' && spec.addr.family !== 'inet6') return -E.AFNOSUPPORT;
+      const finish = begin(token);
+      sys.getnameinfo(spec, (r) => {
+        if (typeof r === 'number') return finish(r);
+        const enc = new TextEncoder();
+        const h = enc.encode(r.host), s = enc.encode(r.service);
+        const out = new Uint8Array(8 + h.length + s.length);
+        const v = new DataView(out.buffer);
+        v.setUint32(0, h.length, true);
+        v.setUint32(4, s.length, true);
+        out.set(h, 8);
+        out.set(s, 8 + h.length);
+        finish(0, out.length, out);
+      });
+      return PENDING;
+    },
+    [OP.TAKE](req, res, token, cap) {
+      const t = mem.u64(req);
+      const list = results.get(t);
+      if (!list || list.length === 0) return -E.NOENT;
+      if (list[0].length > cap) return -E.NOBUFS;
+      const r = list.shift();
+      if (list.length === 0 && !watchers.has(t)) results.delete(t);
+      mem.u8.set(r, Number(res));
+      return DONE;
+    },
+    [OP.CANCEL](req) {
+      const t = mem.u64(req);
+      if (!ops.has(t)) return -E.NOENT;
+      ops.delete(t);
+      emit(t, EV.DONE, -E.CANCELED, 0);
+      return DONE;
+    },
+    [OP.POLL](req) {
+      const fd = mem.i32(req), bits = mem.u32(req + 4);
+      if (bits === 0) watches.delete(fd);
+      else {
+        if (!k.get(fd)) return -E.BADF;
+        watches.set(fd, bits);
+        k.notify();
+      }
+      return DONE;
+    },
+    [OP.FDINFO](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      mem.setU32(res, d.kind);
+      return DONE;
+    },
+    [OP.TTY_MODE](req) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      return sys.ttyMode(d, mem.u32(req + 4));
+    },
+    [OP.TTY_SIZE](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      const r = sys.ttySize(d);
+      if (typeof r === 'number') return r;
+      mem.setI32(res, r.cols);
+      mem.setI32(Number(res) + 4, r.rows);
+      return DONE;
+    },
+    [OP.SIGNAL](req) {
+      return sys.signal(mem.i32(req), mem.u32(req + 4) !== 0, (signum) => emit(0n, EV.WAKE, 0, signum));
+    },
+    [OP.FS_WATCH](req, res, token) {
+      const path = mem.str(mem.size(req), mem.size(Number(req) + S));
+      const w = sys.watch(path, (mem.u32(Number(req) + 2 * S) & 1) !== 0, (status, bits, name) => {
+        if (watchers.get(token) !== w) return;
+        if (status < 0) return emit(token, EV.FS, status, 0);
+        if (name !== null) {
+          if (!results.has(token)) results.set(token, []);
+          results.get(token).push(name);
+        }
+        emit(token, EV.FS, name === null ? 0 : name.length, bits);
+      });
+      if (typeof w === 'number') return w;
+      watchers.set(token, w);
+      return DONE;
+    },
+    [OP.FS_UNWATCH](req) { forget(mem.u64(req)); return DONE; },
+    [OP.SYSINFO](req, res) {
+      const s = sys.sysinfo(is64);
+      const p = Number(res);
+      mem.setI32(p, s.pid);
+      mem.setI32(p + 4, s.ppid);
+      mem.setU32(p + 8, s.ncpu);
+      mem.setU32(p + 12, s.pageSize);
+      mem.setU64(p + 16, s.total);
+      mem.setU64(p + 24, s.free);
+      mem.setU64(p + 32, s.constrained);
+      mem.setU64(p + 40, s.rss);
+      mem.setU64(p + 48, s.uptimeMs);
+      s.loadavg.forEach((x, i) => mem.setF64(p + 56 + 8 * i, x));
+      const name = new TextEncoder().encode(s.hostname).subarray(0, 63);
+      mem.u8.fill(0, p + 80, p + 144);
+      mem.u8.set(name, p + 80);
+      return DONE;
+    },
+    [OP.DUP](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      mem.setI32(res, k.alloc(d));
+      return DONE;
+    },
+    [OP.SHUTDOWN](req) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      if (d instanceof PipeEnd) { if (mem.u32(req + 4) & 2) d.shutdownWrite(); return DONE; }
+      if (typeof d.shutdown !== 'function') return -E.NOTSOCK;
+      return d.shutdown(mem.u32(req + 4));
+    },
+    [OP.NREAD](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      mem.setU64(res, BigInt(d.nread()));
+      return DONE;
+    },
+    [OP.FORGET](req) { forget(mem.u64(req)); return DONE; },
+    [OP.EVENTS](req, res, token, resCap) {
+      const take = taker(res, Math.floor(resCap / EVENT_SIZE), token);
+      return take === null ? -E.INVAL : take();
+    },
+  };
+
+  function forget(token) {
+    ops.delete(token);
+    results.delete(token);
+    syncOps.delete(token);
+    syncDone.delete(token);
+    const w = watchers.get(token);
+    if (w) { watchers.delete(token); w.close(); }
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].token === token && queue[i].kind !== EV.READY && queue[i].kind !== EV.WAKE) queue.splice(i, 1);
+    }
+  }
+
+  function io(op, req, reqLen, res, resCap, token) {
+    const h = handlers[(op & ~IO_SYNC) >>> 0];
+    if (!h) return -E.NOSYS;
+    token = BigInt.asUintN(64, token);
+    const sync = (op & IO_SYNC) !== 0;
+    if (sync && (op & ~IO_SYNC) === OP.EVENTS) return -E.INVAL;
+    if (sync) {
+      if (token === 0n || syncOps.has(token) || syncDone.has(token)) return -E.INVAL;
+      syncOps.add(token);
+    }
+    const r = h(unsigned(req), unsigned(res), token, unsigned(resCap));
+    if (sync && r !== PENDING) syncOps.delete(token);
+    return r;
+  }
+
+  return { wait: new WebAssembly.Suspending(wait), wake, io };
+}
+
+export { KIND };
