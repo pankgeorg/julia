@@ -356,6 +356,8 @@ class DatagramSocket extends Desc {
     this.bound = false;
     this.connected = null;
     this.opts = {};
+    this.sending = 0;
+    this.released = false;
   }
   ensure() {
     if (this.sock !== null) return this.sock;
@@ -414,12 +416,16 @@ class DatagramSocket extends Desc {
   sendto(addr, data) {
     const s = this.ensure();
     const buf = Buffer.from(data);
+    // A datagram handed over is sent even if the socket is closed next.
+    const sent = () => { if (--this.sending === 0 && this.released) this.close(); };
     if (addr.family === null) {
       if (this.connected === null) return -E.DESTADDRREQ;
-      s.send(buf, () => {});
+      this.sending++;
+      s.send(buf, sent);
     } else {
       if (this.connected !== null) return -E.ISCONN;
-      s.send(buf, addr.port, addr.address, () => {});
+      this.sending++;
+      s.send(buf, addr.port, addr.address, sent);
     }
     return buf.length;
   }
@@ -457,7 +463,12 @@ class DatagramSocket extends Desc {
     }
     return this.opts[opt] ?? (opt === 5 || opt === 6 ? 212992 : 0);
   }
-  release() { if (this.sock !== null) try { this.sock.close(); } catch {} }
+  close() { if (this.sock !== null) try { this.sock.close(); } catch {} }
+  release() {
+    this.released = true;
+    this.msgs = [];
+    if (this.sending === 0) this.close();
+  }
 }
 
 const SERVICES = {

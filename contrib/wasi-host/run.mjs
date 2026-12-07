@@ -2,12 +2,13 @@
 
 // Runs a WASI preview1 module (wasm32 or wasm64) under Node with JSPI:
 //
-//   node run.mjs [--module-name=NAME] module.wasm [args...]
+//   node run.mjs [--module-name=NAME] [--trace] module.wasm [args...]
 //
 // The module sees the host's standard streams as descriptors 0-2, the root
 // directory preopened as "/" (descriptor 3), and the host's environment
 // with PWD set to the host's working directory. Its libuv imports come from
-// the import module NAME (default "julia_host").
+// the import module NAME (default "julia_host"). --trace logs each call of
+// that module to standard error.
 //
 // Exit status: the module's, or 1 when the host detects a failure (a trap,
 // or a wait that nothing can end).
@@ -50,7 +51,7 @@ export function memoryIs64(bytes) {
 
 // Instantiates `bytes` and returns {instance, kernel, sys}. `extra` adds
 // import modules (for example the runtime's task switch).
-export function instantiate(bytes, { args, env, moduleName = 'julia_host', extra = {} }) {
+export function instantiate(bytes, { args, env, moduleName = 'julia_host', extra = {}, trace = false }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   let instance;
@@ -60,6 +61,7 @@ export function instantiate(bytes, { args, env, moduleName = 'julia_host', extra
   for (let fd = 0; fd < 3; fd++) kernel.set(fd, sys.stdio(kernel, fd));
   kernel.set(3, sys.preopen(kernel, '/'));
   const host = uvHost({ mem, kernel, sys, is64 });
+  if (trace) traceHost(host);
   const imports = {
     wasi_snapshot_preview1: wasi({ mem, kernel, sys, args, env })(module),
     [moduleName]: { ...host, ...(extra[moduleName] ?? {}) },
@@ -69,17 +71,31 @@ export function instantiate(bytes, { args, env, moduleName = 'julia_host', extra
   return { instance, kernel, sys, is64 };
 }
 
+function traceHost(host) {
+  const log = (s) => process.stderr.write(`[host] ${s}\n`);
+  const io = host.io;
+  host.io = (op, req, reqLen, res, resCap, token) => {
+    const r = io(op, req, reqLen, res, resCap, token);
+    log(`io op=${op} token=${BigInt.asUintN(64, token)} -> ${r}`);
+    return r;
+  };
+  const wake = host.wake;
+  host.wake = () => { log('wake'); wake(); };
+}
+
 async function main(argv) {
   let moduleName = 'julia_host';
+  let trace = false;
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
     if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
+    else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
-  if (!file) { process.stderr.write('usage: run.mjs [--module-name=NAME] module.wasm [args...]\n'); return 2; }
+  if (!file) { process.stderr.write('usage: run.mjs [--module-name=NAME] [--trace] module.wasm [args...]\n'); return 2; }
   const env = { ...process.env, PWD: process.cwd() };
-  const { instance, sys } = instantiate(readFileSync(file), { args: [file, ...argv.slice(1)], env, moduleName });
+  const { instance, sys } = instantiate(readFileSync(file), { args: [file, ...argv.slice(1)], env, moduleName, trace });
 
   let done;
   const finished = new Promise((resolve) => { done = resolve; });

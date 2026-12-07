@@ -261,6 +261,39 @@ static void test_async(void) {
   OK("asynchronous open, read, unlink through the thread pool");
 }
 
+static uv_fs_event_t watch;
+static uv_timer_t watch_timer;
+static int watch_seen;
+
+static void watch_cb(uv_fs_event_t* h, const char* filename, int events, int status) {
+  CHECK_EQ(status, 0);
+  CHECK(events & (UV_RENAME | UV_CHANGE));
+  if (filename == NULL || strcmp(filename, "watched.txt") != 0)
+    return;
+  watch_seen++;
+  uv_close((uv_handle_t*) &watch, NULL);
+  uv_close((uv_handle_t*) &watch_timer, NULL);
+}
+
+static void watch_create(uv_timer_t* t) {
+  CHECK(sync_close(sync_open(in_dir("watched.txt"), O_WRONLY | O_CREAT, 0644)) == 0);
+  uv_timer_start(t, (uv_timer_cb) abort, 5000, 0);
+}
+
+static void test_fs_event(void) {
+  uv_fs_t req;
+
+  CHECK_EQ(uv_fs_event_init(loop, &watch), 0);
+  CHECK_EQ(uv_fs_event_start(&watch, watch_cb, dir, 0), 0);
+  CHECK_EQ(uv_timer_init(loop, &watch_timer), 0);
+  CHECK_EQ(uv_timer_start(&watch_timer, watch_create, 50, 0), 0);
+  CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
+  CHECK_EQ(watch_seen, 1);
+  CHECK_EQ(uv_fs_unlink(NULL, &req, in_dir("watched.txt"), NULL), 0);
+  uv_fs_req_cleanup(&req);
+  OK("uv_fs_event reports a file created in a watched directory");
+}
+
 static void cleanup(void) {
   const char* names[] = { "sub/x", "sub/y", "l", "h" };
   uv_fs_t req;
@@ -287,6 +320,7 @@ int main(void) {
   test_rename_unlink_links();
   test_errors();
   test_async();
+  test_fs_event();
   cleanup();
   CHECK_EQ(uv_loop_close(loop), 0);
   printf("pass t2-fs (%d-bit pointers)\n", (int) (8 * sizeof(void*)));
