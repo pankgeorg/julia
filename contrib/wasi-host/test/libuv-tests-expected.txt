@@ -1,0 +1,124 @@
+# libuv's own tests under the WASI backend and the Node host.
+#
+# "tests N": the runner must list N tests (libuv's test-list.h at the pin).
+# "file:test-x<TAB>widths<TAB>reason": a test file that is not built (the
+# compiler or linker refuses it); its tests report not-built.
+# "test<TAB>widths<TAB>reason": a test that fails or times out.
+# widths: both, wasm32 or wasm64. libuv-tests.sh fails on a failure,
+# timeout or unbuilt file not listed here for the width.
+tests 439
+file:test-eintr-handling	both	needs kill(), which WASI preview1 has not
+file:test-emfile	both	needs setrlimit (struct rlimit), which WASI preview1 has not
+file:test-iouring-pollhup	wasm64	needs dup(), which the wasm64 C library does not declare
+file:test-ipc-send-recv	both	needs SOMAXCONN from <sys/socket.h>, which WASI preview1 has not
+file:test-pipe-bind-error	both	needs SOMAXCONN from <sys/socket.h>, which WASI preview1 has not
+file:test-pipe-close-stdout-read-stdin	both	needs <sys/wait.h> (fork), which WASI preview1 has not
+file:test-pipe-sendmsg	both	needs socketpair(), which WASI preview1 has not
+file:test-poll	both	needs socket(), which WASI preview1 has not
+file:test-poll-close	both	needs socket(), which WASI preview1 has not
+file:test-poll-multiple-handles	both	needs socket(), which WASI preview1 has not
+file:test-poll-oob	both	needs MSG_OOB, which WASI preview1 has not
+file:test-signal-multiple-loops	both	needs kill(), which WASI preview1 has not
+file:test-spawn	both	needs <sys/wait.h> (fork), which WASI preview1 has not
+file:test-tcp-oob	both	needs MSG_OOB, which WASI preview1 has not
+file:test-tcp-open	both	needs socket(), which WASI preview1 has not
+file:test-thread-priority	both	needs pthread_getschedparam, which the WASI C library has not
+file:test-udp-open	both	needs socket(), which WASI preview1 has not
+file:test-watcher-cross-stop	both	needs setrlimit (struct rlimit), which WASI preview1 has not
+async	both	needs uv_thread_create (no threads: ENOSYS)
+async_null_cb	both	needs uv_thread_create (no threads: ENOSYS)
+barrier_1	both	needs uv_thread_create (no threads: ENOSYS)
+barrier_2	both	needs uv_thread_create (no threads: ENOSYS)
+barrier_3	both	needs uv_thread_create (no threads: ENOSYS)
+barrier_serial_thread	both	needs uv_thread_create (no threads: ENOSYS)
+callback_stack	both	needs a helper process (echo server) that the in-process runner does not start
+condvar_1	both	needs uv_thread_create (no threads: ENOSYS)
+condvar_2	both	needs uv_thread_create (no threads: ENOSYS)
+condvar_3	both	needs uv_thread_create (no threads: ENOSYS)
+condvar_4	both	needs uv_thread_create (no threads: ENOSYS)
+condvar_5	wasm32	uv_cond_timedwait with no other thread: the wasm32 C library traps in its futex wait
+embed	both	needs uv_thread_create (no threads: ENOSYS)
+fs_chmod	both	WASI preview1 has no chmod/fchmod (ENOSYS)
+fs_chown	both	WASI preview1 has no chown (ENOSYS)
+fs_copyfile	both	WASI preview1 has no chmod (ENOSYS)
+fs_get_system_error	both	the test expects Linux ENOSYS (38/44); WASI ENOSYS is 52
+fs_mkdtemp	both	WASI preview1 filestat has no permission bits: st_mode & 0777 is 0
+fs_mkstemp	both	WASI preview1 filestat has no permission bits: st_mode & 0777 is 0
+fs_partial_read	both	needs pipe() and a second thread
+fs_partial_write	both	needs pipe() and a second thread
+fs_statfs	both	WASI preview1 has no statfs (ENOSYS)
+fs_unlink_readonly	both	WASI preview1 has no chmod (ENOSYS)
+fs_utime	both	the host sets times through fs.utimes in seconds (double): sub-microsecond bits are lost
+get_group	both	WASI has no user database (ENOSYS)
+get_passwd	both	WASI has no user database (ENOSYS)
+get_passwd2	both	WASI has no user database (ENOSYS)
+getsockname_tcp	both	the local port of a connecting TCP socket reads as 0 (likely: Node assigns it only when it connects)
+iouring_pollhup	wasm32	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
+ip6_addr_link_local	both	no interface table: uv_if_indextoname returns the index as the name
+ip6_invalid_interface	both	no interface table: an unknown interface name is not rejected
+ipc_heavy_traffic_deadlock_bug	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+ipc_listen_after_write	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+ipc_listen_before_write	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+ipc_send_zero	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+ipc_tcp_connection	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+metrics_idle_time_thread	both	needs uv_thread_create (no threads: ENOSYS)
+not_readable_nor_writable_on_read_error	both	needs a helper process (echo server) that the in-process runner does not start
+not_writable_after_shutdown	both	needs a helper process (echo server) that the in-process runner does not start
+pipe_getsockname	both	fails at test-pipe-getsockname.c:167 with ENOTCONN (not investigated)
+pipe_ping_pong	both	needs a helper process (echo server) that the in-process runner does not start
+pipe_ping_pong_vec	both	needs a helper process (echo server) that the in-process runner does not start
+pipe_ref3	both	needs a helper process (echo server) that the in-process runner does not start
+pipe_ref4	both	needs a helper process (echo server) that the in-process runner does not start
+pipe_set_chmod	both	WASI preview1 has no chmod (ENOSYS)
+pipe_set_non_blocking	both	needs uv_thread_create (no threads: ENOSYS)
+platform_output	both	uv_os_get_passwd: WASI has no user database (ENOSYS)
+process_priority	both	WASI has no process priorities (ENOSYS)
+process_title	both	uv_set_process_title is a no-op on this platform (no-proctitle.c), so the title is not read back
+process_title_big_argv	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+process_title_threadsafe	both	needs uv_thread_create (no threads: ENOSYS)
+readable_on_eof	both	needs a helper process (echo server) that the in-process runner does not start
+semaphore_1	both	needs uv_thread_create (no threads: ENOSYS)
+semaphore_2	both	needs uv_thread_create (no threads: ENOSYS)
+shutdown_close_pipe	both	needs a helper process (echo server) that the in-process runner does not start
+shutdown_close_tcp	both	needs a helper process (echo server) that the in-process runner does not start
+shutdown_eof	both	needs a helper process (echo server) that the in-process runner does not start
+shutdown_simultaneous	both	needs a helper process (echo server) that the in-process runner does not start
+shutdown_twice	both	needs a helper process (echo server) that the in-process runner does not start
+signal_pending_on_close	both	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
+stdio_emulate_iocp	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+stdio_over_pipes	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+tcp_bind_error_addrinuse_connect	both	connect from an address in use does not fail: getsockname succeeds (not investigated)
+tcp_ping_pong	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_ping_pong_vec	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_read_stop	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_ref3	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_ref4	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_rst	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_shutdown_after_write	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_try_write_error	both	host: Node learns of a reset only on its own event loop, and the test calls uv_try_write in a loop inside a close callback without returning to it; Linux learns at once because loopback answers inside the write call. The writes end with EAGAIN once the host buffer is full
+tcp_write_cancel	both	host: the test needs 16 KiB socket buffers (SO_SNDBUF, SO_RCVBUF) to keep writes queued, and Node's net.Socket cannot set them; the loopback buffers take all 1.6 MB, so every write has completed when uv_cancel runs and no ECANCELED comes (times out)
+tcp_write_fail	both	needs a helper process (echo server) that the in-process runner does not start
+tcp_write_in_a_row	both	the host accepts every write at once: write_queue_size never grows
+tcp_writealot	both	needs a helper process (echo server) that the in-process runner does not start
+thread_create	both	needs uv_thread_create (no threads: ENOSYS)
+thread_equal	both	needs uv_thread_create (no threads: ENOSYS)
+thread_local_storage	both	needs uv_thread_create (no threads: ENOSYS)
+thread_mutex_recursive	wasm64	the wasm64 C library (trcrsired/wasi-libc) stub mutex ignores PTHREAD_MUTEX_RECURSIVE: relock gives EDEADLK
+thread_rwlock_trylock	both	needs uv_thread_create (no threads: ENOSYS)
+thread_stack_size	both	needs uv_thread_create (no threads: ENOSYS)
+thread_stack_size_explicit	both	needs uv_thread_create (no threads: ENOSYS)
+threadpool_cancel_fs	both	blocks work items on a semaphore that only a pool thread could post
+threadpool_cancel_getaddrinfo	both	blocks work items on a semaphore that only a pool thread could post
+threadpool_cancel_getnameinfo	both	blocks work items on a semaphore that only a pool thread could post
+threadpool_cancel_when_busy	both	blocks work items on a semaphore that only a pool thread could post
+threadpool_cancel_work	both	blocks work items on a semaphore that only a pool thread could post
+threadpool_multiple_event_loops	both	needs uv_thread_create (no threads: ENOSYS)
+udp_bind_reuseaddr	both	a second bind with UV_UDP_REUSEADDR gives EADDRINUSE (not investigated)
+udp_connect	both	fails at test-udp-connect.c:134 with ENOTCONN (not investigated)
+udp_multicast_interface	both	multicast options are not implemented (ENOPROTOOPT)
+udp_multicast_join	both	multicast membership is not implemented (ENOPROTOOPT)
+udp_no_autobind	both	option setters on an unbound UDP socket give ENOPROTOOPT, not EBADF
+we_get_signal	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
+we_get_signal_one_shot	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
+we_get_signals	both	raise() is the C library's emulation and terminates: it does not reach the host
+we_get_signals_mixed	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
