@@ -7,6 +7,7 @@
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='julia<level=2;dump_native>' -debug-pass-manager %s -o %t.opt.bc 2>&1 | FileCheck %s --check-prefix=ORDER
 ; RUN: llc -filetype=obj -mattr=+exception-handling,+tail-call -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.opt.bc -o %t.opt.o
 ; RUN: llvm-readobj --file-headers %t.opt.o | FileCheck %s --check-prefix=OBJECT
+; RUN: sed 's/!"wasm32-unknown-wasip1", i32 4/!"wasm32-unknown-wasip1", i32 8/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=MISMATCH
 
 ; The layout constants were measured with Inputs/runtime-layout.c compiled for wasm32-unknown-wasip1.
 target triple = "wasm32-unknown-wasip1"
@@ -15,6 +16,7 @@ target datalayout = "e-m:e-p:32:32-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:1
 ; CHECK: target datalayout = "{{.*}}-ni:1:20"
 ; CHECK: @jl_pgcstack_func_slot = external hidden global ptr
 ; CHECK: @jl_image_tls_offset = external hidden global i32
+; MISMATCH: LLVM ERROR: Julia runtime layout disagrees with module target or pointer size
 ; OBJECT: Format: WASM
 ; OBJECT: Arch: wasm32
 ; OBJECT: AddressSize: 32bit
