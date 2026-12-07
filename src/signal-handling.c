@@ -364,7 +364,7 @@ static int jl_check_force_sigint(void)
     return 0;
 }
 
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 // Not thread local, should only be accessed by the signal handler thread.
 static volatile int jl_sigint_passed = 0;
 static sigset_t jl_sigint_sset;
@@ -376,7 +376,7 @@ static int jl_ignore_sigint(void)
     // hard to interrupt a running process in the debugger with `Ctrl-C`.
     // Manually raise a `SIGINT` on current thread with the signal temporarily
     // unblocked and use its behavior to decide if we need to handle the signal.
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     jl_sigint_passed = 0;
     pthread_sigmask(SIG_UNBLOCK, &jl_sigint_sset, NULL);
     // This can swallow an external `SIGINT` but it's not an issue
@@ -629,6 +629,8 @@ static int jl_notify_signal_watchers(int sig) JL_NOTSAFEPOINT
 
 #if defined(_WIN32)
 #include "signals-win.c"
+#elif defined(_OS_WASI_)
+#include "signals-wasi.c"
 #else
 #include "signals-unix.c"
 #endif
@@ -838,7 +840,7 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
         // kill this task, so that we cannot get back to it accidentally (via an untimely ^C or jl_fprint_backtrace in jl_exit)
         // and also resets the state of ct and ptls so that some code can run on this task again
         jl_task_frame_noreturn(ct);
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
         sigset_t sset;
         sigemptyset(&sset);
         // n.b. In `abort()`, Apple's libSystem "helpfully" blocks all signals

@@ -230,5 +230,19 @@ JL_CALLABLE(jl_f_opaque_closure_call) JL_CANSAFEPOINT
             typ = jl_unwrap_vararg(typ);
         jl_typeassert(args[i], typ);
     }
+#if defined(_CPU_WASM_)
+    // wasm calls through a pointer only with the callee's exact type. `invoke`
+    // is one of the three functions above that take the closure (with a size_t
+    // count), the specialized entry point (then equal to `specptr`), or a code
+    // instance's `invoke`, a jl_callptr_t.
+    if (oc->invoke == (jl_fptr_args_t)jl_interpret_opaque_closure ||
+        oc->invoke == (jl_fptr_args_t)jl_fptr_const_opaque_closure ||
+        oc->invoke == (jl_fptr_args_t)jl_fptr_const_opaque_closure_typeerror)
+        return ((jl_value_t *(*)(jl_opaque_closure_t*, jl_value_t**, size_t))oc->invoke)(oc, args, nargs);
+    if ((void*)oc->invoke == oc->specptr)
+        return oc->invoke(F, args, nargs);
+    return ((jl_callptr_t)oc->invoke)(F, args, nargs, NULL);
+#else
     return oc->invoke(F, args, nargs);
+#endif
 }

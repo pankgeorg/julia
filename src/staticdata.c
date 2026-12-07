@@ -4276,6 +4276,10 @@ static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
 #ifdef _OS_WINDOWS_
     // an HMODULE is the load address of the module
     return (intptr_t)jl_find_dynamic_library_by_addr((void*)addr, /* throw_err */ 0, /* close */ 0);
+#elif defined(_OS_WASI_)
+    // a statically linked module is not relocated: addresses are absolute
+    (void)addr;
+    return 0;
 #else
     Dl_info dlinfo;
     if (dladdr((void*)addr, &dlinfo) != 0)

@@ -509,6 +509,11 @@ struct _fl_context_t {
     // for julia_extensions.c: normalize
     size_t jlbuflen;
     void *jlbuf;
+#if defined(_CPU_WASM_)
+    // Lowest address the C stack may reach (NULL: unchecked). wasm has no
+    // guard page to stop a deep recursion.
+    char *c_stack_limit;
+#endif
 };
 
 static inline void argcount(fl_context_t *fl_ctx, const char *fname, uint32_t nargs, uint32_t c) JL_NOTSAFEPOINT
