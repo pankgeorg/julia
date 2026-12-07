@@ -26,8 +26,8 @@ void FinalLowerGC::lowerNewGCFrame(CallInst *target, Function &F)
     gcframe->takeName(target);
 
     // Zero out the GC frame.
-    auto ptrsize = F.getParent()->getDataLayout().getPointerSize();
-    auto memset_instr = builder.CreateMemSet(gcframe, Constant::getNullValue(Type::getInt8Ty(F.getContext())), ptrsize * (nRoots + 2), Align(16));
+    auto ptrsize = F.getParent()->getDataLayout().getPointerSize(AddressSpace::Tracked);
+    auto memset_instr = builder.CreateMemSet(gcframe, Constant::getNullValue(Type::getInt8Ty(F.getContext())), uint64_t(ptrsize) * (nRoots + 2), Align(16));
     memset_instr->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
 
     target->replaceAllUsesWith(gcframe);
@@ -42,23 +42,24 @@ void FinalLowerGC::lowerPushGCFrame(CallInst *target, Function &F)
     unsigned nRoots = cast<ConstantInt>(target->getArgOperand(1))->getLimitedValue(INT_MAX);
 
     IRBuilder<> builder(target);
+    Align pointerAlign = F.getParent()->getDataLayout().getPointerABIAlignment(0);
     StoreInst *inst = builder.CreateAlignedStore(
-                ConstantInt::get(T_size, JL_GC_ENCODE_PUSHARGS(nRoots)),
+                ConstantInt::get(T_size, uint64_t(nRoots) << 2),
                 builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 0, "frame.nroots"),// GEP of 0 becomes a noop and eats the name
-                Align(sizeof(void*)));
+                pointerAlign);
     inst->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
     auto T_ppjlvalue = JuliaType::get_ppjlvalue_ty(F.getContext());
     inst = builder.CreateAlignedStore(
-            builder.CreateAlignedLoad(T_ppjlvalue, pgcstack, Align(sizeof(void*)), "task.gcstack"),
+            builder.CreateAlignedLoad(T_ppjlvalue, pgcstack, pointerAlign, "task.gcstack"),
             builder.CreatePointerCast(
                     builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 1, "frame.prev"),
                     PointerType::get(T_ppjlvalue->getContext(), 0)),
-            Align(sizeof(void*)));
+            pointerAlign);
     inst->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
     builder.CreateAlignedStore(
             gcframe,
             pgcstack,
-            Align(sizeof(void*)));
+            pointerAlign);
     target->eraseFromParent();
 }
 
@@ -69,14 +70,15 @@ void FinalLowerGC::lowerPopGCFrame(CallInst *target, Function &F)
     auto gcframe = target->getArgOperand(0);
 
     IRBuilder<> builder(target);
+    Align pointerAlign = F.getParent()->getDataLayout().getPointerABIAlignment(0);
     Instruction *gcpop =
         cast<Instruction>(builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 1));
-    Instruction *inst = builder.CreateAlignedLoad(T_prjlvalue, gcpop, Align(sizeof(void*)), "frame.prev");
+    Instruction *inst = builder.CreateAlignedLoad(T_prjlvalue, gcpop, pointerAlign, "frame.prev");
     inst->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
     inst = builder.CreateAlignedStore(
         inst,
         pgcstack,
-        Align(sizeof(void*)));
+        pointerAlign);
     inst->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
     target->eraseFromParent();
 }
@@ -113,8 +115,11 @@ void FinalLowerGC::lowerSafepoint(CallInst *target, Function &F)
     ++SafepointCount;
     assert(target->arg_size() == 1);
     IRBuilder<> builder(target);
-    Value* signal_page = target->getOperand(0);
-    builder.CreateLoad(T_size, signal_page, true);
+    Value *safepointArg = target->getArgOperand(0);
+    if (F.getParent()->getTargetTriple().isOSWASI())
+        emit_wasi_safepoint(builder, safepointArg);
+    else
+        builder.CreateLoad(T_size, safepointArg, true);
     target->eraseFromParent();
 }
 
