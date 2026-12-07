@@ -3244,6 +3244,9 @@ std::unique_ptr<Module> jl_create_llvm_module(StringRef name, LLVMContext &conte
         }
     }
 
+    if (triple.isWasm() && !m->getModuleFlag("julia.runtime.layout"))
+        addJuliaRuntimeLayout(*m);
+
     // Set default Julia flags
     if (m->getDwarfVersion() == 0) {
         m->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);

@@ -51,6 +51,8 @@ using namespace llvm;
 #include <mutex>
 
 #include "jitlayers.h"
+#include "llvm-runtime-layout.h"
+#include "passes.h"
 #include "serialize.h"
 #include "julia_assert.h"
 #include "processor.h"
@@ -2251,6 +2253,17 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
 
+    auto prepareWasmModule = [&](Module &M) {
+        if (!TheTriple.isWasm())
+            return;
+        if (!M.getModuleFlag("julia.runtime.layout"))
+            addJuliaRuntimeLayout(M);
+        auto &C = M.getContext();
+        M.setModuleFlag(Module::Error, "julia.cpu", MDString::get(C, SourceTM->getTargetCPU()));
+        M.setModuleFlag(Module::Error, "julia.cpu.features", MDString::get(C, SourceTM->getTargetFeatureString()));
+        applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
+    };
+
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
         return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
     };
@@ -2265,6 +2278,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         Module sysimgM("sysimg", Context);
         sysimgM.setTargetTriple(TheTriple);
         sysimgM.setDataLayout(DL);
+        prepareWasmModule(sysimgM);
         sysimgM.setStackProtectorGuard(StackProtectorGuard);
         sysimgM.setOverrideStackAlignment(OverrideStackAlignment);
 
@@ -2325,6 +2339,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Setup);
         dataM.setDataLayout(DL);
+        prepareWasmModule(dataM);
         dataM.setPICLevel(PICLevel::BigPIC);
         auto &Context = data->out->get_context();
 
@@ -2429,6 +2444,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         Module metadataM("metadata", Context);
         metadataM.setTargetTriple(TheTriple);
         metadataM.setDataLayout(DL);
+        prepareWasmModule(metadataM);
         metadataM.setStackProtectorGuard(StackProtectorGuard);
         metadataM.setOverrideStackAlignment(OverrideStackAlignment);
 
