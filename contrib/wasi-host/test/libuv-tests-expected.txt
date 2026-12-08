@@ -38,24 +38,15 @@ condvar_3	both	needs uv_thread_create (no threads: ENOSYS)
 condvar_4	both	needs uv_thread_create (no threads: ENOSYS)
 condvar_5	wasm32	uv_cond_timedwait with no other thread: the wasm32 C library traps in its futex wait
 embed	both	needs uv_thread_create (no threads: ENOSYS)
-fs_chmod	both	WASI preview1 has no chmod/fchmod (ENOSYS)
-fs_chown	both	WASI preview1 has no chown (ENOSYS)
 fs_copyfile	both	WASI preview1 has no chmod (ENOSYS)
-fs_get_system_error	both	the test expects Linux ENOSYS (38/44); WASI ENOSYS is 52
-fs_mkdtemp	both	WASI preview1 filestat has no permission bits: st_mode & 0777 is 0
-fs_mkstemp	both	WASI preview1 filestat has no permission bits: st_mode & 0777 is 0
+fs_fstat	both	compares uv_fs_fstat with the C library's fstat, whose preview1 filestat has no permission bits or owner (libuv reports both through the host)
 fs_partial_read	both	needs pipe() and a second thread
 fs_partial_write	both	needs pipe() and a second thread
-fs_statfs	both	WASI preview1 has no statfs (ENOSYS)
-fs_unlink_readonly	both	WASI preview1 has no chmod (ENOSYS)
-fs_utime	both	the host sets times through fs.utimes in seconds (double): sub-microsecond bits are lost
 get_group	both	WASI has no user database (ENOSYS)
 get_passwd	both	WASI has no user database (ENOSYS)
 get_passwd2	both	WASI has no user database (ENOSYS)
-getsockname_tcp	both	the local port of a connecting TCP socket reads as 0 (likely: Node assigns it only when it connects)
+getsockname_tcp	both	the test reads the local port right after uv_tcp_connect; Node had no local port for a connecting socket at the points measured (localPort undefined synchronously and on the next tick)
 iouring_pollhup	wasm32	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
-ip6_addr_link_local	both	no interface table: uv_if_indextoname returns the index as the name
-ip6_invalid_interface	both	no interface table: an unknown interface name is not rejected
 ipc_heavy_traffic_deadlock_bug	both	spawns the test runner itself as a child; the in-process runner has no helper mode
 ipc_listen_after_write	both	spawns the test runner itself as a child; the in-process runner has no helper mode
 ipc_listen_before_write	both	spawns the test runner itself as a child; the in-process runner has no helper mode
@@ -64,7 +55,6 @@ ipc_tcp_connection	both	spawns the test runner itself as a child; the in-process
 metrics_idle_time_thread	both	needs uv_thread_create (no threads: ENOSYS)
 not_readable_nor_writable_on_read_error	both	needs a helper process (echo server) that the in-process runner does not start
 not_writable_after_shutdown	both	needs a helper process (echo server) that the in-process runner does not start
-pipe_getsockname	both	fails at test-pipe-getsockname.c:167 with ENOTCONN (not investigated)
 pipe_ping_pong	both	needs a helper process (echo server) that the in-process runner does not start
 pipe_ping_pong_vec	both	needs a helper process (echo server) that the in-process runner does not start
 pipe_ref3	both	needs a helper process (echo server) that the in-process runner does not start
@@ -87,6 +77,8 @@ shutdown_twice	both	needs a helper process (echo server) that the in-process run
 signal_pending_on_close	both	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
 stdio_emulate_iocp	both	spawns the test runner itself as a child; the in-process runner has no helper mode
 stdio_over_pipes	both	spawns the test runner itself as a child; the in-process runner has no helper mode
+tcp6_ping_pong	both	needs a helper process (echo server) that the in-process runner does not start
+tcp6_ping_pong_vec	both	needs a helper process (echo server) that the in-process runner does not start
 tcp_bind_error_addrinuse_connect	both	connect from an address in use does not fail: getsockname succeeds (not investigated)
 tcp_ping_pong	both	needs a helper process (echo server) that the in-process runner does not start
 tcp_ping_pong_vec	both	needs a helper process (echo server) that the in-process runner does not start
@@ -113,11 +105,8 @@ threadpool_cancel_getnameinfo	both	blocks work items on a semaphore that only a 
 threadpool_cancel_when_busy	both	blocks work items on a semaphore that only a pool thread could post
 threadpool_cancel_work	both	blocks work items on a semaphore that only a pool thread could post
 threadpool_multiple_event_loops	both	needs uv_thread_create (no threads: ENOSYS)
-udp_bind_reuseaddr	both	a second bind with UV_UDP_REUSEADDR gives EADDRINUSE (not investigated)
-udp_connect	both	fails at test-udp-connect.c:134 with ENOTCONN (not investigated)
-udp_multicast_interface	both	multicast options are not implemented (ENOPROTOOPT)
-udp_multicast_join	both	multicast membership is not implemented (ENOPROTOOPT)
-udp_no_autobind	both	option setters on an unbound UDP socket give ENOPROTOOPT, not EBADF
+udp_multicast_join	both	this host does not loop back multicast sent on its default interface, natively either (measured with Node's dgram); membership on the loopback interface is checked by t15-sockets
+udp_multicast_join6	both	as udp_multicast_join; the loopback interface has no IPv6 multicast
 we_get_signal	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signal_one_shot	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signals	both	raise() is the C library's emulation and terminates: it does not reach the host
