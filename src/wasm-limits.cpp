@@ -9,6 +9,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Local.h>
 
 #include "wasm-limits.h"
@@ -64,6 +65,10 @@ uint64_t jl_wasm_lowered_params(FunctionType *FT, bool swiftcc, bool has_swiftse
 // the instruction after it in its stack frame, in linear memory, at the cost of
 // a store and a load per use. The loads are volatile: the backend would
 // otherwise forward each stored value to them and keep it in a local after all.
+// As in Reg2Mem, critical edges are split first, so the store of an invoke's
+// result has a normal destination of its own, and values are demoted before the
+// PHI nodes that use them, so no PHI node stores an invoke result in the block
+// that computes it.
 void jl_wasm_bound_locals(Function &F)
 {
     uint64_t nvalues = 0;
@@ -73,6 +78,7 @@ void jl_wasm_bound_locals(Function &F)
         nvalues += jl_wasm_lowered_values(I.getType());
     if (nvalues <= JL_WASM_MAX_FUNCTION_LOCALS / 2)
         return;
+    SplitAllCriticalEdges(F);
     SmallVector<PHINode*, 0> phis;
     SmallVector<Instruction*, 0> values;
     for (Instruction &I : instructions(F)) {
@@ -87,8 +93,8 @@ void jl_wasm_bound_locals(Function &F)
             values.push_back(&I);
     }
     auto point = F.getEntryBlock().getFirstInsertionPt();
-    for (PHINode *P : phis)
-        DemotePHIToStack(P, point);
     for (Instruction *I : values)
         DemoteRegToStack(*I, /*VolatileLoads=*/true, point);
+    for (PHINode *P : phis)
+        DemotePHIToStack(P, point);
 }
