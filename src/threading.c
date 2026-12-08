@@ -845,6 +845,15 @@ void jl_init_threading(void)
     }
 #if defined(JL_ELF_TLS_VARIANT) || defined(_OS_DARWIN_)
     jl_check_tls();
+#elif defined(_CPU_WASM_)
+    // wasm has no thread pointer, so a thread-local variable's offset is its
+    // address: compiled code reads the current gcstack at jl_tls_offset.
+    {
+        jl_get_pgcstack_func_t getter;
+        jl_pgcstack_key_t key;
+        jl_pgcstack_getkey(&getter, &key);
+        jl_tls_offset = (ssize_t)(uintptr_t)key();
+    }
 #endif
 
     // Determine how many threads and pools are requested. This may have been
