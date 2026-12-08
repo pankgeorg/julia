@@ -85,7 +85,15 @@ endif
 
 default: release
 all: release debug
+ifeq ($(OS),WASI)
+release julia-release: $(EXE_OBJS)
+debug julia-debug: $(EXE_DOBJS)
+ifneq (,$(filter wasm-command,$(MAKECMDGOALS)))
+include $(SRCDIR)/wasm.mk
+endif
+else
 release debug :  % : julia-% libjulia-%
+endif
 
 $(BUILDDIR)/loader_lib.o : $(SRCDIR)/loader_lib.c $(HEADERS) $(JULIAHOME)/VERSION
 	@$(call PRINT_CC, $(CC) -DJL_LIBRARY_EXPORTS $(SHIPFLAGS) $(LOADER_CFLAGS) -c $< -o $@)
@@ -147,6 +155,7 @@ $(build_bindir)/julia$(EXE): Info.plist.phony
 $(build_bindir)/julia-debug$(EXE): Info.plist.phony
 endif
 
+ifneq ($(OS),WASI)
 julia-release: $(build_bindir)/julia$(EXE)
 julia-debug: $(build_bindir)/julia-debug$(EXE)
 libjulia-release: $(build_shlibdir)/libjulia.$(SHLIB_EXT)
@@ -222,9 +231,13 @@ $(BUILDDIR)/julia.expmap: $(SRCDIR)/julia.expmap.in $(JULIAHOME)/VERSION
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	sed <'$<' >$$TMPFILE -e 's/@JULIA_SHLIB_SYMBOL_VERSION@/JL_LIBJULIA_$(SOMAJOR)/'; \
 	mv $$TMPFILE $@
+endif
 
 clean: | $(CLEAN_TARGETS)
 	rm -rf $(BUILDDIR)/*.lto
+ifeq ($(OS),WASI)
+	rm -rf $(BUILDDIR)/wasm-release $(BUILDDIR)/wasm-debug
+endif
 	rm -f $(BUILDDIR)/*.o $(BUILDDIR)/*.dbg.obj
 	rm -f $(build_bindir)/julia*
 	rm -f $(BUILDDIR)/julia.expmap
