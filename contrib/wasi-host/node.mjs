@@ -824,7 +824,11 @@ export function nodeSystem({ self = null } = {}) {
           pos: fd > 2 && !d.append ? d.pos : undefined,
         });
       }
-      const env = req.env === null ? process.env : Object.fromEntries(req.env.map((kv) => {
+      // Another instance starts natively with the host's own environment;
+      // the module's environment reaches it through the control stream.
+      const control = own ? stdio.length : -1;
+      if (own) stdio.push('pipe');
+      const env = own || req.env === null ? process.env : Object.fromEntries(req.env.map((kv) => {
         const i = kv.indexOf('=');
         return i < 0 ? [kv, ''] : [kv.slice(0, i), kv.slice(i + 1)];
       }));
@@ -836,10 +840,15 @@ export function nodeSystem({ self = null } = {}) {
       if (!own && req.gid !== null) options.gid = req.gid;
       let child;
       try {
-        const argv = own ? self.arguments(mapping, req.argv.slice(1)) : req.argv.slice(1);
+        const argv = own ? self.arguments(control, req.argv.slice(1)) : req.argv.slice(1);
         child = child_process.spawn(own ? process.execPath : req.file, argv, options);
       } catch (e) {
         return fail(-errnoOf(e));
+      }
+      if (own && child.stdio[control]) {
+        const c = child.stdio[control];
+        c.on('error', () => {});
+        c.end(JSON.stringify({ fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`) }));
       }
       if (child.pid !== undefined)
         for (const d of sockets) d.shared = true;

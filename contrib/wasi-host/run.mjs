@@ -12,7 +12,8 @@
 //   --env=NAME[=VALUE]   give the module NAME, with VALUE or the host's
 //                        value; repeatable
 //   --argv0=NAME         the module's argv[0] (default: module.wasm)
-//   --self-spawn        start only the invoking command (a new instance of the same module)
+//   --self-spawn         start only the invoking command (another instance of
+//                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --trace              log each call of that module to standard error
 //
@@ -28,6 +29,14 @@
 // environment and working directory unless the module gives others. Its
 // libuv imports come from the one import module, other than WASI's, that
 // imports wait, wake or io.
+//
+// A child whose file is the module's argv[0] is another instance of the
+// same module under this host, with the same options. Its native process
+// starts with the host's own environment, never the module's: the module's
+// environment and the map of the descriptors it is given (slot, kind,
+// direction, file position) travel on a private stream the child reads
+// and closes before it instantiates. Its descriptors 0 and up are the
+// slots given; preopens follow them.
 //
 // Interrupts: SIGINT, or the terminal's interrupt character in raw mode
 // when the module is not reading standard input (the character is then
@@ -47,7 +56,7 @@
 // start detached, then ends when Node has nothing left to do (or after
 // EXIT_GRACE ms, saying what was left).
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, readSync, closeSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
@@ -93,6 +102,30 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
   + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
 
+// What a parent instance sends a child instance on descriptor `fd` before
+// closing it: {fds, env}, the descriptor map and the module's environment.
+// Read whole before the module is instantiated; the descriptor is closed.
+function readControl(fd) {
+  const chunks = [];
+  const buf = Buffer.alloc(65536);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  try {
+    for (;;) {
+      let n;
+      try { n = readSync(fd, buf); } catch (e) {
+        if (e.code !== 'EAGAIN') throw e;
+        Atomics.wait(pause, 0, 0, 1);
+        continue;
+      }
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
 // Set when the run ends by a second interrupt: exit without waiting.
 let quit = false;
 
@@ -101,6 +134,7 @@ async function main(argv) {
   let trace = false;
   let argv0 = null;
   let inherited = [];
+  let control = null;
   let selfOnly = false;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
@@ -114,12 +148,14 @@ async function main(argv) {
     else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
     else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
     else if (a === '--self-spawn') selfOnly = true;
-    else if (a.startsWith('--inherit-fds=')) {
+    else if (a.startsWith('--inherit=')) {
       try {
-        inherited = JSON.parse(a.slice('--inherit-fds='.length));
+        control = readControl(Number(a.slice('--inherit='.length)));
+        inherited = control.fds;
         if (!Array.isArray(inherited) || !inherited.every((d) =>
           d === null || (Number.isInteger(d?.kind) && Number.isInteger(d.filetype) &&
             typeof d.read === 'boolean' && typeof d.write === 'boolean'))) throw new Error();
+        if (!Array.isArray(control.env) || !control.env.every((kv) => typeof kv === 'string')) throw new Error();
       } catch {
         process.stderr.write('host: invalid inherited descriptors\n');
         return 2;
@@ -143,6 +179,14 @@ async function main(argv) {
     const i = v.indexOf('=');
     if (i > 0) env[v.slice(0, i)] = v.slice(i + 1);
     else if (process.env[v] !== undefined) env[v] = process.env[v];
+  }
+  if (control !== null) {
+    for (const k of Object.keys(env)) delete env[k];
+    for (const kv of control.env) {
+      const i = kv.indexOf('=');
+      if (i < 0) env[kv] = '';
+      else env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
   }
   delete env.PWD;
   const pwd = guestPath(preopens, realpathSync(process.cwd()));
@@ -169,7 +213,7 @@ async function main(argv) {
   try {
     const moduleFile = realpathSync(file);
     const command = argv0 ?? file;
-    const childOptions = ['--host-env', `--argv0=${command}`];
+    const childOptions = [`--argv0=${command}`];
     if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
@@ -177,8 +221,8 @@ async function main(argv) {
     if (trace) childOptions.push('--trace');
     const self = {
       command, only: selfOnly,
-      arguments: (mapping, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
-        `--inherit-fds=${JSON.stringify(mapping)}`, '--', moduleFile, ...args],
+      arguments: (controlFd, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
+        `--inherit=${controlFd}`, '--', moduleFile, ...args],
     };
     inst = instantiate(readFileSync(moduleFile), {
       args: [command, ...argv.slice(1)], env, moduleName, trace, preopens, inherited, self,

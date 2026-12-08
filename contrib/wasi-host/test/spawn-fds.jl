@@ -50,6 +50,17 @@ julia = `$(Base.julia_cmd()) --startup-file=no --color=no`
     end
 end
 
+@testset "Child environment and native start-up" begin
+    code = """
+        native = isfile("/proc/self/environ") ? read("/proc/self/environ", String) : ""
+        print(ENV["SPAWN_FDS_GUEST"], '|', ENV["NODE_OPTIONS"], '|',
+              occursin("SPAWN_FDS_GUEST", native), '|', occursin("--no-such-node-option", native))
+        """
+    withenv("SPAWN_FDS_GUEST" => "guest only", "NODE_OPTIONS" => "--no-such-node-option") do
+        @test read(`$julia -e $code`, String) == "guest only|--no-such-node-option|false|false"
+    end
+end
+
 @testset "Julia child processes" begin
     cat = `$julia -e 'write(stdout, read(stdin))'`
     emit = `$julia -e 'println("first"); println(stderr, "second")'`

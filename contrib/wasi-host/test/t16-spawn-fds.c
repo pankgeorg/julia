@@ -64,6 +64,63 @@ static void check_preopen(int fd) {
   CHECK_EQ(stat.tag, __WASI_PREOPENTYPE_DIR);
 }
 
+static char* self;
+
+static int64_t start(const char* mode, uv_stdio_container_t* stdio, int count, char** env, uv_process_t* process) {
+  uv_process_options_t options = {0};
+  char* args[] = {self, (char*) mode, NULL};
+  options.file = self;
+  options.args = args;
+  options.stdio = stdio;
+  options.stdio_count = count;
+  options.env = env;
+  options.exit_cb = on_exit;
+  status = -1;
+  return uv_spawn(loop, process, &options);
+}
+
+static void finish(void) {
+  while (status < 0) uv_run(loop, UV_RUN_ONCE);
+}
+
+static int contains(const char* text, size_t length, const char* word) {
+  size_t n = strlen(word);
+  for (size_t i = 0; i + n <= length; i++)
+    if (memcmp(text + i, word, n) == 0) return 1;
+  return 0;
+}
+
+/* The module's environment is the one its parent gave; the native process
+   that runs it did not start with it. */
+static int child_env(void) {
+  static char native[1 << 20];
+  size_t length = 0;
+  ssize_t n;
+  const char* guest = getenv("SPAWN_FDS_GUEST");
+  const char* options = getenv("NODE_OPTIONS");
+  CHECK(guest != NULL && strcmp(guest, "guest only") == 0);
+  CHECK(options != NULL && strcmp(options, "--no-such-node-option") == 0);
+  int fd = open("/proc/self/environ", O_RDONLY);
+  if (fd < 0) return 24;
+  while ((n = read(fd, native + length, sizeof(native) - length)) > 0) length += n;
+  CHECK_EQ(n, 0);
+  CHECK_EQ(close(fd), 0);
+  CHECK(length > 0);
+  CHECK(!contains(native, length, "SPAWN_FDS_GUEST"));
+  CHECK(!contains(native, length, "--no-such-node-option"));
+  return 24;
+}
+
+static void check_env(void) {
+  uv_stdio_container_t stdio[3] = {{UV_IGNORE}, {UV_INHERIT_FD, {.file = 1}}, {UV_INHERIT_FD, {.file = 2}}};
+  char* env[] = {"SPAWN_FDS_GUEST=guest only", "NODE_OPTIONS=--no-such-node-option", NULL};
+  uv_process_t process;
+  CHECK_EQ(start("env", stdio, 3, env, &process), 0);
+  finish();
+  CHECK_EQ(status, 24);
+  OK("a child's environment reaches its module and not its native start-up");
+}
+
 static int child(void) {
   char byte;
   errno = 0;
@@ -112,6 +169,8 @@ int main(int argc, char** argv) {
   jl_init_((jl_image_buf_t){ JL_IMAGE_KIND_NONE });
   jl_wasm_set_root_suspendable(1);
 #endif
+  self = argv[0];
+  if (argc > 1 && strcmp(argv[1], "env") == 0) return child_env();
   if (argc > 1) return child();
   check_preopen(3);
   loop = uv_default_loop();
@@ -168,9 +227,10 @@ int main(int argc, char** argv) {
   CHECK_EQ(status, 23);
   CHECK_EQ(received[0], 'T');
   CHECK_EQ(received[1], 'T');
+  OK("sparse inherited files, connected sockets, created pipes and relocated preopens");
+  check_env();
 #ifndef SPAWN_FDS_JULIA_CORE
   CHECK_EQ(uv_loop_close(loop), 0);
 #endif
-  OK("sparse inherited files, connected sockets, created pipes and relocated preopens");
   return 0;
 }
