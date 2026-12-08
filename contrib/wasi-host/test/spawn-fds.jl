@@ -236,6 +236,8 @@ end
                               catch e; e isa InterruptException || rethrow(); println("interrupted"); end'`)
     try
         @test readline(watcher) == "ready"
+        # SIGINT is caught only while the child waits; before that it takes
+        # the default action and ends the child.
         sleep(0.25)
         kill(watcher, Base.SIGINT)
         @test readline(watcher) == "interrupted"
