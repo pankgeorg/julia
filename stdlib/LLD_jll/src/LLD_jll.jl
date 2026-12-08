@@ -57,12 +57,14 @@ function adjust_ENV!(env::Dict, PATH::String, LIBPATH::String, adjust_PATH::Bool
 end
 
 function lld(f::Function; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = true)
+    Sys.KERNEL === :WASI && error("LLD_jll: Executable 'lld' is not available on WASI")
     env = adjust_ENV!(copy(ENV), PATH[], LIBPATH[], adjust_PATH, adjust_LIBPATH)
     withenv(env...) do
         return f(lld_path)
     end
 end
 function lld(; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = true)
+    Sys.KERNEL === :WASI && error("LLD_jll: Executable 'lld' is not available on WASI")
     env = adjust_ENV!(copy(ENV), PATH[], LIBPATH[], adjust_PATH, adjust_LIBPATH)
     return Cmd(Cmd([lld_path]); env)
 end
@@ -82,6 +84,7 @@ function init_lld_path()
 end
 
 function __init__()
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     init_lld_path()
     PATH[] = dirname(lld_path)
@@ -98,7 +101,7 @@ end
 # JLLWrappers API compatibility shims.  Note that not all of these will really make sense.
 # For instance, `find_artifact_dir()` won't actually be the artifact directory, because
 # there isn't one.  It instead returns the overall Julia prefix.
-is_available() = true
+is_available() = Sys.KERNEL !== :WASI
 find_artifact_dir() = artifact_dir
 dev_jll() = error("stdlib JLLs cannot be dev'ed")
 best_wrapper = nothing

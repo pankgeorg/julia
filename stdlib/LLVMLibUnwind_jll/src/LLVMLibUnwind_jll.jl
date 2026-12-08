@@ -15,7 +15,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 llvmlibunwind_path::String = ""
-const llvmlibunwind = LazyLibrary(BundledLazyLibraryPath("libunwind"))
+const llvmlibunwind = Sys.KERNEL === :WASI ? LazyLibrary("libunwind") : LazyLibrary(BundledLazyLibraryPath("libunwind"))
 
 function eager_mode()
     dlopen(llvmlibunwind)
@@ -27,6 +27,7 @@ get_llvmlibunwind_path() = llvmlibunwind_path
 
 function __init__()
     global llvmlibunwind_path = string(llvmlibunwind.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(llvmlibunwind_path)
     push!(LIBPATH_list, LIBPATH[])

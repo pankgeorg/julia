@@ -20,7 +20,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libpicosat_path::String = ""
-const libpicosat = LazyLibrary(
+const libpicosat = Sys.KERNEL === :WASI ? LazyLibrary("libpicosat") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libpicosat.dll")
     elseif Sys.isapple()
@@ -33,13 +33,14 @@ const libpicosat = LazyLibrary(
 function eager_mode()
     dlopen(libpicosat)
 end
-is_available() = true
+is_available() = Sys.KERNEL !== :WASI
 
 # JLLWrappers path compatibility accessor
 get_libpicosat_path() = libpicosat_path
 
 function __init__()
     global libpicosat_path = string(libpicosat.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libpicosat_path)
     push!(LIBPATH_list, LIBPATH[])

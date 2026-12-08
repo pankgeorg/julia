@@ -5,7 +5,6 @@
 baremodule LibUV_jll
 using Base, Libdl
 
-# NOTE: This file is currently empty, as we link libuv statically for now.
 if Sys.KERNEL === :WASI
     export libuv
     const libuv = LazyLibrary("libuv")
