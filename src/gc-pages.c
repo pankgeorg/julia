@@ -138,7 +138,10 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
     // try to get page from `pool_freed`
     meta = pop_lf_back(&global_page_pool_freed);
     if (meta != NULL) {
+#ifndef _OS_WASI_
+        // a freed page was decommitted, except on WASI (jl_gc_free_page)
         jl_atomic_fetch_add_relaxed(&gc_heap_stats.bytes_resident, GC_PAGE_SZ);
+#endif
         gc_alloc_map_set(meta->data, GC_PAGE_ALLOCATED);
 #ifdef _OS_DARWIN_
         // the page was released with `MADV_FREE_REUSABLE` in `jl_gc_free_page`
@@ -212,6 +215,9 @@ NOINLINE void jl_gc_free_page(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 {
     void *p = pg->data;
     gc_alloc_map_set((char*)p, GC_PAGE_FREED);
+    // Linear memory cannot give pages back to the host: on WASI a freed page
+    // stays resident.
+#ifndef _OS_WASI_
     // tell the OS we don't need these pages right now
     size_t decommit_size = GC_PAGE_SZ;
     if (GC_PAGE_SZ < jl_page_size) {
@@ -229,8 +235,6 @@ NOINLINE void jl_gc_free_page(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
     }
 #ifdef _OS_WINDOWS_
     VirtualFree(p, decommit_size, MEM_DECOMMIT);
-#elif defined(_OS_WASI_)
-    // linear memory cannot give pages back to the host
 #elif defined(MADV_FREE)
     static int supports_madv_free = 1;
 #ifdef _OS_DARWIN_
@@ -258,6 +262,7 @@ NOINLINE void jl_gc_free_page(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 #endif
     msan_unpoison(p, decommit_size);
     jl_atomic_fetch_add_relaxed(&gc_heap_stats.bytes_resident, -decommit_size);
+#endif
 }
 
 #ifdef __cplusplus
