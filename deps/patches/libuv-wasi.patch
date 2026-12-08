@@ -659,6 +659,18 @@ index 60a7f0b0..473dcf9d 100644
    struct timespec ts[2];
    ts[0] = uv__fs_to_timespec(req->atime);
    ts[1] = uv__fs_to_timespec(req->mtime);
+@@ -1657,6 +1662,11 @@ static void uv__fs_work(struct uv__work* w) {
+     X(CLOSEDIR, uv__fs_closedir(req));
+     X(READLINK, uv__fs_readlink(req));
+     X(REALPATH, uv__fs_realpath(req));
++#if defined(__wasi__)
++    X(RENAME, req->path[0] == '\0' || req->new_path[0] == '\0'
++              ? (errno = ENOENT, -1) : rename(req->path, req->new_path));
++#else
+     X(RENAME, rename(req->path, req->new_path));
++#endif
+     X(RMDIR, rmdir(req->path));
+     X(SENDFILE, uv__fs_sendfile(req));
 diff --git a/src/unix/internal.h b/src/unix/internal.h
 index 7768c2d0..aec1be39 100644
 --- a/src/unix/internal.h
