@@ -182,7 +182,11 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
         println(io, "  Memory: $(Base.format_bytes(Sys.total_memory())) ($(Base.format_bytes(Sys.free_memory())) free)")
         try println(io, "  Uptime: $(Sys.uptime()) sec"); catch; end
         print(io, "  Load Avg: ")
-        Base.print_matrix(io, Sys.loadavg()')
+        @static if Sys.KERNEL === :WASI
+            Base.print_matrix(io, reshape(Sys.loadavg(), 1, :))
+        else
+            Base.print_matrix(io, Sys.loadavg()')
+        end
         println(io)
     end
     println(io, "  WORD_SIZE: ", Sys.WORD_SIZE)
