@@ -7,6 +7,9 @@
 #include "julia_internal.h"
 #include "processor.h"
 #include "julia_assert.h"
+#if defined(_CPU_WASM_)
+#include "wasm-limits.h"
+#endif
 
 #ifndef _OS_WINDOWS_
 #include <sys/mman.h>
@@ -1056,6 +1059,25 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
                   jl_is_symbol(cc_sym) ? jl_symbol_name(cc_sym) : "?");
     const char *name = jl_interp_ccall_name(target);
     const char *what = name ? name : "a function pointer";
+    // No function type of more parameters than engines accept can exist, so the
+    // call is refused before the callee is looked up. The count is exact unless
+    // the callee turns out to be variadic, which adds one.
+    size_t nmin = 0, nmin_mem = 0;
+    jl_ffi_class_t rmin;
+    if (rt != (jl_value_t*)jl_nothing_type && rt != (jl_value_t*)jl_bottom_type &&
+        jl_ffi_classify(rt, &rmin) == NULL && (rmin.kind == JL_FFI_WIDE || rmin.kind == JL_FFI_MEMORY))
+        nmin = 1;
+    for (size_t i = 0; i < (nreq != 0 ? nreq : ncargs); i++) {
+        jl_ffi_class_t c;
+        jl_value_t *t = jl_svecref(at, i);
+        if (jl_ffi_classify(t, &c) == NULL)
+            jl_ffi_count_arg(&c, t, &nmin, &nmin_mem);
+    }
+    if (nreq != 0 && nreq < ncargs)
+        nmin = jl_ffi_add(nmin, 1);
+    if (nmin > JL_WASM_MAX_FUNCTION_PARAMS)
+        jl_errorf("ccall: the call to %s takes %zu WebAssembly parameters, but WebAssembly engines accept at most %d",
+                  what, nmin, JL_WASM_MAX_FUNCTION_PARAMS);
     const char *sig;
     void *f = jl_interp_ccall_resolve(target, name, &sig);
     size_t siglen = strlen(sig);
@@ -1103,6 +1125,9 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     }
     if (variadic)
         nwords = jl_ffi_add(nwords, 1);
+    if (nwords > JL_WASM_MAX_FUNCTION_PARAMS)
+        jl_errorf("ccall: the call to %s takes %zu WebAssembly parameters, but WebAssembly engines accept at most %d",
+                  what, nwords, JL_WASM_MAX_FUNCTION_PARAMS);
     // letters: the result, at most two per value, the terminator
     size_t nletters = jl_ffi_add(nwords, 3);
     if (nwords > SIZE_MAX / 8)
@@ -1331,6 +1356,16 @@ static ssize_t jl_ffi_take_slot(size_t pool, jl_value_t *f, jl_svec_t *types, in
     return free_slot;
 }
 
+// The number of wasm values an argument of a callback takes.
+static size_t jl_ffi_callback_words(jl_value_t *t)
+{
+    if (jl_is_abstract_ref_type(t))
+        return 1;
+    jl_ffi_class_t c;
+    jl_ffi_classify(t, &c);
+    return c.kind == JL_FFI_IGNORED ? 0 : c.kind == JL_FFI_WIDE ? 2 : 1;
+}
+
 // Expr(:cfunction, type, callable, rt, at, cc) with evaluated operands: a C
 // function pointer of the callback type, which calls `fobj` on the task that
 // calls it, in the latest world. With type Ptr{Cvoid}, the callback is
@@ -1357,8 +1392,33 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
             jl_field_offset(dt, 2) != 2 * sizeof(void*) || jl_field_offset(dt, 3) != 3 * sizeof(void*))
             jl_error("@cfunction: Base.CFunction does not have the fields it is made with");
     }
-    if (jl_svec_len(at) > JL_FFI_MAX_CALLBACK_ARGS)
+    if (jl_svec_len(at) > JL_FFI_MAX_CALLBACK_ARGS) {
+        // No function type of more parameters than engines accept can exist.
+        size_t nparams = 0;
+        jl_ffi_class_t rc;
+        if (!jl_is_abstract_ref_type(rt) && rt != (jl_value_t*)jl_nothing_type &&
+            rt != (jl_value_t*)jl_bottom_type && jl_ffi_classify(rt, &rc) == NULL &&
+            (rc.kind == JL_FFI_WIDE || rc.kind == JL_FFI_MEMORY))
+            nparams++;
+        for (size_t i = 0; i < jl_svec_len(at); i++) {
+            jl_value_t *t = jl_svecref(at, i);
+            if (jl_is_vararg(t)) {
+                nparams++;
+                continue;
+            }
+            if (!jl_is_abstract_ref_type(t)) {
+                jl_ffi_class_t c;
+                const char *why = jl_ffi_classify(t, &c);
+                if (why)
+                    jl_ffi_unsupported("@cfunction", "an argument", t, why, &c);
+            }
+            nparams += jl_ffi_callback_words(t);
+        }
+        if (nparams > JL_WASM_MAX_FUNCTION_PARAMS)
+            jl_errorf("@cfunction: the callback takes %zu WebAssembly parameters, but WebAssembly engines accept at most %d",
+                      nparams, JL_WASM_MAX_FUNCTION_PARAMS);
         jl_errorf("@cfunction: a callback takes at most %d arguments", JL_FFI_MAX_CALLBACK_ARGS);
+    }
     char wtype[2 * JL_FFI_MAX_CALLBACK_ARGS + 3];
     jl_ffi_callback_type(rt, (jl_svec_t*)at, wtype);
     ssize_t pool = jl_ffi_find_pool(wtype);
@@ -1414,16 +1474,6 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     }
     JL_GC_POP();
     return result;
-}
-
-// The number of wasm values an argument of a callback takes.
-static size_t jl_ffi_callback_words(jl_value_t *t)
-{
-    if (jl_is_abstract_ref_type(t))
-        return 1;
-    jl_ffi_class_t c;
-    jl_ffi_classify(t, &c);
-    return c.kind == JL_FFI_IGNORED ? 0 : c.kind == JL_FFI_WIDE ? 2 : 1;
 }
 
 // Called by the callback function of `slot` with its wasm arguments (each in
