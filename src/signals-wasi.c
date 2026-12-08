@@ -75,7 +75,8 @@ JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
 // host's own I/O are not held up. Called only where the running code may be
 // suspended (interpreted backward jumps and the scheduler's poll of the event
 // loop); it does not wait while signals are deferred, a runtime lock is held
-// (libuv's callbacks run under the event loop's lock), a finalizer runs, the
+// (libuv's callbacks run under the event loop's lock), finalizers are
+// inhibited (as while a Base.ReentrantLock is held), a finalizer runs, the
 // thread is not in the unsafe GC state, or the execution may not suspend.
 #define JL_WASM_HOST_YIELD_NS 20000000
 #define JL_WASM_POLLS_PER_CLOCK 256
@@ -84,7 +85,8 @@ static uint64_t jl_wasm_last_yield;
 
 static int jl_wasm_may_suspend(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
-    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->in_finalizer == 0 &&
+    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 &&
+           ptls->in_finalizer == 0 &&
            jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE &&
            jl_wasm_execution_may_suspend();
 }
