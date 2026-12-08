@@ -2068,7 +2068,8 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         else {
                             int32_t invokeptr_id = 0;
                             int32_t specfptr_id = 0;
-                            jl_get_function_id(native_functions, ci, &invokeptr_id, &specfptr_id); // see if we generated code for it
+                            if (native_functions) // see if we generated code for it
+                                jl_get_function_id(native_functions, ci, &invokeptr_id, &specfptr_id);
                             if (invokeptr_id) {
                                 if (invokeptr_id < 0) {
                                     fptr_type = (jl_invoke_api_t)-invokeptr_id;
