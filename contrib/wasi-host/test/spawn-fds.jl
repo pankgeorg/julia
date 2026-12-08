@@ -113,17 +113,37 @@ end
         end
     end
 
-    watcher = open(`$julia -e 's = Base.SignalCondition(Base.SIGUSR2; intercept=true);
-                              println("ready"); wait(s); println("observed"); close(s)'`)
+    watcher = open(`$julia -e 'Base.exit_on_sigint(false);
+                              try; println("ready"); sleep(30);
+                              catch e; e isa InterruptException || rethrow(); println("interrupted"); end'`)
     try
         @test readline(watcher) == "ready"
-        kill(watcher, Base.SIGUSR2)
-        @test readline(watcher) == "observed"
+        kill(watcher, Base.SIGINT)
+        @test readline(watcher) == "interrupted"
         @test success(watcher)
     finally
         process_running(watcher) && kill(watcher, Base.SIGKILL)
         wait(watcher)
         close(watcher.out)
+    end
+
+    mktempdir() do dir
+        marker = joinpath(dir, "detached")
+        worker_code = "sleep(1); write($(repr(marker)), \"done\")"
+        supervisor_code = """
+            worker = Cmd(vcat(Base.julia_cmd().exec, ["-e", $(repr(worker_code))]))
+            println(getpid(run(detach(worker); wait=false)))
+            """
+        pid = parse(Cint, readchomp(`$julia -e $supervisor_code`))
+        completed = timedwait(() -> isfile(marker) && read(marker, String) == "done", 20)
+        @test completed === :ok
+        if completed !== :ok
+            try
+                kill(pid, Base.SIGKILL)
+            catch e
+                e isa Base.IOError && e.code == Base.UV_ESRCH || rethrow()
+            end
+        end
     end
 
     cmd = `$julia -e 'write(stdout, "done"); closewrite(stdout); close(stdout); read(stdin, UInt8)'`
