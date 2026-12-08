@@ -56,7 +56,9 @@ using namespace llvm;
 #include "jitlayers.h"
 #include "julia_assert.h"
 #include "processor.h"
+#ifndef JL_NO_JIT
 #include "julia-task-dispatcher.h"
+#endif
 
 # include <llvm/ExecutionEngine/Orc/Debugging/DebuggerSupportPlugin.h>
 # include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
@@ -2938,6 +2940,14 @@ void add_shared_named_global(StringRef name, void *addr)
 #endif
 }
 
+// API for adding bytes to record being owned by the JIT
+void jl_jit_add_bytes(size_t bytes)
+{
+#ifndef JL_NO_JIT
+    jl_ExecutionEngine->addBytes(bytes);
+#endif
+}
+
 #ifndef JL_NO_JIT
 extern "C" JL_DLLEXPORT_CODEGEN
 size_t jl_jit_total_bytes_impl(void)
@@ -2986,11 +2996,6 @@ const char *jl_objcache_compact_impl(const char *dir) JL_CANSAFEPOINT_ENTER_LEAV
     return Err.empty() ? nullptr : Err.c_str();
 }
 
-// API for adding bytes to record being owned by the JIT
-void jl_jit_add_bytes(size_t bytes)
-{
-    jl_ExecutionEngine->addBytes(bytes);
-}
 
 
 extern "C" JL_DLLEXPORT_CODEGEN

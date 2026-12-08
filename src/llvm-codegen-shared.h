@@ -118,6 +118,15 @@ static inline llvm::AttributeList getWriteBarrierAttributes(llvm::LLVMContext &C
                              {AttributeSet::get(C, ParentAttrs)});
 }
 
+static inline bool isSpecialPtr(llvm::Type *Ty)
+{
+    auto *PTy = llvm::dyn_cast<llvm::PointerType>(Ty);
+    if (!PTy)
+        return false;
+    unsigned AS = PTy->getAddressSpace();
+    return AddressSpace::FirstSpecial <= AS && AS <= AddressSpace::LastSpecial;
+}
+
 // return how many Tracked pointers are in T (count > 0),
 // and if there is anything else in T (all == false)
 struct CountTrackedPointers {
