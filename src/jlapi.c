@@ -95,9 +95,10 @@ JL_DLLEXPORT void jl_init_with_image_handle(void *handle) {
         return;
 #endif
 
-#if defined(JL_LIBRARY_STATIC)
-    // linked into its embedder, the runtime has no loader to give the options
-    // their defaults
+#if defined(JL_LIBRARY_STATIC) && defined(_OS_WASI_)
+    // A WASI module has no loader library to give the options their defaults
+    // before its embedder runs; an embedder that adjusts them calls
+    // jl_init_options first, and this call then changes nothing.
     jl_init_options();
 #endif
     const char *image_path = jl_pathname_for_handle(handle);
