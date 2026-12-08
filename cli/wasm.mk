@@ -3,6 +3,7 @@
 WASI_MODE ?= $(JULIA_BUILD_MODE)
 wasi_debug_suffix := $(if $(filter debug,$(WASI_MODE)),-debug)
 wasi_codegen := $(filter LLVM,$(JULIACODEGEN))
+wasi_build_suffix := $(if $(filter 1,$(WASM_RUNTIME_CODEGEN)),,$(if $(wasi_codegen),-build))
 wasi_work := $(abspath $(or $(WASI_IMAGE_STAGE_DIR),$(BUILDDIR)/wasm-$(WASI_MODE)))
 wasi_contrib := $(JULIAHOME)/contrib
 wasi_ffi := $(wasi_contrib)/wasm-ffi-libraries.py
@@ -13,7 +14,7 @@ wasi_readobj := $(WASI_TOOLCHAIN_PREFIX)llvm-readobj
 # Embedders may supply an entry object defining main and a static Julia runtime.
 WASI_COMMAND_OBJECT ?= $(if $(wasi_debug_suffix),$(EXE_DOBJS),$(EXE_OBJS))
 WASI_RUNTIME_ARCHIVE ?= $(build_libdir)/libjulia-internal$(wasi_debug_suffix).a
-wasi_output := $(if $(WASI_IMAGE_STAGE_DIR),$(wasi_work)/julia.wasm,$(build_bindir)/julia$(if $(wasi_codegen),-build)$(wasi_debug_suffix).wasm)
+wasi_output := $(if $(WASI_IMAGE_STAGE_DIR),$(wasi_work)/julia.wasm,$(build_bindir)/julia$(wasi_build_suffix)$(wasi_debug_suffix).wasm)
 wasi_runtime := $(if $(wasi_codegen),$(build_libdir)/libjulia-codegen$(wasi_debug_suffix).a) $(WASI_RUNTIME_ARCHIVE)
 wasi_llvm := $(if $(wasi_codegen),$(addprefix $(build_libdir)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
 wasi_libc := $(shell $(CC) -print-file-name=libc.a)
@@ -64,6 +65,9 @@ wasi_flags := $(JLDFLAGS) $(LDFLAGS) $(JL_LDFLAGS) -Wl,--fatal-warnings,--error-
 	-Wl,--max-memory=$(WASI_MAX_MEMORY) $(addprefix -Wl$(COMMA)--export=,$(WASI_EXPORTS)) \
 	$(if $(WASI_INITIAL_MEMORY),-Wl$(COMMA)--initial-memory=$(WASI_INITIAL_MEMORY)) \
 	$(if $(wasi_missing_image),-Wl$(COMMA)--allow-undefined-file=$(wasi_missing_image))
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+wasi_flags += -Wl,--export-table,--growable-table,--export=__c_longjmp,--undefined=jl_wasm_compile_method
+endif
 wasi_inputs := $(WASI_COMMAND_OBJECT) $(wasi_image) \
 	-Wl,--whole-archive $(wasi_runtime) -Wl,--no-whole-archive \
 	$(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(addprefix -l,$(wasi_emulated))
