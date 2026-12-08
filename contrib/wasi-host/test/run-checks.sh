@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests | --spawn-fds] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -18,8 +18,10 @@
 set -u
 LIBUV_TESTS=0
 SPAWN_FDS_ONLY=0
+FS_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
 if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
+if [ "${1:-}" = "--fs" ]; then FS_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -45,10 +47,19 @@ oks() { # N command...
   [ "$(printf '%s\n' "$out" | grep -c '^ok ')" -ge "$n" ] || { echo "fewer than $n checks reported ok"; return 1; }
 }
 
+mapping_exit_conflict() {
+  local output status
+  output=$(timeout 30 "$NODE" "$HOST" "$1" exit-conflict 2>&1)
+  status=$?
+  printf '%s\n' "$output"
+  [ "$status" = 1 ] && [[ $output == *"mmap write-back at exit:"* ]] &&
+    [ "$(cat mapping.bin)" = F ]
+}
+
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
 
-if [ "$SPAWN_FDS_ONLY" = 0 ]; then
+if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
     oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
 fi
@@ -60,6 +71,29 @@ for W in 32 64; do
   lib=LIBUV$W; lib=${!lib}
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W"
+  if [ "$SPAWN_FDS_ONLY" = 0 ]; then
+    tree=$(cd "$HERE/../../.." && pwd)
+    rm -f mapping.bin mapping-alias.bin replacement.bin
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" \
+        "$HERE/file-mapping.c" "$tree/src/wasi-mmap.c" -o "$WORK/file-mapping-$W.wasm" \
+        "$lib" $LDFLAGS "-Wl,@$tree/contrib/wasi-link-flags.rsp" \
+        -Wl,--export=__stack_pointer,--max-memory=67108864 $LIBS; then
+      check "wasm$W file mapping" oks 4 timeout 30 "$NODE" "$HOST" "$WORK/file-mapping-$W.wasm"
+      check "wasm$W file mapping exit" timeout 30 "$NODE" "$HOST" "$WORK/file-mapping-$W.wasm" exit
+      check "wasm$W file mapping exit contents" oks 1 timeout 30 "$NODE" "$HOST" "$WORK/file-mapping-$W.wasm" verify-exit
+      check "wasm$W file mapping exit conflict" mapping_exit_conflict "$WORK/file-mapping-$W.wasm"
+    else
+      failed+=("build file-mapping-$W")
+    fi
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/fs-event-nowait.c" \
+        -o "$WORK/fs-event-nowait-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+      rm -f watch-before watch-after
+      check "wasm$W file watch nowait" oks 2 timeout 30 "$NODE" "$HOST" "$WORK/fs-event-nowait-$W.wasm"
+    else
+      failed+=("build fs-event-nowait-$W")
+    fi
+  fi
+  if [ "$FS_ONLY" = 1 ]; then continue; fi
   t=t16-spawn-fds
   if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
       -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then

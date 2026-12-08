@@ -1912,7 +1912,7 @@ ifeq ($(OS), WASI)
 # C library emulates the parts the runtime uses.
 JCPPFLAGS_COMMON += -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
 JLDFLAGS += -Wl,-z,stack-size=$(WASI_STACK_SIZE)
-JLDFLAGS += -Wl,--wrap=mmap,--wrap=munmap,--wrap=close
+JLDFLAGS += -Wl,@$(JULIAHOME)/contrib/wasi-link-flags.rsp
 OSLIBS += -lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks -lwasi-emulated-getpid
 endif
 
