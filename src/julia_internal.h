@@ -2584,6 +2584,7 @@ void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 #define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) \
     do { if (!jl_wasm_orphan_task(t, stkbuf, bufsz)) _jl_free_stack(ptls, stkbuf, bufsz); } while (0)
+void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t) JL_NOTSAFEPOINT;
 #endif
 JL_DLLEXPORT int jl_id_start_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 JL_DLLEXPORT int jl_id_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h

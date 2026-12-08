@@ -457,12 +457,8 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
             t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
 #if defined(JL_TASK_SWITCH_WASM)
             // The new task first uses its stack after the old execution unwinds.
-            if (t->ctx.stkbuf == NULL && killed && lastt->ctx.stkbuf != NULL &&
-                lastt->ctx.bufsz == t->ctx.bufsz) {
-                jl_release_task_stack(ptls, lastt);
-                if (lastt->ctx.stkbuf == NULL)
-                    t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
-            }
+            if (t->ctx.stkbuf == NULL && killed)
+                jl_wasm_transfer_task_stack(ptls, lastt, t);
 #endif
             if (t->ctx.stkbuf == NULL) {
 #ifdef COPY_STACKS

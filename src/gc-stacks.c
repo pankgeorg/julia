@@ -312,6 +312,28 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
     return stk;
 }
 
+#if defined(JL_TASK_SWITCH_WASM)
+// Gives the unstarted task `t` the stack of the finished task `lastt` together
+// with `lastt`'s entry in this thread's live tasks, allocating nothing.
+void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t) JL_NOTSAFEPOINT
+{
+    if (lastt == ptls->root_task || lastt->ctx.copy_stack || lastt->ctx.stkbuf == NULL ||
+        lastt->ctx.bufsz < t->ctx.bufsz)
+        return;
+    small_arraylist_t *live_tasks = &ptls->gc_tls_common.heap.live_tasks;
+    size_t n = mtarraylist_length(live_tasks);
+    for (size_t i = n; i-- > 0;) {
+        if (mtarraylist_get(live_tasks, i) == (void*)lastt) {
+            t->ctx.stkbuf = lastt->ctx.stkbuf;
+            t->ctx.bufsz = lastt->ctx.bufsz;
+            lastt->ctx.stkbuf = NULL;
+            mtarraylist_add(live_tasks, t, i);
+            return;
+        }
+    }
+}
+#endif
+
 // Builds a list of the live tasks. Racy: `live_tasks` can expand at any time.
 arraylist_t *jl_get_all_tasks_arraylist(void) JL_NOTSAFEPOINT
 {
