@@ -269,18 +269,28 @@ static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter
         }
     }
     // the operands after the arguments only keep objects alive across the
-    // call; an integer there is a placeholder, as in codegen
+    // call; an integer there is a placeholder, as in codegen. They are rooted
+    // in the frame up to 64 of them, and in a vector beyond.
     size_t nops = nargs - 5;
     jl_check_stack_limit(jl_current_task->ptls);
     jl_value_t **vals;
-    JL_GC_PUSHARGS(vals, nops);
+    jl_svec_t *many = NULL;
+    JL_GC_PUSHARGS(vals, nops <= 64 ? nops : 1);
+    if (nops > 64) {
+        many = jl_alloc_svec(nops);
+        vals[0] = (jl_value_t*)many;
+    }
     for (size_t i = 0; i < nops; i++) {
         jl_value_t *op = args[5 + i];
         if (i >= ncargs && jl_is_long(op))
             continue;
-        vals[i] = eval_value(op, s);
+        jl_value_t *v = eval_value(op, s);
+        if (many != NULL)
+            jl_svecset(many, i, v);
+        else
+            vals[i] = v;
     }
-    jl_value_t *r = jl_interpret_foreigncall(target, rt, at, nreq, cc, vals, ncargs);
+    jl_value_t *r = jl_interpret_foreigncall(target, rt, at, nreq, cc, many != NULL ? jl_svec_data(many) : vals, ncargs);
     JL_GC_POP();
     JL_GC_POP();
     return r;
