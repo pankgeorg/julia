@@ -174,8 +174,16 @@ export function deliverInterrupts({ instance, kernel, sys, host }, fail, grace =
     kernel.interrupt();
   };
   const source = sys.interruptSource(request);
+  // The terminal is read through any descriptor that refers to it (the
+  // module may read a duplicate of descriptor 0).
+  const terminal = kernel.get(0);
+  const readsTerminal = () => {
+    for (let fd = 0; fd < kernel.fds.length; fd++)
+      if (kernel.fds[fd] === terminal && (host.watching(fd) || kernel.reading.has(fd))) return true;
+    return false;
+  };
   sys.onInterruptChar = () => {
-    if (host.watching(0) || kernel.reading.has(0)) return false;
+    if (readsTerminal()) return false;
     request();
     return true;
   };
