@@ -1,0 +1,987 @@
+diff --git a/src/PureBLAS.jl b/src/PureBLAS.jl
+index a5ea555..f541108 100644
+--- a/src/PureBLAS.jl
++++ b/src/PureBLAS.jl
+@@ -29,8 +29,7 @@ include("blas3/sme_kernel.jl")    # Level-3 GEMM: Apple SME Float64 path (Float6
+ include("blas1/sme_l1.jl")      # BLAS-1 reductions on SME: dot/asum accumulate into ZA
+ # MUST follow sme_l1.jl: a constant `@cfunction` binds its callee when the enclosing method is defined.
+ include("blas1/sme_l1_cf.jl")   # @cfunction trampolines for the BLAS-1 SME kernels
+-using Scratch: scratch_path        # where deps/build.jl stores the measured keep-awake onset
+-include("blas3/keepawake.jl")     # pool keep-awake window + the on-host onset store deps/build.jl writes
++import CpuId, Scratch
+ include("blas3/gemm.jl")          # Level-3 GEMM (BLIS 5-loop + SIMD microkernel; generic fallback)
+ include("blas3/level3.jl")        # Level-3 trmm/trsm (recursive blocking, reuses gemm!)
+ include("lapack/lapack.jl")        # LAPACK: Cholesky (potrf) on the gated L3
+@@ -95,73 +94,5 @@ include("cabi/cabi_wy.jl")
+ include("lapack/rook.jl")
+ include("cabi/cabi_rook.jl")
+ include("cabi/cabi_trevc3.jl")
+-include("cabi/cabi_forward.jl")  # in-process LBT forward registry (@cfunction pointers to the above)
+-include("lbt.jl")           # activate/deactivate via BLAS.lbt_set_forward
+-include("tune.jl")          # per-machine tuning status + tune!() (spawns bench/calibrate.jl; NO benchmark here)
+-
+-# ── Precompile workload ────────────────────────────────────────────────────────────────────────────
+-# Run the hot native kernels once at precompile time so their native code is cached in the .ji — first-call
+-# gemm!/potrf!/eigen drops from ~3.5ms (base inference only) to ~0.06ms. Precompile-time only (the macros
+-# guard on jl_generating_output); NOT reachable from the @ccallable roots, so juliac --trim excludes it
+-# (verified: the .so still builds). Small n keeps the cost low (~18s of the ~140s module precompile — the
+-# base kernel surface dominates, not this). ALWAYS ON: an env/@static gate on the workload is cache-UNSAFE
+-# (ENV is not part of the .ji key → a .ji built once with the workload skipped is silently reused later),
+-# and the CI saving was only ~18s, so it isn't worth gating. Covers L1/L2/L3 + Cholesky/LU/QR + sym/Herm
+-# eigen across Float64/Float32/ComplexF64.
+-using PrecompileTools: @setup_workload, @compile_workload
+-@setup_workload begin
+-    n = 8
+-    @compile_workload begin
+-        for T in (Float64, Float32, ComplexF64)
+-            x = ones(T, n); y = fill(T(2), n)
+-            axpy!(copy(y), one(T), x); dot(x, y); dotu(x, y); nrm2(x)
+-            A = reshape(collect(T, 1:(n * n)), n, n) ./ T(n)
+-            gemv(A, x); gemv(A, x; trans = 'T')
+-            C = zeros(T, n, n)
+-            gemm!(C, A, A; alpha = one(T), beta = zero(T))
+-            gemm!(copy(C), A, A; alpha = one(T), beta = one(T), transA = 'T', transB = 'N')
+-        end
+-        for T in (Float64, ComplexF64)
+-            A = reshape(collect(T, 1:(n * n)), n, n) ./ T(n)
+-            S = A * A'; @inbounds for i in 1:n
+-                S[i, i] += T(n)
+-            end   # Hermitian PD
+-            potrf!(copy(S); uplo = 'L')
+-            G = copy(A); @inbounds for i in 1:n
+-                G[i, i] += T(n)
+-            end  # nonsingular
+-            getrf!(G)
+-            tau = zeros(T, n); geqrf!(copy(A), tau)
+-        end
+-        # The register-tiled trsm-L base (k > 16 on AVX2) calls generated block solvers; compiling every
+-        # (up, unit) form here keeps those calls out of the runtime-compiled, argument-boxing path.
+-        Lt = zeros(21, 21); Bt = ones(21, 5); for i in 1:21
+-            Lt[i, i] = 2.0
+-        end
+-        GC.@preserve Lt Bt for up in (false, true), unit in (false, true)
+-            _trsm_tile_L_f64!(up, unit, pointer(Lt), 21, pointer(Bt), 21, 21, 5)
+-        end
+-        As = reshape(collect(Float64, 1:(n * n)), n, n); As = As .+ As'
+-        _syev!('V', 'L', copy(As))
+-        Ah = reshape(collect(ComplexF64, 1:(n * n)), n, n); Ah = Ah .+ Ah'
+-        _heev!('V', 'L', copy(Ah))
+-    end
+-end
+-
+-# Precompile-time @verify_strict SIMDBackend: needs every op and C-ABI entry defined first, and runs
+-# after the workload so its checks reuse the code the workload inferred.
+-include("verify.jl")
+-
+-# The threaded setup path runs only in a process with more than one thread, which a precompile process
+-# never is, so the workload above cannot reach it. These directives compile it without running it: the
+-# pool's creation and host measurement, and the worker loop with every chunk body it dispatches to.
+-precompile(set_num_threads, (Int,))
+-precompile(Tuple{XferJob})
+-precompile(Tuple{AffinityJob})
+-precompile(Tuple{YieldJob})
+-precompile(Tuple{SmtJob})
+-for T in (Float64, Float32, ComplexF64, ComplexF32)
+-    precompile(Tuple{PoolWorkerJob{T}})
+-end
+ 
+ end # module
+diff --git a/src/arena.jl b/src/arena.jl
+index 72caba4..82990ba 100644
+--- a/src/arena.jl
++++ b/src/arena.jl
+@@ -388,7 +388,7 @@ end
+ const _ARENA_PROT_NONE = Cint(0)
+ const _ARENA_PROT_RW = Cint(3)                # PROT_READ | PROT_WRITE
+ const _ARENA_MAP_PRIVATE_ANON = Cint(0x22)    # MAP_PRIVATE | MAP_ANONYMOUS (Linux)
+-const _ARENA_PAGE = Sys.PAGESIZE   # an OS fact, QUERIED — mprotect works in pages, so this must be the real one
++const _ARENA_PAGE = 64 * 1024
+ const _ARENA_FENCE_PTR = Ptr{UInt8}[]
+ const _ARENA_FENCE_LEN = Int[]
+ 
+@@ -474,7 +474,7 @@ struct FencedScope
+     nlive::Int
+ end
+ 
+-@inline _arena_enter_fenced!() = FencedScope(length(_ARENA_FENCE_PTR))
++@inline _arena_enter_fenced!() = error("Guard pages are unavailable on WASI")
+ @inline _arena_exit!(s::FencedScope) = _arena_efence_release!(s.nlive)
+ 
+ # Deliberately duplicated from the `ArenaScope` methods rather than shared through a Union or an abstract
+diff --git a/src/blas2/level2.jl b/src/blas2/level2.jl
+index 2e547bb..1e09cd9 100644
+--- a/src/blas2/level2.jl
++++ b/src/blas2/level2.jl
+@@ -4472,7 +4472,7 @@ end
+ # ⚠ That extrapolation is UNMEASURED: on AArch64 the bound reads 32, which generates unrolled bodies
+ # up to n=32 (O(n²) statements each, eight shapes) and has never been timed or compile-cost-checked
+ # on that hardware. Validate there before trusting it.
+-const _SCALAR_FPREGS = Sys.ARCH === :x86_64 ? 16 : 32
++const _SCALAR_FPREGS = 32
+ # PDM: Derived — formula over detected consts: `_SCALAR_FPREGS`
+ const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
+ 
+diff --git a/src/blas3/gemm.jl b/src/blas3/gemm.jl
+index 8f91567..26cc8c7 100644
+--- a/src/blas3/gemm.jl
++++ b/src/blas3/gemm.jl
+@@ -87,21 +87,7 @@ const _GEMM_SPLIT_MAX = @load_preference("gemm_split_max", _at_gemm_split_max(_H
+ # Software prefetch hint (read, high locality, data cache) via the LLVM intrinsic. Used to pull the
+ # C output tile toward cache at microkernel entry so the read-modify-write at the end (cold C from
+ # memory for large n, reloaded once per kc-block) overlaps the k-loop instead of stalling.
+-@inline function _prefetch(p::Ptr{T}) where {T}
+-    return Base.llvmcall(
+-        (
+-            """
+-            declare void @llvm.prefetch.p0(ptr, i32, i32, i32)
+-            define void @entry(ptr %p) #0 {
+-              call void @llvm.prefetch.p0(ptr %p, i32 0, i32 3, i32 1)
+-              ret void
+-            }
+-            attributes #0 = { alwaysinline }
+-            """, "entry",
+-        ),
+-        Cvoid, Tuple{Ptr{T}}, p
+-    )
+-end
++@inline _prefetch(::Ptr) = nothing
+ # (software prefetch tried and reverted — it regressed; the HW prefetcher already covers the
+ #  contiguous packed streams.)
+ 
+@@ -4581,7 +4567,7 @@ and by giving each worker at least one whole vector's worth of elements — a wo
+ is a worker running the scalar tail, which costs more than the thread saves.
+ """
+ @inline function _l1_workers(bytes::Int, n::Int, ::Type{T}) where {T}
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1                       # the single atomic read that keeps the serial entry cheap
+     # BLAS-1 threads for the two real types only: the blocked reduction grid and its fixed-order fold
+     # (`_red_block`) are defined for them, and the complex reductions have no blocked form. The pool is
+@@ -4628,7 +4614,7 @@ alignment. What it must NOT do is overlap, which would be a write race.
+ end
+ 
+ @inline function _gemm_workers(m::Int, n::Int, k::Int)
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1
+     # Early-out BEFORE any division. This predicate sits on the entry of every gemm, including the ones
+     # that take tens of nanoseconds, and an integer divide is ~20-40 cycles — so the small-call path
+@@ -4868,7 +4854,7 @@ chunks, all at n < 50, below any `k` the flop floor lets through. Left as-is del
+ the cap would trade a rare idle worker for narrower chunks everywhere.
+ """
+ @inline function _syrk_workers(n::Int, k::Int)
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1
+     flops = n * (n + 1) * k
+     (flops < _gemm_mt_work() || n < _NR) && return 1
+@@ -4891,7 +4877,7 @@ with nothing to do and the join waits for a round trip that bought nothing.
+     # entry of every `ger`, including the ones that take tens of nanoseconds, and `cld` is a ~20-40
+     # cycle integer divide. One atomic read ends it on a single-threaded process, and `_l1_workers`
+     # itself reaches a decision with multiplies and compares only.
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     nw = _l1_workers(2 * m * n * sizeof(T), m * n, T)
+     nw > 1 || return 1
+     return max(1, min(nw, cld(n, lcm(_NR, _ger_np()))))
+@@ -4911,7 +4897,7 @@ entirely in the masked remainder kernel: the band would be all tail and no body,
+     # Early-outs before the divide, and here it matters more than for `ger`: LAPACK panel loops call
+     # `gemv` thousands of times on shapes far too small to thread, so the declining path must cost one
+     # atomic read and a few multiplies. Same discipline as `_gemm_workers`.
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     nw = _l1_workers(m * n * sizeof(T), m * n, T)
+     nw > 1 || return 1
+     return max(1, min(nw, m ÷ (_GEMV_MR * _vwidth(T))))
+@@ -4925,7 +4911,7 @@ but capped by COLUMN blocks, because this is the transpose split: a worker owns
+ and the matching entries of y.
+ """
+ @inline function _gemvt_workers(m::Int, n::Int, ::Type{T}) where {T}
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     nw = _l1_workers(m * n * sizeof(T), m * n, T)
+     nw > 1 || return 1
+     return max(1, min(nw, cld(n, _GEMVT_BAND)))
+@@ -4939,7 +4925,7 @@ same admission input as `_symv_workers`. Capped by the number of `_trmvt_g()` co
+ unit `_tri_chunk` hands out.
+ """
+ @inline function _trmvt_workers(n::Int, ::Type{T}) where {T}
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     nw = _l1_workers((n * n * sizeof(T)) >> 1, n, T)
+     nw > 1 || return 1
+     return max(1, min(nw, cld(n, _trmvt_g())))
+@@ -4952,7 +4938,7 @@ Worker count for an N-form `trmv`, admitted on the stored triangle's bytes as `_
+ capped by the number of `_trmvn_g` row groups.
+ """
+ @inline function _trmvn_workers(n::Int, ::Type{T}) where {T}
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     nw = _l1_workers((n * n * sizeof(T)) >> 1, n, T)
+     nw > 1 || return 1
+     return max(1, min(nw, cld(n, _trmvn_g(T))))
+@@ -5001,7 +4987,7 @@ also unequal in work — the heaviest is `2/(nblk+1)` — so the realised speedu
+ see `_SYMV_NBLK` for why eight is enough to cover six workers.
+ """
+ @inline function _symv_workers(n::Int, nblk::Int, ::Type{T}) where {T}
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     nw = _l1_workers((n * n * sizeof(T)) >> 1, n, T)
+     nw > 1 || return 1
+     return max(1, min(nw, nblk))
+@@ -5865,7 +5851,7 @@ end
+ # keeps the default.
+ #
+ # The window in force, ns. Set once when the pool is created, before any worker reads it.
+-const _MT_KEEPAWAKE_HOST = Threads.Atomic{Int}(_MT_KEEPAWAKE_NS)
++const _MT_KEEPAWAKE_HOST = Threads.Atomic{Int}(0)
+ 
+ @inline function _mt_keepawake_ns()
+     o = @inbounds _EXPINT[16]
+@@ -5917,7 +5903,7 @@ function _gemm_pool_worker(p::GemmPool, i::Int)
+             # A worker above the `set_num_threads` count takes no job, so it sleeps at once instead of
+             # spinning for the keep-awake window on what is usually the SMT sibling of a working core.
+             # A later, larger count wakes it: the driver notifies every worker its job uses.
+-            if i >= _MT_NTHREADS[]
++            if i >= get_num_threads()
+                 wait(p.evs[i])
+                 continue
+             end
+@@ -5996,16 +5982,7 @@ struct PoolWorkerJob{T}
+ end
+ (w::PoolWorkerJob)() = _gemm_pool_worker(w.p, w.i)
+ 
+-@noinline function _gemm_pool_start!(p::GemmPool)
+-    for i in 1:length(p.evs)
+-        t = Task(PoolWorkerJob(p, i))
+-        t.sticky = true
+-        ok = ccall(:jl_set_task_tid, Cint, (Any, Cint), t, p.tids[i] - 1)
+-        isone(ok) || error("PureBLAS: could not bind pool worker $i to thread $(p.tids[i])")
+-        schedule(t)
+-    end
+-    return p
+-end
++_gemm_pool_start!(::GemmPool) = error("The BLAS worker pool is unavailable on WASI")
+ 
+ @inline function _gemm_pool_new(::Type{T}) where {T}
+     nwmax = max(1, Threads.nthreads() - 1)
+@@ -6051,7 +6028,6 @@ const _GEMM_POOL_C32 = GemmPool{ComplexF32}[]
+ @inline _gemm_pool(::Type{T}) where {T} = @inbounds _gemm_poolvec(T)[1]
+ 
+ # Workers a threaded call may use, 1 = off. One atomic integer so the gemm entry costs a single load.
+-const _MT_NTHREADS = Threads.Atomic{Int}(1)
+ 
+ # How many callers have LOST the pool claim and run the serial fallback. A test witness and nothing
+ # else: the fallback for each job kind must return the winner's bits, and a concurrency test that
+@@ -6421,26 +6397,6 @@ end
+ # published count, so that count is raised to two for the join readings: one worker polls and the
+ # rest sleep. `_MT_FLOOR` still refuses every Level-3 call meanwhile, and a byte-floored call that
+ # takes the pool is seen through `_MT_LOST`. A pinned floor is not measured.
+-function _mt_measure_host!(deadline::UInt64)
+-    h = _MT_HOST
+-    step = _mt_clock_step()
+-    p = _gemm_pool(Float64)
+-    _MT_POLL_NS_HOME[] = unsafe_trunc(UInt64, _MT_AMORTISE * _mt_yield_ns(step, deadline))
+-    there = Threads.Atomic{UInt64}(0)
+-    _mt_on_thread(YieldJob(there, step, deadline), maximum(_MT_TIDS))
+-    while iszero(there[])
+-        Base.Threads.atomic_fence()
+-        GC.safepoint()
+-    end
+-    _MT_POLL_NS[] = _MT_AMORTISE * there[]
+-    @static if isnothing(_GEMM_MT_WORK_PREF)
+-        h.flops_per_ns = _mt_flop_rate(step, deadline)
+-        _MT_NTHREADS[] = 2
+-        h.join_ns = _mt_join_cost(step, deadline)
+-    end
+-    h.measured = true
+-    return nothing
+-end
+ 
+ # The participating worker (index below `nw`) bound to the calling thread, or 0. `tids` never changes
+ # after the pool starts, so this needs no claim.
+@@ -6714,30 +6670,8 @@ _mt_core_cap() = _FAST_CORES > 0 ? min(_mt_physical_cores(), _FAST_CORES) : _mt_
+ # `PUREBLAS_MT_ALL_THREADS=1` lifts the core cap so every Julia thread can be a worker. The test suite
+ # sets it: req#11's bit-identity items must run more workers than a small CI runner has cores.
+ function set_num_threads(n::Integer)
+-    capped = get(ENV, "PUREBLAS_MT_ALL_THREADS", "") != "1"
+-    nt = clamp(Int(n), 1, min(Threads.nthreads(), _MT_NW_MASK))
+-    if nt > 1
+-        @lock _MT_SETUP_LOCK begin
+-            isempty(_GEMM_POOL_F64) &&
+-                (_MT_KEEPAWAKE_HOST[] = _mt_keepawake_read(_mt_keepawake_file(), _mt_host_fingerprint()))
+-            deadline = time_ns() + UInt64(_MT_MEASURE_NS)
+-            capped && _MT_PINNED_CORES[] < 0 && _mt_pinned_cores!(deadline)
+-            capped && (nt = min(nt, _mt_core_cap()))
+-            if nt > 1
+-                isempty(_GEMM_POOL_F64) && _mt_group_order!(deadline)
+-                isempty(_GEMM_POOL_F64) && push!(_GEMM_POOL_F64, _gemm_pool_new(Float64))
+-                isempty(_GEMM_POOL_F32) && push!(_GEMM_POOL_F32, _gemm_pool_new(Float32))
+-                isempty(_GEMM_POOL_C64) && push!(_GEMM_POOL_C64, _gemm_pool_new(ComplexF64))
+-                isempty(_GEMM_POOL_C32) && push!(_GEMM_POOL_C32, _gemm_pool_new(ComplexF32))
+-                _MT_HOST.measured || _mt_measure_host!(deadline)
+-                _MT_FLOOR[] = _mt_floor()
+-            end
+-        end
+-    end
+-    # The atomic store below is what publishes the pool: a reader that sees `nt > 1` here sees the
+-    # `push!` that happened before it.
+-    _MT_NTHREADS[] = nt
+-    return nt
++    n > 0 || throw(ArgumentError("thread count must be positive"))
++    return 1
+ end
+ 
+ """
+@@ -6745,7 +6679,7 @@ end
+ 
+ Threads PureBLAS's threaded kernels may use; `1` means threading is off. See [`set_num_threads`](@ref).
+ """
+-get_num_threads() = _MT_NTHREADS[]
++get_num_threads() = 1
+ 
+ """
+     _gemm_threaded!(C, A, B, alpha, beta, tA, tB, cA, cB, nw, kind) -> T
+@@ -7471,7 +7405,7 @@ The band bound is then about COST rather than correctness, and `_GBMV_MT_BAND_MA
+ measured penalty curve it comes from.
+ """
+ @inline function _gbmvn_workers(m::Int, n::Int, kl::Int, ku::Int, ::Type{T}) where {T}
+-    _MT_NTHREADS[] > 1 || return 1
++    get_num_threads() > 1 || return 1
+     # THE THREADED CUT, NOT THE SERIAL ONE. This used to read `_GBMV_CONV_MAX`, the band at which the
+     # per-column axpy overtakes the convolution arm ON ONE CORE — which is the wrong question here,
+     # because only convolution can be split and a split call takes it whatever the band. Keying
+diff --git a/src/blas3/level3.jl b/src/blas3/level3.jl
+index b049396..5fc2996 100644
+--- a/src/blas3/level3.jl
++++ b/src/blas3/level3.jl
+@@ -5203,7 +5203,7 @@ end
+ # flop count is the triangular solve's `k²·n`, not a product's `2·m·n·k`; using gemm's count would
+ # admit calls at a fraction of the real work and pay a join the work cannot cover.
+ @inline function _trsm_workers(k::Int, n::Int)
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1
+     flops = k * k * n
+     (flops < _gemm_mt_work() || n < _NR) && return 1
+@@ -5230,7 +5230,7 @@ end
+ # call the pool can overlap, and one factor of two is what the measurements support. A third knob here
+ # would be a tuning parameter with no derivation behind it.
+ @inline function _trmm_workers_l(k::Int, n::Int)
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1
+     flops = k * k * n
+     (flops < _gemm_mt_work() ÷ 2 || n < _NR) && return 1
+@@ -5259,7 +5259,7 @@ end
+ end
+ 
+ @inline function _trsm_workers_r(k::Int, m::Int, ::Type{T}) where {T}
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1
+     flops = k * k * m
+     (flops < _gemm_mt_work() || m < _MR * _vwidth(T)) && return 1
+@@ -5280,7 +5280,7 @@ end
+ # The side-R SOLVE at 125000 flops is what the shared floor is set for; the side-R PRODUCT pays there
+ # on both boxes. Half admits 125000 and still refuses 64000.
+ @inline function _trmm_workers_r(k::Int, m::Int, ::Type{T}) where {T}
+-    nt = _MT_NTHREADS[]
++    nt = get_num_threads()
+     nt > 1 || return 1
+     flops = k * k * m
+     (flops < _gemm_mt_work() ÷ 2 || m < _MR * _vwidth(T)) && return 1
+diff --git a/src/cpuinfo.jl b/src/cpuinfo.jl
+index 7337a69..854df5a 100644
+--- a/src/cpuinfo.jl
++++ b/src/cpuinfo.jl
+@@ -1,173 +1,16 @@
+-# CPU-generic SIMD parameters.
+-#
+-# The SIMD register width is detected once at precompile time and folded to a `const`, so the
+-# kernels stay branch-free and juliac-trimmable (no CpuId/cpuid ccall at runtime — mirrors how
+-# PureFFT bakes cache sizes from CPUSummary). The width can be pinned via a Preferences key for a
+-# reproducible cross-machine trim build (the fleet spans AVX-512 / AVX2 / NEON — see ROADMAP).
+-#
+-#   Zen4/Zen5 (AVX-512) -> 64 bytes -> Vec{8,Float64}, Vec{16,Float32}
+-#   Zen3     (AVX2)     -> 32 bytes -> Vec{4,Float64}, Vec{8,Float32}
+-#   Apple M*  (NEON)    -> 16 bytes -> Vec{2,Float64}, Vec{4,Float32}
+-
+-using CpuId: simdbytes, cpuvendor, cpufeature, cachesize, cpumodel, cachelinesize, cpuid, hasleaf
+-using CPUSummary: cache_size, num_cores
++using CPUSummary: cache_size, cache_linesize, cache_associativity, num_cores
+ using Preferences: @load_preference, load_preference
+ 
+-# Widest SIMD register in bytes. Preference override "simd_bytes" wins (cross-compile / pinning);
+-# otherwise detect on the build machine.
+-#
+-# ⚠ CpuId must NOT be consulted off x86, and a try/catch is not enough to arrange that. Its `cpuid` is
+-# an all-zeros stub on other architectures, so `simdbytes()` sees no feature bits and — per its own
+-# docstring — RETURNS `sizeof(Int)` (8) instead of throwing. 8 clears a `> 0` guard, so the old `catch`
+-# never fired and `_vwidth(Float64)` came out `8 ÷ 8 == 1`: every Float64 kernel compiled scalar on
+-# Apple Silicon. Measured on an M4 Pro (user report, 2026-09-01) by pinning the Preference — gemm
+-# n=200 0.890 → 0.429 ms and n=1000 110.0 → 55.3 ms, i.e. a flat 2×, which is exactly the W=1 → W=2
+-# lane count. Key on `Sys.ARCH` instead: the wrong VALUE, not an exception, is the failure mode.
+-#
+-# 16 is a floor rather than a guess — aarch64 mandates 128-bit NEON. SVE can be wider but its width is
+-# runtime-variable and so cannot fold to a const; a wider part is under-used, never mis-compiled. The
+-# same floor covers x86 hosts whose feature leaves a VM has masked.
+-# THE CODEGEN TARGET BOUNDS THE ISA, NOT THE BUILD MACHINE. Code is compiled for the `-C` target of
+-# the process evaluating this file (`native` unless one is given; juliac passes its `--cpu-target`
+-# / JULIA_CPU_TARGET down to both its precompile and its image step). A `.so` built for
+-# `x86-64-v3` on an AVX-512 machine runs 256-bit code, so a tile sized for 32 zmm registers spills on
+-# every k step. The named x86-64 levels fix the vector ISA: generic/x86-64/v2 = SSE (16 B),
+-# v3 = AVX2+FMA (32 B), v4 = AVX-512 (64 B). Only the first group of a multiversioned target
+-# (`a;b;…`) is read, the baseline every clone must satisfy, and feature modifiers (`,+x`/`,-x`) are
+-# ignored. Any other name — `native`, a µarch such as `znver4`, `apple-m1,…` — returns `nothing`
+-# and detection stands. Pure, so it is tested on targets this host is not compiling for.
+-function _target_simd_cap(target::AbstractString)
+-    name = first(split(first(split(target, ';')), ','))
+-    name in ("generic", "x86-64", "x86-64-v2") && return 16
+-    name == "x86-64-v3" && return 32
+-    name == "x86-64-v4" && return 64
+-    return nothing
+-end
+-const _CPU_TARGET = let p = Base.JLOptions().cpu_target
+-    p == C_NULL ? "native" : unsafe_string(p)
+-end
+-const _TARGET_SIMD_CAP = _target_simd_cap(_CPU_TARGET)
+-_target_simd_bytes(detected::Int, cap) = isnothing(cap) ? detected : min(detected, cap)
+-
+-# PDM: Derived — the detected SIMD width itself (`simdbytes()` on x86, the 16 B NEON floor elsewhere), capped by the codegen target's vector ISA; the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _SIMD_BYTES = let p = @load_preference("simd_bytes", nothing)
+-    if !isnothing(p)
+-        Int(p)::Int
+-    elseif Sys.ARCH === :x86_64 || Sys.ARCH === :i686
+-        b = try
+-            Int(simdbytes())
+-        catch
+-            16  # detection unavailable (masked CPUID leaf) — SSE2 is the x86-64 baseline
+-        end
+-        _target_simd_bytes(max(b, 16), _TARGET_SIMD_CAP)
+-    else
+-        16  # NEON is architecturally 128-bit; CpuId cannot see it and reports sizeof(Int)
+-    end
+-end
++const _SIMD_BYTES = 16
+ 
+ # SIMD lane count for element type `T` on this build (>=1). `# ponytail: width auto-detected,
+ # override via Preferences "simd_bytes"`.
+ @inline _vwidth(::Type{T}) where {T} = max(1, _SIMD_BYTES ÷ sizeof(T))
+ 
+-# Intel AVX2-without-AVX-512 (Haswell/Broadwell class). These cores have a narrower out-of-order window
+-# than Zen, so a serial FMA-reduction chain that Zen's OOO hides across iterations becomes latency-bound
+-# here (confirmed via `llvm-mca -mcpu=haswell`: the Cholesky base k-reduction runs 10 cyc/iter vs a 4-cyc
+-# resource bound). Kernels can opt into extra-accumulator splits keyed on this (see `_CHOL_BASE_SPLIT`).
+-# Detected at build (const-folds, trim-safe); AMD / AVX-512 / non-x86 → false. Width and cache size can't
+-# distinguish this — it's a microarchitecture trait, so it needs the vendor + feature bits. A feature
+-# counts only when the codegen target can emit it (`_TARGET_SIMD_CAP` above): an x86-64-v3 build on an
+-# AVX-512 Intel part sees AVX2 without AVX-512, and a generic build sees neither.
+-const _INTEL_AVX2 = try
+-    cap = something(_TARGET_SIMD_CAP, typemax(Int))
+-    cpuvendor() === :Intel && cpufeature(:AVX2) && cap >= 32 && !(cpufeature(:AVX512F) && cap >= 64)
+-catch
+-    false
+-end
++const _INTEL_AVX2 = false
+ 
+-# Darwin cache geometry, read from sysctl AT PRECOMPILE TIME and folded into the consts below.
+-#
+-# WHY THIS EXISTS (measured 2026-09-22, Apple M6). `CPUSummary.cache_size` reported **L2 = 3 MiB** on a
+-# part whose real per-core L2 is **20 MiB** — a 6.7x under-detection, and `_L2_BYTES` feeds
+-# `_at_gemm_mc` (A-block ≤ 30% L2) plus every other residency formula, so the whole L3 blocking stack
+-# was sized for a cache a seventh of the real one.
+-#
+-# THE TRAP THE OLD COMMENT ALREADY WARNED ABOUT, now acted on: the UNPREFIXED Darwin keys
+-# (`hw.l1dcachesize`, `hw.l2cachesize`) do NOT describe the fastest cores. On this M6 they read
+-# 96 KiB / 8 MiB, which is the **Efficiency** tier; the `perflevel0` ("Super") cores are 128 KiB / 20 MiB.
+-# Benchmarks and real workloads run on the fast tier, so `perflevel0` is the authoritative one — and this
+-# chip has THREE tiers (`hw.nperflevels` = 3: Super / Performance / Efficiency), not the usual two.
+-#
+-# Trim-safe: the `ccall` runs at precompile time inside a `const` initializer and folds to a literal,
+-# exactly as the `CpuId` cpuid calls do — no runtime syscall on any code path (req#4).
+-function _sysctl_probe(name::String)
+-    Sys.isapple() || return (false, 0)
+-    return try
+-        out = Ref{Int64}(0)
+-        sz = Ref{Csize_t}(sizeof(Int64))
+-        rc = ccall(:sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+-                   name, out, sz, C_NULL, 0)
+-        rc == 0 ? (true, Int(out[])) : (false, 0)
+-    catch
+-        (false, 0)
+-    end
+-end
+-
+-# A missing key and a key reading 0 are the same answer for a cache size — both mean "fall back" —
+-# so this discards the distinction that `_sysctl_probe` keeps.
+-_sysctl_int(name::String) = _sysctl_probe(name)[2]
+-
+-# A FEATURE BIT MUST BE PRESENT AND SET, and the difference matters in a way it does not for a
+-# cache size. `_sysctl_int` answers 0 both for "this key reads zero" and for "this key does not
+-# exist", so a gate built on it treats a renamed or mistyped oid as "the hardware lacks the
+-# feature": the route goes dead on every machine, no error is raised, and the symptom presents as
+-# a kernel that never helps rather than as a detection fault.
+-#
+-# DARWIN NAMES THE SME ELEMENT-TYPE CAPABILITIES IN TWO STYLES AND THE SPLIT IS NOT COSMETIC. The
+-# 32-bit outer products are unprefixed, being base SME — `SME_F32F32`, `SME_F16F32`, `SME_I8I32`,
+-# `SME_B16F32`, `SME_BI32I32`, `SME_I16I32` — while the 64-bit and 16-bit EXTENSIONS carry `FEAT_`:
+-# `FEAT_SME_F64F64`, `FEAT_SME_I16I64`, `FEAT_SME_F16F16`, `FEAT_SME_B16B16`. So
+-# `hw.optional.arm.FEAT_SME_F32F32` exists on no machine, and a gate written by analogy with
+-# `_SME_F64`'s key is permanently false everywhere. `test/cpuinfo_tests.jl` asserts that a bogus
+-# oid and a real one give DIFFERENT answers, so a probe that cannot fail cannot pass for a gate.
+-_sysctl_feature(name::String) = let (found, v) = _sysctl_probe(name)
+-    found && v == 1
+-end
+-
+-# L1 data-cache size in bytes (folded to a const; fallback if a level reports 0). Unused by the
+-# bandwidth-bound Level-1 kernels, but L2/L3 blocking for the M2 dgemm will read these.
+-# Darwin: prefer the fast-tier `perflevel0` figure over CPUSummary (see `_sysctl_int` above).
+-const _L1_BYTES = let d = _sysctl_int("hw.perflevel0.l1dcachesize")
+-    s = d > 0 ? d : Int(cache_size(Val(1)))
+-    s > 0 ? s : 32 * 1024
+-end
+-
+-# Cache-line size in bytes (folded to a const). Governs software-prefetch density — one prefetch per
+-# line (the ger column-RMW prefetch) — and the prefetch-distance unit.
+-#
+-# `CpuId.cachelinesize()` throws on any non-x86 host (its `cpuid` is an all-zeros stub off x86), so the
+-# `catch` takes over there. The generic 64 is an x86 figure and is WRONG on Apple Silicon, which uses
+-# 128-byte lines — confirmed as `hw.cachelinesize: 128` in the M4 Pro `sysctl` dump quoted in
+-# kb/findings/apple-silicon-cache-detection.md. That is an architectural fact about the part, not a
+-# tuned magic number, so it is keyed on the arch rather than probed; a `sysctl` subprocess at
+-# precompile time would buy nothing here and could not be validated on this fleet either.
+-#
+-# Only prefetch density and loop alignment (`@_line_aligned` below) depend on this, so a wrong value
+-# costs tuning and never correctness.
+-# `_L3_BYTES` (no SLC is queryable at all on M-series) and `_L1D_ASSOC` remain approximate on ARM for
+-# the same reason — see docs/src/design.md: ARM is untested, not supported.
+-const _CACHELINE = let s = try
+-        Int(cachelinesize())
+-    catch
+-        0
+-    end
+-    if s > 0
+-        s
+-    elseif Sys.ARCH === :aarch64 && Sys.isapple()
+-        128
+-    else
+-        64
+-    end
+-end
++const _L1_BYTES = Int(cache_size(Val(1)))
++const _CACHELINE = Int(cache_linesize(Val(1)))
+ 
+ # `@_line_aligned while …` / `@_line_aligned for …`: start the loop's header at a `_CACHELINE` boundary
+ # (LLVM `llvm.loop.align` loop metadata, applied after vectorization to every loop LLVM derives from it).
+@@ -180,17 +23,7 @@ macro _line_aligned(ex)
+     return esc(ex)
+ end
+ 
+-# L1d associativity (ways). One way of an L1d indexed by page-offset bits is at most one memory page,
+-# so ways = L1 bytes ÷ page size. Every known part has exactly one page per way:
+-#   Zen3/Zen4 32 KiB 8-way, 4 KiB pages  -> 8     Zen5 48 KiB 12-way, 4 KiB pages -> 12
+-#   Apple M 128 KiB 8-way, 16 KiB pages  -> 8
+-# `Sys.PAGESIZE` is the OS allocation unit: the page size on Unix, the 64 KiB allocation granularity
+-# on Windows, where it exceeds L1; the cap at `_L1_BYTES` then gives associativity 1 (one way spans
+-# the whole L1). The way size (_L1_WAY_BYTES) is the address stride at which parallel streams collide in
+-# ONE L1 set: gemvN column streams at lda·sizeof ≡ 0 (mod way) all index the same set, so at most
+-# `ways` of them can coexist — the panel width selector keys on this.
+-# PDM: Derived — one L1d way is one memory page (page-offset indexing); Sys.PAGESIZE, capped at L1; the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _L1D_ASSOC = @load_preference("l1d_assoc", max(1, _L1_BYTES ÷ min(Sys.PAGESIZE, _L1_BYTES)))::Int
++const _L1D_ASSOC = Int(cache_associativity(Val(1)))
+ 
+ # A way is a whole number of lines: L1 bytes = ways * sets * line. A triple that violates this
+ # describes no real cache (typically an inconsistent preference pin), and every way-stride formula
+@@ -206,9 +39,7 @@ function _check_l1_geometry(l1::Int, assoc::Int, line::Int; assoc_pinned::Bool =
+         "number of lines); $src."
+     )
+ end
+-const _L1_GEOMETRY_CHECKED = _check_l1_geometry(
+-    _L1_BYTES, _L1D_ASSOC, _CACHELINE; assoc_pinned = !isnothing(load_preference(@__MODULE__, "l1d_assoc", nothing))
+-)
++const _L1_GEOMETRY_CHECKED = _check_l1_geometry(_L1_BYTES, _L1D_ASSOC, _CACHELINE)
+ const _L1_WAY_BYTES = max(_CACHELINE, _L1_BYTES ÷ _L1D_ASSOC)
+ # Doubles per L1 way, as a PURE FUNCTION of (L1 bytes, associativity) so it can be tested against cache
+ # geometries no fleet box has. It exists because the same quantity was once spelled
+@@ -220,247 +51,18 @@ const _L1_WAY_BYTES = max(_CACHELINE, _L1_BYTES ÷ _L1D_ASSOC)
+ # function can be tested against hardware you do not own. See test/autotune_tests.jl.
+ @inline _way_doubles(l1::Int, assoc::Int) = max(64, max(_CACHELINE, l1 ÷ assoc) ÷ sizeof(Float64))
+ 
+-# L2 data-cache size in bytes (folded to a const; fallback 512 KiB if unreported). Governs the
+-# "operand fits L2 → one resident panel vs stream" thresholds (e.g. complex gemv _CGEMV_RB).
+-const _L2_BYTES = let d = _sysctl_int("hw.perflevel0.l2cachesize")
+-    s = d > 0 ? d : Int(cache_size(Val(2)))
+-    s > 0 ? s : 512 * 1024
+-end
+-
+-# L3 TOTAL size in bytes. NOTE: CPUSummary.cache_size(Val(3)) returns a PER-CORE SHARE (Zen4: 2.67M),
+-# but L3 is shared — nc blocking wants the TOTAL. CpuId.cachesize()[3] gives the total (16M).
+-#
+-# The `max(…, _L2_BYTES)` floor is a COHERENCE guard, not a tuning choice. `_at_gemm_nc` sizes the
+-# B-block as `(l3 ÷ 4) ÷ (kc · sizeof(T))`, so an L3 that reads SMALLER than L2 produces an nc-block
+-# narrower than the mc-block it is supposed to contain — a broken 5-loop configuration. That is
+-# exactly what a machine with no reportable L3 gets: the fallback is a fixed 8 MiB, and on any part
+-# whose L2 exceeds it the invariant inverts.
+-#
+-# Measured on the real Apple M4 Pro descriptor (`hw.perflevel0`: l1d 128 KiB, l2 16 MiB, line 128 B;
+-# `CpuId.cachesize()` throws off x86 so the fallback is what applies): with l3 = 8 MiB the formulas
+-# give kc=1024 mc=612 nc=248 and l3 < l2; with l3 floored to l2 = 16 MiB, nc=504. Fleet-neutral —
+-# every x86 box here has l3 ≫ l2 (Zen4 16M/1M, Zen3 32M/0.5M), so the floor never binds there.
+-#
+-# This is a guard, not ARM support. Deriving the real values needs a portable probe — Linux sysfs
+-# `/sys/devices/system/cpu/cpu0/cache/index*/size`, Darwin `sysctl hw.perflevel0.l2cachesize`. Two
+-# traps for whoever writes it: the UNPREFIXED Darwin keys (`hw.l1dcachesize`, `hw.l2cachesize`)
+-# mirror perflevel1, i.e. the EFFICIENCY cores (64 KiB / 4 MiB), so the prefixed `perflevel0` keys
+-# are the authoritative ones for P-cores; and `hw.cachesize[1]` (~3.18 GiB on an M4 Pro) is NOT a
+-# cache size and must not be used as L3 — Apple exposes no SLC size at all.
+-#
+-# WHAT THE FLOOR IS STANDING IN FOR, and why it is acceptable meanwhile. M-series parts have no L3;
+-# they have a System Level Cache that behaves like one (bandwidth comparable to x86 L3). Reported
+-# sizes: ~32 MB on M4 Pro, ~64 MB on M4 Max, ~16 MB on the base M4. NONE of that is queryable — there
+-# is no sysctl for it — so it cannot be Derived from a detected const (req#8's D-vs-M question
+-# answers "No" here). The floor therefore leaves an M4 Pro at l3 = l2 = 16 MiB against a true ~32 MB
+-# SLC: an UNDER-estimate, which is the safe direction. `nc` is `(l3 ÷ 4) ÷ (kc·sizeof(T))`, so
+-# under-estimating makes the B-block smaller — more passes over B, but it still fits. Over-estimating
+-# would thrash. Half-sized and correct beats guessed and wrong.
+-#
+-# For whoever wires this up on real hardware: `Sys.CPU_NAME` is "apple-m4" for the base M4, the Pro
+-# AND the Max, so it CANNOT distinguish 16/32/64 MB on its own. The core-count split does —
+-# `hw.perflevel0.physicalcpu`/`perflevel1.physicalcpu` read 10+4 on this M4 Pro (base M4 is 4+6, Max
+-# is 12+4) — as does `hw.cpusubfamily`. A table keyed on that is a legitimate req8-ok literal, since
+-# the quantity is genuinely not detectable; a table keyed on `Sys.CPU_NAME` is not, it is a wrong
+-# answer for two of the three parts.
+-# PDM: Derived — the detected L3 size itself (`cachesize()`, floored at L2 where no L3/SLC is queryable, see above); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _L3_BYTES = @load_preference(
+-    "l3_bytes",
+-    let s = try
+-            Int(cachesize()[3])
+-        catch
+-            0
+-        end
+-        max(s > 0 ? s : 8 * 1024 * 1024, _L2_BYTES)
+-    end
+-)::Int
+-
+-# ── SME (Scalable Matrix Extension) ────────────────────────────────────────────────────────────
+-# On Apple Silicon the unit that does fast FP64 matrix work is SME, not NEON: `fmopa za.d` is an
+-# 8x8 FP64 outer product, 128 flops in one instruction, against NEON's 16 flops/cycle. Measured on
+-# an M6: NEON FP64 roofline 60.4 GFLOP/s (OpenBLAS sits at 66, i.e. already there), SME microkernel
+-# 549. No NEON tuning reaches those numbers — it is a different execution unit.
+-#
+-# `_SME_F64` gates the Float64 gemm path: SME2 plus FEAT_SME_F64F64, which is the feature that
+-# makes the double-precision outer product legal. SME without F64F64 is useless here.
+-#
+-# `_SME_LANES` is the FP64 lane count of a streaming vector, read from the OS rather than assumed:
+-# `sme_max_svl_b` is the streaming vector length in BYTES (64 on this M6 = 512 bits = 8 lanes), and
+-# a ZA tile is `_SME_LANES` x `_SME_LANES`. Kernel tile geometry derives from it, so a machine with
+-# a different vector length gets different code rather than wrong results.
+-# THE ARCH TERM LEADS THE PREFERENCE, not the other way round: the override exists for cross-compile
+-# and trim builds, and `sme_f64 = true` set on an x86 box would otherwise have this file emit aarch64
+-# IR there. A preference may relax a detection result; it may not contradict the instruction set.
+-# PDM: Derived — the detected FEAT_SME2 + FEAT_SME_F64F64 pair itself (`sysctlbyname`); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _SME_F64 = Sys.ARCH === :aarch64 && @load_preference(
+-    "sme_f64",
+-    _sysctl_int("hw.optional.arm.FEAT_SME2") == 1 &&
+-        _sysctl_int("hw.optional.arm.FEAT_SME_F64F64") == 1
+-)::Bool
+-
+-# PDM: Derived — the detected streaming vector length itself (`hw.optional.arm.sme_max_svl_b`); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _SME_LANES = @load_preference(
+-    "sme_lanes",
+-    let b = _sysctl_int("hw.optional.arm.sme_max_svl_b")
+-        b > 0 ? b ÷ sizeof(Float64) : 0
+-    end
+-)::Int
+-
+-# CORES OUTSIDE THE SLOWEST PERFORMANCE LEVEL, 0 when there is only one level or this is not Darwin.
+-# Darwin numbers its levels fastest first, so the slowest is `hw.perflevel<nperflevels-1>`; on an M6
+-# the levels read "Super" 2, "Performance" 4, "Efficiency" 6, and this is 6. `set_num_threads` caps
+-# the pool at it.
+-#
+-# A threaded job is split into equal chunks and the join waits for the slowest, so a chunk that lands
+-# on an Efficiency core sets the time of the whole job, and macOS cannot pin a thread to keep it off
+-# one. Measured on that M6: inside threaded getrf at 12 workers the larger trailing updates split six
+-# fast chunks against six about 3x slower, the slow six on different threads from one update to the
+-# next; at 6 workers no chunk ran above 3x its update's median. Whole calls, 6 workers against 12:
+-#   potrf 2.2-2.75x, getrf 1.8-2.3x, nrm2 1.5-3.75x, blascopy! 1.9-2.7x faster (n = 512..2048)
+-#   trsm 1.9-2.2x faster to n = 1024, equal at 2048
+-#   ComplexF64 gemm 0.92x at n = 1024, 0.85x at 2048 — the one pooled kernel the cap slows
+-#
+-# `hw.perflevelN.physicalcpu` is a 32-bit integer, read into a 32-bit buffer. A missing key fails the
+-# call and reads as 0, so an OS without these keys gets no cap rather than a wrong one.
+-# Trim-safe for the same reason as `_sysctl_probe`: precompile time, folded into the const.
+-function _sysctl_i32(name::String)
+-    Sys.isapple() || return 0
+-    return try
+-        out = Ref{Int32}(0)
+-        sz = Ref{Csize_t}(sizeof(Int32))
+-        rc = ccall(:sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+-                   name, out, sz, C_NULL, 0)
+-        (rc == 0 && sz[] == sizeof(Int32)) ? Int(out[]) : 0
+-    catch
+-        0
+-    end
+-end
+-# PDM: Derived — the detected core count itself (`hw.perflevelN.physicalcpu`); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _FAST_CORES = @load_preference(
+-    "fast_cores",
+-    let n = _sysctl_i32("hw.nperflevels")
+-        n > 1 ? sum(l -> _sysctl_i32("hw.perflevel$l.physicalcpu"), 0:(n - 2)) : 0
+-    end
+-)::Int
+-
+-
+-# `_SME_F32` gates the Float32 gemm path. It differs from `_SME_F64` in two ways, both of which
+-# were established by executing the instruction rather than by reading the feature table:
+-#
+-#   * THE GATE IS WIDER, because the 32-bit outer product is base SME rather than an extension.
+-#     An `fmopa za.s` assembles and runs with `+sme,+sme2` alone — `+sme-f64f64` is absent from the
+-#     target features and is not needed. `_SME_F64` is a strictly narrower condition.
+-#   * THE KEY IS UNPREFIXED: `hw.optional.arm.SME_F32F32`. See `_sysctl_feature` for why Darwin
+-#     splits the names that way and what a gate written by analogy with `_SME_F64`'s key costs.
+-#
+-# FEAT_SME2 is CONJOINED rather than relied on to imply the 32-bit capability. No part is available
+-# on which the two bits disagree, so "SME2 implies the 32-bit outer product" cannot be checked;
+-# a conjunction fails safe where an assumed implication does not.
+-# PDM: Derived — the detected FEAT_SME2 + SME_F32F32 pair itself (`sysctlbyname`); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _SME_F32 = Sys.ARCH === :aarch64 && @load_preference(
+-    "sme_f32",
+-    _sysctl_feature("hw.optional.arm.FEAT_SME2") &&
+-        _sysctl_feature("hw.optional.arm.SME_F32F32")
+-)::Bool
+-
+-# A machine that advertises SME2 but publishes NO 32-bit capability key is the one state that must
+-# not pass quietly: either the key has been renamed, or this is the first part with SME2 and no
+-# 32-bit outer product. Both deserve a look. Neither is a correctness hazard — the Float32 route
+-# just stays on NEON — which is why `_sme_init!` warns here and errors for a failed self-test: a
+-# geometry assumption that does not hold produces wrong numbers, this produces slower ones.
+-const _SME_F32_KEY_ABSENT = Sys.ARCH === :aarch64 &&
+-    _sysctl_feature("hw.optional.arm.FEAT_SME2") &&
+-    !_sysctl_probe("hw.optional.arm.SME_F32F32")[1]
+-
+-# FP32 lanes per streaming vector, and so the dimension of a 32-bit ZA tile.
+-#
+-# ZA IS `svl` x `svl` BYTES, so the tile count equals the element size in bytes while the tile
+-# dimension equals the lane count: at svl = 64 that is 8 tiles of 8x8 for Float64 against 4 tiles
+-# of 16x16 for Float32. One `fmopa za.s` is therefore 256 FMAs where `fmopa za.d` is 64 — four
+-# times the work per instruction, because the outer product is a square and only its side scales
+-# with the lane count. Measured 3.94x on an M6 against that 4.00x structural prediction.
+-#
+-# THE TILE BUDGET IS TIGHTER AND STILL SUFFICIENT. Float64 uses 4 of its 8 tiles for a 2x2 register
+-# tile; the same arrangement in Float32 uses 4 of 4. That leaves nothing spare only if two users
+-# needed tiles at once, and none do: every ZA user is its own `llvmcall` that enables ZA on entry
+-# and disables it on exit, and the driver calls them strictly in sequence — pack B, pack A, then the
+-# macrokernel. So the transpose packer and the register tile can both own tile 0.
+-# PDM: Derived — the detected streaming vector length itself (`hw.optional.arm.sme_max_svl_b`); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _SME_LANES_F32 = @load_preference(
+-    "sme_lanes_f32",
+-    let b = _sysctl_int("hw.optional.arm.sme_max_svl_b")
+-        b > 0 ? b ÷ sizeof(Float32) : 0
+-    end
+-)::Int
+-
+-# ── AutoTune (req#8): derive machine-dependent tuning from detected cache + ISA + µarch, NOT hardcoded
+-# per-µarch literals. Julia JITs to the host, so we COMPUTE block sizes for the ACTUAL machine (incl. CPUs
+-# never benchmarked) — the structural advantage over static C/Rust BLAS. Every formula is a pure function
+-# of these load-time consts, so it const-folds (no runtime CpuId); every consumer keeps its Preferences
+-# override. Validated to reproduce the fleet's measured optima (see test/autotune_tests.jl). ─────────────
+-const _CPU_VENDOR = try
+-    cpuvendor()
+-catch
+-    :Unknown
+-end
+-# CpuId.cpumodel()[:Family] is raw-packed (ext<<4 | base); display family adds ext only when base==0xF
+-# (Zen4: raw 0xaf → 0xF + 0xA = 0x19 = Zen4; Zen5 = 0x1A). Baked to a const, Preferences-overridable.
+-_display_family(raw::Integer) = (raw & 0x0F) == 0x0F ? Int(raw & 0x0F) + Int(raw >> 4) : Int(raw & 0x0F)
+-# PDM: Derived — the detected CPU display family itself (CPUID, via `cpumodel()`); the override exists for cross-compile and trim builds, not tuning. | tune: n/a
+-const _CPU_FAMILY = @load_preference(
+-    "cpu_family",
+-    try
+-        _display_family(cpumodel()[:Family])
+-    catch
+-        0
+-    end
+-)::Int
+-# Architectural vector registers: 32 (AVX-512, AArch64 NEON) vs 16 (AVX2/SSE) — the register budget cap.
+-_nvreg(simd_bytes::Int) = simd_bytes >= 64 ? 32 : (Sys.ARCH === :x86_64 ? 16 : 32)
+-const _NVREG = _nvreg(_SIMD_BYTES)
+-
+-# FP EXECUTION DATAPATH WIDTH in bytes — a DETECTED CAPABILITY, not an identity lookup.
+-#
+-# A "double-pumped" core has full-width vector REGISTERS but a narrower FP datapath: a 512-bit FMA
+-# occupies the 256-bit pipes twice. AMD reports this directly in CPUID Fn8000_001A EAX ("performance
+-# optimization identifiers"): bit0 FP128, bit2 FP256, bit3 FP512 = "512-bit AVX full-width pipelines".
+-#
+-# WHY A CAPABILITY BIT AND NOT A FAMILY/MODEL TABLE. This was a family lookup (`family == 0x19`) until
+-# 2026-09-09, when it was found WRONG: family 0x1A covers both native-512 parts (Granite Ridge desktop,
+-# Turin server, Strix Halo) and double-pumped mobile ones (Strix Point, Krackan). Zen5 — a
+-# Krackan Ryzen AI 5 340 — was declared native and ran TEN arms off the wrong datapath; correcting just
+-# `_at_gemvn_minner` was worth +24.8% on gemvN@2100, the fleet's worst gate cell. A model table would
+-# not have fixed it either: AMD firmware can switch Turin between FP512 and FP256 mode on the SAME
+-# silicon, so identity does not determine the fact. The bit does, and it describes parts nobody has
+-# benchmarked — which is the whole point of req#7/#8.
+-#
+-# Verified against live CPUID on all three fleet boxes and public dumps for every Zen5 variant:
+-#   Zen3 0b0110 FP256 · Zen4 0b0110 FP256 · Zen5 Krackan 0b0110 FP256
+-#   Granite Ridge 0x0A FP512 · Turin 0x0A · Strix Halo 0x0A · Strix Point 0x06 · Krackan 0x06
+-# Zen1 reads FP128, i.e. a 16 B datapath, which no one has ever tuned for and now falls out for free.
+-#
+-# NON-AMD: the leaf does not exist, so this degrades to the register width — exactly the previous
+-# default for every non-AMD part, so nothing regresses. `hasleaf` is REQUIRED: `CpuId.cpufeature` has no
+-# max-leaf guard and Intel returns the highest basic leaf's data for out-of-range queries, which would
+-# make bit 2 garbage there.
+-# PDM: Derived — the detected FP datapath width itself (CPUID Fn8000_001A FP128/FP256/FP512, else the register width); the preference exists for cross-compile and trim builds. | tune: n/a
+-const _FP_DATAPATH_BYTES = @load_preference("fp_datapath_bytes", let w = _SIMD_BYTES
+-        ok = (Sys.ARCH === :x86_64 || Sys.ARCH === :i686) && (try
+-                hasleaf(0x8000_001a)
+-            catch
+-                false
+-            end)
+-        if !ok
+-            w
+-        elseif (try cpufeature(:FP128) catch; false end)
+-            min(w, 16)
+-        elseif (try cpufeature(:FP256) catch; false end)
+-            min(w, 32)
+-        else
+-            w
+-        end
+-    end
+-)::Int
++const _L2_BYTES = Int(cache_size(Val(2)))
++const _L3_BYTES = Int(cache_size(Val(3)))
++const _SME_F64 = false
++const _SME_LANES = 0
++const _SME_F32 = false
++const _SME_F32_KEY_ABSENT = false
++const _SME_LANES_F32 = 0
++const _FAST_CORES = Int(num_cores())
++const _CPU_VENDOR = :Unknown
++const _CPU_FAMILY = 0
++const _FP_DATAPATH_BYTES = _SIMD_BYTES
++const _NVREG = 32
+ 
+ # Hardware descriptor: the detected machine as a plain NamedTuple const (every field a load-time const →
+ # the derivation functions below const-fold when called with `_HW`). The functions take a `hw` arg (not the
+@@ -1048,12 +650,7 @@ const _FK = Dict{String, Base.RefValue{Int}}(
+ # the named Refs exist to avoid.
+ @inline _fk(name::String) = _FK[name][]
+ 
+-@inline function _force_knob(name::String)::Int
+-    v = get(ENV, "PUREBLAS_FORCE_" * name, "")
+-    isempty(v) && return -1
+-    x = tryparse(Int, v)
+-    return isnothing(x) ? -1 : x
+-end
++@inline _force_knob(::String) = -1
+ 
+ const _TUNE_ALPHA = 0.05                    # library-wide P(ANY knob flips at a tie), the one dial
+ 
+@@ -1326,46 +923,10 @@ const _HUGEPAGE_BYTES = 2 * 1024 * 1024
+ Ask the kernel to back `A`'s pages with huge pages, if `A` is large enough to be DRAM-resident.
+ Advisory and best-effort: any failure is ignored. Returns nothing.
+ """
+-@inline function _advise_huge!(A::AbstractMatrix{T}) where {T}
+-    @static if Sys.islinux()
+-        # Only DRAM-resident operands, and only ones we can take a real pointer to.
+-        if T <: Union{BlasReal, BlasComplex} && _strided1(A)
+-            nb = length(A) * sizeof(T)
+-            if nb > _L3_BYTES
+-                GC.@preserve A begin
+-                    p = UInt(pointer(A))
+-                    # madvise needs a page-aligned start; round UP and shrink to stay inside A.
+-                    s = (p + _HUGEPAGE_BYTES - 1) & ~UInt(_HUGEPAGE_BYTES - 1)
+-                    if s < p + nb
+-                        len = (p + nb - s) & ~UInt(_HUGEPAGE_BYTES - 1)
+-                        len == 0 || @ccall madvise(Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
+-                                                   _MADV_HUGEPAGE::Cint)::Cint
+-                    end
+-                end
+-            end
+-        end
+-    end
+-    return nothing
+-end
++@inline _advise_huge!(::AbstractMatrix) = nothing
+ 
+ "Array form of `_advise_huge!` — any rank, used by the public `alloc` below."
+-@inline function _advise_huge_arr!(A::Array{T}) where {T}
+-    @static if Sys.islinux()
+-        nb = length(A) * sizeof(T)
+-        if nb > _HUGEPAGE_BYTES
+-            GC.@preserve A begin
+-                p = UInt(pointer(A))
+-                s = (p + _HUGEPAGE_BYTES - 1) & ~UInt(_HUGEPAGE_BYTES - 1)
+-                if s < p + nb
+-                    len = (p + nb - s) & ~UInt(_HUGEPAGE_BYTES - 1)
+-                    len == 0 || @ccall madvise(Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
+-                                               _MADV_HUGEPAGE::Cint)::Cint
+-                end
+-            end
+-        end
+-    end
+-    return A
+-end
++@inline _advise_huge_arr!(A::Array) = A
+ 
+ """
+     PureBLAS.alloc(T, dims...) -> Array{T}
+@@ -1412,12 +973,4 @@ See also `PureBLAS.hugepages_enabled()`.
+ Whether this system can back `PureBLAS.alloc` with huge pages: Linux with transparent huge pages in
+ `madvise` or `always` mode. When false, `alloc` still works and simply returns an ordinary array.
+ """
+-function hugepages_enabled()
+-    Sys.islinux() || return false
+-    return try
+-        s = read("/sys/kernel/mm/transparent_hugepage/enabled", String)
+-        occursin("[madvise]", s) || occursin("[always]", s)
+-    catch
+-        false
+-    end
+-end
++hugepages_enabled() = false
+diff --git a/src/lapack/lu.jl b/src/lapack/lu.jl
+index d3d2ab0..974d49d 100644
+--- a/src/lapack/lu.jl
++++ b/src/lapack/lu.jl
+@@ -744,7 +744,7 @@ end
+ # when the step is not eligible and the caller must run it job by job.
+ function _lustep_try!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt0::Int, nb::Int)
+     T = eltype(A)
+-    (T <: BlasReal && _MT_NTHREADS[] > 1 && pc + pb <= m && jt0 <= k) || return -2
++    (T <: BlasReal && get_num_threads() > 1 && pc + pb <= m && jt0 <= k) || return -2
+     wid = n - jt0 + 1
+     pb2 = _lu_pb(k - jt0 + 1, nb, T)
+     (wid > pb2 && iszero(pb2 % _NR) && jt0 + pb2 <= n) || return -2
+diff --git a/src/simd_kernels.jl b/src/simd_kernels.jl
+index ed106ad..06319fc 100644
+--- a/src/simd_kernels.jl
++++ b/src/simd_kernels.jl
+@@ -1689,7 +1689,7 @@ const _IAMAX_NB_STREAM = 4
+ # on NaN regardless, and the lane scan uses a strict `>` that skips NaN. Neither spelling can select a
+ # NaN as the answer, which is the netlib contract.
+ @inline _vmaxfold(a::Vec{W, T}, b::Vec{W, T}) where {W, T} =
+-    Sys.ARCH === :aarch64 ? max(a, b) : vifelse(!(b > a), a, b)
++    vifelse(!(b > a), a, b)
+ 
+ # MAX-REDUCTION-TREE scan — the structural port of AOCL's `bli_damaxv_zen_int_avx512`, which is the
+ # reference that binds `iamax` in the L2-resident band on Zen4 (OpenBLAS is at ~2x, we beat it).
+@@ -2010,7 +2010,7 @@ const _IAMAX_NB_TREE = clamp(8 * _CACHELINE ÷ _SIMD_BYTES, 4, _NVREG ÷ 4)
+ # accounted for by the seed rather than by a first compare, so a NaN at position 1 makes every later
+ # compare false and 1 is returned — see the note at `_iamax_thresh!` for why that is required.
+ @inline function _iamax_simd!(n::Int, xp::Ptr{T}) where {T <: BlasReal}
+-    (_SIMD_BYTES < 32 && Sys.ARCH !== :aarch64) && return _iamax_chain4!(n, xp)
++    (_SIMD_BYTES < 32) && return _iamax_chain4!(n, xp)
+     v = _iamax_route!(n, n, xp, abs(unsafe_load(xp, 1)))
+     return iszero(v) ? 1 : v
+ end
+@@ -2073,7 +2073,7 @@ the block grid is coarse, so one worker holding only a ragged tail sets the crit
+     # A 16-byte-datapath x86 box keeps its old path entirely. `_iamax_chain4!` carries its own
+     # lane-wise seed and has no seeded form, so there is nothing for the grid to fold; routing it to
+     # the tree kernel instead would be a silent behaviour change on a platform the fleet cannot test.
+-    (_SIMD_BYTES < 32 && Sys.ARCH !== :aarch64) && return GC.@preserve x _iamax_simd!(n, _ptr(x))
++    (_SIMD_BYTES < 32) && return GC.@preserve x _iamax_simd!(n, _ptr(x))
+     B = _red_block(T)
+     # ONE `GC.@preserve` over both exits, and the pointer taken once. The threaded driver joins
+     # before it returns, so the operand is live for every worker; going through the `Ptr` method

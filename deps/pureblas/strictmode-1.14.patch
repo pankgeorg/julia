@@ -1,0 +1,88 @@
+--- a/src/effects.jl
++++ b/src/effects.jl
+@@ -2758,6 +2758,11 @@
+     Ref(UInt(0)), ReentrantLock()
+ )
+ 
++struct _ScanWorldView
++    cache::_ScanCodeCache
++    worlds::_CC.WorldRange
++end
++
+ function Base.empty!(c::_ScanCodeCache)
+     @lock c.lock (empty!(c.entries); empty!(c.sources))
+     return c
+@@ -2774,7 +2779,7 @@
+     world == last(worlds) || return nothing
+     ci = @lock c.lock (c.world[] == world ? get(c.entries, mi, nothing) : nothing)
+     isnothing(ci) || return ci
+-    return get(_CC.WorldView(_CC.InternalCodeCache(nothing), _CC.WorldRange(world)), mi, nothing)
++    return get(_CC.InternalCodeCache(nothing, _CC.WorldRange(world)), mi, nothing)
+ end
+ 
+ # The optimized body the scan's inference kept for a specialization it inferred as a callee.
+@@ -2786,21 +2791,21 @@
+     end
+ end
+ 
+-Base.haskey(wvc::_CC.WorldView{_ScanCodeCache}, mi::Core.MethodInstance) =
++Base.haskey(wvc::_ScanWorldView, mi::Core.MethodInstance) =
+     !isnothing(_scan_cache_lookup(wvc.cache, mi, wvc.worlds))
+ 
+-function Base.get(wvc::_CC.WorldView{_ScanCodeCache}, mi::Core.MethodInstance, default)
++function Base.get(wvc::_ScanWorldView, mi::Core.MethodInstance, default)
+     ci = _scan_cache_lookup(wvc.cache, mi, wvc.worlds)
+     return isnothing(ci) ? default : ci
+ end
+ 
+-function Base.getindex(wvc::_CC.WorldView{_ScanCodeCache}, mi::Core.MethodInstance)
++function Base.getindex(wvc::_ScanWorldView, mi::Core.MethodInstance)
+     ci = _scan_cache_lookup(wvc.cache, mi, wvc.worlds)
+     isnothing(ci) && throw(KeyError(mi))
+     return ci
+ end
+ 
+-function Base.setindex!(wvc::_CC.WorldView{_ScanCodeCache}, ci::Core.CodeInstance, mi::Core.MethodInstance)
++function Base.setindex!(wvc::_ScanWorldView, ci::Core.CodeInstance, mi::Core.MethodInstance)
+     c = wvc.cache
+     world = first(wvc.worlds)
+     @lock c.lock begin
+@@ -2832,7 +2837,7 @@
+ _CC.get_inference_world(interp::_ScanInterpreter) = interp.world
+ _CC.get_inference_cache(interp::_ScanInterpreter) = interp.inf_cache
+ _CC.cache_owner(::_ScanInterpreter) = _ScanCacheOwner()
+-_CC.code_cache(interp::_ScanInterpreter) = _CC.WorldView(_SCAN_CODE_CACHE, _CC.WorldRange(interp.world))
++_CC.code_cache(interp::_ScanInterpreter) = _ScanWorldView(_SCAN_CODE_CACHE, _CC.WorldRange(interp.world))
+ _CC.may_compress(::_ScanInterpreter) = false
+ # The compiler hands the optimized body of every specialization it caches to this table, including
+ # one too large to inline, whose body it keeps nowhere else. The walk reads those bodies next, so
+@@ -2855,17 +2860,19 @@
+ # The `CodeInstance` that stands as the edge to a constant-propagated result. The compiler's own
+ # method (the same in 1.12 and 1.13) also widens a current result's `max_world` to `typemax(UInt)`
+ # and calls `store_backedges` for it; this one does neither.
+-function _CC.codeinst_as_edge(interp::_ScanInterpreter, sv::_CC.InferenceState, @nospecialize existing_edge)
+-    min_world, max_world = first(sv.world.valid_worlds), last(sv.world.valid_worlds)
+-    edges = Core.svec(sv.edges...)
+-    if existing_edge isa Core.CodeInstance && existing_edge.min_world >= min_world &&
+-            existing_edge.max_world <= max_world && existing_edge.edges == edges
+-        return existing_edge
++@static if isdefined(_CC, :codeinst_as_edge)
++    function _CC.codeinst_as_edge(interp::_ScanInterpreter, sv::_CC.InferenceState, @nospecialize existing_edge)
++        min_world, max_world = first(sv.world.valid_worlds), last(sv.world.valid_worlds)
++        edges = Core.svec(sv.edges...)
++        if existing_edge isa Core.CodeInstance && existing_edge.min_world >= min_world &&
++                existing_edge.max_world <= max_world && existing_edge.edges == edges
++            return existing_edge
++        end
++        return Core.CodeInstance(
++            sv.linfo, _ScanCacheOwner(), Any, Any, nothing, nothing, zero(Int32),
++            min_world, max_world, zero(UInt32), nothing, nothing, edges
++        )
+     end
+-    return Core.CodeInstance(
+-        sv.linfo, _ScanCacheOwner(), Any, Any, nothing, nothing, zero(Int32),
+-        min_world, max_world, zero(UInt32), nothing, nothing, edges
+-    )
+ end
+ 
+ # A package image holds the specializations recorded while it was generated (`Base.newly_inferred`).

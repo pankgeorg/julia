@@ -277,6 +277,7 @@ else ifeq ($(JULIA_BUILD_MODE),debug)
 JL_PRIVATE_LIBS-0 += libjulia-internal-debug libjulia-codegen-debug
 JL_STATIC_RUNTIME := libjulia-internal-debug.a
 endif
+ifneq ($(OS),WASI)
 # BSD-3-Clause
 JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBSUITESPARSE) += libamd libcamd libccolamd libcolamd libsuitesparseconfig
 # LGPL-2.1+
@@ -286,6 +287,7 @@ ifeq ($(USE_GPL_LIBS), 1)
 JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBSUITESPARSE) += libcholmod librbio libspqr libumfpack
 endif
 JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBBLASTRAMPOLINE) += libblastrampoline
+endif
 JL_PRIVATE_LIBS-$(USE_SYSTEM_GMP) += libgmpxx
 JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBSSH2) += libssh2
 JL_PRIVATE_LIBS-$(USE_SYSTEM_NGHTTP2) += libnghttp2
@@ -296,9 +298,11 @@ JL_PRIVATE_LIBS-$(USE_SYSTEM_LIBPICOSAT) += libpicosat
 JL_PRIVATE_EXES += zstd$(EXE) zstdmt$(EXE)
 JL_PRIVATE_TOOLS += lld$(EXE) dsymutil$(EXE)
 
+ifneq ($(OS),WASI)
 JL_PRIVATE_LIBS-$(USE_SYSTEM_BLAS) += $(LIBBLASNAME)
 ifneq ($(LIBLAPACKNAME),$(LIBBLASNAME))
 JL_PRIVATE_LIBS-$(USE_SYSTEM_LAPACK) += $(LIBLAPACKNAME)
+endif
 endif
 
 ifeq ($(OS),Darwin)
