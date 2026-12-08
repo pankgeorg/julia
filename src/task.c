@@ -476,6 +476,16 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
     // a new task started by a suspending one runs on another execution
     if (!t->ctx.started && !killed && !jl_wasm_reserve_execution())
         jl_throw(jl_memory_exception);
+    // A new task's exception stack is reserved, as jl_wasm_reserve_excstack
+    // would, while a failure can still be raised in the task switching away;
+    // the new task has no thread of its own yet.
+    if (!t->ctx.started && t->excstack == NULL) {
+        size_t n = JL_WASM_OVERFLOW_EXCSTACK;
+        jl_excstack_t *s = (jl_excstack_t*)jl_gc_alloc_buf(ptls, sizeof(jl_excstack_t) + sizeof(uintptr_t) * n);
+        s->top = 0;
+        s->reserved_size = n;
+        jl_gc_write(t, t->excstack, jl_excstack_t, s);
+    }
 #endif
 
     union {

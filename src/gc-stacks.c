@@ -314,7 +314,8 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
 
 #if defined(JL_TASK_SWITCH_WASM)
 // Gives the unstarted task `t` the stack of the finished task `lastt` together
-// with `lastt`'s entry in this thread's live tasks, allocating nothing.
+// with `lastt`'s entry in this thread's live tasks, and `lastt`'s exception
+// stack when that holds no exception, allocating nothing.
 void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t) JL_NOTSAFEPOINT
 {
     if (lastt == ptls->root_task || lastt->ctx.copy_stack || lastt->ctx.stkbuf == NULL ||
@@ -328,6 +329,11 @@ void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t)
             t->ctx.bufsz = lastt->ctx.bufsz;
             lastt->ctx.stkbuf = NULL;
             mtarraylist_add(live_tasks, t, i);
+            jl_excstack_t *s = lastt->excstack;
+            if (t->excstack == NULL && s != NULL && s->top == 0) {
+                lastt->excstack = NULL;
+                jl_gc_write(t, t->excstack, jl_excstack_t, s);
+            }
             return;
         }
     }
