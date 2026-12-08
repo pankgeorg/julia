@@ -577,6 +577,30 @@ JULIACODEGEN ?= none
 JULIACODEGEN_JIT ?= 0
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
+# Node runs the link-time FFI generators and the WASI launcher.
+WASI_NODE ?= node
+# The linked-library descriptor generator requires Python 3.8 or newer.
+WASI_PYTHON ?= python3
+# Build the native tool with `make julia-image` in a separate build directory.
+WASI_JULIA_IMAGE ?= julia-image
+# Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
+WASI_IMAGE_OBJECTS ?=
+WASI_IMAGE_MANIFEST ?=
+ifneq ($(word 2,$(WASI_IMAGE_OBJECTS)),)
+wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supply image members via WASI_IMAGE_MANIFEST.
+else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
+wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
+ifneq ($(JULIACODEGEN),LLVM)
+wasi_image_error := The compiler-free WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+endif
+endif
+# Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
+# from the image, static data and stack reservation.
+WASI_STACK_SIZE ?= 8388608
+WASI_INITIAL_MEMORY ?=
+WASI_MAX_MEMORY ?= $(if $(filter wasm64,$(ARCH)),17179869184,4294967296)
+WASI_EXPORTS ?= __stack_pointer
 LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMProfileData \
 	LLVMFrontendHLSL LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoBTF LLVMDebugInfoGSYM \
 	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
@@ -1862,9 +1886,9 @@ endif
 
 ifeq ($(OS), WASI)
 # WASI preview 1 has no signals, memory mapping, process clocks or process ids; the
-# C library emulates the parts the runtime uses. The main stack is 1 MiB of linear memory.
+# C library emulates the parts the runtime uses.
 JCPPFLAGS_COMMON += -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
-JLDFLAGS += -Wl,-z,stack-size=1048576
+JLDFLAGS += -Wl,-z,stack-size=$(WASI_STACK_SIZE)
 OSLIBS += -lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks -lwasi-emulated-getpid
 endif
 

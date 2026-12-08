@@ -1,0 +1,43 @@
+{
+ "config": {
+  "module": "/w3-32/instance.wasm",
+  "env": {
+   "PWD": "/",
+   "HOME": "/"
+  },
+  "args": [
+   "instance.wasm",
+   "so"
+  ]
+ },
+ "steps": [
+  {
+   "expect": "rec, round 1: StackOverflowError at depth [0-9]+\n",
+   "timeout": 120
+  },
+  {
+   "expect": "rec, round 2: StackOverflowError at depth [0-9]+\n",
+   "timeout": 120
+  },
+  {
+   "expect": "after the overflows, bump\\(box\\) returned 41\n",
+   "timeout": 60
+  },
+  {
+   "expect": "big \\(96 KiB frames\\): StackOverflowError at depth [0-9]+; canary [^\n]*: 49152 of 49152 bytes intact\n",
+   "timeout": 60
+  },
+  {
+   "expect": "after big, bump\\(box\\) returned 42\n",
+   "timeout": 60
+  },
+  {
+   "expect": "w3 check: ok\n",
+   "timeout": 60
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

@@ -133,7 +133,17 @@ index d0196733..834be04d 100644
  }
 
  std::error_code setPermissions(const Twine &Path, perms Permissions) {
-@@ -922,7 +938,7 @@ void mapped_file_region::dontNeedImpl() {
+@@ -915,5 +931,9 @@
+ std::error_code mapped_file_region::sync() const {
++#if defined(__wasi__)
++  return std::make_error_code(std::errc::operation_not_supported);
++#else
+   if (int Res = sys::RetryAfterSignal(-1, ::msync, Mapping, Size, MS_SYNC))
+     return std::error_code(Res, std::generic_category());
+   return std::error_code();
++#endif
+ }
+@@ -922,7 +942,7 @@ void mapped_file_region::dontNeedImpl() {
    assert(Mode == mapped_file_region::readonly);
    if (!Mapping)
      return;
