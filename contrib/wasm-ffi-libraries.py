@@ -170,6 +170,7 @@ def write_referenced_data(args):
              for path in Path(args.sources).read_text().splitlines()
              for match in reference.findall(Path(path).read_text(encoding='utf-8'))
              for name in match if name}
+    names.update(args.public_data)
     # llvm-nm reports weak wasm data and function symbols alike as W.
     result = subprocess.run([args.readobj, '--symbols', *args.archives],
                             stdout=subprocess.PIPE, text=True, check=True)
@@ -305,6 +306,7 @@ def main():
     data.add_argument('readobj')
     data.add_argument('archives', nargs='+')
     data.add_argument('--sources', required=True)
+    data.add_argument('--public-data', action='append', default=[])
     data.set_defaults(run=write_referenced_data)
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
