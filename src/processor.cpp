@@ -743,35 +743,35 @@ JL_DLLEXPORT jl_value_t *jl_check_pkgimage_clones(char *data)
     return jl_nothing;
 }
 
-bool jl_cpu_has_fma(int bits)
+jl_value_t *jl_cpu_has_fma(int bits)
 {
 #if defined(_CPU_X86_64_) || defined(_CPU_X86_)
     if ((bits == 32 || bits == 64) && !jit_targets.empty()) {
         const auto &feats = jit_targets.front().en_features;
         if (tp::has_feature(feats, "fma") || tp::has_feature(feats, "fma4"))
-            return true;
+            return jl_true;
     }
     if (bits == 16 && !jit_targets.empty() &&
         tp::has_feature(jit_targets.front().en_features, "avx512fp16"))
-        return true;
+        return jl_true;
 #elif defined(_CPU_AARCH64_)
     if (bits == 32 || bits == 64)
-        return true;
+        return jl_true;
     if (bits == 16 && !jit_targets.empty() &&
         tp::has_feature(jit_targets.front().en_features, "fullfp16"))
-        return true;
+        return jl_true;
 #elif defined(_CPU_RISCV64_)
     if (!jit_targets.empty()) {
         const auto &feats = jit_targets.front().en_features;
         if (bits == 64 && tp::has_feature(feats, "d"))
-            return true;
+            return jl_true;
         if (bits == 32 && tp::has_feature(feats, "f"))
-            return true;
+            return jl_true;
         if (bits == 16 && tp::has_feature(feats, "zfh"))
-            return true;
+            return jl_true;
     }
 #endif
-    return false;
+    return jl_false;
 }
 
 // Validate cpu_target string before any processing.
