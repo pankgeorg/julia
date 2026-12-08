@@ -346,7 +346,7 @@ export class PipeEnd extends Desc {
     this.sink = null;        // where data arriving at this end goes instead
     this.sinkBacklog = () => 0;
     this.onEof = null;
-    this.onDrain = null;
+    this.drainListeners = new Set();
   }
   static pair(kernel, duplex) {
     const a = new PipeEnd(kernel, duplex ? KIND.LOCAL : KIND.PIPE);
@@ -385,7 +385,9 @@ export class PipeEnd extends Desc {
       else this.queue[0] = head.subarray(take);
     }
     this.queued -= n;
-    if (this.onDrain) this.onDrain();
+    if (this.backlog() < PIPE_CAPACITY) {
+      for (const resume of this.drainListeners) resume();
+    }
     if (this.peer) this.k.notify();
     return n;
   }
@@ -399,10 +401,11 @@ export class PipeEnd extends Desc {
     p.deliver(u8.slice(0, n));
     return n;
   }
-  // Writes from a child's stream: not limited by capacity.
+  // Child output is discarded after the reader closes. Only a live, full
+  // reader can apply backpressure.
   writeAll(chunk) {
     const p = this.peer;
-    if (p === null || p.released) return false;
+    if (p === null || p.released) return true;
     p.deliver(chunk);
     return p.backlog() < PIPE_CAPACITY;
   }
@@ -426,7 +429,8 @@ export class PipeEnd extends Desc {
     this.queue = [];
     this.queued = 0;
     this.shutdownWrite();
-    if (this.onDrain) this.onDrain();
+    for (const resume of this.drainListeners) resume();
+    this.drainListeners.clear();
     this.k.notify();
   }
 }

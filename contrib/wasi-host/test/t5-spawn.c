@@ -207,6 +207,81 @@ static void test_inherit(void) {
   OK("inherited stdout and stderr, ignored stdin");
 }
 
+static size_t shared_bytes[2];
+static int close_shared_reader;
+
+static void shared_alloc_cb(uv_handle_t* h, size_t size, uv_buf_t* buf) {
+  child_t* c = h->data;
+  *buf = uv_buf_init(c->buf, sizeof(c->buf));
+}
+
+static void shared_read_cb(uv_stream_t* s, ssize_t n, const uv_buf_t* buf) {
+  if (n == UV_EOF) {
+    uv_close((uv_handle_t*) s, closed_cb);
+    return;
+  }
+  CHECK(n >= 0);
+  for (ssize_t i = 0; i < n; i++) {
+    char ch = buf->base[i];
+    CHECK(ch == 'a' || ch == 'b');
+    shared_bytes[ch - 'a']++;
+  }
+}
+
+static void shared_reader_ready(uv_timer_t* t) {
+  child_t* c = t->data;
+
+  if (close_shared_reader)
+    uv_close((uv_handle_t*) &c->out, closed_cb);
+  else
+    CHECK_EQ(uv_read_start((uv_stream_t*) &c->out, shared_alloc_cb, shared_read_cb), 0);
+  uv_close((uv_handle_t*) t, NULL);
+}
+
+static void test_shared_output(const char* node, int close_early) {
+  child_t c = {0};
+  uv_timer_t timer;
+  uv_process_options_t o = {0};
+  uv_stdio_container_t stdio[3] = {0};
+  uv_os_fd_t fds[2];
+  char* argv[] = { (char*) node, "-e",
+    "process.stdout.write(Buffer.alloc(262144, 'a'));"
+    "process.stderr.write(Buffer.alloc(262144, 'b'));", NULL };
+
+  CHECK_EQ(uv_pipe(fds, UV_NONBLOCK_PIPE, UV_NONBLOCK_PIPE), 0);
+  CHECK_EQ(uv_pipe_init(loop, &c.out, 0), 0);
+  CHECK_EQ(uv_pipe_open(&c.out, fds[0]), 0);
+  c.proc.data = c.out.data = timer.data = &c;
+  o.file = argv[0];
+  o.args = argv;
+  o.exit_cb = exit_cb;
+  stdio[0].flags = UV_IGNORE;
+  stdio[1].flags = stdio[2].flags = UV_INHERIT_FD;
+  stdio[1].data.file = stdio[2].data.file = fds[1];
+  o.stdio = stdio;
+  o.stdio_count = 3;
+  CHECK_EQ(uv_spawn(loop, &c.proc, &o), 0);
+  CHECK_EQ(close(fds[1]), 0);
+
+  close_shared_reader = close_early;
+  shared_bytes[0] = shared_bytes[1] = 0;
+  CHECK_EQ(uv_timer_init(loop, &timer), 0);
+  // Give the child time to fill the pipe before reading or closing it.
+  CHECK_EQ(uv_timer_start(&timer, shared_reader_ready, 250, 0), 0);
+  CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
+  CHECK_EQ(c.closed, 2);
+  CHECK_EQ(c.exited, 1);
+  CHECK_EQ(c.status, 0);
+  CHECK_EQ(c.signal, 0);
+  if (close_early) {
+    OK("child exits when the shared output reader closes early");
+  } else {
+    CHECK_EQ(shared_bytes[0], 262144);
+    CHECK_EQ(shared_bytes[1], 262144);
+    OK("shared stdout and stderr drain to EOF");
+  }
+}
+
 static void test_self(const char* self) {
   child_t c;
   const char* node = getenv("W3_NODE");
@@ -245,6 +320,11 @@ int main(int argc, char** argv) {
   test_kill();
   test_missing();
   test_inherit();
+  const char* node = getenv("W3_NODE");
+  if (node != NULL) {
+    test_shared_output(node, 0);
+    test_shared_output(node, 1);
+  }
   test_self(argv[0]);
   CHECK_EQ(uv_loop_close(loop), 0);
   printf("pass t5-spawn (%d-bit pointers)\n", (int) (8 * sizeof(void*)));

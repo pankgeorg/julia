@@ -794,7 +794,8 @@ export function nodeSystem() {
         let open = 0;
         const done = () => { if (--open === 0) kernel.unref(d); };
         s.on('error', () => {});
-        if (d.canRead && (i === 0 || i > 2) && s.writable) {
+        const forwardsInput = d.canRead && (i === 0 || i > 2) && s.writable;
+        if (forwardsInput) {
           open++;
           d.sink = (c) => s.write(Buffer.from(c));
           d.sinkBacklog = () => s.writableLength;
@@ -809,10 +810,16 @@ export function nodeSystem() {
         }
         if (d.canWrite && i !== 0 && s.readable) {
           open++;
+          const reader = d.peer;
+          const resume = () => { if (s.isPaused()) s.resume(); };
+          if (reader && !reader.released) reader.drainListeners.add(resume);
           s.on('data', (c) => { if (!d.writeAll(u8of(c))) s.pause(); });
-          if (d.peer) d.peer.onDrain = () => { if (s.isPaused()) s.resume(); };
-          s.on('end', () => d.shutdownWrite());
-          s.on('close', done);
+          // A one-way pipe gets EOF when its last writer releases it.
+          if (forwardsInput) s.on('end', () => d.shutdownWrite());
+          s.once('close', () => {
+            reader?.drainListeners.delete(resume);
+            done();
+          });
         }
         if (open === 0) kernel.unref(d);
       });

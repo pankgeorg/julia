@@ -76,7 +76,7 @@ for W in 32 64; do
   check "wasm$W t3-tty from and to pipes" bash -c \
     "set -o pipefail; seq 1 20000 | '$NODE' '$HOST' '$WORK/t3-tty-$W.wasm' pipe pipe | tee out.txt && grep -q 'read 108894 bytes' out.txt"
   check "wasm$W t4-net" "$NODE" "$HOST" "$WORK/t4-net-$W.wasm"
-  check "wasm$W t5-spawn" "$NODE" "$HOST" "$WORK/t5-spawn-$W.wasm"
+  check "wasm$W t5-spawn" timeout 30 "$NODE" "$HOST" "$WORK/t5-spawn-$W.wasm"
   for mode in nowait stack capacity steal restart waiters tcpclose; do
     check "wasm$W t6-abi $mode" bash -c \
       "set -o pipefail; printf 'x\\n' | '$NODE' '$HERE/abi-driver.mjs' '$HERE/..' '$WORK/t6-abi-$W.wasm' $mode"
