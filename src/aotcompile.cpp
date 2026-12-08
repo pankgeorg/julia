@@ -2369,6 +2369,16 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             ios_close(z);
             free(z);
         }
+        else if (TheTriple.isWasm()) {
+            // A WebAssembly module has no file beside it: the separately written heap is
+            // linked into the module as data, defined elsewhere with this alignment.
+            auto sysdata = new GlobalVariable(sysimgM, ArrayType::get(Type::getInt8Ty(Context), 0), false,
+                                              GlobalVariable::ExternalLinkage, nullptr,
+                                              "jl_system_image_data");
+            sysdata->setAlignment(Align(jl_page_size));
+            new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true, GlobalVariable::ExternalLinkage,
+                               nullptr, "jl_system_image_size");
+        }
 
         Constant *checksum_val = ConstantInt::get(Type::getInt32Ty(Context), checksum);
         addComdat(new GlobalVariable(sysimgM, checksum_val->getType(), true,

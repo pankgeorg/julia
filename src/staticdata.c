@@ -4254,9 +4254,16 @@ error:
 
 JL_DLLEXPORT void jl_image_unpack_split(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
 {
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+    // A WebAssembly module has no file beside it: the split heap is linked into the
+    // module as jl_system_image_data, and is restored in place like an embedded one.
+    jl_image_unpack_uncomp(handle, image);
+    image->is_split = 1;
+#else
     image->size = jl_image_get_split_ji(handle, (char **)&image->data, 1);
     image->is_split = 1;
     jl_image_load_metadata(handle, image);
+#endif
 }
 
 JL_DLLEXPORT void jl_image_unpack_split_zstd(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
