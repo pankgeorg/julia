@@ -243,11 +243,13 @@ STATISTIC(GeneratedCCallables, "Number of C-callable functions generated");
 STATISTIC(GeneratedInvokeWrappers, "Number of invoke wrappers generated");
 STATISTIC(EmittedFunctions, "Number of functions emitted");
 
+#ifndef JL_NO_JIT
 extern "C" JL_DLLEXPORT_CODEGEN
 void jl_dump_emitted_mi_name_impl(void *s)
 {
     **jl_ExecutionEngine->get_dump_emitted_mi_name_stream() = (ios_t*)s;
 }
+#endif
 
 // Prefix rewrites (from, to) registered by Base, mapping source paths recorded in the
 // build tree onto the installed sources for JIT debug info.
@@ -10962,6 +10964,7 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
     jl_timing_show_func_sig((jl_value_t *)li->specTypes, JL_TIMING_DEFAULT_BLOCK);
     JL_TRY {
         ret = emit_function(out, li, src, abi_at, abi_rt, codeinst);
+#ifndef JL_NO_JIT
         auto stream = *jl_ExecutionEngine->get_dump_emitted_mi_name_stream();
         if (stream) {
             ios_printf(stream, "%s\t", ret->specptr->getName().str().c_str());
@@ -10973,6 +10976,7 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
             jl_static_show(stream, li->specTypes);
             ios_printf(stream, "\n");
         }
+#endif
     }
     JL_CATCH {
         // Something failed! This is very, very bad.
@@ -11192,7 +11196,11 @@ static void init_jit_functions(void)
     add_named_global(jluboundserror_func, &jl_bounds_error_unboxed_int);
     add_named_global(jlnew_func, &jl_new_structv);
     add_named_global(jlsplatnew_func, &jl_new_structt);
+#ifndef JL_NO_JIT
+    // Taking the address of setjmp is not supported by every SjLj lowering (WebAssembly's);
+    // only a JIT needs the address.
     add_named_global(setjmp_func, &jl_setjmp_f);
+#endif
     add_named_global(memcmp_func, &memcmp);
     add_named_global(jltypeerror_func, &jl_type_error);
     add_named_global(jltypeerror_global_func, &jl_type_error_global);
@@ -11343,6 +11351,7 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
                        (uint64_t)(sinfo.freeswap * sinfo.mem_unit >> 20),
                        (uint64_t)(sinfo.totalswap * sinfo.mem_unit >> 20));
 #endif
+#if !defined(_OS_WASI_)
     struct rusage rusage;
     if (getrusage(RUSAGE_SELF, &rusage) == 0)
 #if defined(_OS_DARWIN_)
@@ -11351,6 +11360,7 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
 #else
         jl_safe_printf("this process: %" PRIu64 " MiB peak resident set size\n",
                        (uint64_t)rusage.ru_maxrss >> 10); // KiB elsewhere
+#endif
 #endif
 #endif
     abort();
@@ -11362,14 +11372,16 @@ void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
     // Initialize passes
     PassRegistry &Registry = *PassRegistry::getPassRegistry();
     initializeCore(Registry);
-    initializeScalarOpts(Registry);
-    initializeVectorization(Registry);
     initializeAnalysis(Registry);
     initializeTransformUtils(Registry);
+#ifndef JL_NO_JIT
+    initializeScalarOpts(Registry);
+    initializeVectorization(Registry);
     initializeInstCombine(Registry);
     // TODO: initializeAggressiveInstCombine(Registry);
     // TODO: initializeInstrumentation(Registry);
     initializeTarget(Registry);
+#endif
 #ifdef USE_POLLY
     polly::initializePollyPasses(Registry);
 #endif
@@ -11392,14 +11404,15 @@ void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
 
     cl::ParseCommandLineOptions(args.size(), args.data(), "", nullptr, nullptr, env);
 
-    // Set preferred non-default options
+    // Set preferred non-default options. Without a JIT the optimizer and backend that
+    // define most of them are not linked, so each may be absent.
     cl::Option *clopt;
     clopt = llvmopts.lookup("enable-tail-merge"); // NOO TOUCHIE; NO TOUCH! See #922
-    if (clopt->getNumOccurrences() == 0)
+    if (clopt && clopt->getNumOccurrences() == 0)
         cl::ProvidePositionalOption(clopt, "0", 1);
     // For parity with LoopUnswitch
     clopt = llvmopts.lookup("unswitch-threshold");
-    if (clopt->getNumOccurrences() == 0)
+    if (clopt && clopt->getNumOccurrences() == 0)
         cl::ProvidePositionalOption(clopt, "100", 1);
     // if the patch adding this option has been applied, lower its limit to provide
     // better DAGCombiner performance.
@@ -11459,10 +11472,12 @@ extern "C" void jl_init_llvm(void)
 #else
     jl_default_cgparams.debug_info_inline_scopes = 1;
 #endif
+#ifndef JL_NO_JIT
     InitializeNativeTarget();
     InitializeNativeTargetAsmPrinter();
     InitializeNativeTargetAsmParser();
     InitializeNativeTargetDisassembler();
+#endif
 
     const char *const argv[] = {"julia"};
 #ifdef _HAS_INT128_
@@ -11472,6 +11487,8 @@ extern "C" void jl_init_llvm(void)
 #endif
     jl_init_llvm_codegen_options(jl_options.debug_level, fp_convert_bits, argv, "JULIA_LLVM_ARGS");
 
+    // Without a JIT, code is only emitted as bitcode for the process's own target.
+#ifndef JL_NO_JIT
     jl_ExecutionEngine = new JuliaOJIT();
 
     bool jl_using_gdb_jitevents = false;
@@ -11541,6 +11558,7 @@ extern "C" void jl_init_llvm(void)
 #endif
     if (jit_listener && !jl_generating_output())
         jl_default_cgparams.debug_info_inline_scopes = 1;
+#endif
 
     cl::PrintOptionValues();
 }
@@ -11554,12 +11572,14 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_init_codegen_impl(void)
 
 extern "C" JL_DLLEXPORT_CODEGEN void jl_teardown_codegen_impl() JL_NOTSAFEPOINT
 {
+#ifndef JL_NO_JIT
     if (jl_ExecutionEngine) {
         jl_ExecutionEngine->shutdown();
         // output LLVM timings and statistics
         // Guard against exits before we have initialized the ExecutionEngine
         jl_ExecutionEngine->printTimers();
     }
+#endif
     PrintStatistics();
 }
 
@@ -11595,6 +11615,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_dump_llvm_debugloc(void *v)
     llvm_dump((DebugLoc*)v);
 }
 
+#ifndef JL_NO_JIT
 extern "C" JL_DLLEXPORT_CODEGEN void jl_dump_llvm_mbb(void *v)
 {
     errs() << *(llvm::MachineBasicBlock*)v;
@@ -11604,6 +11625,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_dump_llvm_mfunction(void *m, void *v)
     llvm::printMIR(errs(), *(llvm::MachineModuleInfo*)v,
                 *(llvm::MachineFunction*)v);
 }
+#endif
 
 extern "C" JL_DLLEXPORT_CODEGEN void jl_write_bitcode_func(void *F, char *fname) {
     std::error_code EC;
@@ -11619,7 +11641,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_write_bitcode_module(void *M, char *fnam
 
 #ifdef _OS_WINDOWS_
 #include <psapi.h>
-#else
+#elif !defined(_OS_WASI_)
 #include <dlfcn.h>
 #endif
 
@@ -11641,6 +11663,9 @@ extern "C" JL_DLLEXPORT_CODEGEN jl_value_t *jl_get_libllvm_impl(void) JL_NOTSAFE
     if (uv_utf16_to_wtf8((uint16_t*)path16, n16, &path8_ptr, &path8_len))
         return jl_nothing;
     return (jl_value_t*) jl_symbol(path8);
+#elif defined(_OS_WASI_)
+    // LLVM is linked into the module: there is no library file.
+    return jl_nothing;
 #else
     Dl_info dli;
     if (!dladdr((void*)LLVMContextCreate, &dli))

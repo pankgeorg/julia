@@ -1015,8 +1015,8 @@ void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvm
     if (llvmmod) {
         data->TSM_ref = unwrap(llvmmod);
     } else {
-        const DataLayout &DL = jl_ExecutionEngine->getDataLayout();
-        const Triple &triple = jl_ExecutionEngine->getTargetTriple();
+        const DataLayout &DL = jl_codegen_target_datalayout();
+        const Triple &triple = jl_codegen_target_triple();
         auto ctx = std::make_unique<LLVMContext>();
         auto M = jl_create_llvm_module("text", *ctx, DL, triple);
         ctx->setDiscardValueNames(true);
@@ -1046,6 +1046,7 @@ static void reportWriterError(const ErrorInfoBase &E)
     jl_safe_printf("ERROR: failed to emit output file %s\n", err.c_str());
 }
 
+#ifndef JL_NO_JIT
 static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionType *FT)
 {
     Function *target = M.getFunction(alias);
@@ -1062,6 +1063,7 @@ static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionT
     auto val = builder.CreateCall(target, CallArgs);
     builder.CreateRet(val);
 }
+#endif
 
 // See src/processor.h for documentation about this table. Corresponds to jl_image_shard_t.
 static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, unsigned threads) {
@@ -1580,16 +1582,13 @@ struct ShardTimers {
 };
 }  // anonymous namespace
 
-static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf)
+static void emit_bitcode(Module &M, SmallVectorImpl<char> &buf)
 {
     raw_svector_ostream OS(buf);
-    PassBuilder PB;
-    AnalysisManagers AM{TM, PB, OptimizationLevel::O0};
-    ModulePassManager MPM;
-    MPM.addPass(BitcodeWriterPass(OS));
-    MPM.run(M, AM.MAM);
+    WriteBitcodeToFile(M, OS);
 }
 
+#ifndef JL_NO_JIT
 static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_, bool standalone)
 {
     raw_svector_ostream OS(buf);
@@ -1605,13 +1604,29 @@ static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
     emitter.run(M);
     return Error::success();
 }
+#endif
 
-// Perform the actual optimization and emission of the output files
-static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
+// Perform the actual optimization and emission of the output files.
+// Unoptimized bitcode needs no target machine: SourceTM is null when that is the only output.
+static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp, ShardTimers &timers,
         bool unopt, bool opt, bool obj, bool asm_, int optlevel,
         const OptimizationOptions &options, bool standalone) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
+    if (unopt) {
+        timers.unopt.startTimer();
+        emit_bitcode(M, out.unopt);
+        timers.unopt.stopTimer();
+    }
+    if (!opt && !obj && !asm_) {
+        return out;
+    }
+#ifdef JL_NO_JIT
+    (void)SourceTMp; (void)optlevel; (void)options; (void)standalone;
+    llvm_unreachable("only unoptimized bitcode can be emitted without a JIT");
+#else
+    assert(SourceTMp);
+    TargetMachine &SourceTM = *SourceTMp;
     auto TM = std::unique_ptr<TargetMachine>(
         SourceTM.getTarget().createTargetMachine(
             SourceTM.getTargetTriple(),
@@ -1622,14 +1637,6 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, 
             SourceTM.getCodeModel(),
             SourceTM.getOptLevel()));
     fixupTM(*TM, optlevel);
-    if (unopt) {
-        timers.unopt.startTimer();
-        emit_bitcode(M, *TM, out.unopt);
-        timers.unopt.stopTimer();
-    }
-    if (!opt && !obj && !asm_) {
-        return out;
-    }
     assert(!verifyLLVMIR(M));
 
     {
@@ -1706,7 +1713,7 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, 
 
     if (opt) {
         timers.opt.startTimer();
-        emit_bitcode(M, *TM, out.opt);
+        emit_bitcode(M, out.opt);
         timers.opt.stopTimer();
     }
 
@@ -1728,9 +1735,10 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, 
     }
 
     return out;
+#endif
 }
 
-static AOTOutputs add_output_impl(Module &M, TargetMachine &TM, ShardTimers &timers,
+static AOTOutputs add_output_impl(Module &M, TargetMachine *TM, ShardTimers &timers,
                                   bool unopt, bool opt, bool obj, bool asm_)
 {
     auto options = OptimizationOptions::defaults(true, true);
@@ -1744,7 +1752,7 @@ Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
                                     bool bitcode, bool object, bool assembly)
 {
     ShardTimers timers;
-    return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
+    return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
                            OptimizationOptions::defaults(true, true), true);
 }
 
@@ -1931,7 +1939,7 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 // `jobserver` is non-null the actual thread pool is rationed elastically from
 // the shared imaging token budget.
 template<typename ModuleReleasedFunc>
-static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, StringRef name, unsigned threads, unsigned workers,
+static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, StringRef name, unsigned threads, unsigned workers,
                 bool unopt_out, bool opt_out, bool obj_out, bool asm_out,
                 JobserverClient *jobserver, ModuleReleasedFunc module_released) {
     SmallVector<AOTOutputs, 16> outputs(threads);
@@ -2274,6 +2282,17 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             Str += "10.14.0";
         TheTriple.setOSName(Str);
     }
+#ifdef JL_NO_JIT
+    // Without a JIT there is no backend: only unoptimized bitcode is written, for this
+    // process's own target, and another process optimizes and compiles it.
+    if (bc_fname || obj_fname || asm_fname)
+        jl_error("only --output-unopt-bc is supported by a code generator without a JIT");
+    std::unique_ptr<TargetMachine> SourceTM;
+    auto [TargetCPU, TargetFeatures] = jl_get_llvm_target(jl_options.cpu_target, true);
+    std::string CPU = TargetCPU;
+    std::string Features = TargetFeatures;
+    const DataLayout &DL = jl_codegen_target_datalayout();
+#else
     std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
     if (TheTriple.isRISCV())
         Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
@@ -2282,6 +2301,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         jl_options.opt_level));
     fixupTM(*SourceTM);
     auto DL = jl_create_datalayout(*SourceTM);
+    std::string CPU = SourceTM->getTargetCPU().str();
+    Features = SourceTM->getTargetFeatureString().str();
+#endif
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
 
@@ -2291,13 +2313,13 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         if (!M.getModuleFlag("julia.runtime.layout"))
             addJuliaRuntimeLayout(M);
         auto &C = M.getContext();
-        M.setModuleFlag(Module::Error, "julia.cpu", MDString::get(C, SourceTM->getTargetCPU()));
-        M.setModuleFlag(Module::Error, "julia.cpu.features", MDString::get(C, SourceTM->getTargetFeatureString()));
+        M.setModuleFlag(Module::Error, "julia.cpu", MDString::get(C, CPU));
+        M.setModuleFlag(Module::Error, "julia.cpu.features", MDString::get(C, Features));
         applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
     };
 
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
-        return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+        return add_output(M, SourceTM.get(), name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
     };
 
     SmallVector<AOTOutputs, 16> sysimg_outputs;
@@ -2730,8 +2752,8 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
     dump->TSM = nullptr;
     dump->pass_output = nullptr;
     if (src && jl_is_code_info(src)) {
-        const auto &DL = jl_ExecutionEngine->getDataLayout();
-        const auto &TT = jl_ExecutionEngine->getTargetTriple();
+        const auto &DL = jl_codegen_target_datalayout();
+        const auto &TT = jl_codegen_target_triple();
         auto ctx = std::make_unique<LLVMContext>();
         auto mod = jl_create_llvm_module(name_from_method_instance(mi), *ctx, DL, TT);
         jl_codegen_output_t output{*mod};
@@ -2781,6 +2803,8 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                     jl_gc_safe_leave(ct->ptls, gc_state);
                 }
                 assert(!verifyLLVMIR(output.get_module()));
+#ifndef JL_NO_JIT
+                // Without a JIT the optimization pipeline is not linked: the IR is shown as emitted.
                 if (optimize) {
                     auto opts = OptimizationOptions::defaults();
                     opts.sanitize_memory = params.sanitize_memory;
@@ -2802,6 +2826,7 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                         dump->pass_output = strdup(pass_output_buffer.c_str());
                     }
                 }
+#endif
                 const std::string *fname;
                 if (decls->invoke_api == JL_INVOKE_ARGS || decls->invoke_api == JL_INVOKE_SPARAM)
                     getwrapper = false;

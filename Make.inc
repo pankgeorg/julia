@@ -571,8 +571,15 @@ endif # OS Linux
 
 ifeq ($(OS), WASI)
 # No code generator in the module: Julia code runs from the image or in the interpreter.
+# JULIACODEGEN=LLVM builds the code generator without a JIT, as a static archive
+# (libjulia-codegen.a) that emits unoptimized bitcode for another process to compile.
 JULIACODEGEN ?= none
+JULIACODEGEN_JIT ?= 0
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
+# No llvm-config describes the target's LLVM: its headers and component archives are
+# found here (installed under the build prefix by default).
+LLVM_TARGET_INCLUDEDIRS ?= $(build_includedir)
+LLVM_TARGET_LIBDIR ?= $(build_libdir)
 override USE_CROSS_FLISP := 1
 # Host tools use their own configuration and share the target build's jobserver.
 host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \
@@ -590,6 +597,7 @@ else
 JULIACODEGEN := LLVM
 USE_LLVM ?= 1
 endif
+JULIACODEGEN_JIT ?= 1
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
