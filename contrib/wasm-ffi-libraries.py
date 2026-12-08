@@ -187,10 +187,15 @@ def lines(path):
 
 def write_link_flags(args):
     symbols = {name for path in args.symbols for name in lines(path)}
-    call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
-                      r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
-    names = {bare or macro for path in Path(args.sources).read_text().splitlines()
-             for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
+    symbol = r'([A-Za-z_][A-Za-z_0-9]*)'
+    call = re.compile(r'\bccall\s*\(\s*\(?\s*(?::' + symbol + r'|"'
+                      + symbol + r'")\s*[,)]|@ccall\s+(?:(?:\w+|"[^"\n]*")\.)?'
+                      + symbol + r'\s*\(')
+    names = {name for path in Path(args.sources).read_text().splitlines()
+             for match in call.findall(Path(path).read_text(encoding='utf-8'))
+             for name in match if name}
+    for path in args.root_declarations:
+        names.update(line.split()[0] for line in Path(path).read_text().splitlines() if line)
     for name in sorted(names & symbols):
         print(f'--undefined={name}')
 
@@ -282,6 +287,7 @@ def main():
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
     flags.add_argument('--sources', required=True)
+    flags.add_argument('--root-declarations', action='append', default=[])
     flags.set_defaults(run=write_link_flags)
     descriptor = commands.add_parser('descriptor')
     descriptor.add_argument('--library', nargs=2, action='append', required=True)
