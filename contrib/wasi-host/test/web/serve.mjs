@@ -307,12 +307,17 @@ server.listen(0, '127.0.0.1', () => {
     fs.writeFileSync(path.join(opt.profile, 'user.js'),
       Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(''));
   }
-  const log = fs.openSync(path.join(opt.profile, '..', `${path.basename(opt.profile)}.browser.log`), 'w');
+  const logName = path.join(opt.profile, '..', `${path.basename(opt.profile)}.browser.log`);
+  const log = fs.openSync(logName, 'w');
   browser = spawn(opt.browser, flags, { stdio: ['ignore', log, log], detached: true });
   if (opt.pidfile) fs.writeFileSync(opt.pidfile, `${browser.pid}\n`);
   browser.on('exit', (code, signal) => {
     if (!finished) {
-      process.stderr.write(`[${stamp()}] browser exited (${code ?? signal}) before the page reported\n`);
+      process.stderr.write(`[${stamp()}] browser exited (${code ?? signal}) before the page reported; the end of its log:\n`);
+      try {
+        const lines = fs.readFileSync(logName, 'utf8').trimEnd().split('\n').slice(-12);
+        process.stderr.write(lines.map((l) => `  | ${l}\n`).join(''));
+      } catch {}
       finish(125);
     }
   });
