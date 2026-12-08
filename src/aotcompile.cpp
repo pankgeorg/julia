@@ -2678,7 +2678,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         JL_TIMING(NATIVE_AOT, NATIVE_Write);
 
         object::Archive::Kind Kind = getDefaultForHost(TheTriple);
-#define WRITE_ARCHIVE(fname, field, prefix, suffix) \
+#define WRITE_ARCHIVE(fname, field, prefix, suffix, symtab) \
     if (fname) {\
         SmallVector<NewArchiveMember, 0> archive; \
         SmallVector<std::string, 16> filenames; \
@@ -2694,13 +2694,18 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         for (size_t i = 0; i < filenames.size(); i++) { \
             archive.push_back(NewArchiveMember(MemoryBufferRef(buffers[i], filenames[i]))); \
         } \
-        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::NormalSymtab, Kind, true, false), reportWriterError); \
+        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::symtab, Kind, true, false), reportWriterError); \
     }
 
-        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc");
-        WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc");
-        WRITE_ARCHIVE(obj_fname, obj, "", ".o");
-        WRITE_ARCHIVE(asm_fname, asm_, "", ".s");
+#ifdef _OS_WASI_
+        // The host emitter reads the unoptimized bitcode members in archive order.
+        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc", NoSymtab);
+#else
+        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc", NormalSymtab);
+#endif
+        WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc", NormalSymtab);
+        WRITE_ARCHIVE(obj_fname, obj, "", ".o", NormalSymtab);
+        WRITE_ARCHIVE(asm_fname, asm_, "", ".s", NormalSymtab);
 #undef WRITE_ARCHIVE
     }
 }
