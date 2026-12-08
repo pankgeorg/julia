@@ -260,7 +260,7 @@ async function main(argv) {
   const failed = (error) => {
     if (error instanceof ExitStatus) return finish(error.code);
     if (isStackExhaustion(error))
-      process.stderr.write(`host: the engine's stack was exhausted outside any task the runtime can end (${error.message}); exiting\n`);
+      process.stderr.write(`host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`);
     else
       process.stderr.write(`host: ${error?.stack ?? error}\n`);
     finish(1);
@@ -276,8 +276,10 @@ async function main(argv) {
     return 1;
   }
   const { instance, sys } = inst;
-  // The size of the engine's stacks, which the runtime's stack limits are a
-  // share of: with JSPI each execution's is the smaller of the two flags.
+  // A hint of the engine's stack size per execution (src/wasm-host.h): V8's
+  // main stack is --stack-size and each JSPI stack
+  // --wasm-stack-switching-stack-size, both in KiB, 984 unless given as
+  // --flag=value to node itself.
   if (typeof instance.exports.engine_stack === 'function') {
     const kib = (flag) => {
       const a = process.execArgv.findLast((x) => x.startsWith(`--${flag}=`));

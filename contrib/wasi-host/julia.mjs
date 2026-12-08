@@ -10,10 +10,10 @@
 // pools executions itself; the host only starts and resumes them.
 //
 // An execution that ends because the engine's stack was exhausted has had its
-// frames unwound without the runtime's handlers. If the module exports
-// task_overflow, the host enters it, as a new execution under the same name,
-// to end that task with StackOverflowError; otherwise it fails. The root
-// task's execution is the module's entry (run.mjs).
+// frames unwound without the runtime's handlers, so the runtime's state cannot
+// be trusted: like any other error from an execution, it goes to `fail`, which
+// must end the instance (src/wasm-host.h). The root task's execution is the
+// module's entry (run.mjs).
 //
 // Once disposed, nothing is started or resumed: every suspended execution
 // stays suspended, and is released with what holds it.
@@ -36,32 +36,21 @@ export const isStackExhaustion = (e) =>
 export function juliaHost({ fail }) {
   let suspended = new Map();
   let switches = 0, executions = 0;
-  let entry = null, overflow = null;
+  let entry = null;
   let instance = null;
   let closed = false;
-  let overflows = 0;
 
-  const start = (next, overflowed = false) => {
+  const start = (next) => {
     if (closed) return;
     let run;
     try {
-      if (overflowed) {
-        overflows++;
-        overflow ??= WebAssembly.promising(instance.exports.task_overflow);
-        run = overflow(next);
-      } else {
-        entry ??= WebAssembly.promising(instance.exports.task_entry);
-        run = entry(next);
-      }
+      entry ??= WebAssembly.promising(instance.exports.task_entry);
+      run = entry(next);
     } catch (e) {
       fail(e);
       return;
     }
-    run.catch((e) => {
-      if (closed) return;
-      if (isStackExhaustion(e) && typeof instance.exports.task_overflow === 'function') start(next, true);
-      else fail(e);
-    });
+    run.catch((e) => { if (!closed) fail(e); });
   };
 
   function taskSwitch(self, next, start_) {
@@ -93,7 +82,7 @@ export function juliaHost({ fail }) {
         throw new Error('the module imports task_switch but exports no task_entry');
     },
     // task switches, executions started, executions suspended now
-    stats: () => ({ switches, executions, suspended: suspended.size, overflows }),
+    stats: () => ({ switches, executions, suspended: suspended.size }),
     dispose() {
       closed = true;
       suspended = new Map();

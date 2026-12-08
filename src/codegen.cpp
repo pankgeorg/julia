@@ -2257,7 +2257,6 @@ public:
     // wasm: this function's record in the task's frame chain (emit_wasm_frame_record)
     AllocaInst *wasm_frame = NULL;
     LoadInst *wasm_frame_prev = NULL;
-    StoreInst *wasm_frame_push = NULL;
     Value *world_age_at_entry = NULL;
 
     // `AllocaInst *` used as stack temporaries. This opts in to optimization via LLVM's StackColoring pass.
@@ -7662,11 +7661,13 @@ static Value *get_current_task(jl_codectx_t &ctx)
 
 // On wasm the engine's stack can be neither walked nor guarded. Each function
 // compiled from a CodeInstance links a record into the task's chain of GC
-// frames for as long as it runs: a frame of kind JL_GCFRAME_INTERP holding
-// the CodeInstance as its one root, preceded by a word holding (pc << 1) | 1,
-// pc being the statement running, 1 on entry (stackwalk.c). Its address is also checked
-// against the stack limit (julia_internal.h), which the record pads the
-// linear frame to meter (JL_WASM_FRAME_BYTES).
+// frames for as long as it runs: a frame of kind JL_GCFRAME_INTERP holding the
+// CodeInstance as its one root, preceded by a word holding (pc << 1) | 1, pc
+// being the statement running, 1 on entry (stackwalk.c). Before anything is
+// written to its linear frame, the function calls jl_wasm_stack_check (task.c),
+// which compares the bottom of the whole frame with the stack limit
+// (julia_internal.h); the record pads the frame to meter the function's engine
+// stack (JL_WASM_FRAME_BYTES).
 #define JL_WASM_FRAME_BYTES 256
 
 static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
@@ -7684,7 +7685,7 @@ static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
     ctx.wasm_frame_prev = ctx.builder.CreateAlignedLoad(T_ptr, ctx.pgcstack, align, "wasm_frame_prev");
     ctx.builder.CreateAlignedStore(ctx.wasm_frame_prev, slot(2), align);
     ctx.builder.CreateAlignedStore(literal_pointer_val(ctx, (jl_value_t*)ci), slot(3), align);
-    ctx.wasm_frame_push = ctx.builder.CreateAlignedStore(slot(1), ctx.pgcstack, align);
+    ctx.builder.CreateAlignedStore(slot(1), ctx.pgcstack, align);
 }
 
 static void emit_wasm_frame_pc(jl_codectx_t &ctx, size_t pc)
@@ -7695,8 +7696,8 @@ static void emit_wasm_frame_pc(jl_codectx_t &ctx, size_t pc)
     ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (pc << 1) | 1), ctx.wasm_frame, Align(ctx.types().sizeof_ptr));
 }
 
-// Pops the record at each return and checks the stack limit after it is
-// pushed; a throw restores the chain with the handler's state.
+// Pops the record at each return (a throw restores the chain with the
+// handler's state) and checks the stack first thing in the function.
 static void finish_wasm_frame_record(jl_codectx_t &ctx)
 {
     if (!ctx.wasm_frame)
@@ -7709,28 +7710,10 @@ static void finish_wasm_frame_record(jl_codectx_t &ctx)
         }
     }
     Module *M = ctx.f->getParent();
-    LLVMContext &C = M->getContext();
-    Type *T_ptr = PointerType::getUnqual(C);
-    Type *T_size = ctx.types().T_size;
-    BasicBlock *entry = ctx.wasm_frame_push->getParent();
-    BasicBlock *rest = entry->splitBasicBlock(std::next(ctx.wasm_frame_push->getIterator()), "wasm_stack_ok");
-    BasicBlock *overflow = BasicBlock::Create(C, "wasm_stack_overflow", ctx.f);
-    entry->getTerminator()->eraseFromParent();
-    IRBuilder<> b(entry);
-    b.SetCurrentDebugLocation(ctx.wasm_frame_push->getDebugLoc());
-    auto *limit_gv = M->getOrInsertGlobal("jl_wasm_stack_limit", T_ptr);
-    Value *limit = b.CreateAlignedLoad(T_ptr, limit_gv, align, "wasm_stack_limit");
-    Value *low = b.CreateICmpULT(b.CreatePtrToInt(ctx.wasm_frame, T_size), b.CreatePtrToInt(limit, T_size));
-    MDBuilder MDB(C);
-    b.CreateCondBr(low, overflow, rest, MDB.createUnlikelyBranchWeights());
-    b.SetInsertPoint(overflow);
-    FunctionCallee thrower = M->getOrInsertFunction("jl_wasm_stack_overflow", FunctionType::get(b.getVoidTy(), false));
-    if (auto *F = dyn_cast<Function>(thrower.getCallee())) {
-        F->setDoesNotReturn();
-        F->addFnAttr(Attribute::Cold);
-    }
-    b.CreateCall(thrower)->setDoesNotReturn();
-    b.CreateUnreachable();
+    BasicBlock &entry = ctx.f->getEntryBlock();
+    IRBuilder<> b(&entry, entry.getFirstNonPHIOrDbgOrAlloca());
+    FunctionCallee check = M->getOrInsertFunction("jl_wasm_stack_check", FunctionType::get(b.getVoidTy(), false));
+    b.CreateCall(check);
 }
 
 // Compiled loops count down a budget at each backward branch and poll the
@@ -10378,6 +10361,9 @@ static jl_llvm_functions_t
     SmallVector<int, 0> workstack;
     DenseMap<size_t, BasicBlock*> BB;
     DenseMap<size_t, BasicBlock*> come_from_bb;
+    // (block an edge leaves, its destination) -> the block the edge now leaves
+    // from, where a block was put on the edge
+    std::map<std::pair<BasicBlock*, BasicBlock*>, BasicBlock*> BB_rewrite_map;
     int cursor = 0;
     int current_label = 0;
     auto find_next_stmt = [&] (int seq_next) {
@@ -10658,30 +10644,48 @@ static jl_llvm_functions_t
             int lname = jl_gotoifnot_label(stmt);
             Value *isfalse = emit_condition(ctx, cond, "if");
             mallocVisitStmt(nullptr, have_dbg_update);
-            if (lname <= current_label && ctx.emission_context.TargetTriple.isWasm())
-                emit_wasm_loop_poll(ctx);
-            come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
+            bool wasm_poll = lname <= current_label && ctx.emission_context.TargetTriple.isWasm();
             BasicBlock *ifnot = BB[lname];
             BasicBlock *ifso = BB[cursor+2];
             Instruction *br;
             int next = cursor + 1;
             auto *constcond = ifnot == ifso ? nullptr : dyn_cast<ConstantInt>(isfalse);
+            if (wasm_poll && ifnot == ifso)
+                emit_wasm_loop_poll(ctx);
+            come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             if (constcond) {
                 // statically known condition (e.g. `:boundscheck`): only emit the taken side
                 if (constcond->isZero()) {
                     br = ctx.builder.CreateBr(ifso);
                 }
                 else {
+                    if (wasm_poll) {
+                        BasicBlock *from = ctx.builder.GetInsertBlock();
+                        emit_wasm_loop_poll(ctx);
+                        BB_rewrite_map[std::make_pair(from, ifnot)] = ctx.builder.GetInsertBlock();
+                    }
                     br = ctx.builder.CreateBr(ifnot);
                     next = lname - 1;
                 }
             }
             else {
                 workstack.push_back(lname - 1);
-                if (ifnot == ifso)
+                if (ifnot == ifso) {
                     br = ctx.builder.CreateBr(ifnot);
-                else
+                }
+                else if (wasm_poll) {
+                    // the poll is on the backward edge only, not on the loop's exit
+                    BasicBlock *from = ctx.builder.GetInsertBlock();
+                    BasicBlock *back = BasicBlock::Create(ctx.builder.getContext(), "loop_back", ctx.f);
+                    ctx.builder.CreateCondBr(isfalse, back, ifso);
+                    ctx.builder.SetInsertPoint(back);
+                    emit_wasm_loop_poll(ctx);
+                    BB_rewrite_map[std::make_pair(from, ifnot)] = ctx.builder.GetInsertBlock();
+                    br = ctx.builder.CreateBr(ifnot);
+                }
+                else {
                     br = ctx.builder.CreateCondBr(isfalse, ifnot, ifso);
+                }
             }
 
             // Check if backwards branch
@@ -10781,7 +10785,6 @@ static jl_llvm_functions_t
     ctx.builder.ClearInsertionPoint();
 
     // Codegen Phi nodes
-    std::map<std::pair<BasicBlock*, BasicBlock*>, BasicBlock*> BB_rewrite_map;
     SmallVector<llvm::PHINode*, 0> ToDelete;
     for (auto &tup : ctx.PhiNodes) {
         jl_cgval_t phi_result;

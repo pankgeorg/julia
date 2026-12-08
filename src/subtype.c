@@ -2976,6 +2976,9 @@ static int typeeq_is_dangling_key(jl_value_t *t, jl_stenv_t *e, typeeq_varctx_t 
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_check_stack_limit(jl_current_task->ptls);
+#endif
     if (jl_is_uniontype(x)) {
         if (obviously_egal(x, y))
             return 1;
@@ -6053,6 +6056,9 @@ static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int par
 
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_check_stack_limit(jl_current_task->ptls);
+#endif
     if (x == y) return y;
     if (jl_is_typevar(x)) {
         if (jl_is_typevar(y)) {

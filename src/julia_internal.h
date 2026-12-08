@@ -1622,7 +1622,7 @@ void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOT
 // before either is exhausted. The limit also leaves room for raising the error.
 #define JL_STACK_LIMIT_RESERVE (64*1024)
 extern size_t jl_wasm_stack_span;
-// ptls->stack_limit of the running task, for compiled code (codegen.cpp)
+// ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)
 extern JL_DLLEXPORT char *jl_wasm_stack_limit;
 STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
 {
@@ -1638,11 +1638,12 @@ STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPO
     jl_wasm_stack_limit = limit;
 }
 extern void *__attribute__((address_space(1))) __stack_pointer;
-// At the recursive C entry points (interpreter, flisp, inference), before a
+// At the recursive C entry points (interpreter, flisp, inference, subtyping), before a
 // frame of `size` more bytes is written; compiled code checks in its prologue.
 STATIC_INLINE void jl_check_stack_limit_for(jl_ptls_t ptls, size_t size)
 {
-    if ((uintptr_t)__stack_pointer < (uintptr_t)ptls->stack_limit + size)
+    uintptr_t sp = (uintptr_t)__stack_pointer, limit = (uintptr_t)ptls->stack_limit;
+    if (sp < limit || sp - limit < size)
         jl_throw(jl_stackovf_exception);
 }
 STATIC_INLINE void jl_check_stack_limit(jl_ptls_t ptls)
