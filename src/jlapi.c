@@ -95,6 +95,11 @@ JL_DLLEXPORT void jl_init_with_image_handle(void *handle) {
         return;
 #endif
 
+#if defined(JL_LIBRARY_STATIC)
+    // linked into its embedder, the runtime has no loader to give the options
+    // their defaults
+    jl_init_options();
+#endif
     const char *image_path = jl_pathname_for_handle(handle);
     jl_options.image_file = image_path;
 
