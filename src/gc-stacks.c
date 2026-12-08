@@ -163,9 +163,13 @@ static void push_free_stack(jl_ptls_t ptls, unsigned pool_id, void *stkbuf) JL_N
     void *oldest = pool->items[0];
     memmove(pool->items, pool->items + 1, (pool->len - 1) * sizeof(void*));
     pool->items[pool->len - 1] = stkbuf;
+#ifdef _OS_WASI_
+    free_stack(oldest, pool_sizes[pool_id]);
+#else
     uv_mutex_lock(&shared_free_stacks_lock);
     small_arraylist_push(&shared_free_stacks[pool_id], oldest);
     uv_mutex_unlock(&shared_free_stacks_lock);
+#endif
 }
 
 // Move the `n` oldest stacks of a thread's pool to the shared pool
