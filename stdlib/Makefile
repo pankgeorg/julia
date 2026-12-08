@@ -22,6 +22,10 @@ JLLS = DSFMT GMP CURL LIBGIT2 LLVM LIBSSH2 LIBUV OPENSSL MPFR NGHTTP2 \
        BLASTRAMPOLINE OPENBLAS OPENLIBM P7ZIP PCRE LIBSUITESPARSE ZLIB \
        ZSTD LLVMUNWIND CSL UNWIND LLD LIBPICOSAT
 
+ifeq ($(OS),WASI)
+JLLS := $(filter-out BLASTRAMPOLINE OPENBLAS LIBSUITESPARSE,$(JLLS))
+endif
+
 # Initialize this with JLLs that aren't in "deps/$(LibName).version"
 JLL_NAMES := MozillaCACerts_jll
 get-MozillaCACerts_jll:
@@ -50,7 +54,12 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
               Tar NetworkOptions SuiteSparse SparseArrays StyledStrings SHA Distributed \
               JuliaSyntaxHighlighting LinearAlgebra
 
-$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z))))
+ifeq ($(OS),WASI)
+STDLIBS_EXT := $(filter-out SuiteSparse SparseArrays,$(STDLIBS_EXT))
+LinearAlgebra_PATCH := $(SRCDIR)/patches/linearalgebra-fixed-blas.patch
+endif
+
+$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$($(module)_PATCH))))
 
 ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
 $(error ERROR duplicated STDLIBS in list)
@@ -62,6 +71,7 @@ $(foreach module, $(STDLIBS), $(eval $(call symlink_target,$$(JULIAHOME)/stdlib/
 STDLIBS_LINK_TARGETS := $(addprefix $(build_datarootdir)/julia/stdlib/$(VERSDIR)/,$(STDLIBS))
 
 remove-gpl-libs:
+ifneq ($(OS),WASI)
 ifeq ($(USE_GPL_LIBS),0)
 	@echo Removing GPL libs...
 	-rm -f $(build_private_libdir)/libcholmod*
@@ -69,6 +79,7 @@ ifeq ($(USE_GPL_LIBS),0)
 	-rm -f $(build_private_libdir)/librbio*
 	-rm -f $(build_private_libdir)/libspqr*
 	-rm -f $(build_private_libdir)/libumfpack*
+endif
 endif
 
 getall get: $(addprefix get-, $(STDLIBS_EXT) $(JLL_NAMES))
