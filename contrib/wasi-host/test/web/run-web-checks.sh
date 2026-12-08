@@ -5,9 +5,15 @@
 # and exits non-zero if any fails.
 #
 #   run-web-checks.sh [--quick]
+#   run-web-checks.sh --case CASE WHERE [N] [serve.mjs options...]
+#
+# The first form runs every check; --quick runs each case in a worker only.
+# The second runs cases/CASE.json N times (default 1) in WHERE (worker or
+# page) and reports each run's status, for example
+#   run-web-checks.sh --case bake32 worker 10
 #
 # Environment:
-#   BROWSER    browser executable (Chromium)
+#   BROWSER    browser executable (Chromium, or Firefox if its name says so)
 #   NODE       Node 24 (runs the local server only)
 #   RUN        prefix for every server run (for example a resource limiter)
 #   WORK       scratch directory (profiles, outputs)
@@ -17,16 +23,24 @@
 #   BUNDLE     the tar of INSTALL's share/julia (made if missing)
 #   W3_32, W3_64   directories holding instance.wasm built with the stack and
 #              interrupt checks of compiled code (the w3 fixture), per width
-# --quick runs each case in a worker only.
+#
+# Every server runs as a child this script waits for, records its browser's
+# process group in $WORK/pids, and must leave none of the browser's
+# processes behind. SIGINT or SIGTERM to this script ends the running server
+# (which ends its browser), kills whatever is left in every recorded group,
+# and exits 130 or 143.
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 : "${BROWSER:?set BROWSER}" "${NODE:?set NODE}" "${WORK:?set WORK}"
-: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}" "${W3_32:?}" "${W3_64:?}"
 RUN=${RUN:-}
-quick=0
-[ "${1:-}" = --quick ] && quick=1
-mkdir -p "$WORK/profiles"
+quick=0 one=
+if [ "${1:-}" = --quick ]; then quick=1; shift
+elif [ "${1:-}" = --case ]; then one=$2; one_where=$3; shift 3
+  one_n=1; if [[ "${1:-}" =~ ^[0-9]+$ ]]; then one_n=$1; shift; fi
+fi
+: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}" "${W3_32:?}" "${W3_64:?}"
+mkdir -p "$WORK/profiles" "$WORK/pids"
 if [ ! -f "$BUNDLE" ]; then
   tar --format=gnu --owner=0 --group=0 -cf "$BUNDLE" -C "$INSTALL" share/julia || exit 2
 fi
@@ -34,27 +48,82 @@ fi
 failures=()
 fail() { failures+=("$1"); echo "FAIL: $1"; }
 
-# serve NAME CASE WHERE [options...]: runs the case; output in $WORK/NAME.out,
-# log in $WORK/NAME.log; returns the page's status
+# Processes left in the browser groups recorded under $1 (default $WORK).
+left_in() {
+  local f g n=0
+  for f in "${1:-$WORK}"/pids/*; do
+    [ -f "$f" ] || continue
+    g=$(cat "$f")
+    n=$((n + $(pgrep -g "$g" | wc -l)))
+  done
+  echo $n
+}
+reap_all() {
+  local f
+  for f in "$WORK"/pids/*; do [ -f "$f" ] && kill -KILL -- "-$(cat "$f")" 2> /dev/null; done
+  return 0
+}
+current=
+on_signal() {
+  trap - INT TERM
+  echo "run-web-checks: $1: ending the running check"
+  [ -n "$current" ] && kill -TERM "$current" 2> /dev/null && wait "$current"
+  reap_all
+  sleep 0.5
+  echo "run-web-checks: browser processes left: $(left_in)"
+  exit "$2"
+}
+trap 'on_signal SIGINT 130' INT
+trap 'on_signal SIGTERM 143' TERM
+
+# server NAME [serve.mjs options...] PAGE: runs serve.mjs with a fresh
+# profile; log in $WORK/NAME.log; returns its status, or 126 when processes
+# of the browser's tree outlive it.
+server() {
+  local n=$1; shift
+  rm -rf "$WORK/profiles/$n" "$WORK/profiles/$n.browser.log" "$WORK/pids/$n"
+  (cd "$here" && exec $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/$n" \
+    --pidfile="$WORK/pids/$n" "$@") > "$WORK/$n.log" 2>&1 &
+  current=$!
+  wait "$current"
+  local rc=$?
+  current=
+  rm -rf "$WORK/profiles/$n"
+  if [ -f "$WORK/pids/$n" ] && pgrep -g "$(cat "$WORK/pids/$n")" > /dev/null; then
+    fail "$n: browser processes outlived the server"
+    kill -KILL -- "-$(cat "$WORK/pids/$n")" 2> /dev/null
+    return 126
+  fi
+  return $rc
+}
+
+# serve NAME CASE WHERE [options...]: runs the case; output in $WORK/NAME.out.
 serve() {
   local n=$1 c=$2 where=$3; shift 3
-  rm -rf "$WORK/profiles/$n" "$WORK/profiles/$n.browser.log"
-  (cd "$here" && $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/$n" \
-    --map=h=../.. --map=bin-cached="$INSTALL/bin" --map=b="$(dirname "$BUNDLE")" \
-    --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --out="$WORK/$n.out" --timeout=900 \
-    --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html) > "$WORK/$n.log" 2>&1
+  server "$n" --map=h=../.. --map=bin-cached="$INSTALL/bin" --file=/b/julia-share.tar="$BUNDLE" \
+    --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --out="$WORK/$n.out" \
+    --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
   local rc=$?
-  grep -E 'started in|first byte|done:|FAILED|failed|error' "$WORK/$n.log" | sed "s/^/  $n: /"
-  rm -rf "$WORK/profiles/$n"
+  grep -E 'started in|first byte|done:|FAILED|failed|error|exited|left' "$WORK/$n.log" | sed "s/^/  $n: /"
   return $rc
 }
 wheres() { if [ $quick = 1 ]; then echo worker; else echo worker page; fi; }
 
+if [ -n "$one" ]; then
+  passed=0
+  for i in $(seq "$one_n"); do
+    serve "case-$one-$one_where-$i" "$one" "$one_where" "$@"
+    rc=$?
+    echo "run $i of $one_n: status $rc"
+    [ $rc -eq 0 ] && passed=$((passed + 1))
+  done
+  echo "$passed of $one_n passed"
+  [ "$passed" -eq "$one_n" ]
+  exit
+fi
+
 echo "== engine probe (page and worker)"
-rm -rf "$WORK/profiles/probe"
-(cd "$here" && $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/probe" --map=t=. \
-  --timeout=300 /t/probe.html) > "$WORK/probe.log" 2>&1 || fail "probe"
-rm -rf "$WORK/profiles/probe"
+server probe --map=t=. --timeout=300 /t/probe.html || fail "probe"
 for k in '"jspiSuspends": true' '"memory64": "ok"' '"exnref": true' '"tailCall": true'; do
   [ "$(grep -c "$k" "$WORK/probe.log")" -eq 2 ] || fail "probe: $k in page and worker"
 done
@@ -90,6 +159,20 @@ for where in $(wheres); do
   [ "$(grep -c '^InterruptException$' "$WORK/interrupt-$where.out")" -eq 2 ] || fail "interrupt-$where: two InterruptExceptions"
   grep 'STEP [37] expect' "$WORK/interrupt-$where.log" | sed "s/^/  interrupt-$where: /"
 done
+serve services services worker || fail "services: status $?"
+sed 's/^/  /' "$WORK/services.out"
+for k in 'SERVICE connect("127.0.0.1", 80): throws IOError: connect: function not implemented (ENOSYS)' \
+  'SERVICE run(`true`): throws IOError: could not spawn `true`: function not implemented (ENOSYS)' \
+  'SERVICE getaddrinfo("example.org"): throws DNSError: example.org, permanent failure (EAI_FAIL)' \
+  'SERVICE getaddrinfo("12345::1"): throws DNSError: 12345::1, permanent failure (EAI_FAIL)' \
+  'SERVICE getaddrinfo("256.1.1.1"): throws DNSError: 256.1.1.1, permanent failure (EAI_FAIL)' \
+  'SERVICE getaddrinfo("1::2::3"): throws DNSError: 1::2::3, permanent failure (EAI_FAIL)' \
+  'SERVICE getaddrinfo("::ffff:1.2.3.4"): returns ip"::ffff:102:304"' \
+  'SERVICE chmod/stat round trip: returns "600"' 'SERVICES DONE'; do
+  grep -qxF "$k" "$WORK/services.out" || fail "services: $k"
+done
+"$NODE" "$here/dns-check.mjs" > "$WORK/dns-check.log" 2>&1 || fail "dns-check: $(tail -1 "$WORK/dns-check.log")"
+tail -1 "$WORK/dns-check.log" | sed 's/^/  /'
 
 echo "== 3. the REPL on a terminal emulation"
 for s in repl-basic repl-ctrld repl-interrupt; do
@@ -101,15 +184,22 @@ done
 grep -E 'STEP [0-9]+ expect "(InterruptException|julia> )"' "$WORK/repl-interrupt-worker.log" | sed 's/^/  repl-interrupt-worker: /'
 
 echo "== 4. the engine's stack and interrupts in compiled code"
-rm -rf "$WORK/profiles/stack"
-(cd "$here" && $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/stack" --map=h=../.. \
-  --timeout=300 /h/test/web/stack.html) > "$WORK/stack.log" 2>&1 || fail "stack probe"
-rm -rf "$WORK/profiles/stack"
-for realm in page worker; do
-  b=$(grep -oE "$realm \{\"realm\":\"$realm\",\"loaderBound\":\{[^}]*\}" "$WORK/stack.log" | grep -oE '"jspi":[0-9]+' | cut -d: -f2)
-  echo "  $realm: JSPI execution stack at least ${b:-?} bytes"
-  [ "${b:-0}" -ge 65536 ] || fail "stack probe: $realm JSPI bound"
-done
+server stack --map=h=../.. --timeout=300 /h/test/web/stack.html || fail "stack probe"
+python3 -I - "$WORK/stack.log" <<'EOF' || fail "stack probe: a JSPI bound below 64 KiB, or a recursion that did not end in a stack overflow"
+import json, re, sys
+ok = seen = 0
+for line in open(sys.argv[1]):
+    m = re.search(r'\] (page|worker) (\{.*\})$', line)
+    if not m:
+        continue
+    r = json.loads(m.group(2))
+    b = r['loaderBound']
+    print(f"  {m.group(1)}: JSPI execution stack at least {b.get('jspi')} bytes, main {b.get('main')} "
+          f"(measured in {b['ms']:.0f} ms){'; ' + str(b['errors']) if b['errors'] else ''}")
+    seen += 1
+    ok += b.get('jspi', 0) >= 65536 and r['main']['allOverflowed'] and r['jspi']['allOverflowed']
+sys.exit(0 if seen == 2 and ok == 2 else 1)
+EOF
 for w in 32 64; do
   for where in $(wheres); do
     n=w3-so$w-$where
@@ -126,6 +216,12 @@ for s in overflow-fatal-task overflow-fatal-root; do
   serve $s $s worker || fail "$s: status $?"
   grep -q 'not reached' "$WORK/$s.out" && fail "$s: the module ran after the engine's stack was exhausted"
 done
+serve stack-given w3-so64 worker --query="case=/h/test/web/cases/w3-so64.json&where=worker&engineStack=524288" \
+  || fail "stack-given: status $?"
+grep -q 'engine stack 524288 bytes (given)' "$WORK/stack-given.log" || fail "stack-given: the given value was not passed"
+serve stack-unusable w3-so64 worker --query="case=/h/test/web/cases/w3-so64.json&where=worker&engineStack=4096"
+grep -q 'engineStack 4096: the runtime uses 65536 to 1073741824 bytes' "$WORK/stack-unusable.log" \
+  || fail "stack-unusable: a value the runtime ignores was not refused"
 
 echo "== a loop compiled by the scaffold producer, which emits no back-edge poll, in a worker (expected failure: Ctrl-C cannot reach it; the page stays responsive and ends the worker)"
 serve spin repl-spin-compiled worker
@@ -136,15 +232,46 @@ elif grep -q 'expect "InterruptException": FAILED' "$WORK/spin.log" && grep -q '
 else fail "spin: status $rc without the expected diagnostic"; fi
 
 echo "== cross-origin isolated: SharedArrayBuffer and Atomics.wait in a worker; the module unchanged"
-rm -rf "$WORK/profiles/probe-iso"
-(cd "$here" && $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/probe-iso" --map=t=. \
-  --isolate --timeout=300 /t/probe.html) > "$WORK/probe-iso.log" 2>&1 || fail "probe (isolated)"
-rm -rf "$WORK/profiles/probe-iso"
+server probe-iso --map=t=. --isolate --timeout=300 /t/probe.html || fail "probe (isolated)"
 grep -q '"crossOriginIsolated": true' "$WORK/probe-iso.log" || fail "isolated: crossOriginIsolated"
 grep -E '"atomicsWait"' "$WORK/probe-iso.log" | sed 's/^/  /'
 serve e1-isolated e-1plus1 worker --isolate || fail "e1-isolated: status $?"
 [ "$(cat "$WORK/e1-isolated.out")" = 2 ] || fail "e1-isolated: output"
 
+echo "== the harness ends the browser's whole process tree"
+server reap-timeout --map=h=../.. --timeout=8 /h/test/web/hang.html
+rc=$?
+echo "  induced timeout: status $rc; $(grep -o 'browser process tree: [0-9]* left' "$WORK/reap-timeout.log")"
+[ $rc -eq 124 ] || fail "reap-timeout: status $rc, not 124"
+# A run interrupted the way a terminal does (SIGINT to its process group)
+# and the way a supervisor does (SIGTERM to the runner).
+for sig in INT TERM; do
+  nested=$WORK/interrupted-$sig
+  rm -rf "$nested"
+  set -m
+  WORK=$nested "$0" --case hang worker > "$WORK/interrupted-$sig.log" 2>&1 &
+  runner=$!
+  set +m
+  g=
+  for i in $(seq 150); do
+    g=$(cat "$nested"/pids/* 2> /dev/null)
+    [ -n "$g" ] && [ "$(pgrep -g "$g" | wc -l)" -ge 3 ] && break
+    sleep 0.2
+  done
+  had=0; [ -n "$g" ] && had=$(pgrep -g "$g" | wc -l)
+  sleep 1
+  if [ $sig = INT ]; then kill -INT -- "-$runner"; else kill -TERM "$runner"; fi
+  wait "$runner"
+  rc=$?
+  sleep 0.5
+  left=$(left_in "$nested")
+  echo "  runner interrupted by SIG$sig: status $rc; its browser had $had processes, $left left"
+  [ "$had" -ge 3 ] || fail "interrupted-$sig: the browser did not start"
+  [ "$left" -eq 0 ] || fail "interrupted-$sig: $left browser processes left"
+  [ $rc -eq "$([ $sig = INT ] && echo 130 || echo 143)" ] || fail "interrupted-$sig: status $rc"
+done
+
+[ "$(left_in)" -eq 0 ] || fail "browser processes are still running"
 if pgrep -u "$(id -u)" -f "$WORK/profiles" > /dev/null; then fail "a browser is still running"; fi
 if [ ${#failures[@]} -gt 0 ]; then
   echo "${#failures[@]} failed:"; printf '  %s\n' "${failures[@]}"; exit 1
