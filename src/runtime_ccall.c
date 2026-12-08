@@ -475,100 +475,72 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
 }
 
 #if defined(_CPU_WASM_)
-// `ccall` from interpreted code. wasm checks the exact type of every indirect
-// call, so the callee is called through an adapter of its own type: one per
-// signature over the argument classes i32 (0) and i64 (1), with up to
-// JL_INTERP_CCALL_MAXARGS arguments, returning nothing (V), i32 (I) or i64 (L).
-// Floating-point and aggregate arguments and results, and variadic callees,
-// need classes this table does not have.
+// `ccall` and `@cfunction` from interpreted code. wasm checks the exact type
+// of every indirect call, and a C function pointer has no environment, so the
+// link step generates both directions for the module
+// (contrib/wasm-ffi-adapters.mjs): a call adapter for the wasm type of every
+// function the module defines, and a pool of callback functions for the type
+// of every indirect call its objects make. A type is written as its result
+// and then its parameters, with 'v' none, 'i' i32, 'j' i64, 'f' f32, 'd' f64.
+// The layout of `jl_ffi_adapters` is the generator's.
 
-typedef uint64_t (*jl_ccall_adapter_t)(void *f, const uint64_t *a) JL_CANSAFEPOINT;
+typedef uint64_t (*jl_ffi_call_adapter_t)(void *f, const uint64_t *args) JL_CANSAFEPOINT;
+typedef struct {
+    const char *type;
+    jl_ffi_call_adapter_t call;
+} jl_ffi_call_t;
+typedef struct {
+    const char *type;
+    void *const *functions; // `nslots` callbacks, the k-th passing slot (pool * nslots + k)
+} jl_ffi_callback_pool_t;
+typedef struct {
+    const jl_ffi_call_t *calls;         // sorted by type as strcmp orders them
+    size_t ncalls;
+    const jl_ffi_callback_pool_t *pools; // sorted by type as strcmp orders them
+    size_t npools;
+    size_t nslots;
+} jl_ffi_adapters_t;
+extern const jl_ffi_adapters_t jl_ffi_adapters __attribute__((weak));
 
-#define JL_CCA_T0 uint32_t
-#define JL_CCA_T1 uint64_t
-#define JL_CCA_RT_V void
-#define JL_CCA_RT_I uint32_t
-#define JL_CCA_RT_L uint64_t
-#define JL_CCA_RET_V(call) call; return 0;
-#define JL_CCA_RET_I(call) return call;
-#define JL_CCA_RET_L(call) return call;
-#define JL_CCA_A(x, i) (JL_CCA_T##x)a[i]
+#define JL_FFI_PTR (sizeof(void*) == 8 ? 'j' : 'i')
 
-#define JL_CCA_DEFINE(R, name, params, args, idx) \
-    static uint64_t jl_cca_##R##_##name(void *f, const uint64_t *a) JL_CANSAFEPOINT \
-    { (void)a; JL_CCA_RET_##R(((JL_CCA_RT_##R (*)params)f)args) }
-#define JL_CCA_ENTRY(R, name, params, args, idx) [idx] = &jl_cca_##R##_##name,
-
-// idx: the signatures of fewer arguments come first, then the classes as bits
-#define JL_CCA_0(M, R) M(R, , (void), (), 0)
-#define JL_CCA_1(M, R, x) M(R, x, (JL_CCA_T##x), (JL_CCA_A(x, 0)), 1 + (x))
-#define JL_CCA_2(M, R, x, y) M(R, x##y, (JL_CCA_T##x, JL_CCA_T##y), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1)), 3 + (x | y << 1))
-#define JL_CCA_3(M, R, x, y, z) M(R, x##y##z, (JL_CCA_T##x, JL_CCA_T##y, JL_CCA_T##z), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1), JL_CCA_A(z, 2)), 7 + (x | y << 1 | z << 2))
-#define JL_CCA_4(M, R, x, y, z, w) M(R, x##y##z##w, \
-    (JL_CCA_T##x, JL_CCA_T##y, JL_CCA_T##z, JL_CCA_T##w), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1), JL_CCA_A(z, 2), JL_CCA_A(w, 3)), \
-    15 + (x | y << 1 | z << 2 | w << 3))
-#define JL_CCA_5(M, R, x, y, z, w, v) M(R, x##y##z##w##v, \
-    (JL_CCA_T##x, JL_CCA_T##y, JL_CCA_T##z, JL_CCA_T##w, JL_CCA_T##v), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1), JL_CCA_A(z, 2), JL_CCA_A(w, 3), JL_CCA_A(v, 4)), \
-    31 + (x | y << 1 | z << 2 | w << 3 | v << 4))
-#define JL_CCA_6(M, R, x, y, z, w, v, u) M(R, x##y##z##w##v##u, \
-    (JL_CCA_T##x, JL_CCA_T##y, JL_CCA_T##z, JL_CCA_T##w, JL_CCA_T##v, JL_CCA_T##u), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1), JL_CCA_A(z, 2), JL_CCA_A(w, 3), JL_CCA_A(v, 4), JL_CCA_A(u, 5)), \
-    63 + (x | y << 1 | z << 2 | w << 3 | v << 4 | u << 5))
-#define JL_CCA_7(M, R, x, y, z, w, v, u, t) M(R, x##y##z##w##v##u##t, \
-    (JL_CCA_T##x, JL_CCA_T##y, JL_CCA_T##z, JL_CCA_T##w, JL_CCA_T##v, JL_CCA_T##u, JL_CCA_T##t), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1), JL_CCA_A(z, 2), JL_CCA_A(w, 3), JL_CCA_A(v, 4), JL_CCA_A(u, 5), \
-     JL_CCA_A(t, 6)), \
-    127 + (x | y << 1 | z << 2 | w << 3 | v << 4 | u << 5 | t << 6))
-#define JL_CCA_8(M, R, x, y, z, w, v, u, t, s) M(R, x##y##z##w##v##u##t##s, \
-    (JL_CCA_T##x, JL_CCA_T##y, JL_CCA_T##z, JL_CCA_T##w, JL_CCA_T##v, JL_CCA_T##u, JL_CCA_T##t, \
-     JL_CCA_T##s), \
-    (JL_CCA_A(x, 0), JL_CCA_A(y, 1), JL_CCA_A(z, 2), JL_CCA_A(w, 3), JL_CCA_A(v, 4), JL_CCA_A(u, 5), \
-     JL_CCA_A(t, 6), JL_CCA_A(s, 7)), \
-    255 + (x | y << 1 | z << 2 | w << 3 | v << 4 | u << 5 | t << 6 | s << 7))
-#define JL_CCA_NSIGS 511
-
-// each level enumerates both classes of one more argument (a macro cannot
-// expand inside its own expansion, hence one per level)
-#define JL_CCA_EACH1(F, ...) F(__VA_ARGS__, 0) F(__VA_ARGS__, 1)
-#define JL_CCA_EACH2(F, ...) JL_CCA_EACH1(F, __VA_ARGS__, 0) JL_CCA_EACH1(F, __VA_ARGS__, 1)
-#define JL_CCA_EACH3(F, ...) JL_CCA_EACH2(F, __VA_ARGS__, 0) JL_CCA_EACH2(F, __VA_ARGS__, 1)
-#define JL_CCA_EACH4(F, ...) JL_CCA_EACH3(F, __VA_ARGS__, 0) JL_CCA_EACH3(F, __VA_ARGS__, 1)
-#define JL_CCA_EACH5(F, ...) JL_CCA_EACH4(F, __VA_ARGS__, 0) JL_CCA_EACH4(F, __VA_ARGS__, 1)
-#define JL_CCA_EACH6(F, ...) JL_CCA_EACH5(F, __VA_ARGS__, 0) JL_CCA_EACH5(F, __VA_ARGS__, 1)
-#define JL_CCA_EACH7(F, ...) JL_CCA_EACH6(F, __VA_ARGS__, 0) JL_CCA_EACH6(F, __VA_ARGS__, 1)
-#define JL_CCA_EACH8(F, ...) JL_CCA_EACH7(F, __VA_ARGS__, 0) JL_CCA_EACH7(F, __VA_ARGS__, 1)
-#define JL_CCA_ALL(M, R) \
-    JL_CCA_0(M, R) \
-    JL_CCA_EACH1(JL_CCA_1, M, R) \
-    JL_CCA_EACH2(JL_CCA_2, M, R) \
-    JL_CCA_EACH3(JL_CCA_3, M, R) \
-    JL_CCA_EACH4(JL_CCA_4, M, R) \
-    JL_CCA_EACH5(JL_CCA_5, M, R) \
-    JL_CCA_EACH6(JL_CCA_6, M, R) \
-    JL_CCA_EACH7(JL_CCA_7, M, R) \
-    JL_CCA_EACH8(JL_CCA_8, M, R)
-
-JL_CCA_ALL(JL_CCA_DEFINE, V)
-JL_CCA_ALL(JL_CCA_DEFINE, I)
-JL_CCA_ALL(JL_CCA_DEFINE, L)
-
-static const jl_ccall_adapter_t jl_cca_table[3][JL_CCA_NSIGS] = {
-    { JL_CCA_ALL(JL_CCA_ENTRY, V) },
-    { JL_CCA_ALL(JL_CCA_ENTRY, I) },
-    { JL_CCA_ALL(JL_CCA_ENTRY, L) },
-};
-
-enum { JL_CCA_CLASS_I32 = 0, JL_CCA_CLASS_I64 = 1 };
-#define JL_CCA_CLASS_PTR (sizeof(void*) == 8 ? JL_CCA_CLASS_I64 : JL_CCA_CLASS_I32)
-
-static int jl_interp_ccall_is_float(jl_value_t *t) JL_NOTSAFEPOINT
+static const jl_ffi_adapters_t *jl_ffi_linked_adapters(void) JL_NOTSAFEPOINT
 {
-    return t == (jl_value_t*)jl_float16_type || t == (jl_value_t*)jl_bfloat16_type ||
-           t == (jl_value_t*)jl_float32_type || t == (jl_value_t*)jl_float64_type;
+    return &jl_ffi_adapters == NULL ? NULL : &jl_ffi_adapters;
+}
+
+static jl_ffi_call_adapter_t jl_ffi_find_adapter(const char *type) JL_NOTSAFEPOINT
+{
+    const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
+    size_t lo = 0, hi = a ? a->ncalls : 0;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int order = strcmp(type, a->calls[mid].type);
+        if (order == 0)
+            return a->calls[mid].call;
+        if (order < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return NULL;
+}
+
+static ssize_t jl_ffi_find_pool(const char *type) JL_NOTSAFEPOINT
+{
+    const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
+    size_t lo = 0, hi = a ? a->npools : 0;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int order = strcmp(type, a->pools[mid].type);
+        if (order == 0)
+            return mid;
+        if (order < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return -1;
 }
 
 // Types the C ABI passes as a pointer to the Julia object, as in
@@ -576,7 +548,7 @@ static int jl_interp_ccall_is_float(jl_value_t *t) JL_NOTSAFEPOINT
 // objects of opaque layout. Other struct types, mutable or not, are aggregates.
 static int jl_interp_ccall_isboxed(jl_value_t *t) JL_NOTSAFEPOINT
 {
-    if (t == (jl_value_t*)jl_any_type || jl_is_kind(t) || jl_is_uniontype(t))
+    if (t == (jl_value_t*)jl_any_type || jl_is_kind(t) || jl_is_uniontype(t) || jl_is_unionall(t))
         return 1;
     if (!jl_is_datatype(t))
         return 0;
@@ -586,205 +558,243 @@ static int jl_interp_ccall_isboxed(jl_value_t *t) JL_NOTSAFEPOINT
     return jl_is_structtype(dt) && dt->layout && jl_is_layout_opaque(dt->layout);
 }
 
-enum { JL_CCA_KIND_INT, JL_CCA_KIND_PTR, JL_CCA_KIND_BOXED };
+// How the wasm C ABI (clang's WebAssemblyABIInfo) passes a value of a Julia type.
+enum {
+    JL_FFI_IGNORED, // a struct of size 0: no wasm value
+    JL_FFI_SCALAR,  // one wasm value: a primitive type, or a struct whose one
+                    // non-empty element is a primitive type of the struct's size
+    JL_FFI_WIDE,    // a 128-bit scalar: two i64 (low, high) as an argument
+    JL_FFI_MEMORY,  // other structs: a pointer to a copy as an argument
+    JL_FFI_POINTER, // Ref{T} and objects: a pointer
+};
+// As a result, WIDE and MEMORY are written through a pointer the caller passes
+// before the arguments, and the function returns nothing.
+typedef struct {
+    int kind;
+    char letter;             // of a SCALAR or POINTER
+    jl_datatype_t *scalar;   // of a SCALAR or WIDE
+    // of a struct whose Julia layout is not C's: the field where they part (-1
+    // for the size) and its offset, or the size, in each ((size_t)-1 in C: a
+    // field whose own type has no C layout or another one)
+    int field;
+    size_t julia_at, c_at;
+} jl_ffi_class_t;
 
-// The class of a C value of Julia type `t` and how it is represented, or -1
-// for a type no adapter accepts: floating point, aggregates, and integers
-// wider than 64 bits.
-static int jl_interp_ccall_class(jl_value_t *t, int *kind) JL_NOTSAFEPOINT
+static const char jl_ffi_layout_differs[] = "its Julia layout is not its C layout";
+
+// The primitive type a struct is passed as, or NULL if it is passed in memory.
+static jl_datatype_t *jl_ffi_single_element(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
-    if (jl_is_cpointer_type(t)) {
-        *kind = JL_CCA_KIND_PTR;
-        return JL_CCA_CLASS_PTR;
+    size_t size = jl_datatype_size(dt);
+    while (!jl_is_primitivetype(dt)) {
+        if (!jl_is_structtype(dt) || dt->layout == NULL || dt->layout->npointers != 0)
+            return NULL;
+        jl_value_t *found = NULL;
+        for (size_t i = 0; i < jl_datatype_nfields(dt); i++) {
+            if (jl_field_size(dt, i) == 0)
+                continue;
+            if (found != NULL)
+                return NULL;
+            found = jl_field_type(dt, i);
+        }
+        if (found == NULL || !jl_is_datatype(found))
+            return NULL;
+        dt = (jl_datatype_t*)found;
     }
-    if (jl_is_primitivetype(t) && jl_is_concrete_type(t) && !jl_interp_ccall_is_float(t)) {
-        *kind = JL_CCA_KIND_INT;
-        size_t sz = jl_datatype_size(t);
-        if (sz == 1 || sz == 2 || sz == 4)
-            return JL_CCA_CLASS_I32;
-        if (sz == 8)
-            return JL_CCA_CLASS_I64;
-        return -1;
-    }
-    if (jl_interp_ccall_isboxed(t)) {
-        *kind = JL_CCA_KIND_BOXED;
-        return JL_CCA_CLASS_PTR;
-    }
-    return -1;
+    return jl_datatype_size(dt) == size ? dt : NULL;
 }
 
-static void JL_NORETURN jl_interp_ccall_unsupported(const char *what, jl_value_t *t)
+// C's size and alignment of the isbits type `dt` on wasm, where a primitive
+// type is aligned to its size (Julia aligns one of 16 bytes to 8), a struct to
+// its most aligned field, and each field is placed at the next offset of its
+// alignment. Returns 0 if a field of `dt` is not where C places it, or `dt` is
+// not of C's size, or a field has no C type, and says where in `c`.
+static int jl_ffi_c_layout(jl_datatype_t *dt, size_t *size, size_t *align, jl_ffi_class_t *c) JL_NOTSAFEPOINT
+{
+    c->field = -1;
+    c->julia_at = jl_datatype_size(dt);
+    c->c_at = (size_t)-1;
+    if (jl_is_primitivetype(dt)) {
+        size_t sz = jl_datatype_size(dt);
+        if (sz != 1 && sz != 2 && sz != 4 && sz != 8 && sz != 16)
+            return 0;
+        *size = *align = sz;
+        return 1;
+    }
+    if (!jl_is_structtype(dt) || dt->layout == NULL || jl_is_layout_opaque(dt->layout) ||
+        dt->layout->npointers != 0)
+        return 0;
+    size_t off = 0, maxalign = 1;
+    for (size_t i = 0; i < jl_datatype_nfields(dt); i++) {
+        jl_value_t *ft = jl_field_type(dt, i);
+        size_t fs = 0, fa = 1;
+        jl_ffi_class_t inner;
+        c->field = (int)i;
+        c->julia_at = jl_field_offset(dt, i);
+        c->c_at = (size_t)-1;
+        // an inline union has no C type
+        if (!jl_is_datatype(ft) || !jl_ffi_c_layout((jl_datatype_t*)ft, &fs, &fa, &inner))
+            return 0;
+        off = LLT_ALIGN(off, fa);
+        c->c_at = off;
+        if (off != jl_field_offset(dt, i))
+            return 0;
+        off += fs;
+        if (fa > maxalign)
+            maxalign = fa;
+    }
+    *size = LLT_ALIGN(off, maxalign);
+    *align = maxalign;
+    c->field = -1;
+    c->julia_at = jl_datatype_size(dt);
+    c->c_at = *size;
+    return *size == jl_datatype_size(dt);
+}
+
+// Classify `t`; on failure, return what makes it impossible.
+static const char *jl_ffi_classify(jl_value_t *t, jl_ffi_class_t *c) JL_NOTSAFEPOINT
+{
+    c->scalar = NULL;
+    c->letter = JL_FFI_PTR;
+    c->field = -1;
+    if (jl_is_cpointer_type(t)) {
+        // a pointer type, possibly with a free parameter
+        c->kind = JL_FFI_SCALAR;
+        c->scalar = jl_voidpointer_type;
+        return NULL;
+    }
+    if (jl_is_abstract_ref_type(t) || jl_interp_ccall_isboxed(t)) {
+        c->kind = JL_FFI_POINTER;
+        return NULL;
+    }
+    if (!jl_is_datatype(t) || !jl_is_concrete_type(t))
+        return "a type whose parameters are not known";
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    if (jl_is_structtype(dt) && jl_datatype_size(dt) == 0) {
+        c->kind = JL_FFI_IGNORED;
+        return NULL;
+    }
+    jl_datatype_t *s = jl_ffi_single_element(dt);
+    if (s == NULL) {
+        if (!jl_is_structtype(dt) || dt->layout == NULL || jl_is_layout_opaque(dt->layout))
+            return "a type with no C layout";
+        if (dt->layout->npointers != 0)
+            return "a struct that holds references to Julia objects";
+        if (jl_datatype_nfields(dt) > 1 && jl_is_vecelement_type(jl_field_type(dt, 0)))
+            return "a SIMD vector";
+        // the callee reads and writes the struct as C lays it out
+        size_t csize, calign;
+        if (!jl_ffi_c_layout(dt, &csize, &calign, c))
+            return jl_ffi_layout_differs;
+        c->kind = JL_FFI_MEMORY;
+        return NULL;
+    }
+    if (s == jl_float16_type || s == jl_bfloat16_type)
+        return "16-bit floating point, which the wasm C ABI does not have";
+    c->kind = JL_FFI_SCALAR;
+    c->scalar = s;
+    size_t sz = jl_datatype_size(s);
+    if (s == jl_float32_type)
+        c->letter = 'f';
+    else if (s == jl_float64_type)
+        c->letter = 'd';
+    else if (sz == 1 || sz == 2 || sz == 4)
+        c->letter = 'i';
+    else if (sz == 8)
+        c->letter = 'j';
+    else if (sz == 16)
+        c->kind = JL_FFI_WIDE;
+    else
+        return "a primitive type of a size the wasm C ABI has no value type for";
+    return NULL;
+}
+
+static void JL_NORETURN jl_ffi_unsupported(const char *api, const char *what, jl_value_t *t, const char *why,
+                                           const jl_ffi_class_t *c)
 {
     jl_value_t *u = jl_unwrap_unionall(t);
-    if (!jl_is_datatype(u))
-        jl_errorf("ccall in interpreted code: %s of a type with unknown parameters is not supported", what);
-    jl_errorf("ccall in interpreted code: %s of type %s is not supported", what,
-              jl_symbol_name(((jl_datatype_t*)u)->name->name));
+    const char *name = jl_is_datatype(u) ? jl_symbol_name(((jl_datatype_t*)u)->name->name) : "?";
+    if (why == jl_ffi_layout_differs && c != NULL && jl_is_datatype(u)) {
+        jl_datatype_t *dt = (jl_datatype_t*)u;
+        if (c->field < 0)
+            jl_errorf("%s in interpreted code: %s of type %s is not supported: its size is %d bytes in Julia and %d in C",
+                      api, what, name, (int)c->julia_at, (int)c->c_at);
+        jl_svec_t *names = jl_field_names(dt);
+        jl_value_t *fname = (size_t)c->field < jl_svec_len(names) ? jl_svecref(names, c->field) : NULL;
+        char index[24];
+        snprintf(index, sizeof(index), "%d", c->field + 1);
+        const char *field = fname != NULL && jl_is_symbol(fname) ? jl_symbol_name((jl_sym_t*)fname) : index;
+        if (c->c_at == (size_t)-1)
+            jl_errorf("%s in interpreted code: %s of type %s is not supported: its field %s has a type whose Julia layout is not its C layout",
+                      api, what, name, field);
+        jl_errorf("%s in interpreted code: %s of type %s is not supported: its field %s is at offset %d in Julia and %d in C",
+                  api, what, name, field, (int)c->julia_at, (int)c->c_at);
+    }
+    jl_errorf("%s in interpreted code: %s of type %s is not supported: %s", api, what, name, why);
 }
 
-// Whether a value of primitive type `t` narrower than 32 bits is sign-extended.
+// Whether a value of primitive type `s` narrower than 32 bits is sign-extended.
 // Core.Signed is looked up while boot.jl runs, before jl_signed_type is set.
-static int jl_interp_ccall_signed(jl_value_t *t)
+static int jl_ffi_is_signed(jl_datatype_t *s)
 {
     jl_value_t *signed_type = (jl_value_t*)jl_signed_type;
     if (signed_type == NULL)
         signed_type = jl_get_global(jl_core_module, jl_symbol("Signed"));
-    return signed_type != NULL && jl_subtype(t, signed_type);
+    return signed_type != NULL && jl_subtype((jl_value_t*)s, signed_type);
 }
 
-static int jl_interp_ccall_arg(jl_value_t *t, jl_value_t *v, uint64_t *slot)
+// The wasm value of a scalar stored at `p`, extended as the C ABI extends it.
+static uint64_t jl_ffi_load_scalar(jl_datatype_t *s, const void *p)
 {
-    if (jl_is_abstract_ref_type(t)) {
-        // the lowered argument of a Ref{T} parameter is the Ptr unsafe_convert made
-        if (!jl_is_cpointer(v))
-            jl_type_error("ccall argument", (jl_value_t*)jl_voidpointer_type, v);
-        *slot = (uint64_t)(uintptr_t)jl_unbox_voidpointer(v);
-        return JL_CCA_CLASS_PTR;
+    switch (jl_datatype_size(s)) {
+    case 1: return jl_ffi_is_signed(s) ? (uint64_t)(int64_t)*(const int8_t*)p : *(const uint8_t*)p;
+    case 2: return jl_ffi_is_signed(s) ? (uint64_t)(int64_t)*(const int16_t*)p : *(const uint16_t*)p;
+    case 4: return *(const uint32_t*)p;
+    default: return *(const uint64_t*)p;
     }
-    int kind;
-    int cls = jl_interp_ccall_class(t, &kind);
-    if (cls < 0)
-        jl_interp_ccall_unsupported("an argument", t);
-    int checkable = !jl_has_free_typevars(t);
-    if (kind == JL_CCA_KIND_BOXED) {
-        if (checkable && !jl_isa(v, t))
-            jl_type_error("ccall argument", t, v);
-        *slot = (uint64_t)(uintptr_t)v;
-        return cls;
-    }
-    if (kind == JL_CCA_KIND_PTR) {
-        if (checkable ? !jl_isa(v, t) : !jl_is_cpointer(v))
-            jl_type_error("ccall argument", t, v);
-        *slot = (uint64_t)(uintptr_t)jl_unbox_voidpointer(v);
-        return cls;
-    }
-    if (!jl_isa(v, t))
-        jl_type_error("ccall argument", t, v);
-    const void *p = jl_data_ptr(v);
-    switch (jl_datatype_size(t)) {
-    case 1: *slot = jl_interp_ccall_signed(t) ? (uint64_t)(int64_t)*(const int8_t*)p : *(const uint8_t*)p; break;
-    case 2: *slot = jl_interp_ccall_signed(t) ? (uint64_t)(int64_t)*(const int16_t*)p : *(const uint16_t*)p; break;
-    case 4: *slot = *(const uint32_t*)p; break;
-    default: *slot = *(const uint64_t*)p; break;
-    }
-    return cls;
 }
 
-// Runtime functions that Base and the compiler call with more arguments, or
-// other argument classes, than the adapters take, called directly. `kinds`
-// is the C prototype: 'a' an object (declared Any), 'i' int32_t, 'u' size_t
-// (UInt), 'w' uint32_t, 'd' double; the declared types must match it. A
-// function with `returns_object` returns a Julia object, the others nothing.
-JL_DLLEXPORT void jl_fill_codeinst(jl_code_instance_t *codeinst, jl_value_t *rettype, jl_value_t *exctype,
-        jl_value_t *inferred_const, jl_value_t *inferred, int32_t const_flags, size_t min_world,
-        size_t max_world, uint32_t effects, jl_value_t *analysis_results, double time_infer_total,
-        double time_infer_cache_saved, double time_infer_self, jl_debuginfo_t *di, jl_svec_t *edges);
-JL_DLLEXPORT jl_opaque_closure_t *jl_new_opaque_closure_from_code_info(jl_tupletype_t *argt,
-        jl_value_t *rt_lb, jl_value_t *rt_ub, jl_module_t *mod, jl_code_info_t *ci, int lineno,
-        jl_value_t *file, int nargs, int isva, jl_value_t *env, int do_compile, int isinferred);
-
-#define JL_DA(i) args[i]
-#define JL_DI(i) jl_unbox_int32(args[i])
-#define JL_DU(i) jl_unbox_ulong(args[i])
-#define JL_DW(i) jl_unbox_uint32(args[i])
-#define JL_DD(i) jl_unbox_float64(args[i])
-
-static jl_value_t *jl_interp_fill_codeinst(jl_value_t **args)
+static int jl_ffi_is_concrete_immutable(jl_value_t *t) JL_NOTSAFEPOINT
 {
-    jl_fill_codeinst((jl_code_instance_t*)JL_DA(0), JL_DA(1), JL_DA(2), JL_DA(3), JL_DA(4), JL_DI(5),
-                     JL_DU(6), JL_DU(7), JL_DW(8), JL_DA(9), JL_DD(10), JL_DD(11), JL_DD(12),
-                     (jl_debuginfo_t*)JL_DA(13), (jl_svec_t*)JL_DA(14));
-    return NULL;
-}
-static jl_value_t *jl_interp_new_codeinst(jl_value_t **args)
-{
-    return (jl_value_t*)jl_new_codeinst((jl_method_instance_t*)JL_DA(0), JL_DA(1), JL_DA(2), JL_DA(3),
-                                        JL_DA(4), JL_DA(5), JL_DI(6), JL_DU(7), JL_DU(8), JL_DW(9),
-                                        JL_DA(10), (jl_debuginfo_t*)JL_DA(11), (jl_svec_t*)JL_DA(12));
-}
-static jl_value_t *jl_interp_new_opaque_closure(jl_value_t **args)
-{
-    return (jl_value_t*)jl_new_opaque_closure_from_code_info(
-        (jl_tupletype_t*)JL_DA(0), JL_DA(1), JL_DA(2), (jl_module_t*)JL_DA(3), (jl_code_info_t*)JL_DA(4),
-        JL_DI(5), JL_DA(6), JL_DI(7), JL_DI(8), JL_DA(9), JL_DI(10), JL_DI(11));
+    return jl_is_concrete_type(t) && !jl_is_mutable_datatype(t);
 }
 
+static int jl_ffi_has_variadic_marker(const char *sig) JL_NOTSAFEPOINT
+{
+    size_t n = strlen(sig);
+    return n > 0 && sig[n - 1] == '.';
+}
+// The callbacks in use: slot `pool * nslots + k` belongs to the k-th function
+// of a pool. `types` is (rt, at...), rooted globally; `f` is rooted by
+// `owner`, the CFunction the callback was made for, or globally for a
+// permanent callback (owner NULL), which serves every request for the same
+// callable and types.
 typedef struct {
-    void *function;
-    const char *kinds;
-    int returns_object;
-    jl_value_t *(*call)(jl_value_t **args);
-} jl_interp_direct_call_t;
+    jl_value_t *f;
+    jl_svec_t *types;
+    jl_value_t *owner;
+    int used;
+} jl_ffi_slot_t;
+static jl_ffi_slot_t *jl_ffi_slots;
+static uv_mutex_t jl_ffi_lock;
 
-static const jl_interp_direct_call_t jl_interp_direct_calls[] = {
-    {(void*)&jl_fill_codeinst, "aaaaaiuuwadddaa", 0, jl_interp_fill_codeinst},
-    {(void*)&jl_new_codeinst, "aaaaaaiuuwaaa", 1, jl_interp_new_codeinst},
-    {(void*)&jl_new_opaque_closure_from_code_info, "aaaaaiaiiaii", 1, jl_interp_new_opaque_closure},
-};
-
-static jl_datatype_t *jl_interp_direct_type(char kind) JL_NOTSAFEPOINT
+static size_t jl_ffi_nslots_total(void) JL_NOTSAFEPOINT
 {
-    switch (kind) {
-    case 'i': return jl_int32_type;
-    case 'u': return jl_ulong_type;
-    case 'w': return jl_uint32_type;
-    case 'd': return jl_float64_type;
-    default: return NULL;
-    }
+    const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
+    return a ? a->npools * a->nslots : 0;
 }
 
-// The direct call of the runtime function at `f`, or NULL
-static const jl_interp_direct_call_t *jl_interp_direct_call(void *f) JL_NOTSAFEPOINT
+// The wasm type of the callback function at `f`, or NULL if `f` is none.
+static const char *jl_ffi_callback_signature(void *f) JL_NOTSAFEPOINT
 {
-    for (size_t k = 0; k < sizeof(jl_interp_direct_calls) / sizeof(jl_interp_direct_calls[0]); k++) {
-        if (jl_interp_direct_calls[k].function == f)
-            return &jl_interp_direct_calls[k];
+    const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
+    for (size_t p = 0; a && p < a->npools; p++) {
+        for (size_t k = 0; k < a->nslots; k++) {
+            if (a->pools[p].functions[k] == f)
+                return a->pools[p].type;
+        }
     }
     return NULL;
-}
-
-// The type an object result is declared to have (Any, Ref{T} or a type passed
-// as an object), or NULL if the declaration does not take an object.
-static jl_value_t *jl_interp_object_result_type(jl_value_t *rt) JL_NOTSAFEPOINT
-{
-    if (jl_is_abstract_ref_type(rt))
-        return jl_tparam0(jl_unwrap_unionall(rt));
-    return jl_interp_ccall_isboxed(rt) ? rt : NULL;
-}
-
-static jl_value_t *jl_interp_ccall_direct(const jl_interp_direct_call_t *d, const char *name, jl_value_t *rt,
-                                          jl_value_t *at, int gc_safe, jl_value_t **args)
-{
-    if (gc_safe)
-        jl_errorf("ccall: %s is a Julia runtime function and cannot be called gc_safe", name);
-    jl_value_t *declared = NULL;
-    if (rt != (jl_value_t*)jl_nothing_type) {
-        declared = d->returns_object ? jl_interp_object_result_type(rt) : NULL;
-        if (declared == NULL)
-            jl_errorf("ccall: %s returns %s, which the declared result type does not take", name,
-                      d->returns_object ? "an object" : "nothing");
-    }
-    size_t n = jl_svec_len(at);
-    if (strlen(d->kinds) != n)
-        jl_errorf("ccall: %s takes %d arguments, the call has %d", name, (int)strlen(d->kinds), (int)n);
-    for (size_t i = 0; i < n; i++) {
-        jl_datatype_t *t = jl_interp_direct_type(d->kinds[i]);
-        jl_value_t *ti = jl_svecref(at, i);
-        int ok = t == NULL ? ti == (jl_value_t*)jl_any_type
-                           : ti == (jl_value_t*)t && jl_typeis(args[i], t);
-        if (!ok)
-            jl_errorf("ccall: argument %d of %s does not have the type of its C parameter", (int)i + 1, name);
-    }
-    jl_value_t *r = d->call(args);
-    if (declared == NULL)
-        return jl_nothing;
-    JL_GC_PUSH1(&r);
-    if (r == NULL)
-        jl_errorf("ccall: %s returned NULL", name);
-    if (!jl_has_free_typevars(declared) && !jl_isa(r, declared))
-        jl_type_error("ccall result", declared, r);
-    JL_GC_POP();
-    return r;
 }
 
 // The name a foreigncall target refers to, or NULL for a pointer target.
@@ -802,7 +812,8 @@ static const char *jl_interp_ccall_name(jl_value_t *target)
 // The function a foreigncall target refers to and its wasm type. A named
 // target is found as jl_lazy_load_and_lookup finds it, and its address, kind
 // and type are read from the same entry; a pointer target must be a function
-// of a linked library. A call whose type cannot be checked is an error.
+// of a linked library or a callback. A call whose type cannot be checked is an
+// error.
 static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const char **sig)
 {
 #ifdef _OS_WASI_
@@ -813,6 +824,8 @@ static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const
         if (f == NULL)
             jl_error("ccall: null function pointer");
         *sig = jl_linked_function_signature(f);
+        if (*sig == NULL)
+            *sig = jl_ffi_callback_signature(f);
         if (*sig == NULL)
             jl_errorf("ccall in interpreted code: the function pointer %p is not a function of a linked library, so the call cannot be checked", f);
         return f;
@@ -852,6 +865,170 @@ static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const
 #endif
 }
 
+// The scratch memory of a call (the wasm values, copies of structs, the result
+// and the variable-argument buffer) is on the stack up to this many bytes, and
+// a rooted Julia object beyond.
+#define JL_FFI_STACK_SCRATCH 1024
+// A callback takes at most this many arguments, so that its frame is bounded.
+#define JL_FFI_MAX_CALLBACK_ARGS 64
+
+static size_t jl_ffi_add(size_t a, size_t b)
+{
+    size_t r;
+    if (__builtin_add_overflow(a, b, &r))
+        jl_error("ccall in interpreted code: the arguments of the call do not fit in memory");
+    return r;
+}
+
+static size_t jl_ffi_align16(size_t n)
+{
+    return jl_ffi_add(n, 15) & ~(size_t)15;
+}
+
+// Append the wasm value(s) of argument `v` of declared type `t` (classified as
+// `c`) to `a` and their letters to `want`. A struct passed in memory is copied
+// to `*mem`, which moves past it.
+static void jl_ffi_push_arg(const jl_ffi_class_t *c, jl_value_t *t, jl_value_t *v, uint64_t *a, size_t *na,
+                            char *want, size_t *nw, char **mem)
+{
+    if (c->kind == JL_FFI_POINTER) {
+        if (jl_is_abstract_ref_type(t)) {
+            // the lowered argument of a Ref{T} parameter is the Ptr unsafe_convert made
+            if (!jl_is_cpointer(v))
+                jl_type_error("ccall argument", (jl_value_t*)jl_voidpointer_type, v);
+            a[(*na)++] = (uint64_t)(uintptr_t)jl_unbox_voidpointer(v);
+        }
+        else {
+            if (!jl_has_free_typevars(t) && !jl_isa(v, t))
+                jl_type_error("ccall argument", t, v);
+            a[(*na)++] = (uint64_t)(uintptr_t)v;
+        }
+        want[(*nw)++] = JL_FFI_PTR;
+        return;
+    }
+    if (jl_is_cpointer_type(t) && jl_has_free_typevars(t) ? !jl_is_cpointer(v) : !jl_isa(v, t))
+        jl_type_error("ccall argument", t, v);
+    if (c->kind == JL_FFI_SCALAR) {
+        a[(*na)++] = jl_ffi_load_scalar(c->scalar, jl_data_ptr(v));
+        want[(*nw)++] = c->letter;
+    }
+    else if (c->kind == JL_FFI_WIDE) {
+        memcpy(&a[*na], jl_data_ptr(v), 16);
+        *na += 2;
+        want[(*nw)++] = 'j';
+        want[(*nw)++] = 'j';
+    }
+    else if (c->kind == JL_FFI_MEMORY) {
+        size_t sz = jl_datatype_size(t);
+        memcpy(*mem, jl_data_ptr(v), sz);
+        a[(*na)++] = (uint64_t)(uintptr_t)*mem;
+        *mem += jl_ffi_align16(sz);
+        want[(*nw)++] = JL_FFI_PTR;
+    }
+}
+
+// The wasm values, letters and copied bytes an argument of class `c` and type
+// `t` takes.
+static void jl_ffi_count_arg(const jl_ffi_class_t *c, jl_value_t *t, size_t *nwords, size_t *mem)
+{
+    if (c->kind == JL_FFI_IGNORED)
+        return;
+    *nwords = jl_ffi_add(*nwords, c->kind == JL_FFI_WIDE ? 2 : 1);
+    if (c->kind == JL_FFI_MEMORY)
+        *mem = jl_ffi_add(*mem, jl_ffi_align16(jl_datatype_size(t)));
+}
+
+// The size and alignment of variable argument `v` of type `t` in the buffer
+// the wasm C ABI passes them in: each at least 4 bytes and 4-aligned, integers
+// narrower than int promoted to int, a struct passed in memory as a pointer
+// to a copy, a struct of one scalar as that scalar without promotion.
+static void jl_ffi_vararg_layout(const jl_ffi_class_t *c, jl_value_t *t, const char *what, size_t *size, size_t *align)
+{
+    switch (c->kind) {
+    case JL_FFI_IGNORED:
+        *size = 0; *align = 1;
+        return;
+    case JL_FFI_POINTER:
+    case JL_FFI_MEMORY:
+        *size = *align = sizeof(void*);
+        return;
+    case JL_FFI_WIDE:
+        *size = *align = 16;
+        return;
+    default:
+        if (c->scalar == jl_float32_type && jl_is_primitivetype(t))
+            jl_errorf("ccall in interpreted code: %s passes a Float32 among variable arguments, which C receives as double: declare it Cdouble", what);
+        *size = jl_datatype_size(c->scalar) < 4 ? 4 : jl_datatype_size(c->scalar);
+        *align = jl_datatype_align(c->scalar) < 4 ? 4 : jl_datatype_align(c->scalar);
+        return;
+    }
+}
+
+// Runtime functions whose parameters include Julia objects that their wasm
+// type shows only as pointers, called by Base and the compiler. `kinds` is the
+// C prototype: 'a' an object (declared Any), 'i' int32_t, 'u' size_t (UInt),
+// 'w' uint32_t, 'd' double; the declaration must match it. They allocate, so
+// they are not called gc_safe.
+JL_DLLEXPORT void jl_fill_codeinst(jl_code_instance_t *codeinst, jl_value_t *rettype, jl_value_t *exctype,
+        jl_value_t *inferred_const, jl_value_t *inferred, int32_t const_flags, size_t min_world,
+        size_t max_world, uint32_t effects, jl_value_t *analysis_results, double time_infer_total,
+        double time_infer_cache_saved, double time_infer_self, jl_debuginfo_t *di, jl_svec_t *edges);
+JL_DLLEXPORT jl_opaque_closure_t *jl_new_opaque_closure_from_code_info(jl_tupletype_t *argt,
+        jl_value_t *rt_lb, jl_value_t *rt_ub, jl_module_t *mod, jl_code_info_t *ci, int lineno,
+        jl_value_t *file, int nargs, int isva, jl_value_t *env, int do_compile, int isinferred);
+typedef struct {
+    void *function;
+    const char *kinds;
+    int returns_object;
+} jl_ffi_runtime_call_t;
+static const jl_ffi_runtime_call_t jl_ffi_runtime_calls[] = {
+    {(void*)&jl_fill_codeinst, "aaaaaiuuwadddaa", 0},
+    {(void*)&jl_new_codeinst, "aaaaaaiuuwaaa", 1},
+    {(void*)&jl_new_opaque_closure_from_code_info, "aaaaaiaiiaii", 1},
+};
+
+static jl_datatype_t *jl_ffi_runtime_kind_type(char kind) JL_NOTSAFEPOINT
+{
+    switch (kind) {
+    case 'i': return jl_int32_type;
+    case 'u': return jl_ulong_type;
+    case 'w': return jl_uint32_type;
+    case 'd': return jl_float64_type;
+    default: return NULL;
+    }
+}
+
+static void jl_ffi_check_runtime_call(void *f, const char *name, jl_value_t *rt, jl_value_t *at, int gc_safe,
+                                      jl_value_t **args)
+{
+    const jl_ffi_runtime_call_t *d = NULL;
+    for (size_t k = 0; k < sizeof(jl_ffi_runtime_calls) / sizeof(jl_ffi_runtime_calls[0]); k++) {
+        if (jl_ffi_runtime_calls[k].function == f)
+            d = &jl_ffi_runtime_calls[k];
+    }
+    if (d == NULL)
+        return;
+    if (gc_safe)
+        jl_errorf("ccall: %s is a Julia runtime function and cannot be called gc_safe", name);
+    if (rt != (jl_value_t*)jl_nothing_type) {
+        int takes_object = jl_is_abstract_ref_type(rt) || jl_interp_ccall_isboxed(rt);
+        if (!d->returns_object || !takes_object)
+            jl_errorf("ccall: %s returns %s, which the declared result type does not take", name,
+                      d->returns_object ? "an object" : "nothing");
+    }
+    size_t n = jl_svec_len(at);
+    if (strlen(d->kinds) != n)
+        jl_errorf("ccall: %s takes %d arguments, the call has %d", name, (int)strlen(d->kinds), (int)n);
+    for (size_t i = 0; i < n; i++) {
+        jl_datatype_t *t = jl_ffi_runtime_kind_type(d->kinds[i]);
+        jl_value_t *ti = jl_svecref(at, i);
+        int ok = t == NULL ? ti == (jl_value_t*)jl_any_type
+                           : ti == (jl_value_t*)t && jl_typeis(args[i], t);
+        if (!ok)
+            jl_errorf("ccall: argument %d of %s does not have the type of its C parameter", (int)i + 1, name);
+    }
+}
+
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs)
 {
@@ -859,6 +1036,8 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     size_t ncargs = jl_svec_len((jl_svec_t*)at);
     if (nargs < ncargs)
         jl_error("ccall: too few arguments");
+    if (nreq > ncargs)
+        jl_error("ccall: more required arguments than arguments");
     jl_sym_t *cc_sym = jl_is_tuple(cc) ? (jl_sym_t*)jl_get_nth_field_noalloc(cc, 0) : (jl_sym_t*)cc;
     // cc is a symbol or (cc, effects, gc_safe), whose last two fields are
     // stored inline
@@ -870,87 +1049,484 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
                   jl_is_symbol(cc_sym) ? jl_symbol_name(cc_sym) : "?");
     const char *name = jl_interp_ccall_name(target);
     const char *what = name ? name : "a function pointer";
-    // nreq is 0 for a fixed-arity callee, else the count of required
-    // arguments. A call with no variable arguments is made as fixed-arity
-    // (Base declares some fixed-arity callees this way) once the callee's wasm
-    // type shows that it is.
-    if (nreq != 0 && nreq != ncargs)
-        jl_errorf("ccall in interpreted code: %s is called with variable arguments, which is not supported", what);
     const char *sig;
     void *f = jl_interp_ccall_resolve(target, name, &sig);
-    const jl_interp_direct_call_t *direct = jl_interp_direct_call(f);
-    if (direct != NULL)
-        return jl_interp_ccall_direct(direct, what, rt, at, gc_safe, args);
-    if (ncargs > JL_INTERP_CCALL_MAXARGS)
-        jl_errorf("ccall in interpreted code: %s has %d arguments, at most %d are supported",
-                  what, (int)ncargs, JL_INTERP_CCALL_MAXARGS);
+    size_t siglen = strlen(sig);
+    if (siglen == 0)
+        jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked", what);
+    if (sig[siglen - 1] == '?')
+        jl_errorf("ccall in interpreted code: no C declaration of %s was found when the module was linked, so whether it is variadic is not known and the call cannot be checked", what);
+    jl_ffi_check_runtime_call(f, what, rt, at, gc_safe, args);
+    // nreq is 0 for a fixed-arity call, else the number of fixed arguments.
+    // Base declares some fixed-arity callees with nreq == ncargs; such a call
+    // is variadic only if the callee is.
+    int variadic = nreq != 0 && (nreq < ncargs || jl_ffi_has_variadic_marker(sig));
+    size_t nfixed = variadic ? nreq : ncargs;
 
-    uint64_t a[JL_INTERP_CCALL_MAXARGS + 1];
-    unsigned mask = 0;
-    for (size_t i = 0; i < ncargs; i++)
-        mask |= (unsigned)jl_interp_ccall_arg(jl_svecref(at, i), args[i], &a[i]) << i;
-    int ret;
-    int rkind = JL_CCA_KIND_BOXED;
-    if (rt == (jl_value_t*)jl_nothing_type) {
-        ret = 0;
+    // First the sizes, with every type classified: the wasm values of the call
+    // (an optional result pointer, the fixed arguments, a 128-bit one taking two,
+    // the optional variable-argument buffer), the buffer, and the copies.
+    jl_ffi_class_t rc, c;
+    rc.kind = JL_FFI_IGNORED;
+    int declared_void = rt == (jl_value_t*)jl_nothing_type || rt == (jl_value_t*)jl_bottom_type;
+    size_t nwords = 0, mem = 0, vbuf = 0;
+    if (!declared_void) {
+        const char *why = jl_ffi_classify(rt, &rc);
+        if (why)
+            jl_ffi_unsupported("ccall", "a result", rt, why, &rc);
+        if (rc.kind == JL_FFI_WIDE || rc.kind == JL_FFI_MEMORY) {
+            nwords = 1;
+            mem = jl_ffi_align16(jl_datatype_size(rt));
+        }
     }
-    else if (jl_is_abstract_ref_type(rt)) {
-        ret = JL_CCA_CLASS_PTR == JL_CCA_CLASS_I32 ? 1 : 2;
+    for (size_t i = 0; i < ncargs; i++) {
+        jl_value_t *t = jl_svecref(at, i);
+        const char *why = jl_ffi_classify(t, &c);
+        if (why)
+            jl_ffi_unsupported("ccall", i < nfixed ? "an argument" : "a variable argument", t, why, &c);
+        if (i < nfixed) {
+            jl_ffi_count_arg(&c, t, &nwords, &mem);
+            continue;
+        }
+        size_t size, align;
+        jl_ffi_vararg_layout(&c, t, what, &size, &align);
+        vbuf = jl_ffi_add(LLT_ALIGN(vbuf, align), size);
+        if (c.kind == JL_FFI_MEMORY)
+            mem = jl_ffi_add(mem, jl_ffi_align16(jl_datatype_size(t)));
+    }
+    if (variadic)
+        nwords = jl_ffi_add(nwords, 1);
+    // letters: the result, at most two per value, the terminator
+    size_t nletters = jl_ffi_add(nwords, 3);
+    if (nwords > SIZE_MAX / 8)
+        jl_error("ccall in interpreted code: the arguments of the call do not fit in memory");
+    size_t total = jl_ffi_align16(nwords * 8);
+    total = jl_ffi_add(total, jl_ffi_align16(vbuf));
+    total = jl_ffi_add(total, mem);
+    total = jl_ffi_add(total, nletters);
+    total = jl_ffi_add(total, jl_ffi_add(siglen, 1));
+    total = jl_ffi_add(total, 16);
+
+    jl_value_t *heap = NULL, *result = NULL;
+    JL_GC_PUSH2(&heap, &result);
+    char *scratch;
+    if (total <= JL_FFI_STACK_SCRATCH) {
+        jl_check_stack_limit(jl_current_task->ptls);
+        scratch = (char*)alloca(total);
     }
     else {
-        int cls = jl_interp_ccall_class(rt, &rkind);
-        if (cls < 0 || (rkind != JL_CCA_KIND_BOXED && jl_has_free_typevars(rt)))
-            jl_interp_ccall_unsupported("a result", rt);
-        ret = cls == JL_CCA_CLASS_I32 ? 1 : 2;
+        heap = jl_alloc_string(total);
+        scratch = jl_string_data(heap);
     }
+    scratch = (char*)LLT_ALIGN((uintptr_t)scratch, 16);
+    uint64_t *a = (uint64_t*)scratch;
+    char *buf = scratch + jl_ffi_align16(nwords * 8);
+    char *copies = buf + jl_ffi_align16(vbuf);
+    char *want = copies + mem;
+    char *key = want + nletters;
+    memset(buf, 0, vbuf);
+
+    size_t na = 0, nw = 0;
+    void *sret = NULL;
+    int boxed_result = 0;
+    if (declared_void) {
+        want[nw++] = 'v';
+    }
+    else if (rc.kind == JL_FFI_POINTER) {
+        boxed_result = 1;
+        want[nw++] = JL_FFI_PTR;
+    }
+    else if (rc.kind == JL_FFI_SCALAR) {
+        want[nw++] = rc.letter;
+    }
+    else {
+        want[nw++] = 'v';
+        if (rc.kind != JL_FFI_IGNORED) {
+            sret = copies;
+            copies += jl_ffi_align16(jl_datatype_size(rt));
+            a[na++] = (uint64_t)(uintptr_t)sret;
+            want[nw++] = JL_FFI_PTR;
+        }
+    }
+    size_t offset = 0;
+    for (size_t i = 0; i < ncargs; i++) {
+        jl_value_t *t = jl_svecref(at, i);
+        jl_ffi_classify(t, &c);
+        if (i < nfixed) {
+            jl_ffi_push_arg(&c, t, args[i], a, &na, want, &nw, &copies);
+            continue;
+        }
+        size_t size, align;
+        jl_ffi_vararg_layout(&c, t, what, &size, &align);
+        offset = LLT_ALIGN(offset, align);
+        uint64_t one[2];
+        char letters[2];
+        size_t n1 = 0, nl = 0;
+        jl_ffi_push_arg(&c, t, args[i], one, &n1, letters, &nl, &copies);
+        char *dst = buf + offset;
+        if (c.kind == JL_FFI_POINTER || c.kind == JL_FFI_MEMORY)
+            memcpy(dst, &one[0], sizeof(void*));
+        else if (c.kind == JL_FFI_WIDE)
+            memcpy(dst, one, 16);
+        else if (c.kind == JL_FFI_SCALAR && jl_is_primitivetype(t) && jl_datatype_size(t) < 4)
+            memcpy(dst, &one[0], 4);
+        else if (c.kind == JL_FFI_SCALAR)
+            memcpy(dst, &one[0], jl_datatype_size(c.scalar));
+        offset += size;
+    }
+    if (variadic) {
+        a[na++] = (uint64_t)(uintptr_t)buf;
+        want[nw++] = '.';
+    }
+    want[nw] = '\0';
 
     // The declared wasm type must be the callee's: a call of another type
     // traps. A result declared as nothing may be one the callee returns, which
     // is then dropped, as C allows.
-    char want[JL_INTERP_CCALL_MAXARGS + 2];
-    want[0] = ret == 0 ? 'v' : ret == 1 ? 'i' : 'j';
-    for (size_t i = 0; i < ncargs; i++)
-        want[i + 1] = (mask >> i) & 1 ? 'j' : 'i';
-    want[ncargs + 1] = '\0';
-    size_t siglen = strlen(sig);
-    if (siglen == 0)
-        jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked", what);
-    if (sig[siglen - 1] == '.')
-        jl_errorf("ccall in interpreted code: %s is variadic, which is not supported", what);
-    int dropped = ret == 0 && (sig[0] == 'i' || sig[0] == 'j');
+    int dropped = declared_void && strchr("ijfd", sig[0]) != NULL;
     if (strcmp(sig + 1, want + 1) != 0 || (sig[0] != want[0] && !dropped))
         jl_errorf("ccall: %s has the wasm type %s, the call has %s", what, sig, want);
-    int cret = sig[0] == 'v' ? 0 : sig[0] == 'i' ? 1 : 2;
-    jl_ccall_adapter_t adapter = jl_cca_table[cret][((1u << ncargs) - 1) + mask];
+    // the adapter is that of the callee's type, with the variable-argument
+    // buffer as a pointer
+    memcpy(key, sig, siglen + 1);
+    if (variadic)
+        key[siglen - 1] = JL_FFI_PTR;
+    jl_ffi_call_adapter_t adapter = jl_ffi_find_adapter(key);
+    if (adapter == NULL)
+        jl_errorf("ccall in interpreted code: no adapter of wasm type %s is linked into the module, so %s cannot be called", key, what);
 
     jl_task_t *ct = jl_current_task;
     int8_t gc_state = 0;
     if (gc_safe)
         gc_state = jl_gc_safe_enter(ct->ptls);
     uint64_t r = adapter(f, a);
+    // an object result is rooted before the transition back, which is a safepoint
+    if (boxed_result)
+        result = (jl_value_t*)(uintptr_t)r;
     if (gc_safe)
         jl_gc_safe_leave(ct->ptls, gc_state);
 
-    if (ret == 0)
-        return jl_nothing;
-    if (rkind == JL_CCA_KIND_BOXED) {
-        jl_value_t *v = (jl_value_t*)(uintptr_t)r;
-        if (v == NULL)
-            jl_error("ccall: a result of object type is NULL");
-        return v;
-    }
-    // little-endian: the low bytes of the result hold the value
-    return jl_new_bits(rt, &r);
+    if (rt == (jl_value_t*)jl_bottom_type)
+        jl_errorf("ccall: %s returned, but its result is declared Union{}", what);
+    if (declared_void)
+        result = jl_nothing;
+    else if (boxed_result && result == NULL)
+        jl_error("ccall: a result of object type is NULL");
+    else if (sret != NULL)
+        result = jl_new_bits(rt, sret);
+    else if (!boxed_result)
+        // little-endian: the low bytes of the result hold the value
+        result = jl_new_bits(rt, &r);
+    JL_GC_POP();
+    return result;
 }
 
-jl_value_t *jl_interpret_cfunction(jl_value_t *fobj, jl_value_t *rt, jl_value_t *at)
+// The wasm type of a callback taking `at` and returning `rt`, written to
+// `type` (2 * len(at) + 3 bytes); an unsupported type is an error.
+static void jl_ffi_callback_type(jl_value_t *rt, jl_svec_t *at, char *type)
 {
-    (void)fobj; (void)rt; (void)at;
-    // Removed by the W1 follow-up that adds callback adapters: a C function
-    // that calls Julia needs code made for its signature, an adapter table in
-    // the other direction plus a closure environment for callables that are
-    // not singletons.
-    jl_error("`@cfunction` in interpreted code is not supported on this platform yet");
+    size_t n = 0;
+    jl_ffi_class_t c;
+    if (jl_is_abstract_ref_type(rt)) {
+        type[n++] = JL_FFI_PTR;
+    }
+    else if (rt == (jl_value_t*)jl_nothing_type || rt == (jl_value_t*)jl_bottom_type) {
+        type[n++] = 'v';
+    }
+    else {
+        const char *why = jl_ffi_classify(rt, &c);
+        if (why)
+            jl_ffi_unsupported("@cfunction", "a result", rt, why, &c);
+        if (c.kind == JL_FFI_SCALAR || c.kind == JL_FFI_POINTER) {
+            type[n++] = c.letter;
+        }
+        else {
+            type[n++] = 'v';
+            if (c.kind != JL_FFI_IGNORED)
+                type[n++] = JL_FFI_PTR;
+        }
+    }
+    for (size_t i = 0; i < jl_svec_len(at); i++) {
+        jl_value_t *t = jl_svecref(at, i);
+        if (jl_is_vararg(t))
+            jl_error("@cfunction in interpreted code: variadic callbacks are not supported");
+        if (jl_is_abstract_ref_type(t)) {
+            jl_value_t *T = jl_tparam0(t);
+            if (jl_has_free_typevars(T))
+                jl_ffi_unsupported("@cfunction", "an argument", t, "a type whose parameters are not known", NULL);
+            if (T != (jl_value_t*)jl_any_type && jl_ffi_is_concrete_immutable(T) &&
+                ((jl_datatype_t*)T)->layout->npointers != 0)
+                jl_ffi_unsupported("@cfunction", "an argument", t, "a struct that holds references to Julia objects", NULL);
+            type[n++] = JL_FFI_PTR;
+            continue;
+        }
+        const char *why = jl_ffi_classify(t, &c);
+        if (why == NULL && jl_has_free_typevars(t))
+            why = "a type whose parameters are not known";
+        if (why)
+            jl_ffi_unsupported("@cfunction", "an argument", t, why, &c);
+        if (c.kind == JL_FFI_WIDE) {
+            type[n++] = 'j';
+            type[n++] = 'j';
+        }
+        else if (c.kind == JL_FFI_MEMORY) {
+            type[n++] = JL_FFI_PTR;
+        }
+        else if (c.kind != JL_FFI_IGNORED) {
+            type[n++] = c.letter;
+        }
+    }
+    type[n] = '\0';
+}
+
+static void jl_ffi_release(void *cfunction) JL_NOTSAFEPOINT
+{
+    size_t slot = (size_t)((void**)cfunction)[2];
+    if (slot == 0)
+        return;
+    uv_mutex_lock(&jl_ffi_lock);
+    jl_ffi_slot_t *s = &jl_ffi_slots[slot - 1];
+    if (s->owner == (jl_value_t*)cfunction) {
+        s->used = 0;
+        s->owner = NULL;
+        s->f = NULL;
+        s->types = NULL;
+    }
+    uv_mutex_unlock(&jl_ffi_lock);
+}
+
+// A free slot of `pool`, or the permanent one that has `f` and `types`, or -1.
+static ssize_t jl_ffi_take_slot(size_t pool, jl_value_t *f, jl_svec_t *types, int permanent) JL_NOTSAFEPOINT
+{
+    const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
+    ssize_t free_slot = -1;
+    uv_mutex_lock(&jl_ffi_lock);
+    for (size_t k = 0; k < a->nslots; k++) {
+        size_t slot = pool * a->nslots + k;
+        jl_ffi_slot_t *s = &jl_ffi_slots[slot];
+        if (!s->used) {
+            if (free_slot < 0)
+                free_slot = slot;
+        }
+        else if (permanent && s->owner == NULL && s->f == f && s->types == types) {
+            uv_mutex_unlock(&jl_ffi_lock);
+            return slot;
+        }
+    }
+    if (free_slot >= 0) {
+        jl_ffi_slot_t *s = &jl_ffi_slots[free_slot];
+        s->used = 1;
+        s->f = f;
+        s->types = types;
+        s->owner = NULL;
+    }
+    uv_mutex_unlock(&jl_ffi_lock);
+    return free_slot;
+}
+
+// Expr(:cfunction, type, callable, rt, at, cc) with evaluated operands: a C
+// function pointer of the callback type, which calls `fobj` on the task that
+// calls it, in the latest world. With type Ptr{Cvoid}, the callback is
+// permanent and shared by every request for the same callable and types; with
+// type Base.CFunction it belongs to the CFunction returned, unless the
+// callable is a singleton or a type, and is released when the CFunction is
+// finalized.
+jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_value_t *at, jl_value_t *cc)
+{
+    JL_TYPECHK(cfunction, simplevector, at);
+    if (cc != (jl_value_t*)jl_symbol("ccall") && cc != (jl_value_t*)jl_symbol("cdecl"))
+        jl_errorf("@cfunction in interpreted code: calling convention %s is not supported",
+                  jl_is_symbol(cc) ? jl_symbol_name((jl_sym_t*)cc) : "?");
+    int as_pointer = type == (jl_value_t*)jl_voidpointer_type;
+    if (!as_pointer) {
+        jl_value_t *cfunction_type = jl_base_module != NULL ?
+            jl_get_global(jl_base_module, jl_symbol("CFunction")) : NULL;
+        if (cfunction_type == NULL || type != cfunction_type)
+            jl_type_error("cfunction", (jl_value_t*)jl_voidpointer_type, type);
+        // (ptr::Ptr{Cvoid}, f::Any, _1::Ptr{Cvoid}, _2::Ptr{Cvoid}), as written below
+        jl_datatype_t *dt = (jl_datatype_t*)type;
+        if (jl_datatype_nfields(dt) != 4 || jl_field_isptr(dt, 0) || !jl_field_isptr(dt, 1) ||
+            jl_field_isptr(dt, 2) || jl_field_isptr(dt, 3) || jl_field_offset(dt, 1) != sizeof(void*) ||
+            jl_field_offset(dt, 2) != 2 * sizeof(void*) || jl_field_offset(dt, 3) != 3 * sizeof(void*))
+            jl_error("@cfunction in interpreted code: Base.CFunction does not have the fields it is made with");
+    }
+    if (jl_svec_len(at) > JL_FFI_MAX_CALLBACK_ARGS)
+        jl_errorf("@cfunction in interpreted code: a callback takes at most %d arguments", JL_FFI_MAX_CALLBACK_ARGS);
+    char wtype[2 * JL_FFI_MAX_CALLBACK_ARGS + 3];
+    jl_ffi_callback_type(rt, (jl_svec_t*)at, wtype);
+    ssize_t pool = jl_ffi_find_pool(wtype);
+    if (pool < 0)
+        jl_errorf("@cfunction in interpreted code: no C code in the module calls a function pointer of wasm type %s, so the module has no callback of that type", wtype);
+    const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
+    uv_mutex_lock(&jl_ffi_lock);
+    if (jl_ffi_slots == NULL)
+        jl_ffi_slots = (jl_ffi_slot_t*)calloc(jl_ffi_nslots_total(), sizeof(jl_ffi_slot_t));
+    uv_mutex_unlock(&jl_ffi_lock);
+    if (jl_ffi_slots == NULL)
+        jl_throw(jl_memory_exception);
+
+    int permanent = as_pointer || jl_is_type(fobj) ||
+                    ((jl_datatype_t*)jl_typeof(fobj))->instance == fobj;
+    jl_svec_t *types = NULL;
+    jl_value_t *result = NULL;
+    JL_GC_PUSH3(&types, &result, &fobj);
+    types = jl_alloc_svec(jl_svec_len(at) + 1);
+    jl_svecset(types, 0, rt);
+    for (size_t i = 0; i < jl_svec_len(at); i++)
+        jl_svecset(types, i + 1, jl_svecref(at, i));
+    types = (jl_svec_t*)jl_as_global_root((jl_value_t*)types, 1);
+    if (permanent)
+        fobj = jl_as_global_root(fobj, 1);
+    ssize_t slot = jl_ffi_take_slot(pool, fobj, types, permanent);
+    if (slot < 0) {
+        // the CFunctions that own callbacks of this type may be garbage
+        jl_task_t *ct = jl_current_task;
+        jl_gc_collect(JL_GC_FULL);
+        jl_gc_run_pending_finalizers(ct);
+        slot = jl_ffi_take_slot(pool, fobj, types, permanent);
+    }
+    if (slot < 0)
+        jl_errorf("@cfunction in interpreted code: all %d callbacks of wasm type %s are in use",
+                  (int)a->nslots, wtype);
+    void *fptr = a->pools[pool].functions[slot % a->nslots];
+    if (as_pointer) {
+        JL_GC_POP();
+        return jl_box_voidpointer(fptr);
+    }
+    result = jl_new_struct_uninit((jl_datatype_t*)type);
+    ((void**)result)[0] = fptr;
+    ((jl_value_t**)result)[1] = fobj;
+    jl_gc_wb(result, &((jl_value_t**)result)[1], fobj);
+    ((void**)result)[2] = permanent ? NULL : (void*)(uintptr_t)(slot + 1);
+    ((void**)result)[3] = NULL;
+    if (!permanent) {
+        uv_mutex_lock(&jl_ffi_lock);
+        jl_ffi_slots[slot].owner = result;
+        uv_mutex_unlock(&jl_ffi_lock);
+        jl_gc_add_ptr_finalizer(jl_current_task->ptls, result, (void*)&jl_ffi_release);
+    }
+    JL_GC_POP();
+    return result;
+}
+
+// The number of wasm values an argument of a callback takes.
+static size_t jl_ffi_callback_words(jl_value_t *t)
+{
+    if (jl_is_abstract_ref_type(t))
+        return 1;
+    jl_ffi_class_t c;
+    jl_ffi_classify(t, &c);
+    return c.kind == JL_FFI_IGNORED ? 0 : c.kind == JL_FFI_WIDE ? 2 : 1;
+}
+
+// Called by the callback function of `slot` with its wasm arguments (each in
+// a 64-bit slot, a 32-bit value in the low half); returns its wasm result.
+uint64_t jl_ffi_callback(size_t slot, const uint64_t *args) JL_CANSAFEPOINT;
+uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
+{
+    jl_task_t *ct = jl_get_current_task();
+    if (ct == NULL) {
+        jl_safe_printf("fatal: a callback of interpreted code was called on a thread Julia does not know\n");
+        abort();
+    }
+    int8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
+    size_t last_age = ct->world_age;
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    jl_check_stack_limit(ct->ptls);
+    if (jl_ffi_slots == NULL || slot >= jl_ffi_nslots_total() || !jl_ffi_slots[slot].used)
+        jl_errorf("cfunction: callback %d was called after it was released", (int)slot);
+    jl_ffi_slot_t *s = &jl_ffi_slots[slot];
+    jl_svec_t *types = s->types;
+    jl_value_t *rt = jl_svecref(types, 0);
+    // at most JL_FFI_MAX_CALLBACK_ARGS, checked when the callback was made
+    size_t n = jl_svec_len(types) - 1;
+    jl_value_t **jargs;
+    JL_GC_PUSHARGS(jargs, n + 1);
+    jargs[0] = s->f;
+    jl_ffi_class_t rc;
+    rc.kind = JL_FFI_IGNORED;
+    int boxed_result = jl_is_abstract_ref_type(rt);
+    if (!boxed_result && rt != (jl_value_t*)jl_nothing_type && rt != (jl_value_t*)jl_bottom_type) {
+        jl_ffi_classify(rt, &rc);
+        boxed_result = rc.kind == JL_FFI_POINTER;
+    }
+    int has_sret = rc.kind == JL_FFI_WIDE || rc.kind == JL_FFI_MEMORY;
+    void *sret = has_sret ? (void*)(uintptr_t)args[0] : NULL;
+    if (has_sret && sret == NULL)
+        jl_error("cfunction: the result pointer is NULL");
+    // First the references to Julia objects, which nothing roots until they are
+    // in `jargs`; then the values, whose boxes allocate.
+    for (int pass = 0; pass < 2; pass++) {
+        size_t k = has_sret;
+        for (size_t i = 0; i < n; i++) {
+            jl_value_t *t = jl_svecref(types, i + 1);
+            size_t words = jl_ffi_callback_words(t);
+            const uint64_t *w = &args[k];
+            k += words;
+            if (jl_is_abstract_ref_type(t)) {
+                // as gen_cfun_wrapper: Ref{Any} points to an object reference, a
+                // concrete immutable T to a value, anything else to an object
+                jl_value_t *T = jl_tparam0(t);
+                void *p = (void*)(uintptr_t)w[0];
+                int is_value = T != (jl_value_t*)jl_any_type && jl_ffi_is_concrete_immutable(T);
+                if (pass == (is_value ? 0 : 1))
+                    continue;
+                if (p == NULL)
+                    jl_errorf("cfunction: argument %d, of type Ref, is NULL", (int)i + 1);
+                if (T == (jl_value_t*)jl_any_type) {
+                    jargs[i + 1] = *(jl_value_t**)p;
+                    if (jargs[i + 1] == NULL)
+                        jl_throw(jl_undefref_exception);
+                }
+                else {
+                    jargs[i + 1] = is_value ? jl_new_bits(T, p) : (jl_value_t*)p;
+                }
+                continue;
+            }
+            jl_ffi_class_t c;
+            jl_ffi_classify(t, &c);
+            if ((c.kind == JL_FFI_POINTER) != (pass == 0))
+                continue;
+            if (c.kind == JL_FFI_POINTER) {
+                jargs[i + 1] = (jl_value_t*)(uintptr_t)w[0];
+                if (jargs[i + 1] == NULL)
+                    jl_errorf("cfunction: argument %d, an object, is NULL", (int)i + 1);
+            }
+            else if (c.kind == JL_FFI_SCALAR) {
+                uint64_t bits = w[0];
+                jargs[i + 1] = jl_new_bits(t, &bits);
+            }
+            else if (c.kind == JL_FFI_WIDE) {
+                uint64_t bits[2] = {w[0], w[1]};
+                jargs[i + 1] = jl_new_bits(t, bits);
+            }
+            else if (c.kind == JL_FFI_MEMORY) {
+                if (w[0] == 0)
+                    jl_errorf("cfunction: argument %d, a struct passed in memory, is NULL", (int)i + 1);
+                jargs[i + 1] = jl_new_bits(t, (void*)(uintptr_t)w[0]);
+            }
+            else {
+                jargs[i + 1] = jl_new_bits(t, NULL);
+            }
+        }
+    }
+    jl_value_t *r = jl_apply(jargs, n + 1);
+    jargs[0] = r;
+    jl_value_t *declared = jl_is_abstract_ref_type(rt) ? jl_tparam0(rt) : rt;
+    if (!jl_has_free_typevars(declared) && !jl_isa(r, declared))
+        jl_type_error("cfunction", declared, r);
+    uint64_t ret = 0;
+    if (boxed_result)
+        ret = (uint64_t)(uintptr_t)r;
+    else if (sret != NULL)
+        memcpy(sret, jl_data_ptr(r), jl_datatype_size(rt));
+    else if (rc.kind == JL_FFI_SCALAR)
+        memcpy(&ret, jl_data_ptr(r), jl_datatype_size(rt));
+    ct->world_age = last_age;
+    // the result stays rooted through the transition, which is a safepoint
+    jl_gc_unsafe_leave(ct->ptls, gc_state);
+    JL_GC_POP();
+    return ret;
 }
 #endif
 
@@ -959,4 +1535,7 @@ void jl_init_runtime_ccall(void)
     JL_MUTEX_INIT(&libmap_lock, "libmap_lock");
     strhash_new(&libMap, 16);
     uv_mutex_init(&trampoline_lock);
+#if defined(_CPU_WASM_)
+    uv_mutex_init(&jl_ffi_lock);
+#endif
 }
