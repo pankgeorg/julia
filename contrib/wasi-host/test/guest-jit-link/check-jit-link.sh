@@ -51,6 +51,7 @@ python3 "$here/malformed-objects.py" "$obj/control.o" "$obj"
 "$sdk/clang++" "${target[@]}" -o "$out/control-fixed-$width.wasm" "$obj/control-main.o" "$obj/link.o" \
     "$llvm/lib/"libLLVM*.a -Wl,--export-table "${link[@]}"
 "${host[@]}" "$out/control-fixed-$width.wasm" control exhausted
+"$node" "$here/host-shape.mjs" "$width"
 
 if [[ -z ${WASI_JULIA_IMAGE:-} ]]; then
     exit 0
