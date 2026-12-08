@@ -389,6 +389,10 @@ static const char opts_hidden[] =
     "                                               sanitizers.\n"
 ;
 
+#ifdef _OS_WASI_
+int jl_wasm_seed;
+#endif
+
 JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
 {
     // ensure the defaults are in place before parsing over them; a no-op when
@@ -450,6 +454,9 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
            opt_experimental_features,
            opt_compress_sysimage,
            opt_target_sanitize,
+#ifdef _OS_WASI_
+           opt_output_wasm_seed,
+#endif
     };
     static const char* const shortopts = "+vhqH:e:E:L:J:C:it:p:O:g:m:P:";
     static const struct option longopts[] = {
@@ -513,6 +520,9 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
         { "bind-to",         required_argument, 0, opt_bind_to },
         { "lisp",            no_argument,       0, 1 },
         { "image-codegen",   no_argument,       0, opt_image_codegen },
+#ifdef _OS_WASI_
+        { "output-wasm-seed", no_argument,      0, opt_output_wasm_seed },
+#endif
         { "rr-detach",       no_argument,       0, opt_rr_detach },
         { "strip-metadata",  no_argument,       0, opt_strip_metadata },
         { "strip-ir",        no_argument,       0, opt_strip_ir },
@@ -930,6 +940,11 @@ restart_switch:
             jl_options.outputunoptbc = optarg;
             if (!jl_options.image_file_specified) jl_options.image_file = NULL;
             break;
+#ifdef _OS_WASI_
+        case opt_output_wasm_seed:
+            jl_wasm_seed = 1;
+            break;
+#endif
         case opt_output_o:
             jl_options.outputo = optarg;
             if (!jl_options.image_file_specified) jl_options.image_file = NULL;
@@ -1174,6 +1189,15 @@ restart_switch:
     }
     jl_options.code_coverage = codecov;
     jl_options.malloc_log = malloclog;
+#ifdef _OS_WASI_
+    if (jl_wasm_seed && jl_options.strip_ir)
+        jl_error("--output-wasm-seed is incompatible with --strip-ir");
+    if (jl_wasm_seed && (!jl_options.outputunoptbc || !jl_options.outputji ||
+            jl_options.image_file_specified || jl_options.incremental ||
+            jl_options.compress_sysimage || jl_options.trim != JL_TRIM_NO ||
+            jl_options.outputo || jl_options.outputbc || jl_options.outputasm))
+        jl_error("--output-wasm-seed requires --output-unopt-bc and --output-ji for a fresh, uncompressed system image");
+#endif
     bool_t emit_native = jl_options.outputo || jl_options.outputbc ||
                          jl_options.outputunoptbc || jl_options.outputasm;
     if (jl_options.compress_sysimage && !emit_native && jl_options.outputji) {
