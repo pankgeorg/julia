@@ -570,11 +570,17 @@ USE_INTEL_JITEVENTS ?= 0
 endif # OS Linux
 
 ifeq ($(OS), WASI)
-# No code generator in the module: Julia code runs from the image or in the interpreter.
-# JULIACODEGEN=LLVM builds the code generator without a JIT, as a static archive
-# (libjulia-codegen.a) that emits unoptimized bitcode for another process to compile.
+# The default command runs code from the image and the interpreter.
+# JULIACODEGEN=LLVM without runtime code generation builds the IR producer.
 JULIACODEGEN ?= none
 JULIACODEGEN_JIT ?= 0
+WASM_RUNTIME_CODEGEN ?= 0
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+override JULIACODEGEN := LLVM
+override JULIACODEGEN_JIT := 0
+override LLVM_WASI_CODEGEN := 1
+override USE_LLVM := 1
+endif
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
 # Node runs the link-time FFI generators and the WASI launcher.
@@ -591,8 +597,8 @@ wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supp
 else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
 wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
 else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
-ifneq ($(JULIACODEGEN),LLVM)
-wasi_image_error := The compiler-free WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+ifneq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),LLVM_0)
+wasi_image_error := The $(if $(filter 1,$(WASM_RUNTIME_CODEGEN)),runtime-codegen,compiler-free) WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
 endif
 endif
 # Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
@@ -606,6 +612,17 @@ LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMP
 	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
 	LLVMMCParser LLVMTextAPI LLVMBitReader LLVMAsmParser LLVMMC LLVMCore LLVMDebugInfoDWARFLowLevel \
 	LLVMBinaryFormat LLVMRemarks LLVMTargetParser LLVMBitstreamReader LLVMSupport LLVMDemangle
+LLVM_WASI_CODEGEN ?= 0
+ifeq ($(LLVM_WASI_CODEGEN),1)
+LLVM_WASI_TARGETS := WebAssembly
+LLVM_WASI_LIBS += LLVMPasses LLVMWebAssemblyCodeGen LLVMWebAssemblyDesc LLVMWebAssemblyInfo \
+	LLVMWebAssemblyUtils LLVMTarget LLVMCodeGen LLVMCodeGenTypes LLVMSelectionDAG LLVMGlobalISel \
+	LLVMMIRParser LLVMAsmPrinter LLVMAggressiveInstCombine LLVMInstCombine LLVMScalarOpts LLVMipo \
+	LLVMVectorize LLVMInstrumentation LLVMIRPrinter LLVMObjCARCOpts LLVMCoroutines LLVMCFGuard \
+	LLVMHipStdPar LLVMFrontendOpenMP LLVMFrontendOffloading LLVMFrontendOpenACC LLVMFrontendAtomic \
+	LLVMFrontendDriver LLVMFrontendDirective LLVMCGData LLVMObjectYAML LLVMSandboxIR
+LLVM_WASI_LIBS := $(sort $(LLVM_WASI_LIBS))
+endif
 override USE_CROSS_FLISP := 1
 # Host tools use their own configuration and share the target build's jobserver.
 host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \
