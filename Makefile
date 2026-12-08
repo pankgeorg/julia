@@ -167,6 +167,7 @@ endif
 julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$* \
 		WASI_IMAGE_OBJECTS="$(abspath $(WASI_IMAGE_OBJECTS))" WASI_IMAGE_MANIFEST="$(abspath $(WASI_IMAGE_MANIFEST))"
+include $(JULIAHOME)/cli/wasm-image.mk
 else
 julia-debug julia-release : julia-% : julia-sysimg-% julia-src-% julia-symlink julia-libccalltest \
                                       julia-libccalllazyfoo julia-libccalllazybar julia-libllvmcalltest julia-base-cache
