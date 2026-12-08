@@ -7666,17 +7666,17 @@ static Value *get_current_task(jl_codectx_t &ctx)
 // being the statement running, 1 on entry (stackwalk.c). Before anything is
 // written to its linear frame, the function calls jl_wasm_stack_check (task.c),
 // which compares the bottom of the whole frame with the stack limit
-// (julia_internal.h); the record pads the frame to meter the function's engine
-// stack (JL_WASM_FRAME_BYTES).
-#define JL_WASM_FRAME_BYTES 256
-
+// (julia_internal.h). The record's alloca carries !julia.wasm_frame: once the
+// function is compiled to wasm it is grown so that the linear frame meters the
+// function's engine frame (aotcompile.cpp, size_wasm_frames).
 static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
 {
     Type *T_size = ctx.types().T_size;
     unsigned ptrsz = ctx.types().sizeof_ptr;
     Align align(ptrsz);
-    AllocaInst *rec = emit_static_alloca(ctx, ArrayType::get(T_size, JL_WASM_FRAME_BYTES / ptrsz), align, false);
+    AllocaInst *rec = emit_static_alloca(ctx, ArrayType::get(T_size, 4), align, false);
     setName(ctx.emission_context, rec, "wasm_frame");
+    rec->setMetadata("julia.wasm_frame", MDNode::get(ctx.builder.getContext(), {}));
     ctx.wasm_frame = rec;
     auto slot = [&](unsigned i) { return ctx.builder.CreateConstInBoundsGEP1_32(T_size, rec, i); };
     ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 1) | 1), slot(0), align);
