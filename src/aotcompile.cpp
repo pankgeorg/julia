@@ -2326,6 +2326,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         auto &C = M.getContext();
         M.setModuleFlag(Module::Error, "julia.cpu", MDString::get(C, CPU));
         M.setModuleFlag(Module::Error, "julia.cpu.features", MDString::get(C, Features));
+        // binds every member to the heap written with it (the checksum in its header)
+        M.setModuleFlag(Module::Error, "julia.image.checksum",
+                        ConstantInt::get(Type::getInt32Ty(C), checksum));
         applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
     };
 
