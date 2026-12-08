@@ -613,7 +613,7 @@ end
 
 getuid() = ccall(:jl_getuid, Culong, ())
 geteuid() = ccall(:jl_geteuid, Culong, ())
-getegid() = Sys.iswindows() ? Culong(-1) : ccall(:getegid, Culong, ())
+getegid() = Sys.iswindows() ? Culong(-1) : Culong(ccall(:getegid, Cuint, ()))
 
 # Include dlopen()/dlpath() code
 include("libdl.jl")
