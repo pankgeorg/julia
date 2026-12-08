@@ -3767,6 +3767,10 @@ static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_a
     write_mod_list(f, mod_array);
 }
 
+#ifdef _OS_WASI_
+extern int jl_wasm_seed;
+#endif
+
 JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *worklist,
                                              bool_t emit_split, bool_t compress, ios_t **s,
                                              jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT,
@@ -3790,6 +3794,15 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
     // Collect and infer the code to store in the image.
     // A sysimage is inferred when its native code is emitted, a package image always.
     int external_linkage = worklist != NULL; // package images link to the code of other images
+#ifdef _OS_WASI_
+    if (jl_wasm_seed) {
+        assert(_native_data && !worklist);
+        // Emit the image descriptor without collecting code. Keep the live caches
+        // and compiler hooks, as when saving an image with only --output-ji.
+        collected = (jl_value_t*)jl_svec2(jl_an_empty_vec_any, jl_an_empty_vec_any);
+    }
+    else
+#endif
     if (worklist || _native_data != NULL) {
         int trim = 0, all = 0;
         jl_array_t *newmodules = NULL, *allmodules = NULL;
