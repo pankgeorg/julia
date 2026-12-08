@@ -114,7 +114,7 @@ wasi_headers_z := zlib.h
 wasi_headers_zstd := zstd.h zdict.h zstd_errors.h
 wasi_flags_utf8proc := -DUTF8PROC_STATIC
 wasi_flags_pcre2-8 := -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
-wasi_flags_dSFMT := -DDSFMT_MEXP=19937
+wasi_flags_dSFMT := -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB
 wasi_flags_zstd := -DZSTD_STATIC_LINKING_ONLY
 wasi_declarations = $(WASI_NODE) $(wasi_declare) --cc $(firstword $(CC)) --names $<
 wasi_cc_args := $(wordlist 2,$(words $(CC)),$(CC))

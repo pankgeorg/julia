@@ -19,7 +19,7 @@
 // 'd' f64), the letters of the parameters, and for a variadic function '.' after
 // the fixed ones, standing for the pointer the variable arguments are passed
 // through. A name is left out, its declaration not known, when nothing declares
-// it, when a header defines it inline, when a parameter has no wasm value type,
+// it, when a header only defines a private inline copy, when a parameter has no wasm value type,
 // or when it is found with two different types. CFLAGS select the target
 // (--target=wasm32-* or wasm64-*) and the include paths and macros the headers
 // and sources need.
@@ -97,6 +97,12 @@ function irType(before, params) {
   return type + (variadic ? '.' : '');
 }
 
+function externalDefinition(line) {
+  const m = line.match(/^define (.*?)@("?)([^\s"(]+)\2\((.*)\)[^(){}]*\{$/);
+  if (!m || /\b(internal|private|available_externally|linkonce|linkonce_odr)\b/.test(m[1])) return null;
+  return [m[3], irType(m[1], m[4].replace(/ %[\w.]+/g, ''))];
+}
+
 const found = new Map(), conflicting = new Set();
 function record(name, type) {
   if (!wanted.has(name)) return;
@@ -142,7 +148,7 @@ try {
       renameSync(depfile + '.tmp', depfile);
     }
     const lines = ir.stdout.split('\n');
-    const target = new Map(), declarations = new Map(), defined = new Set();
+    const target = new Map(), declarations = new Map();
     for (let i = 0; i < lines.length; i++) {
       let m = lines[i].match(/^define .*@jl_ffi_decl_(\d+)\(\)/);
       if (m) {
@@ -154,13 +160,12 @@ try {
       }
       m = lines[i].match(/^declare (.*?)@("?)([^\s"(]+)\2\((.*)\)[^)]*$/);
       if (m) { declarations.set(m[3], irType(m[1], m[4])); continue; }
-      m = lines[i].match(/^define .*@("?)([^\s"(]+)\1\(/);
-      if (m) defined.add(m[2]);
+      const def = externalDefinition(lines[i]);
+      if (def) declarations.set(...def);
     }
     for (let k = 0; k < declared.length; k++) {
       const fn = target.get(k);
-      // a header's inline definition is not the function the library defines
-      if (fn === undefined || defined.has(fn) || !declarations.has(fn)) continue;
+      if (!declarations.has(fn)) continue;
       record(declared[k], declarations.get(fn));
     }
   }
@@ -168,9 +173,8 @@ try {
     const ir = compile(file, ['-S', '-emit-llvm', '-O0', '-Xclang', '-disable-llvm-passes', '-o', '-']);
     if (ir.status !== 0) throw new Error(`${file} does not compile:\n${ir.stderr.slice(0, 4000)}`);
     for (const line of ir.stdout.split('\n')) {
-      const m = line.match(/^define (.*?)@("?)([^\s"(]+)\2\((.*)\)[^(){}]*\{$/);
-      if (!m || /\b(internal|private|available_externally|linkonce|linkonce_odr)\b/.test(m[1])) continue;
-      record(m[3], irType(m[1], m[4].replace(/ %[\w.]+/g, '')));
+      const def = externalDefinition(line);
+      if (def) record(...def);
     }
   }
 } finally {
