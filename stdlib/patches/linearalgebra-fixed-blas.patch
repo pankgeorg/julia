@@ -722,10 +722,10 @@ index 15134d9..582ef47 100644
                      Ref{BlasInt}, Ptr{$elty}, Ref{BlasInt},
 diff --git a/src/fixed_blas.jl b/src/fixed_blas.jl
 new file mode 100644
-index 0000000..e118c4f
+index 0000000..eeb5f9b
 --- /dev/null
 +++ b/src/fixed_blas.jl
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,106 @@
 +# This file is a part of Julia. License is MIT: https://julialang.org/license
 +
 +using ..LinearAlgebra: Libdl
@@ -765,9 +765,13 @@ index 0000000..e118c4f
 +    return replace(signature, 'p' => pointer, 'l' => long)
 +end
 +
-+function check_fixed_blas(entries)
++function check_fixed_blas(@nospecialize(entries))
 +    BlasInt === Int64 || error("Fixed BLAS provider requires ILP64")
-+    index = Dict{Symbol,String}(entries)
++    index = Dict{Symbol,String}()
++    sizehint!(index, length(entries))
++    for (name, signature) in entries
++        index[name] = signature
++    end
 +    length(index) == length(entries) || error("Fixed BLAS provider has duplicate symbols")
 +    for (name, signature) in index
 +        endswith(string(name), "64_") || error("Invalid fixed BLAS symbol: $name")
