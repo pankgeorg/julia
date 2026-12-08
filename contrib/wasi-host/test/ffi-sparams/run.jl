@@ -3,6 +3,7 @@
 using .CallbackTypes: Box, HoldsBox, Tag, Word, word, bits, make_ref, make_boxed_ref, make_arg, make_ret,
     call_ref32, call_ref64, call_ref_any, call_ref_box, call_ref_holds_box, call_arg1, call_arg2,
     call_ret, call_variadic, string_n, make_bare_ret, call_bare_ret, call_noreturn
+using .CallbackTypes: make_transform, decompose, make_work, run_work
 
 @assert ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
 let world = ccall(:jl_get_world_counter, UInt, ())
@@ -59,6 +60,12 @@ let ptr = make_bare_ret(Tag{Union{}}())
     catch err
         err === :callback_noreturn
     end
+end
+let out = Base.RefValue(UInt32(0))
+    @assert decompose(make_transform(UInt32(1)), out) == 1
+    @assert out[] == UInt32(66)
+    run_work(make_work(out, UInt32(42)))
+    @assert out[] == UInt32(42)
 end
 @assert Core.sizeof(string_n(UInt(3))) == 3
 @assert call_variadic() > 0

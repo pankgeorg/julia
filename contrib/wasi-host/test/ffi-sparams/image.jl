@@ -50,6 +50,23 @@ call_ret(f) = ccall(f, Word{3}, ())
 call_bare_ret(f, x::UInt32) = ccall(f, Word{3}, (UInt32,), x)
 call_noreturn(f) = ccall(f, Cvoid, (UInt32,), UInt32(0))
 
+make_transform(offset::UInt32) = x -> x + offset
+apply_transform(codepoint::UInt32, f) = f(codepoint)::UInt32
+function decompose(f::F, out) where F
+    src = ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), "A")
+    cb = Base.@cfunction(apply_transform, UInt32, (UInt32, Ref{F}))
+    return ccall(:utf8proc_decompose_custom, Int,
+                 (Ptr{UInt8}, Int, Ptr{UInt32}, Int, Base.Cint, Ptr{Cvoid}, Ptr{F}),
+                 src, 1, out, 1, Base.Cint(0), cb, Base.RefValue(f))
+end
+
+make_work(result, x) = () -> (result[] = x; nothing)
+apply_work(f) = (f(); nothing)
+function run_work(f::F) where F
+    cb = Base.@cfunction(apply_work, Cvoid, (Ref{F},))
+    ccall(cb, Cvoid, (Ptr{Cvoid},), Base.RefValue{Any}(f))
+end
+
 Core.eval(CallbackTypes, :(string_n(n::Integer) = $(Expr(:foreigncall, QuoteNode(:jl_alloc_string),
     Ref{String}, Core.svec(UInt), 0, QuoteNode((:ccall, 0x04ee, false)), :(Base.convert(UInt, n))))))
 
@@ -60,7 +77,9 @@ end
 
 const templates = ((make_ref, Tuple{Tag{Int32}}), (make_boxed_ref, Tuple{Tag{Box{Int32}}}),
                    (make_arg, Tuple{Tag{Word{1}}}), (make_ret, Tuple{UInt8,Tag{Word{3}}}),
-                   (make_bare_ret, Tuple{Tag{Union{}}}), (string_n, Tuple{UInt}))
+                   (make_bare_ret, Tuple{Tag{Union{}}}), (string_n, Tuple{UInt}),
+                   (decompose, Tuple{typeof(make_transform(UInt32(1))),Base.RefValue{UInt32}}),
+                   (run_work, Tuple{typeof(make_work(Base.RefValue(UInt32(0)), UInt32(42)))}))
 const specializations = (
     Tuple{typeof(make_ref),Tag{Int64}}, Tuple{typeof(make_arg),Tag{Word{2}}},
     Tuple{typeof(make_ret),Int32,Tag{Word{3}}},
