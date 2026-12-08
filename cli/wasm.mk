@@ -108,11 +108,12 @@ $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $(wasi_work)/roots.sources > $@
 # Generated BigInt and BigFloat wrappers construct names from the public C APIs.
-wasi_root_decl := $(wasi_work)/stdio.decl
+wasi_libc_root_decl := $(addprefix $(wasi_work)/,stdio.decl inet.decl)
+wasi_root_decl := $(wasi_libc_root_decl) $(wasi_work)/z.decl
 wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
-		--root-declarations $(wasi_root_decl) --numeric-sources $(wasi_numeric_sources) > $@
+		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(wasi_numeric_sources) > $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \
@@ -132,15 +133,18 @@ wasi_flags_zstd := -DZSTD_STATIC_LINKING_ONLY
 wasi_declarations = $(WASI_NODE) $(wasi_declare) --cc $(firstword $(CC)) --names $<
 wasi_cc_args := $(wordlist 2,$(words $(CC)),$(CC))
 wasi_cxx_args := $(wordlist 2,$(words $(CXX)),$(CXX))
-wasi_header_decls := $(filter-out $(wasi_work)/julia.decl,$(wasi_wanted)) $(wasi_work)/stdio.decl
+wasi_header_decls := $(filter-out $(wasi_work)/julia.decl,$(wasi_wanted)) $(wasi_libc_root_decl)
 # Libc.FILE exposes a FILE* to Julia callers of the SDK's stdio API.
 $(wasi_work)/stdio.decl: $(wasi_work)/libc.functions $(wasi_declare) $(wasi_rules)
 	$(wasi_declarations) --depfile $@.d --dep-target $@ --include '<stdio.h>' \
 		-- $(wasi_cc_args) $(JCPPFLAGS) > $@
+$(wasi_work)/inet.decl: $(wasi_work)/libc.functions $(wasi_declare) $(wasi_rules)
+	$(wasi_declarations) --depfile $@.d --dep-target $@ --include '<arpa/inet.h>' \
+		-- $(wasi_cc_args) $(JCPPFLAGS) > $@
 $(wasi_work)/libc.decl: $(wasi_work)/libc.functions $(wasi_declare) $(wasi_rules)
 	$(wasi_declarations) --depfile $@.d --dep-target $@ \
 		$(foreach h,$(wasi_libc_headers),--probe-include '<$(h)>') -- $(wasi_cc_args) $(JCPPFLAGS) -D_GNU_SOURCE > $@
-$(filter-out $(wasi_work)/libc.decl $(wasi_work)/stdio.decl,$(wasi_header_decls)): $(wasi_work)/%.decl: $(wasi_work)/%.functions $(wasi_declare) $(wasi_rules)
+$(filter-out $(wasi_work)/libc.decl $(wasi_libc_root_decl),$(wasi_header_decls)): $(wasi_work)/%.decl: $(wasi_work)/%.functions $(wasi_declare) $(wasi_rules)
 	$(wasi_declarations) --depfile $@.d --dep-target $@ \
 		$(foreach h,$(wasi_headers_$*),--include '<$(h)>') -- $(wasi_cc_args) $(JCPPFLAGS) \
 		-I$(build_includedir) $(wasi_flags_$*) > $@
