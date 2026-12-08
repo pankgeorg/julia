@@ -99,10 +99,10 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..4f7d2857
+index 00000000..45baadab
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,84 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -178,6 +178,9 @@ index 00000000..4f7d2857
 + * with errno set. */
 +UV_EXTERN int uv_wasi_dup(int fd);
 +UV_EXTERN int uv_wasi_dup2(int fd, int newfd);
++/* A zero lease duplicates fd and acquires its new slot's lease. A nonzero
++ * lease checks that fd still has that lease. */
++UV_EXTERN int uv_wasi_fd_lease(int fd, uint64_t* lease);
 +
 +/* Give active file watchers one host turn before UV_RUN_NOWAIT.
 + * The caller must be suspendable. Returns 1 if it yielded, 0 otherwise. */
@@ -1313,10 +1316,10 @@ index 00000000..009aafda
 +}
 diff --git a/src/unix/wasi-host.h b/src/unix/wasi-host.h
 new file mode 100644
-index 00000000..3965a896
+index 00000000..29ea51ca
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,642 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1663,7 +1666,10 @@ index 00000000..3965a896
 +  UV__WASI_OP_IFADDRS = 39,
 +  /* see uv__wasi_mcast_req_t -> {} ; multicast membership and interface
 +   * of a datagram socket. */
-+  UV__WASI_OP_MCAST = 40
++  UV__WASI_OP_MCAST = 40,
++  /* {lease u64, fd i32, pad} -> same layout when acquiring (lease zero).
++   * A nonzero lease checks ownership of the slot and returns -EBADF if lost. */
++  UV__WASI_OP_FD_LEASE = 43
 +};
 +
 +typedef struct {
@@ -2507,10 +2513,10 @@ index 00000000..314ea8f5
 +}
 diff --git a/src/unix/wasi-syscalls.c b/src/unix/wasi-syscalls.c
 new file mode 100644
-index 00000000..ce1fe010
+index 00000000..cd0e0165
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.c
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1206 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2839,6 +2845,25 @@ index 00000000..ce1fe010
 +
 +int uv_wasi_dup2(int fd, int newfd) {
 +  return uv__wasi_dup2(fd, newfd);
++}
++
++
++int uv_wasi_fd_lease(int fd, uint64_t* lease) {
++  struct {
++    uint64_t lease;
++    int32_t fd;
++    uint32_t pad;
++  } req = { *lease, fd, 0 }, res;
++  int r;
++
++  r = uv__wasi_io(UV__WASI_OP_FD_LEASE, &req, sizeof(req), &res, sizeof(res));
++  if (r < 0)
++    return uv__wasi_ret(r);
++  if (*lease == 0) {
++    *lease = res.lease;
++    return res.fd;
++  }
++  return fd;
 +}
 +
 +

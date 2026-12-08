@@ -23,6 +23,7 @@ struct mapping {
     off_t offset;
     struct stat file;
     int fd;
+    uint64_t lease;
     int source_fd;
     int shared_file;
     int *unmap_result;
@@ -96,7 +97,7 @@ static int flush_mapping(struct mapping *m, size_t start, size_t length)
         return 0;
 
     struct stat st;
-    if (fstat(m->fd, &st) < 0)
+    if (uv_wasi_fd_lease(m->fd, &m->lease) < 0 || fstat(m->fd, &st) < 0)
         return -1;
     if (!same_file(&m->file, &st) || st.st_size != m->file.st_size)
         return mapping_error(EBUSY);
@@ -236,7 +237,7 @@ void *__wrap_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t 
         if (!m->original)
             goto fail;
         memcpy(m->original, data, backed);
-        m->fd = uv_wasi_dup(fd);
+        m->fd = uv_wasi_fd_lease(fd, &m->lease);
         if (m->fd < 0)
             goto fail;
         if (!registered) {
@@ -286,7 +287,7 @@ static int unmap(void *addr, size_t length, int finalizing)
             return mapping_error(ENOTSUP);
         int error = flush_mapping(m, 0, length) < 0 ? errno : 0;
         *link = m->next;
-        if (m->fd >= 0)
+        if (m->fd >= 0 && uv_wasi_fd_lease(m->fd, &m->lease) >= 0)
             __real_close(m->fd);
         if (finalizing) {
             if (m->unmap_result) {

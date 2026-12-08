@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <uv.h>
+#include <wasi/api.h>
 
 static int open_file(int flags)
 {
@@ -29,6 +31,61 @@ static void map_fails(int fd, size_t length, int prot, int flags, off_t offset, 
 {
     CHECK(mmap(NULL, length, prot, flags, fd, offset) == MAP_FAILED);
     CHECK_EQ(errno, error);
+}
+
+static void check_descriptor_ownership(void)
+{
+    int source = open_file(O_RDWR | O_TRUNC);
+    CHECK_EQ(write(source, "a", 1), 1);
+    int duplicate = uv_wasi_dup(source);
+    CHECK(duplicate >= 0);
+    int rw = PROT_READ | PROT_WRITE;
+    char *data = mmap(NULL, 1, rw, MAP_SHARED, source, 0);
+    CHECK(data != MAP_FAILED);
+    data[0] = 'b';
+    CHECK_EQ(close(duplicate), 0);
+    CHECK_EQ(byte_at(source, 0), 'a');
+    CHECK_EQ(munmap(data, 1), 0);
+    CHECK_EQ(byte_at(source, 0), 'b');
+
+    duplicate = uv_wasi_dup(source);
+    CHECK(duplicate >= 0);
+    data = mmap(NULL, 1, rw, MAP_SHARED, source, 0);
+    CHECK(data != MAP_FAILED);
+    data[0] = 'c';
+    CHECK_EQ(close(source), 0);
+    CHECK_EQ(byte_at(duplicate, 0), 'c');
+    data[0] = 'd';
+    CHECK_EQ(close(duplicate), 0);
+    CHECK_EQ(munmap(data, 1), 0);
+    source = open_file(O_RDWR);
+    CHECK_EQ(byte_at(source, 0), 'd');
+
+    for (int same_inode = 0; same_inode <= 1; same_inode++) {
+        int retained = uv_wasi_dup(source);
+        CHECK(retained >= 0);
+        CHECK_EQ(close(retained), 0);
+        data = mmap(NULL, 1, rw, MAP_SHARED, source, 0);
+        CHECK(data != MAP_FAILED);
+        data[0] = 'e';
+        if (same_inode) {
+            CHECK_EQ(uv_wasi_dup2(source, retained), retained);
+        }
+        else {
+            int replacement = open("replacement.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+            CHECK(replacement >= 0);
+            CHECK_EQ(write(replacement, "z", 1), 1);
+            CHECK_EQ(__wasi_fd_renumber(replacement, retained), 0);
+        }
+        CHECK_EQ(munmap(data, 1), -1);
+        CHECK_EQ(errno, EBADF);
+        CHECK_EQ(byte_at(retained, 0), same_inode ? 'd' : 'z');
+        CHECK_EQ(close(retained), 0);
+        CHECK_EQ(byte_at(source, 0), 'd');
+    }
+    CHECK_EQ(close(source), 0);
+    CHECK_EQ(unlink("replacement.bin"), 0);
+    puts("ok descriptor close orders and replacement slots");
 }
 
 int main(int argc, char **argv)
@@ -145,6 +202,7 @@ int main(int argc, char **argv)
     CHECK_EQ(close(reader), 0);
     CHECK_EQ(close(alias), 0);
     CHECK_EQ(unlink("mapping-alias.bin"), 0);
+    check_descriptor_ownership();
     CHECK_EQ(unlink("mapping.bin"), 0);
     puts("ok private and anonymous mappings");
     return 0;
