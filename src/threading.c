@@ -847,7 +847,10 @@ void jl_init_threading(void)
     jl_check_tls();
 #elif defined(_CPU_WASM_)
     // wasm has no thread pointer, so a thread-local variable's offset is its
-    // address: compiled code reads the current gcstack at jl_tls_offset.
+    // address: code compiled for a thread pointer (images retargeted from
+    // another platform) reads the current gcstack at jl_tls_offset. Code
+    // generated for wasm calls the getter instead (llvm-ptls.cpp); plan step W2,
+    // which builds images with it, removes this.
     {
         jl_get_pgcstack_func_t getter;
         jl_pgcstack_key_t key;
