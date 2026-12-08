@@ -60,7 +60,7 @@ using namespace llvm;
 
 #ifdef _OS_WINDOWS_
 #include <windows.h>
-#else
+#elif !defined(_OS_WASI_)
 #include <semaphore.h>
 #include <fcntl.h>
 #endif
@@ -80,6 +80,16 @@ using namespace llvm;
 // phase's first codegen thread. The pool is elastic (see add_output), letting a
 // lone worker expand to all cores while concurrent workers share the budget.
 namespace {
+#ifdef _OS_WASI_
+// A WebAssembly module shares no CPU budget with other processes.
+struct JobserverClient {
+    bool open() { return false; }
+    bool active() const { return false; }
+    unsigned acquire(unsigned) { return 0; }
+    void release(unsigned) {}
+    void close() {}
+};
+#else
 struct JobserverClient {
 #ifdef _OS_WINDOWS_
     HANDLE sem = NULL;
@@ -144,6 +154,7 @@ struct JobserverClient {
 #endif
     }
 };
+#endif
 } // namespace
 
 STATISTIC(CreateNativeCalls, "Number of jl_create_native calls made");
