@@ -826,7 +826,7 @@ ifeq ($(JULIACODEGEN)_$(XC_HOST),LLVM_)
 .PHONY: julia-image
 julia-image: $(build_bindir)/julia-image$(EXE)
 
-$(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED
+$(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
 $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
