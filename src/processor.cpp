@@ -428,11 +428,33 @@ static void enable_float_abi_features(std::string &features) JL_NOTSAFEPOINT
 static void enable_float_abi_features(std::string &) JL_NOTSAFEPOINT {}
 #endif
 
+// A target without named features (an architecture with only the fallback
+// tables) resolves to its explicit features after an empty entry, which LLVM
+// rejects in a feature string.
+static void drop_empty_features(std::string &features) JL_NOTSAFEPOINT
+{
+    std::string out;
+    size_t start = 0;
+    while (start <= features.size()) {
+        size_t end = features.find(',', start);
+        if (end == std::string::npos)
+            end = features.size();
+        if (end > start) {
+            if (!out.empty())
+                out += ',';
+            out.append(features, start, end - start);
+        }
+        start = end + 1;
+    }
+    features = std::move(out);
+}
+
 // Apply Julia's adjustments to the LLVM feature string of a resolved target.
 // Every target whose features reach code generation (the JIT, multiversioning
 // clones, `@cpu_supports` CPU models) goes through this.
 static void finalize_codegen_target(tp::LLVMTargetSpec &spec) JL_NOTSAFEPOINT
 {
+    drop_empty_features(spec.cpu_features);
     disable_native_bf16_codegen(spec.cpu_features);
     enable_float_abi_features(spec.cpu_features);
 }
