@@ -711,7 +711,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
     constexpr unsigned nativeFPConvertBits = 64;
 #endif
     jl_init_llvm_codegen_options(debuglevel, wasm ? 128 : nativeFPConvertBits,
-                                 ArrayRef(args).take_front(wasm ? 3 : 1), nullptr);
+                                 ArrayRef(args).take_front(wasm ? 3 : 1), "JULIA_LLVM_ARGS");
     auto machine = check(createAOTTargetMachine(triple, cpu, features, TargetOptions(), optlevel));
     validateTargetFeatures(*machine, features);
     auto dataLayout = jl_create_datalayout(*machine);
