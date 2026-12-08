@@ -1603,6 +1603,40 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
 
 const int fc_args_start = 6;
 
+#ifdef _OS_WASI_
+static bool wasm_check_variadic_callee(jl_codectx_t &ctx, const native_sym_arg_t &symarg)
+{
+    if (!symarg.f_name || (symarg.f_lib_expr && !symarg.f_lib))
+        return true;
+    const char *name = symarg.f_lib;
+    if (name == JL_EXE_LIBNAME || name == JL_LIBJULIA_INTERNAL_DL_LIBNAME || name == JL_LIBJULIA_DL_LIBNAME)
+        name = NULL;
+    void *library = name ? jl_linked_library_open(name) : NULL;
+    jl_static_symbol_info_t info;
+    if ((!name || library) && jl_static_symbol_find(library, symarg.f_name, &info) &&
+            info.is_function && info.signature) {
+        StringRef sig(info.signature);
+        if (!sig.empty() && !sig.ends_with(".") && !sig.ends_with("?")) {
+            std::string msg = std::string("ccall: ") + symarg.f_name + " is declared variadic, but its linked definition is non-variadic";
+            ctx.builder.getContext().emitError(msg);
+            emit_error(ctx, msg);
+            return false;
+        }
+    }
+
+    // An indirect call has no symbol relocation for the linker to check.
+    // Preserve the library and symbol for the final module's FFI descriptor.
+    std::string target = name ? name : "";
+    target += '\0';
+    target += symarg.f_name;
+    target += '\0';
+    auto &C = ctx.builder.getContext();
+    jl_Module->getOrInsertNamedMetadata("wasm.custom_sections")->addOperand(
+            MDNode::get(C, {MDString::get(C, "julia.ccall.variadic"), MDString::get(C, target)}));
+    return true;
+}
+#endif
+
 // Expr(:foreigncall, pointer, rettype, (argtypes...), nreq, gc_safe, [cconv | (cconv, effects)], args..., roots...)
 static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
@@ -1632,6 +1666,12 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     std::tie(cc, llvmcall) = convert_cconv(cc_sym);
 
     interpret_foreignsymbol(ctx, symarg, args[1]);
+#ifdef _OS_WASI_
+    if (nreqargs && !llvmcall && ctx.emission_context.TargetTriple.isWasm() && !wasm_check_variadic_callee(ctx, symarg)) {
+        JL_GC_POP();
+        return jl_cgval_t();
+    }
+#endif
     const char *&f_name = symarg.f_name;
     const char *&f_lib = symarg.f_lib;
 
