@@ -119,10 +119,10 @@ static inline void msan_unpoison_string(const volatile char *a) JL_NOTSAFEPOINT 
 #endif
 
 #ifndef _OS_WINDOWS_
-    #if defined(_CPU_ARM_) || defined(_CPU_PPC_) || defined(_CPU_WASM_)
+    #if defined(_CPU_ARM_) || defined(_CPU_PPC_)
         #define MAX_ALIGN 8
-    #elif defined(_CPU_AARCH64_) || defined(_CPU_RISCV64_) || defined(_CPU_X86_64_) || defined(_CPU_X86_) || defined(_CPU_PPC64_)
-    // int128 is 16 bytes aligned on aarch64, riscv, x86 and ppc64
+    #elif defined(_CPU_AARCH64_) || defined(_CPU_RISCV64_) || defined(_CPU_X86_64_) || defined(_CPU_X86_) || defined(_CPU_PPC64_) || defined(_CPU_WASM_)
+    // int128 is 16 bytes aligned on aarch64, riscv, x86, ppc64 and wasm
         #define MAX_ALIGN 16
     #elif defined(_P64)
     // Generically we assume MAX_ALIGN is sizeof(void*)
@@ -132,6 +132,14 @@ static inline void msan_unpoison_string(const volatile char *a) JL_NOTSAFEPOINT 
     #endif
 #else
         #define MAX_ALIGN 16
+#endif
+
+// The alignment of a primitive type of `nb` bytes, `nb` a power of two.
+#if defined(_CPU_X86_) && !defined(_OS_WINDOWS_)
+// 32-bit x86 aligns 5 to 8 byte types to 4 bytes, but larger ones to MAX_ALIGN
+#define JL_PRIMITIVE_ALIGN(nb) ((nb) == 8 ? 4 : (nb) > MAX_ALIGN ? MAX_ALIGN : (nb))
+#else
+#define JL_PRIMITIVE_ALIGN(nb) ((nb) > MAX_ALIGN ? MAX_ALIGN : (nb))
 #endif
 
 #ifndef alignof
