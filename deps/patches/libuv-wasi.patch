@@ -43,6 +43,17 @@ index 8fadcced..7e535aad 100644
  else()
    list(APPEND uv_defines _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
    if(NOT CMAKE_SYSTEM_NAME MATCHES "Android|OS390|QNX")
+diff --git a/include/uv.h b/include/uv.h
+--- a/include/uv.h
++++ b/include/uv.h
+@@ -859,4 +859,7 @@
+ UV_EXTERN int uv_tty_set_mode(uv_tty_t*, uv_tty_mode_t mode);
++#if defined(__wasi__)
++UV_EXTERN int uv_tty_get_mode(const uv_tty_t*);
++#endif
+ UV_EXTERN int uv_tty_reset_mode(void);
+ UV_EXTERN int uv_tty_get_winsize(uv_tty_t*, int* width, int* height);
+ UV_EXTERN void uv_tty_set_vterm_state(uv_tty_vtermstate_t state);
 diff --git a/include/uv/unix.h b/include/uv/unix.h
 index bc19426e..85d48401 100644
 --- a/include/uv/unix.h
@@ -494,7 +505,7 @@ index cfd4c7a2..71666891 100644
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1324,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1324,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
  
    return 0;
  }
@@ -503,11 +514,29 @@ index cfd4c7a2..71666891 100644
  
  int uv_os_get_group(uv_group_t* grp, uv_uid_t gid) {
 -#if defined(__ANDROID__) && __ANDROID_API__ < 24
-+#if (defined(__ANDROID__) && __ANDROID_API__ < 24) || defined(__wasi__)
++#if defined(__wasi__)
++  const char name[] = "wasi";
++  char** members;
++
++  if (grp == NULL)
++    return UV_EINVAL;
++  if (gid != UV_WASI_SYNTHETIC_ID)
++    return UV_ENOENT;
++
++  members = uv__malloc(2 * sizeof(*members) + 2 * sizeof(name));
++  if (members == NULL)
++    return UV_ENOMEM;
++  members[0] = memcpy(members + 2, name, sizeof(name));
++  members[1] = NULL;
++  grp->groupname = memcpy(members[0] + sizeof(name), name, sizeof(name));
++  grp->gid = gid;
++  grp->members = members;
++  return 0;
++#elif defined(__ANDROID__) && __ANDROID_API__ < 24
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1579,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1597,36 @@ int uv_cpumask_size(void) {
  #endif
  }
  
@@ -544,7 +573,7 @@ index cfd4c7a2..71666891 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
  
-@@ -1682,6 +1760,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1778,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
  
    return 0;
  }
@@ -641,6 +670,18 @@ index 60a7f0b0..473dcf9d 100644
    struct timespec ts[2];
    ts[0] = uv__fs_to_timespec(req->atime);
    ts[1] = uv__fs_to_timespec(req->mtime);
+@@ -1657,6 +1662,11 @@ static void uv__fs_work(struct uv__work* w) {
+     X(CLOSEDIR, uv__fs_closedir(req));
+     X(READLINK, uv__fs_readlink(req));
+     X(REALPATH, uv__fs_realpath(req));
++#if defined(__wasi__)
++    X(RENAME, req->path[0] == '\0' || req->new_path[0] == '\0'
++              ? (errno = ENOENT, -1) : rename(req->path, req->new_path));
++#else
+     X(RENAME, rename(req->path, req->new_path));
++#endif
+     X(RMDIR, rmdir(req->path));
+     X(SENDFILE, uv__fs_sendfile(req));
 diff --git a/src/unix/internal.h b/src/unix/internal.h
 index 7768c2d0..aec1be39 100644
 --- a/src/unix/internal.h
@@ -3954,7 +3995,7 @@ new file mode 100644
 index 00000000..6afa8a36
 --- /dev/null
 +++ b/src/unix/wasi-tty.c
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,180 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4089,6 +4130,15 @@ index 00000000..6afa8a36
 +  }
 +  tty->mode = mode;
 +  return 0;
++}
++
++
++int uv_tty_get_mode(const uv_tty_t* tty) {
++  if (tty == NULL)
++    return UV_EOF;
++  if (tty->type != UV_TTY)
++    return UV_EINVAL;
++  return tty->mode;
 +}
 +
 +

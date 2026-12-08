@@ -72,6 +72,7 @@ const MAP_ANONYMOUS = Cint(Sys.isbsd() ? 0x1000 : 0x20)
 const F_GETFL       = Cint(3)
 const F_SETFD       = Cint(2)
 const FD_CLOEXEC    = Cint(1)
+const Coff_t        = Sys.KERNEL === :WASI ? Int64 : Int
 
 gethandle(io::IO) = fd(io)
 
@@ -127,7 +128,7 @@ function Base.open(::Type{SharedMemory}, name::AbstractString, size::Integer;
                 # OSX does not support this, and has no equivalent. Therefore, cannot guarantee that reading from or
                 # writing to a memory-mapped region will not kill the process on that platform.
                 @static if !Sys.isapple()
-                    status = ccall(:posix_fallocate, Cint, (OS_HANDLE, Int, Int), io.handle, 0, size) # does not set `errno`
+                    status = ccall(:posix_fallocate, Cint, (OS_HANDLE, Coff_t, Coff_t), io.handle, 0, size) # does not set `errno`
                     status != 0 && systemerror(:posix_fallocate, status)
                 end
             catch e
