@@ -36,7 +36,7 @@ def remove_tree(path):
 def stage(cache, dest):
     recipe = Path(__file__).parent
     patches = {
-        "PureBLAS": ["gaps.patch", "ilp64-pivots.patch", "ilp64-spans.patch", "pureblas-wasi.patch"],
+        "PureBLAS": ["gaps.patch", "ilp64-pivots.patch", "ilp64-spans.patch", "sme-emission.patch", "pureblas-wasi.patch"],
         "CPUSummary": ["cpusummary-wasi.patch"],
         "CpuId": ["cpuid-wasi.patch"],
         "Preferences": ["preferences-wasi.patch"],
