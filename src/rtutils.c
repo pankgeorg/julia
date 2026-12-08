@@ -1632,6 +1632,14 @@ static size_t jl_static_show_x(JL_STREAM *out, jl_value_t *v, struct recur_list 
 
 static size_t jl_static_show_next_(JL_STREAM *out, jl_value_t *v, jl_value_t *prev, struct recur_list *depth, jl_static_show_config_t ctx) JL_NOTSAFEPOINT
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    // Each level of the recursion through jl_static_show_x_ takes up to 256
+    // bytes more engine stack than linear stack (estimated as in
+    // wasm-frames.cpp); at the stack limit the rest is elided.
+    JL_WASM_ENGINE_FRAME_ONLY(256);
+    if (jl_current_task && jl_wasm_stack_exhausted(jl_current_task->ptls))
+        return jl_printf(out, "...");
+#endif
     // helper for showing a typemap list by following the next pointers
     // while being careful about avoiding any recursion due to malformed (circular) references
     if (v == NULL) {
