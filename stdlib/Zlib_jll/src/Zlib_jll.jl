@@ -19,7 +19,7 @@ const libz = LazyLibrary(
         BundledLazyLibraryPath("libz.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libz.1.dylib")
-    elseif Sys.islinux() || Sys.isfreebsd()
+    elseif Sys.islinux() || Sys.isfreebsd() || Sys.KERNEL === :WASI
         BundledLazyLibraryPath("libz.so.1")
     else
         error("Zlib_jll: Library 'libz' is not available for $(Sys.KERNEL)")
