@@ -112,7 +112,7 @@ bool isLowerHex(StringRef value, unsigned digits)
 
 uint64_t parseFingerprint(StringRef value, const Twine &message)
 {
-    uint64_t hash;
+    uint64_t hash = 0;
     require(isLowerHex(value, 16) && !value.getAsInteger(16, hash), message);
     return hash;
 }
