@@ -21,7 +21,9 @@ libzstd_path::String = ""
 zstd_path::String = ""
 zstdmt_path::String = ""
 const libzstd = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libzstd"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libzstd-1.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libzstd.1.dylib")
@@ -81,8 +83,13 @@ function zstdmt(f::Function; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = tr
         f(zstdmt())
     end
 end
-zstd() = adjust_ENV(`$zstd_path`)
-zstdmt() = adjust_ENV(`$zstdmt_path`)
+@static if Sys.KERNEL === :WASI
+    zstd() = error("Zstd_jll: Executable 'zstd' is not available on WASI")
+    zstdmt() = error("Zstd_jll: Executable 'zstdmt' is not available on WASI")
+else
+    zstd() = adjust_ENV(`$zstd_path`)
+    zstdmt() = adjust_ENV(`$zstdmt_path`)
+end
 
 # Function to eagerly dlopen our library and thus resolve all dependencies
 function eager_mode()
@@ -96,6 +103,7 @@ is_available() = true
 
 function __init__()
     global libzstd_path = string(libzstd.path)
+    Sys.KERNEL === :WASI && return nothing
     global zstd_path = joinpath(Sys.BINDIR, Base.PRIVATE_LIBEXECDIR, zstd_exe)
     global zstdmt_path = joinpath(Sys.BINDIR, Base.PRIVATE_LIBEXECDIR, zstdmt_exe)
     global artifact_dir = dirname(Sys.BINDIR)
