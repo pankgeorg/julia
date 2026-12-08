@@ -453,11 +453,12 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
     return 0;
 }
 #elif defined(_OS_WASI_)
-// WASI preview1 cannot duplicate a descriptor: stdio is used as it is, so
-// closing a stdio stream closes the descriptor. Interim until W3, where the
-// event loop owns the stdio descriptors.
+// WASI preview1 cannot duplicate a descriptor; libuv asks the host to.
 static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
-    *dupfd = fd;
+    int r = uv_wasi_dup(fd);
+    if (r < 0)
+        return r;
+    *dupfd = r;
     return 0;
 }
 #else

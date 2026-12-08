@@ -1622,11 +1622,9 @@ void jl_wasm_yield_to_host(void) JL_NOTSAFEPOINT
 {
     if (jl_wasm_current == &jl_wasm_root_execution && !jl_wasm_root_suspendable)
         return;
-    // no operation has this address as its token
-    static char token;
     uint64_t event[3];
     void *sp = __stack_pointer;
-    jl_wasm_host_wait(0, event, 1, (uint64_t)(uintptr_t)&token);
+    jl_wasm_host_wait(0, event, 1, JL_WASM_HOST_NO_OPERATION);
     __stack_pointer = sp;
 }
 

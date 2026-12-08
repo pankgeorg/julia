@@ -1265,6 +1265,27 @@ JL_DLLEXPORT __attribute__((weak)) int gethostname(char *name, size_t len)
     return 0;
 }
 
+// WASI preview1 cannot duplicate a descriptor; libuv asks the host to.
+JL_DLLEXPORT __attribute__((weak)) int dup(int fd)
+{
+    int r = uv_wasi_dup(fd);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    return r;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int dup2(int fd, int newfd)
+{
+    int r = uv_wasi_dup2(fd, newfd);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    return r;
+}
+
 // times == NULL sets both times to now
 JL_DLLEXPORT __attribute__((weak)) int futimes(int fd, const struct timeval times[2])
 {
