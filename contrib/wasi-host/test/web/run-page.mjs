@@ -27,6 +27,14 @@ const caseUrl = q.get('case');
 const kase = await (await fetch(caseUrl)).json();
 const steps = kase.steps ?? [{ exit: 0, timeout: 600 }];
 if (q.has('engineStack')) kase.config.engineStack = Number(q.get('engineStack'));
+// An error's message and where it was thrown (web-run.mjs errorText; this
+// page may fail before that module loads).
+const errorText = (e) => {
+  const text = `${e}`;
+  const stack = e?.stack;
+  if (typeof stack !== 'string' || stack === '') return text;
+  return stack.includes(text) ? stack : `${text}\n${stack}`;
+};
 const stackText = (h) => (h === null ? 'none (no engine_stack export)' : h.measured === null
   ? `${h.bytes} bytes (given)` : `${h.bytes} bytes (measured ${h.measured} in ${h.ms} ms)`);
 const enc = new TextEncoder();
@@ -69,7 +77,7 @@ const exited = new Promise((resolve) => {
       log(`started in the page: ${JSON.stringify(s.times)}; bundles ${s.bundleBytes} bytes; engine stack ${stackText(s.engineStack)}`);
       control = s.sys;
       resolve(await s.run.done);
-    }).catch((e) => { log(`failed to start: ${e?.stack ?? e}`); resolve(-1); });
+    }).catch((e) => { log(`failed to start: ${errorText(e)}`); resolve(-1); });
   } else {
     const w = new Worker(new URL('../../web-worker.mjs', import.meta.url), { type: 'module' });
     terminate = () => w.terminate();

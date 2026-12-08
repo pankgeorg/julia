@@ -14,7 +14,7 @@
 // The worker's JavaScript runs only while the module waits; the embedder
 // ends a module that computes without waiting by terminating the worker.
 
-import { boot } from './web-run.mjs';
+import { boot, errorText } from './web-run.mjs';
 
 let session = null;
 const pending = [];
@@ -41,6 +41,6 @@ self.onmessage = async (e) => {
     const code = await session.run.done;
     postMessage({ type: 'exit', code, times: session.times });
   } catch (err) {
-    postMessage({ type: 'error', message: `${err?.stack ?? err}` });
+    postMessage({ type: 'error', message: errorText(err) });
   }
 };

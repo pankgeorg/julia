@@ -73,6 +73,15 @@ export async function engineStackHint(module, given = null) {
 
 export { INTERRUPT_GRACE } from './instance.mjs';
 
+// An error's message and where it was thrown; not every engine's `stack`
+// includes the message.
+export const errorText = (e) => {
+  const text = `${e}`;
+  const stack = e?.stack;
+  if (typeof stack !== 'string' || stack === '') return text;
+  return stack.includes(text) ? stack : `${text}\n${stack}`;
+};
+
 // Reads the start of the module at `url` until its memory type is known.
 export async function urlIs64(url) {
   const response = await fetch(url);
