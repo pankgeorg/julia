@@ -552,29 +552,32 @@ connect!(sock::TCPSocket, addr::InetAddr) = connect!(sock, addr.host, addr.port)
 
 function wait_connected(x::LibuvStream)
     iolock_begin()
+    io_locked = true
     try
         x.readerror === nothing || throw(x.readerror)
         check_open(x)
         preserve_handle(x)
-        lock(x.cond)
         try
-            while x.status == StatusConnecting
-                iolock_end()
+            while true
+                lock(x.cond)
                 try
+                    x.readerror === nothing || throw(x.readerror)
+                    x.status == StatusConnecting || break
+                    # Ending the I/O lock can throw after releasing it.
+                    io_locked = false
+                    iolock_end()
                     wait(x.cond)
                 finally
                     unlock(x.cond)
-                    iolock_begin()
-                    lock(x.cond)
                 end
+                iolock_begin()
+                io_locked = true
             end
-            x.readerror === nothing || throw(x.readerror)
         finally
-            unlock(x.cond)
             unpreserve_handle(x)
         end
     finally
-        iolock_end()
+        io_locked && iolock_end()
     end
     nothing
 end
