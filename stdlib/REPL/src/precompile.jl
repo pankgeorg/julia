@@ -198,7 +198,7 @@ function repl_workload()
 end
 
 let
-    if Base.generating_output() && Base.JLOptions().use_pkgimages != 0
+    if Sys.KERNEL !== :WASI && Base.generating_output() && Base.JLOptions().use_pkgimages != 0
         # Bare-bones PrecompileTools.jl
         # Do we need latestworld-if-toplevel here
         ccall(:jl_tag_newly_inferred_enable, Cvoid, ())
