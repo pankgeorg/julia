@@ -2808,9 +2808,11 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                 decl_names.invoke = decls->invoke ? decls->invoke->getName() : "";
                 decl_names.specptr = decls->specptr ? decls->specptr->getName() : "";
                 // if compilation succeeded, prepare to return the result
-#ifndef JL_NO_JIT
+#ifdef JL_NO_JIT
                 // Without a JIT there are no resolved addresses to substitute and no optimization
                 // pipeline: the IR is shown as emitted.
+                (void)ct;
+#else
                 if (!jl_options.image_codegen) {
                     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
                     optimizeDLSyms(output.get_module());
