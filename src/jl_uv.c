@@ -1125,6 +1125,13 @@ JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
     return 0;
 }
 
+#elif defined(_OS_WASI_)
+JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
+{
+    (void)handle;
+    (void)on;
+    return 0;
+}
 #endif
 
 JL_DLLEXPORT int jl_has_so_reuseport(void)
