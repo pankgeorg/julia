@@ -7645,7 +7645,7 @@ static Value *get_current_task(jl_codectx_t &ctx)
 // compiled from a CodeInstance links a record into the task's chain of GC
 // frames for as long as it runs: a frame of kind JL_GCFRAME_INTERP holding
 // the CodeInstance as its one root, preceded by a word holding (pc << 1) | 1,
-// pc being the statement running (stackwalk.c). Its address is also checked
+// pc being the statement running, 1 on entry (stackwalk.c). Its address is also checked
 // against the stack limit (julia_internal.h), which the record pads the
 // linear frame to meter (JL_WASM_FRAME_BYTES).
 #define JL_WASM_FRAME_BYTES 256
@@ -7659,7 +7659,7 @@ static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
     setName(ctx.emission_context, rec, "wasm_frame");
     ctx.wasm_frame = rec;
     auto slot = [&](unsigned i) { return ctx.builder.CreateConstInBoundsGEP1_32(T_size, rec, i); };
-    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, 1), slot(0), align);
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 1) | 1), slot(0), align);
     ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 2) | JL_GCFRAME_INTERP), slot(1), align);
     Type *T_ptr = ctx.builder.getPtrTy();
     ctx.wasm_frame_prev = ctx.builder.CreateAlignedLoad(T_ptr, ctx.pgcstack, align, "wasm_frame_prev");
