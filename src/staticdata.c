@@ -2474,6 +2474,12 @@ static size_t jl_read_relocbitmaps(jl_serializer_state *s) JL_CANSAFEPOINT
     const uintptr_t *tags = (const uintptr_t*)(relocs->buf + relocs->bpos);
     const uintptr_t *ptrs = tags + nmap;
     assert((uintptr_t)tags % sizeof(uintptr_t) == 0);
+#ifdef _OS_WASI_
+    size_t object_count = 0;
+    for (size_t i = 0; i < nmap; i++)
+        object_count += __builtin_popcountll(tags[i]);
+    jl_gc_wasi_reserve_image_remset(object_count);
+#endif
     int tags_link_index = 0;
     int ptrs_link_index = 0;
     for (size_t i = 0; i < nmap; i++) {

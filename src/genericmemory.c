@@ -26,6 +26,19 @@ JL_DLLEXPORT char *jl_genericmemory_typetagdata(jl_genericmemory_t *m) JL_NOTSAF
 
 #define MAXINTVAL (((size_t)-1)>>1)
 
+#ifdef _OS_WASI_
+static int try_track_malloced_memory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_CANSAFEPOINT
+{
+    if (jl_gc_try_track_malloced_genericmemory(ptls, m, flags))
+        return 1;
+    JL_GC_PUSH1(&m);
+    jl_gc_collect(JL_GC_FULL);
+    int tracked = jl_gc_try_track_malloced_genericmemory(ptls, m, flags);
+    JL_GC_POP();
+    return tracked;
+}
+#endif
+
 // Leaves the length and the data uninitialized. Before the next safepoint, the caller must set
 // the length, and zero the data if the element type requires it.
 JL_DLLEXPORT jl_genericmemory_t *jl_alloc_genericmemory_unchecked(jl_ptls_t ptls, size_t nbytes, jl_datatype_t *mtype)
@@ -36,6 +49,26 @@ JL_DLLEXPORT jl_genericmemory_t *jl_alloc_genericmemory_unchecked(jl_ptls_t ptls
     char *data;
     jl_genericmemory_t *m;
     int flags = 0;
+#ifdef _OS_WASI_
+    if (!pooled) {
+        m = (jl_genericmemory_t*)jl_gc_alloc(ptls, sizeof(jl_genericmemory_t) + sizeof(void*), mtype);
+        m->length = 0;
+        m->ptr = (char*)m + JL_GENERICMEMORY_INLINE_DATA_OFFSET;
+        JL_GC_PUSH1(&m);
+        data = (char*)jl_gc_malloc_genericmemory_data(nbytes, &flags);
+        if (!try_track_malloced_memory(ptls, m, flags)) {
+            jl_gc_wasi_discard_memory(data, flags);
+            jl_throw(jl_memory_exception);
+        }
+        jl_genericmemory_data_owner_field(m) = (jl_value_t*)m;
+        m->ptr = data;
+        JL_GC_POP();
+        return m;
+    }
+    m = (jl_genericmemory_t*)jl_gc_alloc(ptls, tot, mtype);
+    m->ptr = (char*)m + JL_GENERICMEMORY_INLINE_DATA_OFFSET;
+    return m;
+#else
     if (!pooled) {
         data = (char*)jl_gc_malloc_genericmemory_data(nbytes, &flags);
         tot = sizeof(jl_genericmemory_t) + sizeof(void*);
@@ -50,6 +83,7 @@ JL_DLLEXPORT jl_genericmemory_t *jl_alloc_genericmemory_unchecked(jl_ptls_t ptls
     }
     m->ptr = data;
     return m;
+#endif
 }
 
 static jl_genericmemory_t *_new_genericmemory_(jl_value_t *mtype, size_t nel, int8_t isunion, int8_t zeroinit, size_t elsz) JL_CANSAFEPOINT
@@ -162,12 +196,26 @@ JL_DLLEXPORT jl_genericmemory_t *jl_ptr_to_genericmemory(jl_value_t *mtype, void
         jl_exceptionf(jl_argumenterror_type, "invalid GenericMemory size: the number of elements is either negative or too large for system address width");
     int tsz = sizeof(jl_genericmemory_t) + sizeof(void*);
     m = (jl_genericmemory_t*)jl_gc_alloc(ct->ptls, tsz, mtype);
+#ifdef _OS_WASI_
+    if (own_buffer) {
+        m->ptr = (char*)m + JL_GENERICMEMORY_INLINE_DATA_OFFSET;
+        m->length = 0;
+        if (!try_track_malloced_memory(ct->ptls, m, 0))
+            jl_throw(jl_memory_exception);
+    }
+#endif
     m->ptr = data;
     m->length = nel;
     jl_genericmemory_data_owner_field(m) = own_buffer ? (jl_value_t*)m : NULL;
+#ifdef _OS_WASI_
+    if (own_buffer)
+        jl_gc_wb_object(m);
+#endif
     if (own_buffer) {
         int isaligned = 0;  // TODO: allow passing memalign'd buffers
+#ifndef _OS_WASI_
         jl_gc_track_malloced_genericmemory(ct->ptls, m, isaligned ? GC_MALLOCD_ALIGNED : 0);
+#endif
         size_t allocated_bytes = memory_block_usable_size(data, isaligned);
         jl_gc_count_allocd(allocated_bytes);
     }

@@ -427,6 +427,7 @@ void jl_wasm_reserve_excstack(jl_task_t *ct)
     jl_reserve_excstack(ct, &ct->excstack, ct->excstack ? ct->excstack->top : 0);
 }
 
+#ifndef _OS_WASI_
 // Pushes StackOverflowError with the innermost entries of the backtrace that
 // fit in the room left, keeping half of a full reserve free for an overflow
 // raised while this one is handled. Returns 0, pushing nothing, if there is
@@ -452,6 +453,30 @@ int jl_wasm_push_stack_overflow(jl_task_t *ct, jl_bt_element_t *bt_data, size_t 
     rawstack[s->top-1].jlvalue = jl_stackovf_exception;
     return 1;
 }
+#else
+int jl_wasi_push_emergency_exception(jl_task_t *ct, jl_value_t *exception,
+                                     jl_bt_element_t *bt_data, size_t bt_size)
+{
+    jl_excstack_t *s = ct->excstack;
+    if (s == NULL || s->reserved_size - s->top < 2)
+        return 0;
+    // Keep room for eight two-word emergency frames, including this one.
+    size_t free_words = s->reserved_size - s->top;
+    size_t room = free_words > 16 ? free_words - 16 : 0;
+    size_t n = 0;
+    while (n < bt_size && jl_bt_entry_size(bt_data + n) <= room - n)
+        n += jl_bt_entry_size(bt_data + n);
+    jl_bt_element_t *rawstack = jl_excstack_raw(s);
+#ifdef GC_BARRIER_ON_TASKS
+    jl_gc_wb_object(ct);
+#endif
+    memcpy(rawstack + s->top, bt_data, sizeof(jl_bt_element_t) * n);
+    s->top += n + 2;
+    rawstack[s->top - 2].uintptr = n;
+    rawstack[s->top - 1].jlvalue = exception;
+    return 1;
+}
+#endif
 #endif
 
 // conversion -----------------------------------------------------------------
