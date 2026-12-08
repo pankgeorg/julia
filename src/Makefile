@@ -74,7 +74,7 @@ SRCS := \
 	$(GC_SRCS)
 
 ifeq ($(OS),WASI)
-SRCS += runtime-layout wasi-sbrk
+SRCS += runtime-layout wasi-sbrk gc-wasi-reserve
 endif
 
 RT_LLVMLINK :=
@@ -162,6 +162,9 @@ UV_HEADERS += uv.h
 UV_HEADERS += uv/*.h
 endif
 PUBLIC_HEADERS := $(BUILDDIR)/julia_version.h $(wildcard $(SRCDIR)/support/*.h) $(addprefix $(SRCDIR)/,work-stealing-queue.h gc-interface.h gc-tls-common.h julia.h julia_assert.h julia_threads.h julia_fasttls.h julia_locks.h julia_atomics.h jloptions.h jl_exported_data.inc)
+ifeq ($(OS),WASI)
+PUBLIC_HEADERS += $(SRCDIR)/gc-wasi-reserve.h
+endif
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 	PUBLIC_HEADERS += $(addprefix $(SRCDIR)/gc-mmtk/,gc-tls-mmtk.h gc-wb-mmtk.h)
 else

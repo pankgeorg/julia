@@ -1655,7 +1655,13 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     uint64_t t_page_walk_start = jl_hrtime();
     {
         // the actual sweeping
+#ifdef _OS_WASI_
+        assert(n_threads == 1);
+        jl_gc_padded_page_stack_t scratch = {0};
+        jl_gc_padded_page_stack_t *new_gc_allocd_scratch = &scratch;
+#else
         jl_gc_padded_page_stack_t *new_gc_allocd_scratch = (jl_gc_padded_page_stack_t *) calloc_s(n_threads * sizeof(jl_gc_padded_page_stack_t));
+#endif
         jl_ptls_t ptls = jl_current_task->ptls;
         gc_reset_fragmentation_data_for_size_classes();
         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
@@ -1714,7 +1720,9 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         jl_atomic_store_relaxed(&gc_partial_pages_epoch, epoch ^ 1);
 
         // cleanup
+#ifndef _OS_WASI_
         free(new_gc_allocd_scratch);
+#endif
     }
     uint64_t t_page_walk_end = jl_hrtime();
     gc_num.total_sweep_page_walk_time += t_page_walk_end - t_page_walk_start;
@@ -1891,7 +1899,11 @@ STATIC_INLINE void gc_ptr_queue_push(jl_gc_markqueue_t *mq, jl_value_t *obj) JL_
     ws_array_t *old_a = ws_queue_push(&mq->ptr_queue, &obj, sizeof(jl_value_t*));
     // Put `old_a` in `reclaim_set` to be freed after the mark phase
     if (__unlikely(old_a != NULL))
+#ifdef _OS_WASI_
+        free_ws_array(old_a);
+#else
         arraylist_push(&mq->reclaim_set, old_a);
+#endif
 }
 
 // Pop from the mark queue
@@ -1916,7 +1928,11 @@ STATIC_INLINE void gc_chunkqueue_push(jl_gc_markqueue_t *mq, jl_gc_chunk_t *c) J
     ws_array_t *old_a = ws_queue_push(&mq->chunk_queue, c, sizeof(jl_gc_chunk_t));
     // Put `old_a` in `reclaim_set` to be freed after the mark phase
     if (__unlikely(old_a != NULL))
+#ifdef _OS_WASI_
+        free_ws_array(old_a);
+#else
         arraylist_push(&mq->reclaim_set, old_a);
+#endif
 }
 
 // Pop chunk from chunk queue
@@ -3928,6 +3944,9 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
         gc_cblist_pre_gc, (collection));
 
     if (!jl_atomic_load_acquire(&jl_gc_disable_counter)) {
+#ifdef _OS_WASI_
+        jl_gc_wasi_reserve_enable(1);
+#endif
         JL_LOCK_NOGC(&finalizers_lock); // all the other threads are stopped, so this does not make sense, right? otherwise, failing that, this seems like plausibly a deadlock
         if (_jl_gc_collect(ptls, collection)) {
             // recollect
@@ -3935,6 +3954,14 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
             (void)ret;
             assert(!ret);
         }
+#ifdef _OS_WASI_
+        if (to_finalize.len != 0) {
+            // The finalizer runner needs two slots to link the pending list as a GC frame.
+            arraylist_grow(&to_finalize, 2);
+            to_finalize.len -= 2;
+        }
+        jl_gc_wasi_reserve_enable(0);
+#endif
         JL_UNLOCK_NOGC(&finalizers_lock);
     }
 
@@ -4359,6 +4386,12 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
     #else
         void *b = malloc_cache_align(allocsz);
     #endif
+#ifdef _OS_WASI_
+    if (b == NULL && jl_gc_is_enabled()) {
+        jl_gc_collect(JL_GC_FULL);
+        b = malloc_cache_align(allocsz);
+    }
+#endif
     if (b == NULL)
         jl_throw(jl_memory_exception);
 

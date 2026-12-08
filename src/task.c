@@ -852,6 +852,12 @@ JL_DLLEXPORT void JL_NO_SAFEPOINT_ANALYSIS jl_throw(jl_value_t *e JL_MAYBE_UNROO
     if (ct == NULL) // During startup, or on other threads
         jl_no_exc_handler(e, ct);
     record_backtrace(ct->ptls, 1);
+#if defined(_OS_WASI_) && defined(JL_TASK_SWITCH_WASM)
+    if (e == jl_memory_exception && jl_wasi_push_out_of_memory(ct, ct->ptls->bt_data, ct->ptls->bt_size)) {
+        ct->ptls->bt_size = 0;
+        throw_internal(ct, NULL);
+    }
+#endif
     throw_internal(ct, e);
 }
 

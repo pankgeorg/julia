@@ -115,6 +115,25 @@ check-wasm-sockets:
 	@echo "$@ requires a built WASI runtime with JULIACODEGEN=none" >&2; exit 1
 endif
 endif
+ifneq (,$(filter check-wasm-gc-ceiling,$(MAKECMDGOALS)))
+wasi_gc_ceiling_host := $(JULIAHOME)/contrib/wasi-host
+wasi_gc_ceiling_stage := $(abspath $(BUILDDIR)/wasm-gc-ceiling-$(JULIA_BUILD_MODE))
+.PHONY: check-wasm-gc-ceiling
+ifeq ($(JULIACODEGEN),none)
+check-wasm-gc-ceiling: $(wasi_gc_ceiling_stage)/probe.o
+	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR="$(wasi_gc_ceiling_stage)" \
+		WASI_COMMAND_OBJECT="$<" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
+	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm"
+
+$(wasi_gc_ceiling_stage)/probe.o: $(wasi_gc_ceiling_host)/test/gc-ceiling/probe.c \
+		$(JULIAHOME)/src/julia.h $(HEADERS) $(SRCDIR)/Makefile
+	mkdir -p "$(@D)"
+	@$(call PRINT_CC,$(CC) $(LOADER_CFLAGS) -O2 -Wno-nullability-completeness -DJL_LIBRARY_EXPORTS_INTERNAL -c $< -o $@)
+else
+check-wasm-gc-ceiling:
+	@echo "$@ requires a built WASI runtime with JULIACODEGEN=none" >&2; exit 1
+endif
+endif
 else
 release debug :  % : julia-% libjulia-%
 endif

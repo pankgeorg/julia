@@ -9,6 +9,14 @@
 #include "dtypes.h"
 #include "arraylist.h"
 
+#ifdef _OS_WASI_
+#include "../gc-wasi-reserve.h"
+#define malloc_s(sz) jl_gc_wasi_malloc(sz)
+#define LLT_FREE_ARRAYLIST(p) jl_gc_wasi_free(p)
+#else
+#define LLT_FREE_ARRAYLIST(p) LLT_FREE(p)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,7 +38,7 @@ arraylist_t *arraylist_new(arraylist_t *a, size_t size)
 void arraylist_free(arraylist_t *a)
 {
     if (a->items != &a->_space[0])
-        LLT_FREE(a->items);
+        LLT_FREE_ARRAYLIST(a->items);
     a->len = 0;
     a->max = AL_N_INLINE;
     a->items = &a->_space[0];
@@ -53,7 +61,11 @@ void arraylist_grow(arraylist_t *a, size_t n)
                 nm = 1;
             while (newlen > nm)
                 nm *= 2;
+#ifdef _OS_WASI_
+            void **p = (void**)jl_gc_wasi_realloc(a->items, len * sizeof(void*), nm * sizeof(void*));
+#else
             void **p = (void**)realloc_s(a->items, nm * sizeof(void*));
+#endif
             a->items = p;
             a->max = nm;
         }
@@ -94,7 +106,7 @@ small_arraylist_t *small_arraylist_new(small_arraylist_t *a, uint32_t size)
 void small_arraylist_free(small_arraylist_t *a)
 {
     if (a->items != &a->_space[0])
-        LLT_FREE(a->items);
+        LLT_FREE_ARRAYLIST(a->items);
     a->len = 0;
     a->max = SMALL_AL_N_INLINE;
     a->items = &a->_space[0];
@@ -117,7 +129,11 @@ JL_DLLEXPORT void small_arraylist_grow(small_arraylist_t *a, uint32_t n)
                 nm = 1;
             while (newlen > nm)
                 nm *= 2;
+#ifdef _OS_WASI_
+            void **p = (void**)jl_gc_wasi_realloc(a->items, len * sizeof(void*), nm * sizeof(void*));
+#else
             void **p = (void**)realloc_s(a->items, nm * sizeof(void*));
+#endif
             a->items = p;
             a->max = nm;
         }

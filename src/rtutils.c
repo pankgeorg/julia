@@ -439,6 +439,11 @@ int jl_wasm_push_stack_overflow(jl_task_t *ct, jl_bt_element_t *bt_data, size_t 
     size_t room = s->reserved_size - s->top - 2;
     if (room >= JL_WASM_OVERFLOW_EXCSTACK)
         room -= JL_WASM_OVERFLOW_EXCSTACK / 2;
+#ifdef _OS_WASI_
+    if (room < 2)
+        return 0;
+    room -= 2;
+#endif
     size_t n = 0;
     while (n < bt_size && n + jl_bt_entry_size(bt_data + n) <= room)
         n += jl_bt_entry_size(bt_data + n);
@@ -452,6 +457,24 @@ int jl_wasm_push_stack_overflow(jl_task_t *ct, jl_bt_element_t *bt_data, size_t 
     rawstack[s->top-1].jlvalue = jl_stackovf_exception;
     return 1;
 }
+#ifdef _OS_WASI_
+int jl_wasi_push_out_of_memory(jl_task_t *ct, jl_bt_element_t *bt_data, size_t bt_size)
+{
+    jl_excstack_t *s = ct->excstack;
+    if (s == NULL || s->reserved_size - s->top < 2)
+        return s && s->top && jl_excstack_exception(s, s->top) == jl_memory_exception;
+    size_t room = (s->reserved_size - s->top - 2) / 2;
+    size_t n = 0;
+    while (n < bt_size && n + jl_bt_entry_size(bt_data + n) <= room)
+        n += jl_bt_entry_size(bt_data + n);
+    jl_bt_element_t *rawstack = jl_excstack_raw(s);
+    memcpy(rawstack + s->top, bt_data, sizeof(jl_bt_element_t) * n);
+    s->top += n + 2;
+    rawstack[s->top - 2].uintptr = n;
+    rawstack[s->top - 1].jlvalue = jl_memory_exception;
+    return 1;
+}
+#endif
 #endif
 
 // conversion -----------------------------------------------------------------
