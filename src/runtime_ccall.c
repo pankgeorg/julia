@@ -624,6 +624,13 @@ static int jl_ffi_c_layout(jl_datatype_t *dt, size_t *size, size_t *align, jl_ff
     if (!jl_is_structtype(dt) || dt->layout == NULL || jl_is_layout_opaque(dt->layout) ||
         dt->layout->npointers != 0)
         return 0;
+    // a SIMD vector is aligned to its size, as Julia aligns it
+    if (jl_is_tuple_type(dt) && jl_datatype_nfields(dt) > 0 &&
+        jl_special_vector_alignment(jl_datatype_nfields(dt), jl_field_type(dt, 0)) != 0) {
+        *size = jl_datatype_size(dt);
+        *align = jl_datatype_align(dt);
+        return 1;
+    }
     size_t off = 0, maxalign = 1;
     for (size_t i = 0; i < jl_datatype_nfields(dt); i++) {
         jl_value_t *ft = jl_field_type(dt, i);
@@ -1335,7 +1342,7 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
 {
     JL_TYPECHK(cfunction, simplevector, at);
     if (cc != (jl_value_t*)jl_symbol("ccall") && cc != (jl_value_t*)jl_symbol("cdecl"))
-        jl_errorf("@cfunction in interpreted code: calling convention %s is not supported",
+        jl_errorf("@cfunction: calling convention %s is not supported",
                   jl_is_symbol(cc) ? jl_symbol_name((jl_sym_t*)cc) : "?");
     int as_pointer = type == (jl_value_t*)jl_voidpointer_type;
     if (!as_pointer) {
@@ -1348,15 +1355,15 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
         if (jl_datatype_nfields(dt) != 4 || jl_field_isptr(dt, 0) || !jl_field_isptr(dt, 1) ||
             jl_field_isptr(dt, 2) || jl_field_isptr(dt, 3) || jl_field_offset(dt, 1) != sizeof(void*) ||
             jl_field_offset(dt, 2) != 2 * sizeof(void*) || jl_field_offset(dt, 3) != 3 * sizeof(void*))
-            jl_error("@cfunction in interpreted code: Base.CFunction does not have the fields it is made with");
+            jl_error("@cfunction: Base.CFunction does not have the fields it is made with");
     }
     if (jl_svec_len(at) > JL_FFI_MAX_CALLBACK_ARGS)
-        jl_errorf("@cfunction in interpreted code: a callback takes at most %d arguments", JL_FFI_MAX_CALLBACK_ARGS);
+        jl_errorf("@cfunction: a callback takes at most %d arguments", JL_FFI_MAX_CALLBACK_ARGS);
     char wtype[2 * JL_FFI_MAX_CALLBACK_ARGS + 3];
     jl_ffi_callback_type(rt, (jl_svec_t*)at, wtype);
     ssize_t pool = jl_ffi_find_pool(wtype);
     if (pool < 0)
-        jl_errorf("@cfunction in interpreted code: no C code in the module calls a function pointer of wasm type %s, so the module has no callback of that type", wtype);
+        jl_errorf("@cfunction: no C code in the module calls a function pointer of wasm type %s, so the module has no callback of that type", wtype);
     const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
     uv_mutex_lock(&jl_ffi_lock);
     if (jl_ffi_slots == NULL)
@@ -1386,7 +1393,7 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
         slot = jl_ffi_take_slot(pool, fobj, types, permanent);
     }
     if (slot < 0)
-        jl_errorf("@cfunction in interpreted code: all %d callbacks of wasm type %s are in use",
+        jl_errorf("@cfunction: all %d callbacks of wasm type %s are in use",
                   (int)a->nslots, wtype);
     void *fptr = a->pools[pool].functions[slot % a->nslots];
     if (as_pointer) {
@@ -1520,6 +1527,10 @@ uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
         ret = (uint64_t)(uintptr_t)r;
     else if (sret != NULL)
         memcpy(sret, jl_data_ptr(r), jl_datatype_size(rt));
+    else if (rc.kind == JL_FFI_SCALAR && jl_is_primitivetype(rt))
+        // the caller reads an integer narrower than 32 bits as extended by its
+        // signedness (signext and zeroext results)
+        ret = jl_ffi_load_scalar(rc.scalar, jl_data_ptr(r));
     else if (rc.kind == JL_FFI_SCALAR)
         memcpy(&ret, jl_data_ptr(r), jl_datatype_size(rt));
     ct->world_age = last_age;
