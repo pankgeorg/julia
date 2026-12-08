@@ -91,6 +91,9 @@
 #include "jitlayers.h"
 #include "julia_assert.h"
 #include "passes.h"
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include "wasm-loop-poll.h"
+#endif
 
 #ifdef USE_TRACY
 #include "tracy/TracyC.h"
@@ -679,6 +682,11 @@ static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationL
         buildVectorPipeline(FPM, PB, O, options);
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
     }
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    // After the loops are final, at every optimization level (wasm-loop-poll.cpp).
+    if (options.lower_intrinsics && TM && TM->getTargetTriple().isWasm())
+        MPM.addPass(createModuleToFunctionPassAdaptor(WasmLoopPollPass()));
+#endif
     buildCleanupPipeline(MPM, PB, O, options);
     MPM.addPass(AfterOptimizationMarkerPass());
 }
