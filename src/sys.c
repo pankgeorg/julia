@@ -1181,6 +1181,8 @@ JL_DLLEXPORT void jl_raise_debugger(void)
 #if defined(_OS_WINDOWS_)
     if (IsDebuggerPresent() == 1)
         DebugBreak();
+#elif defined(_OS_WASI_)
+    // a WASI module has no debugger to stop in, and SIGTRAP would end it
 #else
     raise(SIGTRAP);
 #endif // _OS_WINDOWS_
@@ -1237,6 +1239,65 @@ void jl_init_rand(void)
     jl_srand(rngseed);
     srand(rngseed);
 }
+
+#ifdef _OS_WASI_
+// POSIX functions that Base and the runtime call by name and that the WASI C
+// library does not define. Weak, so that a C library defining them prevails.
+
+// WASI has no user database: the module runs as user 0.
+JL_DLLEXPORT __attribute__((weak)) uid_t getuid(void)
+{
+    return 0;
+}
+
+JL_DLLEXPORT __attribute__((weak)) uid_t geteuid(void)
+{
+    return 0;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int gethostname(char *name, size_t len)
+{
+    int r = uv_os_gethostname(name, &len);
+    if (r != 0) {
+        errno = r == UV_ENOBUFS ? ENAMETOOLONG : -r;
+        return -1;
+    }
+    return 0;
+}
+
+// WASI preview1 cannot duplicate a descriptor; libuv asks the host to.
+JL_DLLEXPORT __attribute__((weak)) int dup(int fd)
+{
+    int r = uv_wasi_dup(fd);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    return r;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int dup2(int fd, int newfd)
+{
+    int r = uv_wasi_dup2(fd, newfd);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    return r;
+}
+
+// times == NULL sets both times to now
+JL_DLLEXPORT __attribute__((weak)) int futimes(int fd, const struct timeval times[2])
+{
+    if (times == NULL)
+        return futimens(fd, NULL);
+    struct timespec ts[2] = {
+        { times[0].tv_sec, (long)times[0].tv_usec * 1000 },
+        { times[1].tv_sec, (long)times[1].tv_usec * 1000 },
+    };
+    return futimens(fd, ts);
+}
+#endif
 
 #ifdef __cplusplus
 }

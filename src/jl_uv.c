@@ -419,7 +419,11 @@ JL_DLLEXPORT int jl_process_events(void)
 {
     jl_task_t *ct = jl_current_task;
     uv_loop_t *loop = jl_io_loop;
+#ifdef _OS_WASI_
+    jl_wasm_yield_point(ct->ptls);
+#else
     jl_gc_safepoint_(ct->ptls);
+#endif
     if (loop && (jl_atomic_load_relaxed(&_threadedregion) || jl_atomic_load_relaxed(&ct->tid) == jl_atomic_load_relaxed(&io_loop_tid))) {
         if (jl_atomic_load_relaxed(&jl_uv_n_waiters) == 0 && jl_mutex_trylock(&jl_uv_mutex)) {
             JL_PROBE_RT_START_PROCESS_EVENTS(ct);
@@ -1227,7 +1231,13 @@ JL_DLLEXPORT int jl_tty_set_mode(uv_tty_t *handle, int mode)
     if (handle->type != UV_TTY) return 0;
     uv_tty_mode_t mode_enum = UV_TTY_MODE_NORMAL;
     if (mode)
+#ifdef _OS_WASI_
+        // WASI's libuv takes only UV_TTY_MODE_RAW, until it folds the raw
+        // modes into one as on Unix (plan step W3, libuv)
+        mode_enum = UV_TTY_MODE_RAW;
+#else
         mode_enum = UV_TTY_MODE_RAW_VT;
+#endif
     // TODO: do we need lock?
     return uv_tty_set_mode(handle, mode_enum);
 }

@@ -453,11 +453,12 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
     return 0;
 }
 #elif defined(_OS_WASI_)
-// WASI preview1 cannot duplicate a descriptor: stdio is used as it is, so
-// closing a stdio stream closes the descriptor. Interim until W3, where the
-// event loop owns the stdio descriptors.
+// WASI preview1 cannot duplicate a descriptor; libuv asks the host to.
 static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
-    *dupfd = fd;
+    int r = uv_wasi_dup(fd);
+    if (r < 0)
+        return r;
+    *dupfd = r;
     return 0;
 }
 #else
@@ -499,8 +500,15 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         fd = CreateFile("NUL", readable ? FILE_GENERIC_READ : FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
 #elif defined(_OS_WASI_)
-        // (not on WASI, which cannot replace a descriptor: it is used as it is
-        // until W3, where the event loop owns the stdio descriptors)
+        {
+            // the bit bucket is a host file, which a narrowed file mapping may
+            // not contain: the descriptor is then used as it is
+            int nullfd = open("/dev/null", O_RDWR);
+            if (nullfd != -1) {
+                uv_wasi_dup2(nullfd, fd);
+                close(nullfd);
+            }
+        }
 #else
         {
             int nullfd;
@@ -580,6 +588,16 @@ static void jl_set_io_wait(int v)
 {
     jl_task_t *ct = jl_current_task;
     ct->ptls->io_wait = v;
+#ifdef _OS_WASI_
+    // An interrupt is delivered when an io wait ends without transferring
+    // anything (the host ends a wait that one arrives in with EINTR; a
+    // descriptor in non-blocking mode, which the caller retries after a
+    // sleep, returns EAGAIN), as a signal is during the wait elsewhere.
+    if (v)
+        errno = 0;
+    else if (errno == EINTR || errno == EAGAIN)
+        jl_wasm_safepoint_poll(ct->ptls);
+#endif
 }
 
 extern jl_mutex_t jl_modules_mutex;
@@ -722,8 +740,29 @@ static void init_global_mutexes(void) JL_NOTSAFEPOINT {
     JL_MUTEX_INIT(&profile_show_peek_cond_lock, "profile_show_peek_cond_lock");
 }
 
+#ifdef _OS_WASI_
+// WASI has no working directory of its own: the C library starts at "/". The
+// host names the directory the module starts in by PWD, which is entered once,
+// before any relative path is resolved. If PWD is unset, relative, or names no
+// directory the module can enter (outside its file mapping), the module starts
+// at "/" and PWD is removed, so that it never names another directory.
+void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT
+{
+    static int entered = 0;
+    if (entered)
+        return;
+    entered = 1;
+    const char *pwd = getenv("PWD");
+    if (pwd != NULL && (pwd[0] != '/' || chdir(pwd) != 0))
+        unsetenv("PWD");
+}
+#endif
+
 JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 {
+#ifdef _OS_WASI_
+    jl_wasi_init_cwd();
+#endif
     // initialize many things, in no particular order
     // but generally running from simple platform things to optional
     // configuration features

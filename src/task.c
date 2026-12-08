@@ -1608,6 +1608,41 @@ static NOINLINE void jl_wasm_execution_loop(jl_wasm_execution_t *self)
     }
 }
 
+// Whether the root execution, the module's entry, may suspend (wasm-host.h);
+// every execution entered through "task_entry" may.
+static int jl_wasm_root_suspendable;
+
+void jl_wasm_set_root_suspendable(int suspendable) JL_NOTSAFEPOINT
+{
+    jl_wasm_root_suspendable = suspendable;
+}
+
+int jl_wasm_execution_may_suspend(void) JL_NOTSAFEPOINT
+{
+    return jl_wasm_current != &jl_wasm_root_execution || jl_wasm_root_suspendable;
+}
+
+static uint64_t jl_wasm_host_yields;
+
+// The number of times the module has let the host's event loop run without
+// waiting for an event.
+JL_DLLEXPORT uint64_t jl_wasm_host_yield_count(void) JL_NOTSAFEPOINT
+{
+    return jl_wasm_host_yields;
+}
+
+// Lets the host's event loop run once if the running execution may suspend.
+void jl_wasm_yield_to_host(void) JL_NOTSAFEPOINT
+{
+    if (!jl_wasm_execution_may_suspend())
+        return;
+    jl_wasm_host_yields++;
+    uint64_t event[3];
+    void *sp = __stack_pointer;
+    jl_wasm_host_wait(0, event, 1, JL_WASM_HOST_NO_OPERATION);
+    __stack_pointer = sp;
+}
+
 // Has no linear frame: the stack pointer is moved before anything uses it.
 JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *self)
 {
