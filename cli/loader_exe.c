@@ -14,6 +14,10 @@ extern "C" {
 
 JULIA_DEFINE_FAST_TLS
 
+#ifdef _OS_WASI_
+int jl_repl_entrypoint(int argc, char *argv[]);
+#endif
+
 #ifdef _OS_DARWIN_
 // The macOS application bundle (contrib/mac/app) uses `julia-terminal` as its
 // double-clickable entry point (CFBundleExecutable): a copy of this loader placed
@@ -114,7 +118,12 @@ int main(int argc, char * argv[])
 #endif
 
     // Call load_repl with our initialization arguments:
+#ifdef _OS_WASI_
+    // the runtime is linked into the module: there is no library to load
+    int ret = jl_repl_entrypoint(argc, argv);
+#else
     int ret = jl_load_repl(argc, argv);
+#endif
 
     // On Windows we're running without the CRT that would do this for us
     exit(ret);

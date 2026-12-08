@@ -56,11 +56,23 @@ $(BUILDDIR)/features_h.jl: $(wildcard $(CPUFEATURES_GENDIR)/target_tables_*.h)
 $(BUILDDIR)/pcre_h.jl: $(PCRE_INCL_PATH)
 	@$(call PRINT_PERL, $(CPP) -D PCRE2_CODE_UNIT_WIDTH=8 -dM $< | perl -nle '/^\s*#define\s+PCRE2_(\w*)\s*\(?($(PCRE_CONST))\)?u?\s*$$/ and print index($$1, "ERROR_") == 0 ? "const $$1 = Cint($$2)" : "const $$1 = UInt32($$2)"' | LC_ALL=C sort > $@)
 
+ifeq ($(OS),WASI)
+# WASI's C library defines an errno constant as a reserved macro that expands to
+# a number, and an open flag as an integer expression of literals, shifts and
+# bitwise operators with casts to typedef names; both are evaluated. An errno
+# constant defined as another errno name is not taken.
+$(BUILDDIR)/errno_h.jl:
+	@$(call PRINT_PERL, { printf "%s\n" '#include <errno.h>'; printf "%s\n" '#include <errno.h>' | $(CPP) -dM - | perl -nle 'print "jl_errno \"$$1\" $$1" if /^#define\s+(E\w+)\s+(\d+|__\w+)\s*$$/'; } | $(CPP_STDOUT) - | perl -nle 'print "const $$1 = Int32($$2)" if /^jl_errno\s+"(E\w+)"\s+[(\s]*(\d+)[)\s]*$$/' | LC_ALL=C sort > $@)
+
+$(BUILDDIR)/file_constants.jl: $(SRCDIR)/../src/file_constants.h
+	@$(call PRINT_PERL, $(CPP_STDOUT) -DJULIA $< | perl -nle 'if (/^(\s*const\s+[A-z_]+\s+=)\s+(0[0-9]*)\s*$$/) { print "$$1 0o$$2" } elsif (/^\s*(const\s+[A-z_]+\s+=\s+([1-9]|0x)[0-9A-z]*)\s*$$/) { print "$$1" } elsif (/^\s*(const\s+[A-z_]+\s+=)\s+(.*\S)\s*$$/) { my ($$c, $$e) = ($$1, $$2); $$e =~ s/\x28\s*[A-Za-z_]\w*\s*\x29(?=\s*\x28)//g; printf("%s 0x%04x\n", $$c, eval($$e)) if $$e =~ /^[\s()0-9A-Fa-fx|&~<>]+$$/ }' > $@)
+else
 $(BUILDDIR)/errno_h.jl:
 	@$(call PRINT_PERL, printf "%s\n" '#include <errno.h>' | $(CPP) -dM - | perl -nle 'print "const $$1 = Int32($$2)" if /^#define\s+(E\w+)\s+(\d+)\s*$$/' | LC_ALL=C sort > $@)
 
 $(BUILDDIR)/file_constants.jl: $(SRCDIR)/../src/file_constants.h
 	@$(call PRINT_PERL, $(CPP_STDOUT) -DJULIA $< | perl -nle 'print "$$1 0o$$2" if /^(\s*const\s+[A-z_]+\s+=)\s+(0[0-9]*)\s*$$/; print "$$1" if /^\s*(const\s+[A-z_]+\s+=\s+([1-9]|0x)[0-9A-z]*)\s*$$/' > $@)
+endif
 
 $(BUILDDIR)/uv_constants.jl: $(SRCDIR)/../src/uv_constants.h $(LIBUV_INC)/uv/errno.h
 	@$(call PRINT_PERL, $(CPP_STDOUT) "-I$(LIBUV_INC)" -DJULIA $< | tail -n 16 > $@)

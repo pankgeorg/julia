@@ -95,6 +95,12 @@ JL_DLLEXPORT void jl_init_with_image_handle(void *handle) {
         return;
 #endif
 
+#if defined(JL_LIBRARY_STATIC) && defined(_OS_WASI_)
+    // A WASI module has no loader library to give the options their defaults
+    // before its embedder runs; an embedder that adjusts them calls
+    // jl_init_options first, and this call then changes nothing.
+    jl_init_options();
+#endif
     const char *image_path = jl_pathname_for_handle(handle);
     jl_options.image_file = image_path;
 
@@ -1146,6 +1152,11 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
  */
 JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTER_LEAVE
 {
+#ifdef _OS_WASI_
+    // the host enters the command so that it may suspend (wasm-host.h)
+    jl_wasm_set_root_suspendable(1);
+    jl_wasi_init_cwd();
+#endif
 #ifdef USE_TRACY
     if (getenv("JULIA_WAIT_FOR_TRACY"))
         while (!TracyCIsConnected) jl_cpu_pause(); // Wait for connection
