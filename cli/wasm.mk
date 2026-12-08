@@ -223,7 +223,13 @@ $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi
 $(wasi_work)/adapters.o $(wasi_work)/libraries.o: $(wasi_work)/%.o: $(wasi_work)/%.c $(wasi_rules)
 	@$(call PRINT_CC,$(CC) $(wasi_generator_flags) -fno-builtin -c $< -o $@)
 
-$(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm | $(build_bindir)
+ifeq ($(WASI_MODE),release)
+wasi_check_locals := $(wasi_contrib)/check-wasm-locals.py
+endif
+$(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm $(wasi_check_locals) | $(build_bindir)
 	@$(call PRINT_LINK,$(wasi_link) $< -o $@)
+ifeq ($(WASI_MODE),release)
+	$(WASI_PYTHON) $(wasi_check_locals) $@
+endif
 
 -include $(addsuffix .d,$(wasi_header_decls))
