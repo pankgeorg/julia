@@ -9,6 +9,11 @@ if len(sys.argv) < 2:
     print("Usage: {} <host triplet> [<gcc version>] [<cxxabi11>]".format(sys.argv[0]))
     sys.exit(1)
 
+wasi = re.match(r"(wasm32|wasm64)-(?:unknown-)?wasip1\Z", sys.argv[1])
+if wasi:
+    print(wasi.group(1) + "-wasip1")
+    sys.exit(0)
+
 arch_mapping = {
     'x86_64': '(x86_|amd)64',
     'i686': "i\\d86",
