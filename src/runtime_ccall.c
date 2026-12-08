@@ -733,8 +733,6 @@ static void JL_NORETURN jl_ffi_unsupported(const char *api, const char *what, jl
     jl_errorf("%s in interpreted code: %s of type %s is not supported: %s", api, what, name, why);
 }
 
-// Whether integers of primitive type `s` are signed. Core.Signed is looked up
-// while boot.jl runs, before jl_signed_type is set.
 // Whether a value of primitive type `s` narrower than 32 bits is sign-extended.
 // Core.Signed is looked up while boot.jl runs, before jl_signed_type is set.
 static int jl_ffi_is_signed(jl_datatype_t *s)
