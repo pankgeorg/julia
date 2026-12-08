@@ -1729,10 +1729,25 @@ static JL_NORETURN NOINLINE void jl_wasm_stack_overflow(void)
     jl_wasm_throw_stack_overflow();
 }
 
+static NOINLINE void jl_wasm_stack_check_slow(int overflow)
+{
+    if (overflow)
+        jl_wasm_stack_overflow();
+    jl_wasm_loop_poll();
+}
+
+// Each call also counts the loop budget down, so that code that recurses
+// without looping polls as a loop does (signals-wasi.c). `bound` is the limit
+// while budget is left, and the top of the address space once it runs out:
+// one comparison, and one branch, covers both.
 JL_DLLEXPORT void jl_wasm_stack_check(void)
 {
-    if ((uintptr_t)__stack_pointer < (uintptr_t)jl_wasm_stack_limit)
-        jl_wasm_stack_overflow();
+    int32_t left = jl_wasm_loop_budget - 1;
+    jl_wasm_loop_budget = left;
+    uintptr_t out = (uintptr_t)(intptr_t)(left >> 31);
+    uintptr_t bound = (uintptr_t)jl_wasm_stack_limit | out;
+    if (__builtin_expect((uintptr_t)__stack_pointer < bound, 0))
+        jl_wasm_stack_check_slow((uintptr_t)__stack_pointer < (uintptr_t)jl_wasm_stack_limit);
 }
 
 // The task that ran on this execution has ended, and `ctx_switch` has made

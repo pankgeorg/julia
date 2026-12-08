@@ -103,10 +103,12 @@ void jl_wasm_yield_point(jl_ptls_t ptls)
     jl_wasm_safepoint_poll(ptls);
 }
 
-// Compiled loops count jl_wasm_loop_budget down at each backward branch and
-// call jl_wasm_loop_poll when it goes below zero (codegen.cpp). The budget
-// adapts so that polls come about every JL_WASM_LOOP_POLL_NS of looping,
-// which bounds how long a loop holds up an interrupt and the host.
+// Compiled code counts jl_wasm_loop_budget down at each call (task.c) and on
+// the backward edges of its loops (wasm-loop-poll.cpp), and calls
+// jl_wasm_loop_poll when it goes below zero. The budget adapts so that polls
+// come about every JL_WASM_LOOP_POLL_NS of compiled code, which bounds how
+// long it holds up an interrupt and the host. The poll neither collects nor
+// runs Julia code before it returns: it returns, or throws.
 #define JL_WASM_LOOP_POLL_NS 1000000
 #define JL_WASM_LOOP_BUDGET_MIN (1 << 6)
 #define JL_WASM_LOOP_BUDGET_MAX (1 << 24)
