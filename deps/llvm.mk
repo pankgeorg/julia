@@ -17,6 +17,93 @@ $(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE)))
 $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
 
 LLVM_BUILDDIR := $(BUILDDIR)/$(LLVM_SRC_DIR)
+
+ifeq ($(OS),WASI)
+
+LLVM_HOST_TABLEGEN ?= $(or $(wildcard $(BUILDROOT)/usr/host/tools/llvm-tblgen$(BUILD_EXE)), \
+	$(wildcard $(WASI_TOOLCHAIN_PREFIX)llvm-tblgen$(BUILD_EXE)),llvm-tblgen$(BUILD_EXE))
+LLVM_WASI_JOBS ?= 4
+LLVM_WASI_BUILD := $(LLVM_SRC_DIR)/build_$(XC_HOST)
+LLVM_WASI_SOURCE := $(LLVM_BUILDDIR)/wasi-source
+LLVM_WASI_TOOLCHAIN := $(SRCDIR)/tools/wasi-toolchain.cmake
+LLVM_WASI_PATCHES := $(addprefix $(SRCDIR)/patches/llvm-wasi-, \
+	endian.patch signals.patch program.patch unix-support.patch jobserver-locks.patch bitstream-positions.patch)
+LLVM_WASI_CPPFLAGS = $(CPPFLAGS) $(filter -D_WASI_EMULATED_%,$(JCPPFLAGS_COMMON))
+LLVM_WASI_CMAKE := \
+	-DCMAKE_TOOLCHAIN_FILE="$(LLVM_WASI_TOOLCHAIN)" -DWASI_SYSROOT="$(WASI_SYSROOT)" \
+	-DCMAKE_BUILD_TYPE=Release -DCMAKE_OPTIMIZE_DEPENDENCIES=ON \
+	-DCMAKE_ASM_COMPILER=$(CMAKE_CC) -DCMAKE_ASM_COMPILER_ARG1="$(CMAKE_CC_ARG)" \
+	-DCMAKE_C_FLAGS="$(LLVM_WASI_CPPFLAGS) $(CFLAGS)" \
+	-DCMAKE_CXX_FLAGS="$(LLVM_WASI_CPPFLAGS) $(CXXFLAGS)" \
+	-DCMAKE_EXE_LINKER_FLAGS="$(JLDFLAGS) $(LDFLAGS)" \
+	-DCMAKE_INSTALL_INCLUDEDIR="$(call rel_path,$(build_prefix),$(build_includedir))" \
+	-DLLVM_HOST_TRIPLE="$(ARCH)-unknown-wasip1" -DLLVM_DEFAULT_TARGET_TRIPLE="$(ARCH)-unknown-wasip1" \
+	-DLLVM_VERSION_SUFFIX:STRING="jl" -DLLVM_FORCE_VC_REVISION="$(LLVM_WASI_VC_REVISION)" \
+	-DLLVM_TARGETS_TO_BUILD:STRING="" -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD:STRING="" \
+	-DLLVM_DISTRIBUTION_COMPONENTS="$(subst $(SPACE),;,llvm-headers $(LLVM_WASI_LIBS))" \
+	-DLLVM_ENABLE_PROJECTS="" -DLLVM_ENABLE_RUNTIMES="" \
+	-DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF -DLLVM_ENABLE_PIC=OFF \
+	-DLLVM_ENABLE_THREADS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_RTTI=OFF -DLLVM_ENABLE_EH=OFF \
+	-DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF \
+	-DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_BACKTRACES=OFF \
+	-DLLVM_ENABLE_CRASH_OVERRIDES=OFF -DLLVM_ENABLE_PLUGINS=OFF -DLLVM_ENABLE_BINDINGS=OFF \
+	-DLLVM_ENABLE_HTTPLIB=OFF -DLLVM_ENABLE_CURL=OFF -DLLVM_ENABLE_FFI=OFF \
+	-DLLVM_INCLUDE_TOOLS=OFF -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_UTILS=OFF -DLLVM_BUILD_UTILS=OFF \
+	-DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+	-DLLVM_INCLUDE_DOCS=OFF -DLLVM_INCLUDE_RUNTIMES=OFF
+
+# Only the build-local source tree receives the WASI patches.
+$(LLVM_WASI_SOURCE)/source-patched: $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted \
+		$(SRCDIR)/llvm.mk $(LLVM_WASI_PATCHES)
+	rm -rf "$(LLVM_WASI_SOURCE)"
+	mkdir -p "$(LLVM_WASI_SOURCE)/llvm"
+	cp -a $(addprefix "$(SRCCACHE)/$(LLVM_SRC_DIR)/",cmake libc third-party) "$(LLVM_WASI_SOURCE)"
+	set -e; for entry in "$(SRCCACHE)/$(LLVM_SRC_DIR)/llvm/"*; do \
+		case "$${entry##*/}" in test) continue;; esac; \
+		cp -a "$$entry" "$(LLVM_WASI_SOURCE)/llvm"; \
+	done
+	set -e; for p in $(LLVM_WASI_PATCHES); do patch -d "$(LLVM_WASI_SOURCE)" -p1 -f < "$$p"; done
+	echo 1 > $@
+
+$(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured: $(LLVM_WASI_SOURCE)/source-patched \
+		$(JULIAHOME)/Make.inc $(SRCDIR)/llvm.version $(SRCDIR)/tools/common.mk \
+		$(LLVM_WASI_TOOLCHAIN) $(SRCDIR)/tools/Platform/WASI.cmake
+	@tblgen=$$(command -v "$(LLVM_HOST_TABLEGEN)") && "$$tblgen" --version >/dev/null || \
+		{ echo "Set LLVM_HOST_TABLEGEN to a runnable host llvm-tblgen from LLVM $(LLVM_VER)." >&2; exit 1; }; \
+	$(CMAKE) -S "$(LLVM_WASI_SOURCE)/llvm" -B "$(dir $@)" $(CMAKE_GENERATOR_COMMAND) \
+		$(CMAKE_COMMON) $(LLVM_WASI_CMAKE) -DLLVM_TABLEGEN="$$tblgen"
+	echo 1 > $@
+
+$(BUILDDIR)/$(LLVM_WASI_BUILD)/build-compiled: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured
+ifeq ($(CMAKE_GENERATOR),make)
+	$(MAKE) -C $(dir $@) acc_gen
+	$(MAKE) -C $(dir $@) vt_gen
+	$(MAKE) -C $(dir $@) distribution
+else
+	$(CMAKE) --build $(dir $@) --parallel $(LLVM_WASI_JOBS) --target acc_gen vt_gen distribution
+endif
+	echo 1 > $@
+
+LLVM_WASI_INSTALL = \
+	DESTDIR="$2" $$(CMAKE) --install "$1" --component llvm-headers && \
+	mkdir -p "$2$$(build_libdir)" && \
+	install -m 644 $(addprefix $1/lib/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))) "$2$$(build_libdir)"
+
+$(eval $(call staged-install,llvm,$(LLVM_WASI_BUILD),LLVM_WASI_INSTALL,,,))
+
+clean-llvm:
+	rm -rf $(BUILDDIR)/$(LLVM_WASI_BUILD) $(build_staging)/$(LLVM_WASI_BUILD).tar
+
+get-llvm: $(LLVM_SRC_FILE)
+extract-llvm: $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted
+configure-llvm: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured
+compile-llvm: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-compiled
+fastcheck-llvm:
+check-llvm: compile-llvm
+.PHONY: get-llvm extract-llvm configure-llvm compile-llvm fastcheck-llvm check-llvm clean-llvm
+
+else # OS != WASI
+
 LLVM_BUILDDIR_withtype := $(LLVM_BUILDDIR)/build_$(LLVM_BUILDTYPE)
 
 ifeq ($(BUILD_LLDB), 1)
@@ -428,6 +515,8 @@ endif
 
 #todo: LLVM make check target is broken on julia.mit.edu (and really slow elsewhere)
 
+endif # OS == WASI
+
 else # USE_BINARYBUILDER_LLVM
 
 # We provide a way to subversively swap out which LLVM JLL we pull artifacts from
@@ -470,4 +559,6 @@ endif
 endif # USE_BINARYBUILDER_LLVM
 
 get-lld: get-llvm
+ifneq ($(OS),WASI)
 install-lld install-clang install-llvm-tools: install-llvm
+endif
