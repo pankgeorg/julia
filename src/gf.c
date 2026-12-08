@@ -4839,6 +4839,23 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (compile_option == JL_OPTIONS_COMPILE_OFF ||
             compile_option == JL_OPTIONS_COMPILE_MIN ||
             def->source == jl_nothing) {
+            // the code compiled for the compilable specialization of this signature, if
+            // any, as inference finds it when compilation is enabled
+            jl_method_instance_t *cmi = jl_normalize_to_compilable_mi(mi);
+            if (cmi != mi) {
+                codeinst = jl_method_compiled(cmi, world);
+                if (codeinst) {
+                    if (need_copy_to_mi_cache(mi->sparam_vals, cmi, cause)) {
+                        codeinst = copy_to_mi_cache(mi, codeinst);
+                        mi2 = mi;
+                    }
+                    else {
+                        mi2 = cmi;
+                    }
+                    promote_cache_method(F, args, nargs, world, mi2, mi2->specTypes, cause);
+                    return codeinst;
+                }
+            }
             // copy fptr from the template method definition, if present
             jl_method_instance_t *unspec = jl_atomic_load_relaxed(&def->unspecialized);
             if (unspec) {
