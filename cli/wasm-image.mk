@@ -78,8 +78,11 @@ check-wasm-seed: wasm-seed
 else
 .PHONY: julia-wasm-seed check-wasm-seed
 ifeq ($(JULIACODEGEN),LLVM)
-julia-wasm-seed check-wasm-seed: julia-src-$(JULIA_BUILD_MODE) $(build_datarootdir)/julia/Compiler
-	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli $(if $(filter check-wasm-seed,$@),$@,wasm-seed) \
+julia-wasm-seed: julia-wasm-build $(build_datarootdir)/julia/Compiler
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-seed \
+		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
+check-wasm-seed: julia-wasm-seed
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli $@ \
 		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
 else
 julia-wasm-seed check-wasm-seed:
