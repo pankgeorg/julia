@@ -830,7 +830,10 @@ $(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSIN
 $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
-$(build_bindir)/julia-image$(EXE): $(IMAGE_OBJS) $(LIBLMDB) $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_MINOR_SHLIB_EXT) | $(build_bindir) libjulia-internal-release
+ifneq ($(USE_SYSTEM_LMDB),1)
+$(build_bindir)/julia-image$(EXE): $(LIBLMDB)
+endif
+$(build_bindir)/julia-image$(EXE): $(IMAGE_OBJS) $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_MINOR_SHLIB_EXT) | $(build_bindir) libjulia-internal-release
 	@$(call PRINT_LINK, $(call link-exe,$@, \
 		$(JLDFLAGS), \
 		$(WIN_LD_EXE_CRT_START) $(IMAGE_OBJS) $(CG_RELEASE_LIBS) $(WIN_LD_CRT_END), \
