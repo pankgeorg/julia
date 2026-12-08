@@ -25,12 +25,18 @@ using namespace llvm::object;
 #define JL_WASM_TABLE_WORD "i32"
 #endif
 
+extern "C" uintptr_t jl_wasm_jit_table_size();
 extern "C" uintptr_t jl_wasm_jit_grow_table(uintptr_t);
 extern "C" void jl_wasm_jit_clear_slots(uintptr_t, uintptr_t);
 
 asm(
     ".text\n"
     ".tabletype __indirect_function_table, funcref\n"
+    ".globl jl_wasm_jit_table_size\n"
+    "jl_wasm_jit_table_size:\n"
+    ".functype jl_wasm_jit_table_size () -> (" JL_WASM_TABLE_WORD ")\n"
+    "table.size __indirect_function_table\n"
+    "end_function\n"
     ".globl jl_wasm_jit_grow_table\n"
     "jl_wasm_jit_grow_table:\n"
     ".functype jl_wasm_jit_grow_table (" JL_WASM_TABLE_WORD ") -> (" JL_WASM_TABLE_WORD ")\n"
@@ -116,14 +122,15 @@ struct Reservation {
         static uint32_t allocated = 0;
         if (count > SlotBudget - allocated)
             return Status::TableFull;
-        first = jl_wasm_jit_grow_table(count);
-        if (first == UINTPTR_MAX)
+        auto actual = jl_wasm_jit_grow_table(count);
+        if (actual == UINTPTR_MAX)
             return Status::TableFull;
         pending = true;
         allocated += count;
-        if (first == 0 || count - 1 > UINTPTR_MAX - first)
-            return Status::Protocol;
-        return Status::Ok;
+        if (actual == first)
+            return Status::Ok;
+        first = actual;
+        return Status::Protocol;
     }
 
     ~Reservation()
@@ -618,28 +625,22 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
         offsets.push_back((*sym)->Info.ElementIndex - object.getNumImportedFunctions());
     }
 
-    // Validate and resolve all references before the host reserves slots.
+    // Slots are numbered from the current table end. The table grows only once the final
+    // module is complete and within budget; reserve() rejects any other first slot.
+    reservation.first = jl_wasm_jit_table_size();
+    reservation.count = reserve_size;
+    if (reservation.first == 0 || reserve_size > UINTPTR_MAX - reservation.first)
+        return Status::TableFull;
+
     Bytes code(code_section->Content.begin(), code_section->Content.end());
     Bytes globals;
     if (global_section)
         globals.assign(global_section->Content.begin(), global_section->Content.end());
-    auto relocate = [&](uint64_t first) {
-        Status result = linker.relocate(*code_section, code, first);
-        if (result == Status::Ok && data_section)
-            result = linker.relocate(*data_section, {}, first);
-        if (result == Status::Ok && global_section)
-            result = linker.relocate(*global_section, globals, first);
-        return result;
-    };
-    status = relocate(1);
-    if (status != Status::Ok)
-        return status;
-    reservation.count = reserve_size;
-    status = reservation.reserve();
-    if (status != Status::Ok)
-        return status;
-    std::fill(std::begin(stats.relocations), std::end(stats.relocations), 0);
-    status = relocate(reservation.first);
+    status = linker.relocate(*code_section, code, reservation.first);
+    if (status == Status::Ok && data_section)
+        status = linker.relocate(*data_section, {}, reservation.first);
+    if (status == Status::Ok && global_section)
+        status = linker.relocate(*global_section, globals, reservation.first);
     if (status != Status::Ok)
         return status;
 
@@ -674,7 +675,7 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
     }
     bindings.append(linker.bindings);
     out.data = std::move(layout.storage);
-    return Status::Ok;
+    return reservation.reserve();
 }
 }
 
