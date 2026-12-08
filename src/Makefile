@@ -92,12 +92,16 @@ CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo disasm llvm-simdloop \
 	llvm-pass-helpers llvm-ptls llvm-propagate-addrspaces \
 	llvm-multiversioning llvm-alloc-opt llvm-alloc-helpers cgmemmgr llvm-remove-addrspaces \
 	llvm-remove-ni llvm-julia-licm llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify \
-	pipeline llvm_api objcache wasm-limits \
+	pipeline llvm_api objcache \
 	$(GC_CODEGEN_SRCS)
 ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
 # Without a JIT the code generator only emits unoptimized bitcode: no ORC layers, object
 # cache, disassembler, optimization pipeline or passes that run after emission.
-CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers wasm-limits
+CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
+endif
+ifeq ($(OS),WASI)
+# Code generated for wasm is kept within the limits of wasm engines (wasm-limits.h).
+CODEGEN_SRCS += wasm-limits
 endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
 CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
@@ -573,18 +577,18 @@ ifeq ($(OS),WASI)
 $(BUILDDIR)/codegen.static.o $(BUILDDIR)/codegen.static.dbg.obj: $(addprefix $(SRCDIR)/,\
 	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h wasm-limits.h)
 $(BUILDDIR)/aotcompile.static.o $(BUILDDIR)/aotcompile.static.dbg.obj: $(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h)
+$(addprefix $(BUILDDIR)/,wasm-limits.o wasm-limits.dbg.obj wasm-limits.static.o wasm-limits.static.dbg.obj runtime_ccall.o runtime_ccall.dbg.obj runtime_ccall.static.o runtime_ccall.static.dbg.obj): $(SRCDIR)/wasm-limits.h
 $(BUILDDIR)/debuginfo.static.o $(BUILDDIR)/debuginfo.static.dbg.obj: $(addprefix $(SRCDIR)/,debuginfo.h processor.h jitlayers.h llvm-codegen-shared.h objcache.h debug-registry.h)
 $(BUILDDIR)/llvm-multiversioning.static.o $(BUILDDIR)/llvm-multiversioning.static.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/processor.h
 $(BUILDDIR)/jitlayers.static.o $(BUILDDIR)/jitlayers.static.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h julia-task-dispatcher.h objcache.h processor.h)
 $(BUILDDIR)/llvm-pass-helpers.static.o $(BUILDDIR)/llvm-pass-helpers.static.dbg.obj: $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/runtime-layout.h
 endif
-$(addprefix $(BUILDDIR)/,wasm-limits.o wasm-limits.dbg.obj wasm-limits.static.o wasm-limits.static.dbg.obj): $(SRCDIR)/wasm-limits.h
-$(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h)
+$(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h)
 $(BUILDDIR)/ast.o $(BUILDDIR)/ast.dbg.obj $(BUILDDIR)/ast.static.o $(BUILDDIR)/ast.static.dbg.obj: $(BUILDDIR)/julia_flisp.boot.inc $(SRCDIR)/flisp/*.h
 $(BUILDDIR)/builtins.o $(BUILDDIR)/builtins.dbg.obj $(BUILDDIR)/builtins.static.o $(BUILDDIR)/builtins.static.dbg.obj: $(addprefix $(SRCDIR)/,iddict.c idset.c builtin_proto.h intrinsics.h)
 $(BUILDDIR)/cgmemmgr.o $(BUILDDIR)/cgmemmgr.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/codegen.o $(BUILDDIR)/codegen.dbg.obj: $(addprefix $(SRCDIR)/,\
-	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp processor.h builtin_proto.h wasm-limits.h) \
+	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp processor.h builtin_proto.h) \
 	$(filter-out $(SRCDIR)/abi_wasm.cpp,$(wildcard $(SRCDIR)/abi_*.cpp))
 $(BUILDDIR)/crc32c.o $(BUILDDIR)/crc32c.dbg.obj $(BUILDDIR)/crc32c.static.o $(BUILDDIR)/crc32c.static.dbg.obj: $(SRCDIR)/crc32c-tables.c $(SRCDIR)/processor.h
 $(BUILDDIR)/datatype.o $(BUILDDIR)/datatype.dbg.obj $(BUILDDIR)/datatype.static.o $(BUILDDIR)/datatype.static.dbg.obj: $(SRCDIR)/support/htable.h $(SRCDIR)/support/htable.inc
@@ -629,7 +633,7 @@ $(BUILDDIR)/method.o $(BUILDDIR)/method.dbg.obj $(BUILDDIR)/method.static.o $(BU
 $(BUILDDIR)/null_sysimage.o $(BUILDDIR)/null_sysimage.dbg.obj $(BUILDDIR)/null_sysimage.static.o $(BUILDDIR)/null_sysimage.static.dbg.obj: $(SRCDIR)/processor.h
 $(BUILDDIR)/precompile.o $(BUILDDIR)/precompile.dbg.obj $(BUILDDIR)/precompile.static.o $(BUILDDIR)/precompile.static.dbg.obj: $(SRCDIR)/serialize.h
 $(BUILDDIR)/processor.o $(BUILDDIR)/processor.dbg.obj $(BUILDDIR)/processor.static.o $(BUILDDIR)/processor.static.dbg.obj: $(SRCDIR)/processor.h
-$(BUILDDIR)/runtime_ccall.o $(BUILDDIR)/runtime_ccall.dbg.obj $(BUILDDIR)/runtime_ccall.static.o $(BUILDDIR)/runtime_ccall.static.dbg.obj: $(SRCDIR)/processor.h $(SRCDIR)/wasm-limits.h
+$(BUILDDIR)/runtime_ccall.o $(BUILDDIR)/runtime_ccall.dbg.obj $(BUILDDIR)/runtime_ccall.static.o $(BUILDDIR)/runtime_ccall.static.dbg.obj: $(SRCDIR)/processor.h
 $(BUILDDIR)/signal-handling.o $(BUILDDIR)/signal-handling.dbg.obj $(BUILDDIR)/signal-handling.static.o $(BUILDDIR)/signal-handling.static.dbg.obj: $(addprefix $(SRCDIR)/,signals-*.c)
 $(BUILDDIR)/stackwalk.o $(BUILDDIR)/stackwalk.dbg.obj $(BUILDDIR)/stackwalk.static.o $(BUILDDIR)/stackwalk.static.dbg.obj: $(SRCDIR)/gc-common.h $(SRCDIR)/threading.h
 $(BUILDDIR)/staticdata.o $(BUILDDIR)/staticdata.dbg.obj $(BUILDDIR)/staticdata.static.o $(BUILDDIR)/staticdata.static.dbg.obj: $(addprefix $(SRCDIR)/,staticdata_utils.c precompile_utils.c processor.h builtin_proto.h serialize.h)
@@ -831,6 +835,13 @@ $(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSIN
 $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h $(SRCDIR)/wasm-limits.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
+# The emitter's aotcompile also keeps the wasm functions it emits within the limits of wasm engines.
+IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o
+$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+$(BUILDDIR)/wasm-limits.o: $(SRCDIR)/wasm-limits.h
+$(BUILDDIR)/aotcompile.image.o: $(SRCDIR)/aotcompile.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
+		$(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
 ifneq ($(USE_SYSTEM_LMDB),1)
 $(build_bindir)/julia-image$(EXE): $(LIBLMDB)
 endif
