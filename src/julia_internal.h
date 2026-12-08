@@ -134,6 +134,14 @@ static inline void msan_unpoison_string(const volatile char *a) JL_NOTSAFEPOINT 
         #define MAX_ALIGN 16
 #endif
 
+// The alignment of a primitive type of `nb` bytes, `nb` a power of two.
+#if defined(_CPU_X86_) && !defined(_OS_WINDOWS_)
+// 32-bit x86 aligns 5 to 8 byte types to 4 bytes, but larger ones to MAX_ALIGN
+#define JL_PRIMITIVE_ALIGN(nb) ((nb) == 8 ? 4 : (nb) > MAX_ALIGN ? MAX_ALIGN : (nb))
+#else
+#define JL_PRIMITIVE_ALIGN(nb) ((nb) > MAX_ALIGN ? MAX_ALIGN : (nb))
+#endif
+
 #ifndef alignof
 #  ifndef __cplusplus
 #    ifdef __GNUC__
