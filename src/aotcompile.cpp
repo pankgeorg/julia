@@ -707,6 +707,11 @@ void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage)
         }
     });
 
+#ifdef _OS_WASI_
+    // Nothing reads the code generation state after this point: the serializer and
+    // jl_dump_native use the module and the descriptor's own tables.
+    data->out.reset();
+#endif
     jl_typeinf_timing_end(start, 0);
     return data;
 }
@@ -2319,7 +2324,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // it uses the large code model and we may potentially
     // want less optimizations there.
     // make sure to emit the native object format, even if FORCE_ELF was set in codegen
+#ifdef _OS_WASI_
+    Triple TheTriple = dataM.getTargetTriple();
+#else
     Triple TheTriple = data->out->TargetTriple;
+#endif
     if (TheTriple.isOSWindows()) {
         TheTriple.setObjectFormat(Triple::COFF);
     } else if (TheTriple.isOSDarwin()) {
@@ -2465,7 +2474,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         dataM.setDataLayout(DL);
         prepareWasmModule(dataM);
         dataM.setPICLevel(PICLevel::BigPIC);
+#ifdef _OS_WASI_
+        auto &Context = dataM.getContext();
+#else
         auto &Context = data->out->get_context();
+#endif
 
         Type *T_psize = PointerType::getUnqual(Context);
 
@@ -2695,7 +2708,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         JL_TIMING(NATIVE_AOT, NATIVE_Write);
 
         object::Archive::Kind Kind = getDefaultForHost(TheTriple);
-#define WRITE_ARCHIVE(fname, field, prefix, suffix) \
+#define WRITE_ARCHIVE(fname, field, prefix, suffix, symtab) \
     if (fname) {\
         SmallVector<NewArchiveMember, 0> archive; \
         SmallVector<std::string, 16> filenames; \
@@ -2711,13 +2724,18 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         for (size_t i = 0; i < filenames.size(); i++) { \
             archive.push_back(NewArchiveMember(MemoryBufferRef(buffers[i], filenames[i]))); \
         } \
-        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::NormalSymtab, Kind, true, false), reportWriterError); \
+        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::symtab, Kind, true, false), reportWriterError); \
     }
 
-        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc");
-        WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc");
-        WRITE_ARCHIVE(obj_fname, obj, "", ".o");
-        WRITE_ARCHIVE(asm_fname, asm_, "", ".s");
+#ifdef _OS_WASI_
+        // The host emitter reads the unoptimized bitcode members in archive order.
+        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc", NoSymtab);
+#else
+        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc", NormalSymtab);
+#endif
+        WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc", NormalSymtab);
+        WRITE_ARCHIVE(obj_fname, obj, "", ".o", NormalSymtab);
+        WRITE_ARCHIVE(asm_fname, asm_, "", ".s", NormalSymtab);
 #undef WRITE_ARCHIVE
     }
 }
