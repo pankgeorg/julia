@@ -2107,6 +2107,62 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
 
 static inline Constant *literal_static_pointer_val(const void *p, Type *T);
 
+#ifdef _OS_WASI_
+// The wasm value type a parameter or result of type `T` lowers to, as
+// interpreted ccall writes it (src/runtime_ccall.c), or 0 for one it does not
+// describe.
+static char wasm_value_letter(const DataLayout &DL, Type *T)
+{
+    if (T->isVoidTy())
+        return 'v';
+    if (T->isFloatTy())
+        return 'f';
+    if (T->isDoubleTy())
+        return 'd';
+    if (T->isPointerTy())
+        return DL.getPointerSizeInBits(T->getPointerAddressSpace()) == 64 ? 'j' : 'i';
+    if (T->isIntegerTy())
+        return T->getIntegerBitWidth() <= 32 ? 'i' : T->getIntegerBitWidth() == 64 ? 'j' : 0;
+    return 0;
+}
+
+// wasm checks the type of every call, and the code generator runs in a module
+// linked with the runtime and libraries its code will call, whose functions'
+// wasm types it can look up. As in interpreted ccall, a result declared as
+// nothing that the callee returns is dropped, as C allows (the call takes the
+// callee's type), and a call of another type is an error where it is made,
+// not a trap. Calls whose types the check does not describe are left as
+// declared.
+static FunctionType *wasm_ccall_type(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
+                                     FunctionType *functype, std::string &err)
+{
+    jl_static_symbol_info_t info;
+    if (symarg.f_name == NULL || symarg.f_lib_expr != NULL || functype->isVarArg() ||
+        !jl_static_symbol_find(NULL, symarg.f_name, &info) || !info.is_function ||
+        info.signature == NULL)
+        return functype;
+    const DataLayout &DL = jl_Module->getDataLayout();
+    std::string want(1, wasm_value_letter(DL, functype->getReturnType()));
+    for (Type *T : functype->params())
+        want += wasm_value_letter(DL, T);
+    if (want.find('\0') != std::string::npos)
+        return functype;
+    StringRef sig(info.signature);
+    if (sig == want)
+        return functype;
+    if (want[0] == 'v' && !sig.empty() && StringRef("ijfd").contains(sig[0]) &&
+        sig.drop_front() == StringRef(want).drop_front()) {
+        LLVMContext &C = ctx.builder.getContext();
+        Type *rt = sig[0] == 'i' ? Type::getInt32Ty(C) : sig[0] == 'j' ? Type::getInt64Ty(C) :
+                   sig[0] == 'f' ? Type::getFloatTy(C) : Type::getDoubleTy(C);
+        return FunctionType::get(rt, functype->params(), false);
+    }
+    err = std::string("ccall: ") + symarg.f_name + " has the wasm type " + sig.str() +
+          ", the call has " + want;
+    return functype;
+}
+#endif
+
 jl_cgval_t function_sig_t::emit_a_ccall(
         jl_codectx_t &ctx,
         const native_sym_arg_t &symarg,
@@ -2273,6 +2329,16 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
     else {
         ++DeferredCCallLookups;
+#ifdef _OS_WASI_
+        if (ctx.emission_context.TargetTriple.isWasm()) {
+            std::string err;
+            functype = wasm_ccall_type(ctx, symarg, functype, err);
+            if (!err.empty()) {
+                emit_error(ctx, err);
+                return jl_cgval_t();
+            }
+        }
+#endif
         // vararg requires musttail,
         // but musttail is incompatible with noreturn.
         if (functype->isVarArg())
