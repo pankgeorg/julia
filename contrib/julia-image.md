@@ -79,3 +79,58 @@ linked heap itself before restoring it: the header as `jl_read_verify_header` re
 flag, a payload that ends exactly at the linked size and starts, like the linked data, at the
 alignment the serializer laid it out for, and the payload's CRC-32C recomputed over the linked
 bytes against the checksum the code was compiled with.
+
+## Building the WASI Compiler seed
+
+Build `julia-image` on the host with `make julia-image` in a separate native Julia build.
+Configure a WASI build directory with `make O=/absolute/path/to/wasm-build configure` and
+put these settings in that directory's `Make.user`:
+
+```make
+XC_HOST := wasm32-wasip1
+JULIACODEGEN := LLVM
+WASI_TOOLCHAIN_BINDIR := /path/to/llvm/bin
+WASI_SYSROOT := /path/to/wasi-sysroot
+LLVM_HOST_TABLEGEN := /path/to/host/llvm-tblgen
+WASI_NODE := /path/to/node24
+WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
+```
+
+Use a distinct build directory with `XC_HOST := wasm64-wasip1` for wasm64. The SDK
+needs the target libc, C++ runtime, compiler-rt and WASI emulation archives. Use matching
+LLVM tools, including native TableGen. The seed rules use GNU Make 4.3 or later.
+
+Run `make -C /absolute/path/to/wasm-build julia-wasm-seed` to build the dependencies and
+`usr/bin/julia-build.wasm`, interpret `Base_compiler.jl` without pre-inference, and emit the
+seed. For a release build, `cli/wasm-release/stage0` contains the guest's `stage.a` and
+`stage.ji`, the verified `emitted/manifest.json` and its members, and the linked `julia.wasm`.
+The linked module carries the Compiler definitions and can produce the next stage.
+`make check-wasm-seed` boots it and runs a small interpreted program.
+
+`WASI_RUNNER` is the command prefix for running a module and its Julia arguments from
+the source tree's `base` directory. By default it uses `WASI_NODE` with
+`contrib/wasi-host/run.mjs`, 16 MiB engine and JSPI stacks, an identity preopen of `/`,
+and `JULIA_NUM_THREADS=1`. The `/` preopen gives the guest the build user's filesystem
+access. To scope the preopens to the checkout and build directory, pass a runner like
+this, using the same absolute paths as in the build configuration. The third preopen
+maps the Compiler sources at the staged symlink's guest path so the guest can load
+them across the directory boundary.
+
+```sh
+tree=/absolute/path/to/julia
+out=/absolute/path/to/wasm-build
+node=/absolute/path/to/node24
+runner="$node --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+  '$tree/contrib/wasi-host/run.mjs' --dir='$tree' --dir='$out' \
+  --dir='$tree/Compiler::$out/usr/share/julia/Compiler' --env=JULIA_NUM_THREADS=1"
+make -C "$out" check-wasm-seed WASI_RUNNER="$runner"
+```
+
+`WASI_IMAGE_FEATURES` selects features for the guest and host emission. The guest's
+`native` CPU maps to LLVM's `generic` WASI target.
+`WASI_IMAGE_GUEST_FLAGS` adds Julia options, such as a heap-size hint.
+`WASI_IMAGE_OPTLEVEL` sets the host emission optimization level.
+
+The seed is a bootstrap image with a partial Base. A full command installation
+requires the final system image. The compiler-free WASI link and install rules
+accept a manifest via `WASI_IMAGE_MANIFEST` in a separate `JULIACODEGEN=none` build.

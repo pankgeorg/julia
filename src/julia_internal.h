@@ -268,6 +268,8 @@ JL_DLLEXPORT void jl_exit_threaded_region(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
 int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT;
 #if defined(_OS_WASI_)
+extern JL_HIDDEN int jl_wasm_seed;
+
 // A symbol of the module: `signature` is a function's wasm type, NULL for
 // data or where it is unknown (static_exports.c)
 typedef struct {

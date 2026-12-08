@@ -3790,6 +3790,15 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
     // Collect and infer the code to store in the image.
     // A sysimage is inferred when its native code is emitted, a package image always.
     int external_linkage = worklist != NULL; // package images link to the code of other images
+#ifdef _OS_WASI_
+    if (jl_wasm_seed) {
+        assert(_native_data && !worklist);
+        // Emit the image descriptor without collecting code. Keep the live caches
+        // and compiler hooks, as when saving an image with only --output-ji.
+        collected = (jl_value_t*)jl_svec2(jl_an_empty_vec_any, jl_an_empty_vec_any);
+    }
+    else
+#endif
     if (worklist || _native_data != NULL) {
         int trim = 0, all = 0;
         jl_array_t *newmodules = NULL, *allmodules = NULL;
