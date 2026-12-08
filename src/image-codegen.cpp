@@ -39,9 +39,14 @@ constexpr StringLiteral manifestName = "manifest.json";
 constexpr StringLiteral bindingSection = "julia.image.member";
 constexpr StringLiteral memberInitName = "jl_image_member_init";
 constexpr StringLiteral heapChecksumFlag = "julia.image.checksum";
-constexpr StringLiteral unpackerName = "jl_image_unpack_uncomp";
-constexpr StringLiteral embeddedHeapRequired = ": WASI requires an embedded, uncompressed heap (jl_image_unpack_uncomp)";
-constexpr int manifestVersion = 2;
+constexpr StringLiteral unpackerName = "jl_image_unpack_split";
+constexpr StringLiteral splitHeapRequired =
+    ": WASI requires the heap written separately (jl_image_unpack_split) and linked as data";
+// The raw heap is the last member; in the producer input digest it is named by its role,
+// not by the path it was read from.
+constexpr StringLiteral heapStem = "heap";
+constexpr StringLiteral heapInputName = "sysimg.ji";
+constexpr int manifestVersion = 3;
 ExitOnError check("julia-image: ");
 SmallString<128> stagingDirectory;
 StringRef currentMember;
@@ -88,6 +93,55 @@ void writeOutput(StringRef directory, StringRef name, StringRef contents)
 std::string sha256(StringRef contents)
 {
     return toHex(SHA256::hash(arrayRefFromStringRef(contents)), /*LowerCase=*/true);
+}
+
+// The header of a heap written by jl_create_system_image (staticdata_utils.c, write_header),
+// as a WebAssembly runtime of the given width reads it: little-endian, no package image.
+struct HeapHeader {
+    uint32_t checksum;
+    uint64_t datastart;
+    uint64_t dataend;
+};
+
+HeapHeader parseHeap(StringRef heap, const Triple &triple, unsigned width)
+{
+    constexpr StringLiteral magic("\373jli\r\n\032\n");
+    constexpr uint32_t flagPackageImage = 1 << 0, flagSplit = 1 << 1;
+    size_t pos = 0;
+    auto need = [&](size_t bytes) {
+        require(heap.size() - pos >= bytes, "heap: truncated header");
+    };
+    auto string = [&]() {
+        size_t end = heap.find('\0', pos);
+        require(end != StringRef::npos, "heap: truncated header");
+        StringRef value = heap.slice(pos, end);
+        pos = end + 1;
+        return value;
+    };
+    need(magic.size() + 5);
+    require(heap.starts_with(magic), "heap: not a Julia image");
+    pos = magic.size() + 2;
+    require(support::endian::read16le(heap.data() + pos) == 0xFEFF, "heap: byte order disagrees with WebAssembly");
+    pos += 2;
+    require(uint8_t(heap[pos++]) == width / 8, "heap: pointer size disagrees with requested target");
+    string();
+    require(string() == triple.getArchName(), "heap: written by a runtime for another architecture");
+    string();
+    string();
+    need(4 + 4 + 8 + 8);
+    uint32_t flags = support::endian::read32le(heap.data() + pos);
+    require((flags & flagSplit) && !(flags & flagPackageImage),
+            "heap: expected a system image heap written separately from its code (--output-ji)");
+    HeapHeader header;
+    header.checksum = support::endian::read32le(heap.data() + pos + 4);
+    header.datastart = support::endian::read64le(heap.data() + pos + 8);
+    header.dataend = support::endian::read64le(heap.data() + pos + 16);
+    pos += 24;
+    require(header.datastart >= pos && header.datastart <= header.dataend && header.dataend <= heap.size(),
+            "heap: data bounds are invalid");
+    require(jl_crc32c(0, heap.data() + header.datastart, header.dataend - header.datastart) == header.checksum,
+            "heap: data does not match the checksum in its header");
+    return header;
 }
 
 std::array<uint8_t, 32> inputSetDigest(ArrayRef<MemoryBufferRef> inputs)
@@ -144,29 +198,41 @@ bool hasWasmFeature(const object::WasmObjectFile &object, StringRef name)
     });
 }
 
-void verifyEmbeddedHeap(const object::WasmObjectFile &object,
-                        ArrayRef<const object::WasmSymbol *> symbols, unsigned width, StringRef name)
+const object::WasmSymbol *findSymbol(ArrayRef<const object::WasmSymbol *> symbols, StringRef name)
 {
-    auto data = [&](StringRef symbolName) -> wasm::WasmDataReference {
-        auto it = llvm::find_if(symbols, [&](const auto *symbol) { return symbol->Info.Name == symbolName; });
-        require(it != symbols.end() && (*it)->isTypeData() && (*it)->isDefined(), name + embeddedHeapRequired);
-        auto ref = (*it)->Info.DataRef;
-        require(ref.Segment < object.dataSegments().size(), name + ": invalid image data segment");
-        auto bytes = object.dataSegments()[ref.Segment].Data.Content.size();
-        require(ref.Offset <= bytes && ref.Size <= bytes - ref.Offset, name + ": invalid image data symbol bounds");
-        return ref;
-    };
-    auto blob = data("jl_system_image_data");
-    auto length = data("jl_system_image_size");
-    auto unpack = data("jl_image_unpack");
-    require(blob.Size && length.Size == width / 8 && unpack.Size == width / 8 &&
-                data("jl_system_image_checksum").Size == 4,
-            name + ": invalid embedded heap, length, checksum or unpacker size");
-    const uint8_t *size = object.dataSegments()[length.Segment].Data.Content.data() + length.Offset;
-    require(blob.Size == (width == 64 ? support::endian::read64le(size) : support::endian::read32le(size)),
-            name + ": embedded heap size disagrees with data symbol");
+    auto it = llvm::find_if(symbols, [&](const auto *symbol) { return symbol->Info.Name == name; });
+    return it == symbols.end() ? nullptr : *it;
+}
 
-    uint64_t offset = object.dataSegments()[unpack.Segment].SectionOffset + unpack.Offset;
+ArrayRef<uint8_t> definedData(const object::WasmObjectFile &object, ArrayRef<const object::WasmSymbol *> symbols,
+                              StringRef symbolName, StringRef name)
+{
+    const auto *symbol = findSymbol(symbols, symbolName);
+    require(symbol && symbol->isTypeData() && symbol->isDefined(), name + ": " + symbolName + " is not defined");
+    auto ref = symbol->Info.DataRef;
+    require(ref.Segment < object.dataSegments().size(), name + ": invalid image data segment");
+    auto content = object.dataSegments()[ref.Segment].Data.Content;
+    require(ref.Offset <= content.size() && ref.Size <= content.size() - ref.Offset,
+            name + ": invalid image data symbol bounds");
+    return content.slice(ref.Offset, ref.Size);
+}
+
+// The sysimg member names the heap only through jl_image_unpack, which must be the split
+// unpacker; the heap itself is the separate heap member.
+void verifySplitHeapReference(const object::WasmObjectFile &object,
+                              ArrayRef<const object::WasmSymbol *> symbols, unsigned width, StringRef name)
+{
+    for (StringRef heapSymbol : {StringRef("jl_system_image_data"), StringRef("jl_system_image_size")}) {
+        const auto *symbol = findSymbol(symbols, heapSymbol);
+        require(!symbol || symbol->isUndefined(), name + ": defines " + heapSymbol + splitHeapRequired);
+    }
+    require(definedData(object, symbols, "jl_system_image_checksum", name).size() == 4,
+            name + ": invalid heap checksum size");
+    require(definedData(object, symbols, "jl_image_unpack", name).size() == width / 8,
+            name + ": invalid unpacker size");
+    const auto *unpack = findSymbol(symbols, "jl_image_unpack");
+    auto ref = unpack->Info.DataRef;
+    uint64_t offset = object.dataSegments()[ref.Segment].SectionOffset + ref.Offset;
     auto type = width == 64 ? wasm::R_WASM_TABLE_INDEX_I64 : wasm::R_WASM_TABLE_INDEX_I32;
     unsigned references = 0;
     for (const auto &section : object.sections()) {
@@ -180,13 +246,39 @@ void verifyEmbeddedHeap(const object::WasmObjectFile &object,
             require(reloc.Type == type && reloc.Index < symbols.size() &&
                         symbols[reloc.Index]->isTypeFunction() && symbols[reloc.Index]->isUndefined() &&
                         symbols[reloc.Index]->Info.Name == unpackerName,
-                    name + embeddedHeapRequired);
+                    name + splitHeapRequired);
         }
     }
-    require(references == 1, name + embeddedHeapRequired);
+    require(references == 1, name + splitHeapRequired);
 }
 
-void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, StringRef binding, bool sysimg)
+struct HeapMember {
+    uint64_t size;
+    std::string sha256;
+    uint64_t alignment;
+};
+
+// The heap member defines jl_system_image_data, holding exactly the raw heap at the
+// alignment the producer declared, and jl_system_image_size.
+void verifyHeapObject(const object::WasmObjectFile &object, ArrayRef<const object::WasmSymbol *> symbols,
+                      unsigned width, const HeapMember &heap, StringRef name)
+{
+    auto blob = definedData(object, symbols, "jl_system_image_data", name);
+    auto length = definedData(object, symbols, "jl_system_image_size", name);
+    require(length.size() == width / 8, name + ": invalid heap size symbol");
+    uint64_t size = width == 64 ? support::endian::read64le(length.data()) : support::endian::read32le(length.data());
+    require(blob.size() == heap.size && size == heap.size, name + ": heap size disagrees with manifest");
+    require(sha256(toStringRef(blob)) == heap.sha256, name + ": heap bytes do not match manifest");
+    const auto *symbol = findSymbol(symbols, "jl_system_image_data");
+    const auto &segment = object.dataSegments()[symbol->Info.DataRef.Segment].Data;
+    require(symbol->Info.DataRef.Offset == 0 && (uint64_t(1) << segment.Alignment) >= heap.alignment,
+            name + ": heap is not placed at its declared alignment");
+}
+
+enum class MemberRole { Text, Metadata, Sysimg, Heap };
+
+void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, StringRef binding, MemberRole role,
+                  const HeapMember &heap)
 {
     using namespace object;
     StringRef name = input.getBufferIdentifier();
@@ -208,8 +300,10 @@ void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, S
     SmallVector<const WasmSymbol *, 8> symbols;
     for (const auto &symbol : object->symbols())
         symbols.push_back(&object->getWasmSymbol(symbol));
-    if (sysimg)
-        verifyEmbeddedHeap(*object, symbols, width, name);
+    if (role == MemberRole::Sysimg)
+        verifySplitHeapReference(*object, symbols, width, name);
+    else if (role == MemberRole::Heap)
+        verifyHeapObject(*object, symbols, width, heap, name);
     const WasmSymbol *constructor = nullptr;
     unsigned memberInits = 0;
     for (const wasm::WasmInitFunc &init : object->linkingData().InitFunctions) {
@@ -245,7 +339,7 @@ void verifyManifest(StringRef manifest, StringRef arch = {}, StringRef layoutFil
     const auto *header = root->get("header");
     const auto *fields = root->getObject("header");
     const auto *members = root->getArray("members");
-    require(fields && fields->getInteger("version") == manifestVersion && members && members->size() >= 3,
+    require(fields && fields->getInteger("version") == manifestVersion && members && members->size() >= 4,
             "invalid manifest version or member count");
     auto width = fields->getInteger("pointer_width").value_or(0);
     Triple triple(fields->getString("triple").value_or(""));
@@ -261,10 +355,20 @@ void verifyManifest(StringRef manifest, StringRef arch = {}, StringRef layoutFil
     require(isLowerHex(fields->getString("producer_input_sha256").value_or(""), 64),
             "invalid manifest producer input-set digest");
 
+    // text shards, metadata and sysimg from the bitcode archive, then the raw heap
+    size_t count = members->size(), bitcode = count - 1;
+    const auto *last = (*members)[count - 1].getAsObject();
+    require(last, "manifest heap member is incomplete");
+    HeapMember heap{uint64_t(last->getInteger("heap_size").value_or(0)),
+                    last->getString("heap_sha256").value_or("").str(),
+                    uint64_t(last->getInteger("heap_alignment").value_or(0))};
+    require(last->getString("kind") == StringRef("raw") && heap.size && isLowerHex(heap.sha256, 64) &&
+                heap.alignment && isPowerOf2_64(heap.alignment),
+            "manifest heap member is incomplete");
     SmallVector<std::string, 8> names;
     for (const json::Value &entry : *members) {
         size_t index = names.size();
-        auto name = memberStem(index, members->size()) + ".o";
+        auto name = (index == bitcode ? std::string(heapStem) : memberStem(index, bitcode)) + ".o";
         const auto *member = entry.getAsObject();
         require(member && member->getString("name") == StringRef(name),
                 "manifest members missing or out of order, expected " + Twine(name));
@@ -272,8 +376,9 @@ void verifyManifest(StringRef manifest, StringRef arch = {}, StringRef layoutFil
         auto object = check(errorOrToExpected(MemoryBuffer::getFile(path)));
         require(member->getString("sha256") == StringRef(sha256(object->getBuffer())),
                 Twine(name) + ": object hash does not match manifest");
-        verifyObject(object->getMemBufferRef(), width, hash, memberBinding(*header, index, members->size()),
-                     index == members->size() - 1);
+        auto role = index == bitcode ? MemberRole::Heap : index == bitcode - 1 ? MemberRole::Sysimg :
+                    index == bitcode - 2 ? MemberRole::Metadata : MemberRole::Text;
+        verifyObject(object->getMemBufferRef(), width, hash, memberBinding(*header, index, count), role, heap);
         names.push_back(std::move(name));
     }
     for (const auto &name : names)
@@ -301,7 +406,8 @@ const Constant *initializer(const Module &M, StringRef name)
     return global && global->hasInitializer() ? global->getInitializer() : nullptr;
 }
 
-void validateMember(const Module &M, size_t index, size_t count, StringRef name)
+// Returns, for the sysimg member of a WASI image, the alignment the heap must be linked at.
+uint64_t validateMember(const Module &M, size_t index, size_t count, StringRef name)
 {
     auto enabled = [&](StringRef flag) {
         auto *value = mdconst::dyn_extract_or_null<ConstantInt>(M.getModuleFlag(flag));
@@ -329,7 +435,7 @@ void validateMember(const Module &M, size_t index, size_t count, StringRef name)
                 return isa<Function>(operand->stripPointerCasts());
             }), name + ": invalid fvar function table");
         }
-        return;
+        return 0;
     }
     require(!M.getModuleFlag("julia.mv.enable"), name + ": unexpected multiversioning in non-text member");
     if (index == count - 2) {
@@ -347,18 +453,17 @@ void validateMember(const Module &M, size_t index, size_t count, StringRef name)
             auto *unpacker = dyn_cast<Function>(unpack);
             auto *ptr = PointerType::getUnqual(M.getContext());
             auto *type = FunctionType::get(Type::getVoidTy(M.getContext()), {ptr, ptr}, false);
-            auto *blob = initializer(M, "jl_system_image_data");
-            auto *array = blob ? dyn_cast<ArrayType>(blob->getType()) : nullptr;
-            auto *length = dyn_cast_or_null<ConstantInt>(initializer(M, "jl_system_image_size"));
+            auto *blob = M.getNamedGlobal("jl_system_image_data");
+            auto *length = M.getNamedGlobal("jl_system_image_size");
             require(unpacker && unpacker->getName() == unpackerName && unpacker->isDeclaration() &&
-                        unpacker->getFunctionType() == type && array && array->getElementType()->isIntegerTy(8) &&
-                        array->getNumElements() && length &&
-                        length->getType() == M.getDataLayout().getIntPtrType(M.getContext()),
-                    name + embeddedHeapRequired);
-            require(length->getZExtValue() == array->getNumElements(),
-                    name + ": embedded heap size disagrees with data array");
+                        unpacker->getFunctionType() == type && blob && blob->isDeclaration() &&
+                        blob->getAlign() && length && length->isDeclaration() &&
+                        length->getValueType() == M.getDataLayout().getIntPtrType(M.getContext()),
+                    name + splitHeapRequired);
+            return blob->getAlign()->value();
         }
     }
+    return 0;
 }
 
 uint32_t heapChecksum(const Module &M, StringRef name)
@@ -419,9 +524,44 @@ void configureContext(LLVMContext &context)
     });
 }
 
+void addBindingSection(Module &M, StringRef binding)
+{
+    auto &C = M.getContext();
+    auto *sections = M.getOrInsertNamedMetadata("wasm.custom_sections");
+    sections->addOperand(MDNode::get(C, {MDString::get(C, bindingSection), MDString::get(C, binding)}));
+}
+
+// The heap member: a module with the target, layout record, profile and heap binding of
+// the sysimg member it was written with, defining only the heap and its size.
+SmallVector<char, 0> emitHeapMember(MemoryBufferRef sysimg, StringRef heap, uint64_t alignment, size_t index,
+                                    size_t count, uint32_t checksum, ArrayRef<uint8_t> digest,
+                                    StringRef binding, TargetMachine &machine, unsigned optlevel)
+{
+    LLVMContext context;
+    configureContext(context);
+    auto source = check(parseBitcodeFile(sysimg, context));
+    Module M(heapStem, context);
+    M.setTargetTriple(source->getTargetTriple());
+    M.setDataLayout(source->getDataLayout());
+    auto *flags = M.getOrInsertModuleFlagsMetadata();
+    for (auto *flag : source->getModuleFlagsMetadata()->operands())
+        flags->addOperand(flag);
+    applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
+    auto *bytes = ConstantDataArray::getRaw(heap, heap.size(), Type::getInt8Ty(context));
+    auto *data = new GlobalVariable(M, bytes->getType(), false, GlobalValue::ExternalLinkage, bytes,
+                                    "jl_system_image_data");
+    data->setAlignment(Align(alignment));
+    auto *intptr = M.getDataLayout().getIntPtrType(context);
+    new GlobalVariable(M, intptr, true, GlobalValue::ExternalLinkage, ConstantInt::get(intptr, heap.size()),
+                       "jl_system_image_size");
+    addBindingSection(M, binding);
+    addMemberRegistration(M, index, count, checksum, digest);
+    return std::move(check(emitImageMember(M, machine, optlevel, false, true, false)).obj);
+}
+
 void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsigned optlevel,
                  unsigned debuglevel, StringRef input, StringRef directory,
-                 StringRef layoutFile, bool bitcode, bool object, bool assembly)
+                 StringRef layoutFile, StringRef heapFile, bool bitcode, bool object, bool assembly)
 {
     const bool wasm = triple.isWasm();
     const Triple host(sys::getProcessTriple());
@@ -432,6 +572,8 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             "expected a same-target native triple or a wasm32/wasm64 WASI preview 1 triple");
     require(wasm == !layoutFile.empty(), wasm ? "WASI emission requires --runtime-layout FILE" :
                                               "--runtime-layout is only supported for WASI emission");
+    require(wasm == !heapFile.empty(), wasm ? "WASI emission requires --heap FILE" :
+                                            "--heap is only supported for WASI emission");
     uint64_t fingerprint = wasm ? readFingerprint(layoutFile) : 0;
     if (wasm) {
         SmallVector<StringRef, 16> flags;
@@ -477,6 +619,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
     }
     // Validate the entire archive while keeping at most one member materialized.
     SmallVector<uint32_t, 8> checksums;
+    uint64_t heapAlignment = 0;
     for (auto [index, buffer] : llvm::enumerate(inputs)) {
         StringRef name = currentMember = buffer.getBufferIdentifier();
         LLVMContext context;
@@ -485,7 +628,8 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
         require(module->getTargetTriple() == triple, name + ": module triple disagrees with requested target");
         require(module->getDataLayout() == dataLayout, name + ": data layout disagrees with requested target");
         require(!verifyModule(*module, &errs()), name + ": invalid LLVM IR");
-        validateMember(*module, index, inputs.size(), name);
+        if (uint64_t alignment = validateMember(*module, index, inputs.size(), name))
+            heapAlignment = alignment;
 
         if (wasm) {
             require(fingerprint == getJuliaRuntimeLayoutFingerprint(*module),
@@ -505,10 +649,21 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             }
         }
     }
+    std::unique_ptr<MemoryBuffer> heap;
+    SmallVector<MemoryBufferRef, 8> producerInputs(inputs);
     if (wasm) {
         require(llvm::all_equal(checksums), "archive members were produced with different heaps");
+        currentMember = heapFile;
+        heap = check(errorOrToExpected(MemoryBuffer::getFile(heapFile, /*IsText=*/false,
+                                                             /*RequiresNullTerminator=*/false)));
+        auto header = parseHeap(heap->getBuffer(), triple, dataLayout.getPointerSizeInBits());
+        require(header.checksum == checksums.back(), "heap: written by another producer run than the code");
+        require(heapAlignment, "heap: the sysimg member declares no heap alignment");
+        producerInputs.push_back(MemoryBufferRef(heap->getBuffer(), heapInputName));
     }
-    auto digest = inputSetDigest(inputs);
+    // the bitcode members, and the raw heap for WASI
+    const size_t count = producerInputs.size();
+    auto digest = inputSetDigest(producerInputs);
 
     while (directory.size() > 1 && sys::path::is_separator(directory.back()))
         directory = directory.drop_back();
@@ -540,10 +695,9 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
         std::string binding;
         if (wasm) {
             applyJuliaWasmTargetProfile(*module, getJuliaWasmTargetProfile(*module));
-            binding = memberBinding(manifestHeader, index, inputs.size());
-            auto *sections = module->getOrInsertNamedMetadata("wasm.custom_sections");
-            sections->addOperand(MDNode::get(context, {MDString::get(context, bindingSection), MDString::get(context, binding)}));
-            addMemberRegistration(*module, index, inputs.size(), checksums[index], digest);
+            binding = memberBinding(manifestHeader, index, count);
+            addBindingSection(*module, binding);
+            addMemberRegistration(*module, index, count, checksums[index], digest);
         }
 
         auto outputs = check(emitImageMember(*module, *machine, optlevel, bitcode, object, assembly));
@@ -558,14 +712,31 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             auto filename = stem + ".o";
             StringRef bytes(outputs.obj.data(), outputs.obj.size());
             if (wasm) {
+                auto role = index == inputs.size() - 1 ? MemberRole::Sysimg :
+                            index == inputs.size() - 2 ? MemberRole::Metadata : MemberRole::Text;
                 verifyObject(MemoryBufferRef(bytes, filename), dataLayout.getPointerSizeInBits(), fingerprint, binding,
-                             index == inputs.size() - 1);
+                             role, HeapMember{});
                 manifestMembers.push_back(json::Object{{"name", filename}, {"sha256", sha256(bytes)}});
             }
             writeOutput(stagingDirectory, filename, bytes);
         }
     }
     if (wasm && object) {
+        size_t index = count - 1;
+        StringRef bytes = heap->getBuffer();
+        HeapMember member{bytes.size(), sha256(bytes), heapAlignment};
+        auto binding = memberBinding(manifestHeader, index, count);
+        currentMember = heapFile;
+        auto obj = emitHeapMember(inputs.back(), bytes, heapAlignment, index, count, checksums.back(), digest,
+                                  binding, *machine, optlevel);
+        auto filename = (heapStem + ".o").str();
+        StringRef objBytes(obj.data(), obj.size());
+        verifyObject(MemoryBufferRef(objBytes, filename), dataLayout.getPointerSizeInBits(), fingerprint, binding,
+                     MemberRole::Heap, member);
+        manifestMembers.push_back(json::Object{{"name", filename}, {"sha256", sha256(objBytes)}, {"kind", "raw"},
+                                               {"heap_size", member.size}, {"heap_sha256", member.sha256},
+                                               {"heap_alignment", member.alignment}});
+        writeOutput(stagingDirectory, filename, objBytes);
         json::Value manifest = json::Object{{"header", std::move(manifestHeader)}, {"members", std::move(manifestMembers)}};
         writeOutput(stagingDirectory, manifestName, formatv("{0:2}\n", manifest).str());
     }
@@ -590,10 +761,13 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
         return 0;
     }
     if (argc >= 10 && StringRef(argv[1]) == "emit") {
-        StringRef layoutFile;
-        if (StringRef(argv[2]) == "--runtime-layout") {
-            require(argc >= 12, "expected --runtime-layout FILE followed by emission arguments");
-            layoutFile = argv[3];
+        StringRef layoutFile, heapFile;
+        for (;;) {
+            StringRef option(argv[2]);
+            if (option != "--runtime-layout" && option != "--heap")
+                break;
+            require(argc >= 12, "expected " + option + " FILE followed by emission arguments");
+            (option == "--heap" ? heapFile : layoutFile) = argv[3];
             argv += 2;
             argc -= 2;
         }
@@ -616,10 +790,10 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
                 require(false, "unknown output kind: " + kind);
         }
         emitArchive(triple, cpu, features == "-" ? StringRef() : features, optlevel, debuglevel,
-                    argv[7], argv[8], layoutFile, bitcode, object, assembly);
+                    argv[7], argv[8], layoutFile, heapFile, bitcode, object, assembly);
         return 0;
     }
-    errs() << "usage: julia-image emit [--runtime-layout FILE] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
+    errs() << "usage: julia-image emit [--runtime-layout FILE --heap FILE] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
               "{object|bitcode|assembly}...\n"
               "       julia-image verify OUTPUT-DIR/manifest.json [ARCH RUNTIME-LAYOUT]\n";
     return 2;
