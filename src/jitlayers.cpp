@@ -56,7 +56,9 @@ using namespace llvm;
 #include "jitlayers.h"
 #include "julia_assert.h"
 #include "processor.h"
+#ifndef JL_NO_JIT
 #include "julia-task-dispatcher.h"
+#endif
 
 # include <llvm/ExecutionEngine/Orc/Debugging/DebuggerSupportPlugin.h>
 # include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
@@ -138,6 +140,7 @@ extern "C" {
 }
 #endif
 
+#ifndef JL_NO_JIT
 // Snooping on which functions are being compiled, and how long it takes
 extern "C" JL_DLLEXPORT_CODEGEN
 void jl_dump_compiles_impl(void *s)
@@ -149,9 +152,11 @@ void jl_dump_llvm_opt_impl(void *s)
 {
     **jl_ExecutionEngine->get_dump_llvm_opt_stream() = (ios_t*)s;
 }
+#endif
 
 static void decorate_module(Module &M) JL_NOTSAFEPOINT;
 
+#ifndef JL_NO_JIT
 // convert local roots into global roots, if they are needed
 static void jl_promote_method_roots(jl_codegen_output_t &out, jl_method_instance_t *mi) JL_CANSAFEPOINT
 {
@@ -198,6 +203,7 @@ static void jl_promote_method_roots(jl_codegen_output_t &out, jl_method_instance
     if (jl_is_method(m))
         JL_UNLOCK(&m->writelock);
 }
+#endif
 
 StringRef jl_codegen_output_t::strip_linux(StringRef name)
 {
@@ -314,6 +320,7 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
     return {std::move(ctx), std::move(mod), std::move(info)};
 }
 
+#ifndef JL_NO_JIT
 // Return a specptr that is ABI-compatible with `from_abi` which invokes `codeinst`.
 //
 // If `codeinst` is NULL, the returned specptr instead performs a standard `apply_generic`
@@ -606,6 +613,7 @@ jl_value_t *jl_dump_method_asm_impl(jl_method_instance_t *mi, size_t world,
     }
     return jl_an_empty_string;
 }
+#endif
 
 CodeGenOptLevel CodeGenOptLevelFor(int optlevel)
 {
@@ -619,6 +627,7 @@ CodeGenOptLevel CodeGenOptLevelFor(int optlevel)
 #endif
 }
 
+#ifndef JL_NO_JIT
 static auto countBasicBlocks(const Function &F) JL_NOTSAFEPOINT
 {
     return std::distance(F.begin(), F.end());
@@ -1877,9 +1886,13 @@ void fixupTM(TargetMachine &TM, int optlevel) {
 }
 
 llvm::DataLayout jl_create_datalayout(TargetMachine &TM) {
+    return jl_create_datalayout(TM.getTargetTriple(), TM.createDataLayout());
+}
+#endif
+
+llvm::DataLayout jl_create_datalayout(const Triple &TT, const DataLayout &layout) {
     // Mark our address spaces as non-integral
-    auto layout = TM.createDataLayout();
-    if (!TM.getTargetTriple().isWasm())
+    if (!TT.isWasm())
         return DataLayout(layout.getStringRepresentation() + "-ni:10:11:12:13");
 
     // LLVM reserves AS10 for funcref. Julia uses it for tracked linear-memory
@@ -1901,6 +1914,36 @@ llvm::DataLayout jl_create_datalayout(TargetMachine &TM) {
         }
     }
     return DataLayout(result);
+}
+
+JuliaOJIT *jl_ExecutionEngine;
+
+#ifdef JL_NO_JIT
+// Without a backend, the layout comes from the triple (TargetParser), which is the
+// layout the target's backend would report.
+static const Triple &process_target_triple() JL_NOTSAFEPOINT
+{
+    static const Triple TT(sys::getProcessTriple());
+    return TT;
+}
+const Triple &jl_codegen_target_triple()
+{
+    return process_target_triple();
+}
+const DataLayout &jl_codegen_target_datalayout()
+{
+    static const DataLayout DL = jl_create_datalayout(process_target_triple(),
+        DataLayout(process_target_triple().computeDataLayout()));
+    return DL;
+}
+#else
+const Triple &jl_codegen_target_triple()
+{
+    return jl_ExecutionEngine->getTargetTriple();
+}
+const DataLayout &jl_codegen_target_datalayout()
+{
+    return jl_ExecutionEngine->getDataLayout();
 }
 
 JuliaOJIT::JuliaOJIT()
@@ -2768,8 +2811,6 @@ void JuliaOJIT::shutdown()
     OCache.shutdown();
 }
 
-JuliaOJIT *jl_ExecutionEngine;
-
 //TargetMachine pass-through methods
 
 std::unique_ptr<TargetMachine> JuliaOJIT::cloneTargetMachine() const
@@ -2805,6 +2846,7 @@ const Target &JuliaOJIT::getTarget() const {
 TargetIRAnalysis JuliaOJIT::getTargetIRAnalysis() const {
     return TM->getTargetIRAnalysis();
 }
+#endif
 
 static void decorate_module(Module &M) {
     auto TT = Triple(M.getTargetTriple());
@@ -2883,16 +2925,30 @@ void jl_decorate_llvm_module_impl(LLVMModuleRef m) JL_NOTSAFEPOINT
 }
 
 // helper function for adding a DLLImport (dlsym) address to the execution engine
+// (without a JIT, names are resolved when the emitted code is linked)
 void add_named_global(StringRef name, void *addr)
 {
+#ifndef JL_NO_JIT
     jl_ExecutionEngine->addGlobalMapping(name, (uint64_t)(uintptr_t)addr);
+#endif
 }
 
 void add_shared_named_global(StringRef name, void *addr)
 {
+#ifndef JL_NO_JIT
     jl_ExecutionEngine->addSharedGlobalMapping(name, (uint64_t)(uintptr_t)addr);
+#endif
 }
 
+// API for adding bytes to record being owned by the JIT
+void jl_jit_add_bytes(size_t bytes)
+{
+#ifndef JL_NO_JIT
+    jl_ExecutionEngine->addBytes(bytes);
+#endif
+}
+
+#ifndef JL_NO_JIT
 extern "C" JL_DLLEXPORT_CODEGEN
 size_t jl_jit_total_bytes_impl(void)
 {
@@ -2940,11 +2996,6 @@ const char *jl_objcache_compact_impl(const char *dir) JL_CANSAFEPOINT_ENTER_LEAV
     return Err.empty() ? nullptr : Err.c_str();
 }
 
-// API for adding bytes to record being owned by the JIT
-void jl_jit_add_bytes(size_t bytes)
-{
-    jl_ExecutionEngine->addBytes(bytes);
-}
 
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -2958,3 +3009,4 @@ void jl_jit_unregister_ci_impl(jl_code_instance_t *ci)
 {
     jl_ExecutionEngine->unregisterCI(ci);
 }
+#endif

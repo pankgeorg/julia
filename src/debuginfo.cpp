@@ -167,14 +167,14 @@ static void jl_profile_atomic(T f) JL_NOTSAFEPOINT
 #ifndef __clang_safetyanalysis__
     assert(havelock);
 #endif
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     sigset_t sset;
     sigset_t oset;
     sigfillset(&sset);
     pthread_sigmask(SIG_BLOCK, &sset, &oset);
 #endif
     f();
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     pthread_sigmask(SIG_SETMASK, &oset, NULL);
 #endif
     if (havelock)
@@ -586,7 +586,7 @@ static int lookup_pointer(
 #else
 #define LC_UUID 0
 #endif
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 #include <dlfcn.h>
 #endif
 
@@ -621,6 +621,8 @@ void JITDebugInfoRegistry::libc_frames_t::libc_deregister_frame(const char *Entr
 }
 #endif
 
+// Locating the debug information of loaded libraries (none in a WebAssembly module)
+#ifndef _OS_WASI_
 static bool getObjUUID(const object::MachOObjectFile *obj, uint8_t uuid[16]) JL_NOTSAFEPOINT
 {
     for (auto Load : obj->load_commands())
@@ -742,6 +744,7 @@ openDebugInfo(StringRef debuginfopath, const debug_link_info &info) JL_NOTSAFEPO
             std::move(error_splitobj.get()),
             std::move(SplitFile.get()));
 }
+#endif
 extern "C" JL_DLLEXPORT_CODEGEN
 void jl_register_fptrs_impl(uint64_t image_base, const jl_image_fptrs_t *fptrs,
     jl_code_instance_t **cinfos, size_t n)
@@ -763,6 +766,7 @@ static void ignoreDWARFDiag(llvm::Error E) JL_NOTSAFEPOINT
     consumeError(std::move(E));
 }
 
+#ifndef _OS_WASI_
 static void get_function_name_and_base(llvm::object::SectionRef Section, std::map<uintptr_t, StringRef, std::greater<size_t>> *symbolmap,
                                        size_t pointer, uint64_t slide, bool inimage,
                                        void **saddr, char **name, bool untrusted_dladdr) JL_NOTSAFEPOINT
@@ -1041,6 +1045,7 @@ static object::SectionRef getModuleSectionForAddress(const object::ObjectFile *o
   }
   return object::SectionRef();
 }
+#endif
 
 
 bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
@@ -1048,6 +1053,12 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
 {
     *Section = object::SectionRef();
     *context = NULL;
+#ifdef _OS_WASI_
+    // A WebAssembly module has no loaded libraries to look addresses up in.
+    (void)pointer; (void)slide; (void)onlyImage; (void)isImage; (void)_fbase;
+    (void)saddr; (void)name; (void)filename;
+    return false;
+#else
     // On Windows and FreeBSD, `dladdr` (or its equivalent) returns the closest exported symbol
     // without checking the size.
     // This causes the lookup to return incorrect non-NULL result for local functions
@@ -1160,6 +1171,7 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t 
         saddr = nullptr;
     get_function_name_and_base(*Section, entry.symbolmap, pointer, entry.slide, inimage, saddr, name, untrusted_dladdr);
     return true;
+#endif
 }
 
 // *name and *filename should be either NULL or malloc'd pointer

@@ -4327,11 +4327,90 @@ static jl_image_buf_t get_image_buf(void *handle, int is_pkgimage) JL_NOTSAFEPOI
 }
 
 // Allow passing in a module handle directly, rather than a path
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+// Every object of a statically linked WebAssembly image registers itself from a
+// constructor that `julia-image emit` adds, before main runs. The image is restored
+// only if the registered objects are the complete member set of one producer run,
+// in the producer's order, produced together with the linked heap.
+typedef struct {
+    uint32_t index;
+    uint32_t count;
+    uint32_t checksum;
+    const uint8_t *digest;
+} jl_image_member_t;
+#define JL_IMAGE_MEMBER_DIGEST_SIZE 32
+static jl_image_member_t *jl_image_members;
+static size_t jl_n_image_members;
+
+JL_HIDDEN void jl_register_image_member(uint32_t index, uint32_t count, uint32_t checksum,
+                                        const uint8_t *digest) JL_NOTSAFEPOINT
+{
+    jl_image_member_t *members = (jl_image_member_t*)realloc(jl_image_members,
+        (jl_n_image_members + 1) * sizeof(jl_image_member_t));
+    if (members == NULL) {
+        fputs("Julia image members cannot be recorded: out of memory\n", stderr);
+        abort();
+    }
+    members[jl_n_image_members++] = (jl_image_member_t){index, count, checksum, digest};
+    jl_image_members = members;
+}
+
+static void JL_NORETURN jl_image_members_mismatch(const char *reason) JL_NOTSAFEPOINT
+{
+    fprintf(stderr, "Julia image members do not belong together: %s\n", reason);
+    abort();
+}
+
+static void jl_verify_image_members(void)
+{
+    size_t n = jl_n_image_members;
+    if (n == 0)
+        jl_image_members_mismatch("the image has no member records");
+    const jl_image_member_t *first = &jl_image_members[0];
+    for (size_t i = 0; i < n; i++) {
+        const jl_image_member_t *m = &jl_image_members[i];
+        if (m->count != first->count)
+            jl_image_members_mismatch("members disagree on the member count");
+        if (memcmp(m->digest, first->digest, JL_IMAGE_MEMBER_DIGEST_SIZE) != 0)
+            jl_image_members_mismatch("a member comes from another producer run");
+        if (m->checksum != first->checksum)
+            jl_image_members_mismatch("a member was produced with another heap");
+        if (m->index >= m->count)
+            jl_image_members_mismatch("a member index is out of range");
+    }
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < i; j++) {
+            if (jl_image_members[j].index == jl_image_members[i].index)
+                jl_image_members_mismatch("a member is duplicated");
+        }
+    }
+    if (n != first->count)
+        jl_image_members_mismatch("a member is missing");
+    for (size_t i = 0; i < n; i++) {
+        if (jl_image_members[i].index != i)
+            jl_image_members_mismatch("members are not in the producer's order");
+    }
+    if (first->checksum != jl_system_image_checksum)
+        jl_image_members_mismatch("the heap comes from another producer run");
+    ios_t f;
+    ios_static_buffer(&f, (char*)jl_system_image_data, jl_system_image_size);
+    uint32_t flags = 0, checksum = 0;
+    int64_t dataendpos = 0, datastartpos = 0;
+    if (jl_read_verify_header(&f, &flags, &checksum, &dataendpos, &datastartpos) != 0)
+        jl_image_members_mismatch("the heap header is invalid");
+    if (checksum != first->checksum)
+        jl_image_members_mismatch("the heap comes from another producer run");
+}
+#endif
+
 JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle)
 {
     if (jl_sysimage_buf.kind != JL_IMAGE_KIND_NONE)
         return jl_sysimage_buf;
 
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+    jl_verify_image_members();
+#endif
 #ifdef JL_LIBRARY_STATIC
     // the linked-in sysimage is used regardless of `handle` (see get_image_buf);
     // record the binary containing it as the image file
