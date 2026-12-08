@@ -6,17 +6,19 @@
 #  include <sys/resource.h>
 #endif
 
-#ifdef _P64
-# ifdef _OS_WINDOWS_
-#  define MAX_STACK_MAPPINGS 500
+#ifndef _OS_WASI_
+# ifdef _P64
+#  ifdef _OS_WINDOWS_
+#   define MAX_STACK_MAPPINGS 500
+#  else
+#   define MAX_STACK_MAPPINGS 30000
+#  endif
 # else
-#  define MAX_STACK_MAPPINGS 30000
-# endif
-#else
-# ifdef _OS_WINDOWS_
-#  define MAX_STACK_MAPPINGS 250
-# else
-#  define MAX_STACK_MAPPINGS 500
+#  ifdef _OS_WINDOWS_
+#   define MAX_STACK_MAPPINGS 250
+#  else
+#   define MAX_STACK_MAPPINGS 500
+#  endif
 # endif
 #endif
 
@@ -277,14 +279,22 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
         }
     }
     else {
+#ifdef _OS_WASI_
+        if (ssize > SIZE_MAX - (jl_page_size - 1)) {
+            errno = ENOMEM;
+            return NULL;
+        }
+#endif
         ssize = LLT_ALIGN(ssize, jl_page_size);
     }
     if (stk == NULL) {
+#ifndef _OS_WASI_
         if (jl_atomic_load_relaxed(&num_stack_mappings) >= MAX_STACK_MAPPINGS) {
             // we accept that this can go over by as much as nthreads since it's not a CAS
             errno = ENOMEM;
             return NULL;
         }
+#endif
         // TODO: allocate blocks of stacks? but need to mprotect individually anyways
         stk = malloc_stack(ssize);
         if (stk == MAP_FAILED)
