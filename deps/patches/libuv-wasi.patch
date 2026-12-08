@@ -43,6 +43,17 @@ index 8fadcced..7e535aad 100644
  else()
    list(APPEND uv_defines _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
    if(NOT CMAKE_SYSTEM_NAME MATCHES "Android|OS390|QNX")
+diff --git a/include/uv.h b/include/uv.h
+--- a/include/uv.h
++++ b/include/uv.h
+@@ -859,4 +859,7 @@
+ UV_EXTERN int uv_tty_set_mode(uv_tty_t*, uv_tty_mode_t mode);
++#if defined(__wasi__)
++UV_EXTERN int uv_tty_get_mode(const uv_tty_t*);
++#endif
+ UV_EXTERN int uv_tty_reset_mode(void);
+ UV_EXTERN int uv_tty_get_winsize(uv_tty_t*, int* width, int* height);
+ UV_EXTERN void uv_tty_set_vterm_state(uv_tty_vtermstate_t state);
 diff --git a/include/uv/unix.h b/include/uv/unix.h
 index bc19426e..85d48401 100644
 --- a/include/uv/unix.h
@@ -3984,7 +3995,7 @@ new file mode 100644
 index 00000000..6afa8a36
 --- /dev/null
 +++ b/src/unix/wasi-tty.c
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,180 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4119,6 +4130,15 @@ index 00000000..6afa8a36
 +  }
 +  tty->mode = mode;
 +  return 0;
++}
++
++
++int uv_tty_get_mode(const uv_tty_t* tty) {
++  if (tty == NULL)
++    return UV_EOF;
++  if (tty->type != UV_TTY)
++    return UV_EINVAL;
++  return tty->mode;
 +}
 +
 +
