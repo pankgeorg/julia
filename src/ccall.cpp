@@ -1619,6 +1619,8 @@ static bool wasm_check_variadic_callee(jl_codectx_t &ctx, const native_sym_arg_t
         if (!sig.empty() && !sig.ends_with(".") && !sig.ends_with("?")) {
             std::string msg = std::string("ccall: ") + symarg.f_name + " is declared variadic, but its linked definition is non-variadic";
             ctx.builder.getContext().emitError(msg);
+            if (jl_generating_output())
+                exit(EXIT_FAILURE);
             emit_error(ctx, msg);
             return false;
         }
