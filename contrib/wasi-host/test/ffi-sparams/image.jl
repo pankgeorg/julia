@@ -31,11 +31,13 @@ read_word(x::Word{1}) = bits(x) + UInt32(10)
 read_word(x::Word{2}) = bits(x) + UInt32(20)
 
 return_word() = word(Word{3}, UInt32(42))
+return_or_throw(x::UInt32) = x == 0 ? throw(:callback_noreturn) : word(Word{3}, x)
 
 make_ref(::Tag{T}) where T = Base.@cfunction(read_ref, UInt32, (Ref{T},))
 make_boxed_ref(::Tag{T}) where {T<:Box} = Base.@cfunction(read_ref, UInt32, (Ref{T},))
 make_arg(::Tag{Word{N}}) where N = Base.@cfunction(read_word, UInt32, (Word{N},))
 make_ret(::T, ::Tag{Word{N}}) where {T,N} = Base.@cfunction(return_word, Word{N}, ())
+make_bare_ret(::Tag{T}) where T = Base.@cfunction(return_or_throw, Ref{T}, (UInt32,))
 
 call_ref32(f, x::Int32) = ccall(f, UInt32, (Ptr{Int32},), Base.RefValue(x))
 call_ref64(f, x::Int64) = ccall(f, UInt32, (Ptr{Int64},), Base.RefValue(x))
@@ -45,6 +47,8 @@ call_ref_holds_box(f, x::HoldsBox) = ccall(f, UInt32, (Ptr{HoldsBox},), Base.Ref
 call_arg1(f, x::Word{1}) = ccall(f, UInt32, (Word{1},), x)
 call_arg2(f, x::Word{2}) = ccall(f, UInt32, (Word{2},), x)
 call_ret(f) = ccall(f, Word{3}, ())
+call_bare_ret(f, x::UInt32) = ccall(f, Word{3}, (UInt32,), x)
+call_noreturn(f) = ccall(f, Cvoid, (UInt32,), UInt32(0))
 
 Core.eval(CallbackTypes, :(string_n(n::Integer) = $(Expr(:foreigncall, QuoteNode(:jl_alloc_string),
     Ref{String}, Core.svec(UInt), 0, QuoteNode((:ccall, 0x04ee, false)), :(Base.convert(UInt, n))))))
@@ -56,7 +60,7 @@ end
 
 const templates = ((make_ref, Tuple{Tag{Int32}}), (make_boxed_ref, Tuple{Tag{Box{Int32}}}),
                    (make_arg, Tuple{Tag{Word{1}}}), (make_ret, Tuple{UInt8,Tag{Word{3}}}),
-                   (string_n, Tuple{UInt}))
+                   (make_bare_ret, Tuple{Tag{Union{}}}), (string_n, Tuple{UInt}))
 const specializations = (
     Tuple{typeof(make_ref),Tag{Int64}}, Tuple{typeof(make_arg),Tag{Word{2}}},
     Tuple{typeof(make_ret),Int32,Tag{Word{3}}},
@@ -64,5 +68,6 @@ const specializations = (
     Tuple{typeof(call_ref_any),Ptr{Cvoid},Int32}, Tuple{typeof(call_ref_box),Ptr{Cvoid},Box{Int32}},
     Tuple{typeof(call_ref_holds_box),Ptr{Cvoid},HoldsBox},
     Tuple{typeof(call_arg1),Ptr{Cvoid},Word{1}}, Tuple{typeof(call_arg2),Ptr{Cvoid},Word{2}},
-    Tuple{typeof(call_ret),Ptr{Cvoid}}, Tuple{typeof(call_variadic)})
+    Tuple{typeof(call_ret),Ptr{Cvoid}}, Tuple{typeof(call_bare_ret),Ptr{Cvoid},UInt32},
+    Tuple{typeof(call_noreturn),Ptr{Cvoid}}, Tuple{typeof(call_variadic)})
 end

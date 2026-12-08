@@ -2,7 +2,7 @@
 
 using .CallbackTypes: Box, HoldsBox, Tag, Word, word, bits, make_ref, make_boxed_ref, make_arg, make_ret,
     call_ref32, call_ref64, call_ref_any, call_ref_box, call_ref_holds_box, call_arg1, call_arg2,
-    call_ret, call_variadic, string_n
+    call_ret, call_variadic, string_n, make_bare_ret, call_bare_ret, call_noreturn
 
 @assert ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
 let world = ccall(:jl_get_world_counter, UInt, ())
@@ -37,6 +37,27 @@ let ref32 = make_ref(Tag{Int32}()), ref64 = make_ref(Tag{Int64}()), refany = mak
         @assert call_arg2(arg2, word(Word{2}, UInt32(42))) == UInt32(62)
         @assert bits(call_ret(ret1)) == bits(call_ret(ret2)) == UInt32(42)
         ccall(:jl_gc_collect, Cvoid, (Base.Cint,), 1)
+    end
+end
+let world = ccall(:jl_get_world_counter, UInt, ()), f = make_bare_ret
+    sig = Tuple{typeof(f),Tag{Union{}}}
+    mi = ccall(:jl_get_specialization1, Any, (Any, UInt), sig, world)
+    pinned = Core.svec(Core.svec(TypeVar(:T, Word{3}, Word{3}), true))
+    pinned_mi = ccall(:jl_specializations_get_linfo, Any, (Any, Any, Any),
+                      mi.def, Tuple{typeof(f),Tag{Word{3}}}, pinned)
+    @assert pinned_mi.sparam_vals === pinned
+    ptr = ccall(:jl_invoke, Any, (Any, Ptr{Any}, UInt32, Any),
+                f, Base.RefValue{Any}(Tag{Word{3}}()), UInt32(1), pinned_mi)
+    ci = ccall(:jl_method_compiled, Any, (Any, UInt), pinned_mi, world)
+    @assert ccall(:jl_invoke_api, Int32, (Any,), ci) == 3
+    @assert bits(call_bare_ret(ptr, UInt32(42))) == UInt32(42)
+end
+let ptr = make_bare_ret(Tag{Union{}}())
+    @assert try
+        call_noreturn(ptr)
+        false
+    catch err
+        err === :callback_noreturn
     end
 end
 @assert Core.sizeof(string_n(UInt(3))) == 3

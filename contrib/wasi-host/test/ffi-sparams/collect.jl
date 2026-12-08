@@ -5,6 +5,17 @@ function collect_ffi(worlds, trim, external_linkage, worklist, modules, all, ini
     entries = Any[]
     function add!(mi)
         src = ccall(:jl_uncompress_ir, Any, (Any, Ptr{Cvoid}, Any), mi.def, Base.C_NULL, mi.def.source)
+        if mi.def.name === :make_bare_ret
+            # The frontend rejects bare return TypeVars. Exercise that lowered form directly.
+            found = false
+            for stmt in src.code
+                if stmt isa Expr && stmt.head === :cfunction
+                    stmt.args[3] = mi.def.sig.var
+                    found = true
+                end
+            end
+            @assert found
+        end
         ci = ccall(:jl_get_method_uninferred, Any, (Any, Any, UInt, UInt, Any, Any),
                    mi, Any, UInt(1), Base.typemax(UInt), src.debuginfo, Core.svec())
         Base.push!(code, ci, src)

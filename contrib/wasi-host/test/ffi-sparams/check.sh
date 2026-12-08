@@ -78,7 +78,7 @@ for member in "$positive/ir"/text*.bc; do
     "$bindir/llvm-dis" "$member" -o -
 done > "$positive/ir.ll"
 rg 'call .*@jl_cfunction_with_sparams\(' "$positive/ir.ll" > "$positive/pool-calls"
-test "$(wc -l < "$positive/pool-calls")" -eq 3
+test "$(wc -l < "$positive/pool-calls")" -eq 4
 rg '^define .*@jlcapi_' "$positive/ir.ll"
 emit "$positive"
 link "$positive"

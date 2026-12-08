@@ -1488,18 +1488,23 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     return result;
 }
 
-static jl_value_t *jl_resolve_callback_type(jl_value_t *t, jl_unionall_t *env, jl_svec_t *sparams)
+static jl_value_t *jl_resolve_callback_type(jl_value_t *t, jl_value_t **bindings, size_t nbindings)
 {
-    if (!jl_has_typevar_from_unionall(t, env))
+    if (!jl_has_free_typevars(t))
         return t;
-    jl_value_t **vals = jl_svec_data(sparams);
-    jl_unionall_t *ua = env;
-    for (size_t i = 0; jl_is_unionall(ua); i++, ua = (jl_unionall_t*)ua->body) {
-        if (jl_has_typevar(t, ua->var) && jl_sparam_defined_value(vals[i]) == NULL)
-            jl_undefined_var_error(ua->var->name, (jl_value_t*)jl_static_parameter_sym);
+    int dependent = 0;
+    for (size_t i = 0; i < nbindings; i++) {
+        jl_tvar_t *var = (jl_tvar_t*)bindings[2 * i];
+        if (jl_has_typevar(t, var)) {
+            if (bindings[2 * i + 1] == (jl_value_t*)var)
+                jl_undefined_var_error(var->name, (jl_value_t*)jl_static_parameter_sym);
+            dependent = 1;
+        }
     }
-    jl_value_t *resolved = jl_instantiate_type_in_env(t, env, vals);
-    if (resolved == jl_bottom_type || !jl_is_type(resolved) || jl_has_free_typevars(resolved))
+    if (!dependent)
+        return t;
+    jl_value_t *resolved = jl_instantiate_type_with(t, bindings, nbindings);
+    if (!jl_is_type(resolved) || jl_has_free_typevars(resolved))
         jl_error("@cfunction: could not resolve the static parameters of the callback signature");
     return resolved;
 }
@@ -1509,11 +1514,21 @@ jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_val
 {
     jl_svec_t *args = NULL;
     JL_GC_PUSH4(&fobj, &sparams, &rt, &args);
-    rt = jl_resolve_callback_type(rt, env, sparams);
+    size_t nbindings = jl_subtype_env_size((jl_value_t*)env);
+    jl_value_t **bindings;
+    JL_GC_PUSHARGS(bindings, 2 * nbindings);
+    for (size_t i = 0; i < nbindings; i++, env = (jl_unionall_t*)env->body) {
+        jl_value_t *var = (jl_value_t*)env->var;
+        jl_value_t *value = jl_sparam_defined_value(jl_svecref(sparams, i));
+        bindings[2 * i] = var;
+        // An unbound parameter maps to itself until a signature references it.
+        bindings[2 * i + 1] = value ? value : var;
+    }
+    rt = jl_resolve_callback_type(rt, bindings, nbindings);
     args = jl_svec_copy(at);
     for (size_t i = 0; i < jl_svec_len(at); i++) {
         jl_value_t *t = jl_svecref(at, i);
-        jl_value_t *resolved = jl_resolve_callback_type(t, env, sparams);
+        jl_value_t *resolved = jl_resolve_callback_type(t, bindings, nbindings);
         if (resolved != t && jl_is_abstract_ref_type(resolved)) {
             jl_value_t *element = jl_tparam0(resolved);
             // All direct object references can share a slot for this callable.
@@ -1523,6 +1538,7 @@ jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_val
         jl_svecset(args, i, resolved);
     }
     jl_value_t *result = jl_interpret_cfunction(type, fobj, rt, (jl_value_t*)args, (jl_value_t*)jl_symbol("ccall"));
+    JL_GC_POP();
     JL_GC_POP();
     return result;
 }
