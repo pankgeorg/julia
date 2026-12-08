@@ -88,6 +88,7 @@ $(wasi_work)/config $(wasi_work)/ffi-config $(wasi_work)/image-config: wasm-link
 wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc $(wasi_work)/ffi-config
 wasi_functions := $(addprefix $(wasi_work)/,$(addsuffix .functions,$(wasi_libraries)))
 wasi_wanted := $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_libraries)))
+wasi_referenced_data := $(addprefix $(wasi_work)/,$(addsuffix .data,libc $(wasi_c_packages)))
 $(wasi_work)/julia.functions $(wasi_work)/julia.data: $(wasi_runtime) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(if $(filter %.data,$@),--data) $(wasi_nm) $(wasi_runtime) > $@
 $(wasi_work)/libc.functions: $(wasi_sdk) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
@@ -103,8 +104,15 @@ $(wasi_work)/roots.sources: wasm-link-config-force | $(wasi_work)
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 $(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@
-$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
-	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources > $@
+$(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
+		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $(wasi_work)/roots.sources > $@
+# Generated BigInt and BigFloat wrappers construct names from the public C APIs.
+wasi_root_decl := $(wasi_work)/stdio.decl
+wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
+$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
+	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
+		--root-declarations $(wasi_root_decl) --numeric-sources $(wasi_numeric_sources) > $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \
@@ -124,11 +132,15 @@ wasi_flags_zstd := -DZSTD_STATIC_LINKING_ONLY
 wasi_declarations = $(WASI_NODE) $(wasi_declare) --cc $(firstword $(CC)) --names $<
 wasi_cc_args := $(wordlist 2,$(words $(CC)),$(CC))
 wasi_cxx_args := $(wordlist 2,$(words $(CXX)),$(CXX))
-wasi_header_decls := $(filter-out $(wasi_work)/julia.decl,$(wasi_wanted))
+wasi_header_decls := $(filter-out $(wasi_work)/julia.decl,$(wasi_wanted)) $(wasi_work)/stdio.decl
+# Libc.FILE exposes a FILE* to Julia callers of the SDK's stdio API.
+$(wasi_work)/stdio.decl: $(wasi_work)/libc.functions $(wasi_declare) $(wasi_rules)
+	$(wasi_declarations) --depfile $@.d --dep-target $@ --include '<stdio.h>' \
+		-- $(wasi_cc_args) $(JCPPFLAGS) > $@
 $(wasi_work)/libc.decl: $(wasi_work)/libc.functions $(wasi_declare) $(wasi_rules)
 	$(wasi_declarations) --depfile $@.d --dep-target $@ \
 		$(foreach h,$(wasi_libc_headers),--probe-include '<$(h)>') -- $(wasi_cc_args) $(JCPPFLAGS) -D_GNU_SOURCE > $@
-$(filter-out $(wasi_work)/libc.decl,$(wasi_header_decls)): $(wasi_work)/%.decl: $(wasi_work)/%.functions $(wasi_declare) $(wasi_rules)
+$(filter-out $(wasi_work)/libc.decl $(wasi_work)/stdio.decl,$(wasi_header_decls)): $(wasi_work)/%.decl: $(wasi_work)/%.functions $(wasi_declare) $(wasi_rules)
 	$(wasi_declarations) --depfile $@.d --dep-target $@ \
 		$(foreach h,$(wasi_headers_$*),--include '<$(h)>') -- $(wasi_cc_args) $(JCPPFLAGS) \
 		-I$(build_includedir) $(wasi_flags_$*) > $@
@@ -185,10 +197,10 @@ $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
 		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
-$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_work)/libc.data $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
+$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
 	$(WASI_PYTHON) $(wasi_ffi) descriptor $< --roots $(wasi_work)/roots.rsp \
 		--library-data $(call wasi_lib_aliases,julia) $(wasi_work)/julia.data \
-		--library-data $(call wasi_lib_aliases,libc) $(wasi_work)/libc.data \
+		$(foreach l,libc $(wasi_c_packages),--library-data $(call wasi_lib_aliases,$l) $(wasi_work)/$l.data) \
 		$(foreach l,$(wasi_libraries),--library $(call wasi_lib_aliases,$l) $(wasi_work)/$l.functions) \
 		--declarations $(wasi_wanted) > $@
 
