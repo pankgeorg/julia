@@ -70,11 +70,20 @@ wasi_stage_0_args := --dataroot "$(build_datarootdir)/" --compiler-preinfer no
 
 $(eval $(call wasi_image_stage,0,$(call wasi_stage_dir,0),$(wasi_output)))
 
+wasi_seed_manifest := $(call wasi_stage_dir,0)/emitted/manifest.json
+wasi_seed_check_module := $(call wasi_stage_dir,0)/check/julia.wasm
+
+$(wasi_seed_check_module): $(call wasi_stage_module,0)
+	+$(MAKE) $(QUIET_MAKE) wasm-command JULIACODEGEN=none WASI_MODE=$(WASI_MODE) \
+		WASI_IMAGE_STAGE_DIR="$(@D)" WASI_IMAGE_MANIFEST="$(wasi_seed_manifest)" WASI_IMAGE_OBJECTS=
+
 .PHONY: wasm-seed check-wasm-seed
 wasm-seed: $(call wasi_stage_module,0)
-check-wasm-seed: wasm-seed
-	cd "$(JULIAHOME)/base" && $(WASI_RUNNER) "$(call wasi_stage_module,0)" \
+check-wasm-seed: $(wasi_seed_check_module)
+	cd "$(JULIAHOME)/base" && $(WASI_RUNNER) "$(wasi_seed_check_module)" \
 		--compile=min "$(wasi_contrib)/wasi-host/test/seed.jl"
+	"$(WASI_NODE)" "$(wasi_contrib)/wasi-host/test/seed-manifest.mjs" \
+		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_seed_manifest)"
 else
 .PHONY: julia-wasm-seed check-wasm-seed
 ifeq ($(JULIACODEGEN),LLVM)
