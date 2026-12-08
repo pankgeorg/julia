@@ -2370,8 +2370,8 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             free(z);
         }
         else if (TheTriple.isWasm()) {
-            // A WebAssembly module has no file beside it: the separately written heap is
-            // linked into the module as data, defined elsewhere with this alignment.
+            // The separately written heap is linked into the WebAssembly module as data,
+            // defined by another member at least this aligned.
             auto sysdata = new GlobalVariable(sysimgM, ArrayType::get(Type::getInt8Ty(Context), 0), false,
                                               GlobalVariable::ExternalLinkage, nullptr,
                                               "jl_system_image_data");

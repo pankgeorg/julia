@@ -117,10 +117,13 @@ separately, as raw bytes: use `--output-unopt-bc` together with `--output-ji` an
 `--compress-sysimage=no`, and pass the `.ji` file to `--heap`. `sysimg` then carries a 32-bit
 `jl_system_image_checksum`, `jl_image_unpack` pointing to `jl_image_unpack_split`, and
 declarations of `jl_system_image_data`, with the alignment the heap needs, and of a
-target-word-sized `jl_system_image_size`. A statically linked WASI runtime has no file beside
-the module, so its split unpacker takes the heap from those two symbols. The tool checks the
-heap's header (pointer size, architecture, split flag) and recomputes its checksum, which must
-equal every member's flag, and emits it as a last member, `heap.o`, that defines both symbols.
+target-word-sized `jl_system_image_size`. A statically linked WASI runtime links the heap into
+the module as data, so its split unpacker takes the heap from those two symbols. The tool checks
+that the heap's header is one the target runtime reads (image format version, byte order, pointer
+size, operating system, architecture, Julia version, GC ABI, split flag, payload bounds and the
+payload start at the alignment the runtime requires), recomputes its checksum, which must equal
+every member's flag, and emits it as a last member, `heap.o`, that defines both symbols at the
+alignment `sysimg` declares, which must be at least that required alignment.
 
 The tool validates the full archive before generating outputs. It stages the results next to the
 destination and publishes the directory with one rename after emission and verification succeed.
@@ -138,7 +141,8 @@ by LF. This puts the same producer digest in each object and the manifest.
 The verifier checks the ordered filenames and hashes, the per-object header binding and the
 priority-zero constructor's fingerprint. It also checks that `sysimg` defines the checksum and
 the unpacker relocation to the split unpacker and not the heap, and that `heap.o` defines the
-heap at its declared alignment, with the manifest's size and SHA-256. On success it prints the verified basenames in linker order. The link
+heap at exactly the manifest's alignment, which must be at least the runtime's, with the
+manifest's size and SHA-256. On success it prints the verified basenames in linker order. The link
 script also compares the manifest's architecture and fingerprint with the selected runtime.
 It passes the verified members in order to `wasm-ld -r` and publishes the relocatable result
 as an input to the final link with the runtime and imports.
@@ -148,4 +152,8 @@ Julia state, the loader must run WASI startup (or reactor initialization) so the
 compare the recorded layout against the linked runtime. Carry the producer input digest into
 the trusted final-link record and associate it with the verified manifest and the digest of
 the final wasm module. The heap object registers with the same startup check as the code
-objects, so a heap from another producer run is rejected before restore.
+objects, so a heap from another producer run is rejected before restore. Startup then checks the
+linked heap itself before restoring it: the header as `jl_read_verify_header` reads it, the split
+flag, a payload that ends exactly at the linked size and starts, like the linked data, at the
+alignment the serializer laid it out for, and the payload's CRC-32C recomputed over the linked
+bytes against the checksum the code was compiled with.

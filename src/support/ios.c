@@ -92,7 +92,7 @@ static int _enonfatal(int err)
 #define MAXSIZE (0x7fffffff)       // Windows read() takes a uint
 #define LIMIT_IO_SIZE(n) ((n) < (size_t)MAXSIZE ? (unsigned int)(n) : MAXSIZE)
 #elif defined(_OS_WASI_)
-#define MAXSIZE (((size_t)1 << 31) - 1)   // WASI hosts transfer at most this much per call
+#define MAXSIZE (((size_t)1 << 31) - 1)   // a transfer length must fit in a signed 32-bit int
 #define LIMIT_IO_SIZE(n) ((n) < MAXSIZE ? (n) : MAXSIZE)
 #else
 #define LIMIT_IO_SIZE(n) (n)
