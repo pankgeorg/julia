@@ -1255,6 +1255,14 @@ JL_DLLEXPORT __attribute__((weak)) int mkstemp(char *path)
     return uv__wasi_mkstemp(path);
 }
 
+JL_DLLEXPORT __attribute__((weak)) int mkfifo(const char *path, mode_t mode)
+{
+    (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+}
+
 // The synthetic WASI identity conveys no filesystem privileges.
 JL_DLLEXPORT __attribute__((weak)) uid_t getuid(void)
 {
