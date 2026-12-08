@@ -494,7 +494,7 @@ index cfd4c7a2..71666891 100644
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1324,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1324,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
  
    return 0;
  }
@@ -503,11 +503,29 @@ index cfd4c7a2..71666891 100644
  
  int uv_os_get_group(uv_group_t* grp, uv_uid_t gid) {
 -#if defined(__ANDROID__) && __ANDROID_API__ < 24
-+#if (defined(__ANDROID__) && __ANDROID_API__ < 24) || defined(__wasi__)
++#if defined(__wasi__)
++  const char name[] = "wasi";
++  char** members;
++
++  if (grp == NULL)
++    return UV_EINVAL;
++  if (gid != UV_WASI_SYNTHETIC_ID)
++    return UV_ENOENT;
++
++  members = uv__malloc(2 * sizeof(*members) + 2 * sizeof(name));
++  if (members == NULL)
++    return UV_ENOMEM;
++  members[0] = memcpy(members + 2, name, sizeof(name));
++  members[1] = NULL;
++  grp->groupname = memcpy(members[0] + sizeof(name), name, sizeof(name));
++  grp->gid = gid;
++  grp->members = members;
++  return 0;
++#elif defined(__ANDROID__) && __ANDROID_API__ < 24
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1579,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1597,36 @@ int uv_cpumask_size(void) {
  #endif
  }
  
@@ -544,7 +562,7 @@ index cfd4c7a2..71666891 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
  
-@@ -1682,6 +1760,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1778,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
  
    return 0;
  }
