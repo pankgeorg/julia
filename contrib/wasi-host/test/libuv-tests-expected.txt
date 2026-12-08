@@ -45,7 +45,7 @@ fs_partial_write	both	needs pipe() and a second thread
 get_group	both	WASI has no user database (ENOSYS)
 get_passwd	both	WASI has no user database (ENOSYS)
 get_passwd2	both	WASI has no user database (ENOSYS)
-getsockname_tcp	both	the test reads the local port right after uv_tcp_connect; Node gives a connecting socket's local port only once it connects (measured: localPort undefined then, and on the next tick)
+getsockname_tcp	both	the test reads the local port right after uv_tcp_connect; Node had no local port for a connecting socket at the points measured (localPort undefined synchronously and on the next tick)
 iouring_pollhup	wasm32	needs pipe(): preview1 cannot make anonymous pipes from C (libuv uses the host)
 ipc_heavy_traffic_deadlock_bug	both	spawns the test runner itself as a child; the in-process runner has no helper mode
 ipc_listen_after_write	both	spawns the test runner itself as a child; the in-process runner has no helper mode
@@ -105,10 +105,8 @@ threadpool_cancel_getnameinfo	both	blocks work items on a semaphore that only a 
 threadpool_cancel_when_busy	both	blocks work items on a semaphore that only a pool thread could post
 threadpool_cancel_work	both	blocks work items on a semaphore that only a pool thread could post
 threadpool_multiple_event_loops	both	needs uv_thread_create (no threads: ENOSYS)
-udp_bind_reuseaddr	both	a second bind with UV_UDP_REUSEADDR gives EADDRINUSE (not investigated)
 udp_multicast_join	both	this host does not loop back multicast sent on its default interface, natively either (measured with Node's dgram); membership on the loopback interface is checked by t15-sockets
 udp_multicast_join6	both	as udp_multicast_join; the loopback interface has no IPv6 multicast
-udp_no_autobind	both	option setters on an unbound UDP socket give ENOPROTOOPT, not EBADF
 we_get_signal	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signal_one_shot	both	raise() is the C library's emulation: the signal never reaches the host, so the loop waits forever
 we_get_signals	both	raise() is the C library's emulation and terminates: it does not reach the host

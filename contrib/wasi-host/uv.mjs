@@ -9,9 +9,20 @@
 // nothing, or with deadline 0 to let the host run from a loop poll that may
 // block. wake and io never suspend and may be called from an export that was
 // not made suspendable. The host never suspends the module on its own.
+//
+// Loop events (token 0) belong to the loop poll that is blocked, if one is:
+// while it is, a wait or EVENTS of token 0 from another execution takes
+// none, so that the blocked poll still sees them. A yield that is not a
+// loop poll (the module's scheduler) passes a token that names no
+// operation, and takes nothing.
+//
+// Processes: with `processes` false SPAWN fails with EPERM, and KILL does
+// for any process the module did not start. A child gets the module's
+// environment unless SPAWN gives one, and the module's working directory
+// (`cwd`, a name in its file name space) unless SPAWN gives one.
 
 import { E, POLL, KIND, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
-import { resolveAt, resolveGuest, openAt } from './wasi.mjs';
+import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
 
 const OP = {
   SOCKET: 1, BIND: 2, LISTEN: 3, CONNECT: 4, GETSOCKNAME: 5, GETPEERNAME: 6,
@@ -77,7 +88,7 @@ function ipv6String(b) {
   return `${hex(w.slice(0, best))}::${hex(w.slice(best + len))}`;
 }
 
-export function uvHost({ mem, kernel, sys, is64 }) {
+export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd = '/' }) {
   const k = kernel;
   const S = mem.S;
   const queue = [];                // events for loop polls, not yet returned
@@ -89,6 +100,8 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   const syncDone = new Map();      // token -> terminal event of one of them
   let woken = false;
   let polling = false;             // a loop poll is blocked
+  const children = new Set();      // pids of the children the module started
+  k.onClose = (fd) => watches.delete(fd);
 
   const emit = (token, kind, status, value) => {
     const ev = { token, kind, status, value: BigInt(value) };
@@ -144,14 +157,17 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   };
 
   // The file a path record at req names: {desc} (UV__WASI_PATH_EMPTY) or
-  // {path} on the host, or -errno.
-  const pathTarget = (req) => {
+  // {path} on the host, or -errno. With `follow`, a link in the last
+  // component is followed whatever the record says (for operations the
+  // host can only do on a link's target).
+  const pathTarget = (req, follow = false) => {
     const d = k.get(mem.i32(req));
     if (!d) return -E.BADF;
     const flags = mem.u32(req + 4);
     if (flags & PATH_EMPTY) return { desc: d };
-    const path = resolveAt(sys, d, mem.str(mem.size(req + 8), mem.size(req + 8 + S)), (flags & PATH_FOLLOW) !== 0);
-    return typeof path === 'number' ? path : { path, follow: (flags & PATH_FOLLOW) !== 0 };
+    follow = follow || (flags & PATH_FOLLOW) !== 0;
+    const path = resolveAt(sys, d, mem.str(mem.size(req + 8), mem.size(req + 8 + S)), follow);
+    return typeof path === 'number' ? path : { path, follow };
   };
   const PATH_HDR = 8 + 2 * S;
   const guard = (f) => { try { return f(); } catch (e) { return -errnoOf(e); } };
@@ -230,12 +246,14 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   };
 
   // The events there are now: a loop poll's (token 0) or a synchronous
-  // operation's.
-  const taker = (events, cap, token) => {
+  // operation's. Loop events are not taken while a loop poll other than
+  // the `owner` is blocked.
+  const taker = (events, cap, token, owner = false) => {
     token = BigInt.asUintN(64, token);
     cap = unsigned(cap);
     if (cap < 1) return null;
-    return token === 0n ? () => collect(events, cap) : () => collectSync(events, token);
+    if (token !== 0n) return () => collectSync(events, token);
+    return () => (polling && !owner ? 0 : collect(events, cap));
   };
 
   function wait(deadline, events, cap, token) {
@@ -243,18 +261,20 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     token = BigInt.asUintN(64, token);
     const take = taker(events, cap, token);
     if (take === null) return -E.INVAL;
-    if (deadline === 0n) return yieldToHost().then(take);
+    k.safePoint();
+    if (deadline === 0n) { k.yields++; return yieldToHost().then(take); }
     const n = take();
     if (n > 0) return n;
     if (token === 0n) {
       if (polling) return -E.BUSY;
       polling = true;
     }
+    const own = taker(events, cap, token, true);
     return (async () => {
       try {
         for (;;) {
           await until(deadline);
-          const m = take();
+          const m = own();
           if (m > 0 || (deadline !== FOREVER && sys.monotonicNs() >= deadline)) return m;
         }
       } finally {
@@ -264,7 +284,11 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   }
 
   // Lets the host's event loop run once.
-  const yieldToHost = () => new Promise((resolve) => sys.setImmediate(resolve));
+  const immediates = new Set();
+  const yieldToHost = () => new Promise((resolve) => {
+    const h = sys.setImmediate(() => { immediates.delete(h); resolve(); });
+    immediates.add(h);
+  });
 
   function wake() {
     woken = true;
@@ -395,16 +419,14 @@ export function uvHost({ mem, kernel, sys, is64 }) {
         if (!d) return -E.BADF;
         stdio.push(d);
       }
-      let cwd;
-      if (ptr(5)) {
-        cwd = resolveGuest(k, sys, mem.cstr(ptr(5)), true);
-        if (typeof cwd === 'number') return cwd;
-      }
+      if (!processes) return -E.PERM;
+      const dir = resolveGuest(k, sys, ptr(5) ? mem.cstr(ptr(5)) : cwd, true);
+      if (typeof dir === 'number') return dir;
       const spec = {
         file: mem.cstr(ptr(0)),
         argv: mem.cstrs(ptr(1), argc),
-        env: (flags & 2) ? mem.cstrs(ptr(3), envc) : null,
-        cwd,
+        env: (flags & 2) ? mem.cstrs(ptr(3), envc) : Object.entries(env).map(([key, v]) => `${key}=${v}`),
+        cwd: dir,
         stdio,
         detached: (flags & 1) !== 0, hide: (flags & 4) !== 0, verbatim: (flags & 8) !== 0,
         uid: uid === NO_ID ? null : uid, gid: gid === NO_ID ? null : gid,
@@ -412,17 +434,24 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       const finish = begin(token);
       const exitOp = {};
       ops.set(exitToken, exitOp);
+      let child = 0;
       sys.spawn(k, spec, (status, pid) => {
         if (status !== 0 && ops.get(exitToken) === exitOp) ops.delete(exitToken);
+        if (status === 0) children.add(child = pid);
         finish(status, pid);
       }, (code, signum) => {
+        children.delete(child);
         if (ops.get(exitToken) !== exitOp) return;
         ops.delete(exitToken);
         emit(exitToken, EV.EXIT, code, signum);
       });
       return PENDING;
     },
-    [OP.KILL](req) { return sys.kill(mem.i32(req), mem.i32(req + 4)); },
+    [OP.KILL](req) {
+      const pid = mem.i32(req);
+      if (!processes && !children.has(pid)) return -E.PERM;
+      return sys.kill(pid, mem.i32(req + 4));
+    },
     [OP.GETADDRINFO](req, res, token) {
       const p = Number(req);
       const str = (ptrAt, lenAt) => (mem.size(p + ptrAt) ? mem.str(mem.size(p + ptrAt), mem.size(p + lenAt)) : null);
@@ -519,10 +548,15 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     [OP.SIGNAL](req) {
       return sys.signal(mem.i32(req), mem.u32(req + 4) !== 0, (signum) => emit(0n, EV.WAKE, 0, signum));
     },
+    // A recursive watch is refused below a preopen narrower than "/": the
+    // host's recursive watcher follows links out of it.
     [OP.FS_WATCH](req, res, token) {
-      const path = resolveGuest(k, sys, mem.str(mem.size(req), mem.size(Number(req) + S)), true);
+      const guest = mem.str(mem.size(req), mem.size(Number(req) + S));
+      const recursive = (mem.u32(Number(req) + 2 * S) & 1) !== 0;
+      const path = resolveGuest(k, sys, guest, true);
       if (typeof path === 'number') return path;
-      const w = sys.watch(path, (mem.u32(Number(req) + 2 * S) & 1) !== 0, (status, bits, name) => {
+      if (recursive && guestPreopen(k, guest).desc.root !== '/') return -E.NOTSUP;
+      const w = sys.watch(path, recursive, (status, bits, name) => {
         if (watchers.get(token) !== w) return;
         if (status < 0) return emit(token, EV.FS, status, 0);
         if (name !== null) {
@@ -617,7 +651,7 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       });
     },
     [OP.ACCESS](req) {
-      const t = pathTarget(req);
+      const t = pathTarget(req, true);
       if (typeof t === 'number') return t;
       if (t.desc) return -E.INVAL;
       const bits = mem.u32(req + PATH_HDR);
@@ -626,7 +660,7 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       return guard(() => (sys.fs.accessSync(t.path, mode || C.F_OK), DONE));
     },
     [OP.STATFS](req, res) {
-      const t = pathTarget(req);
+      const t = pathTarget(req, true);
       if (typeof t === 'number') return t;
       if (t.desc) return -E.INVAL;
       return guard(() => {
@@ -731,6 +765,8 @@ export function uvHost({ mem, kernel, sys, is64 }) {
   // Releases what this module holds at the host: watches, pending
   // operations and their results, and the event queue.
   function dispose() {
+    for (const h of immediates) sys.clearImmediate(h);
+    immediates.clear();
     for (const w of watchers.values()) try { w.close(); } catch {}
     watchers.clear();
     ops.clear();

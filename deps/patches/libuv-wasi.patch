@@ -791,6 +791,19 @@ index 578a7edc..ed2b9cc6 100644
  
  int uv_sem_init(uv_sem_t* sem, unsigned int value) {
  #if defined(__GLIBC__) && !defined(__UCLIBC__)
+diff --git a/src/unix/udp.c b/src/unix/udp.c
+index d11bba85..a50627f7 100644
+--- a/src/unix/udp.c
++++ b/src/unix/udp.c
+@@ -449,7 +449,7 @@ static int uv__set_reuse(int fd) {
+        return UV__ERR(errno);
+   }
+ #elif defined(SO_REUSEPORT) && !defined(__linux__) && !defined(__GNU__) && \
+-	!defined(__sun__)
++	!defined(__sun__) && !defined(__wasi__)
+   if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)))
+     return UV__ERR(errno);
+ #else
 diff --git a/src/unix/wasi-getaddrinfo.c b/src/unix/wasi-getaddrinfo.c
 new file mode 100644
 index 00000000..009aafda
@@ -1210,10 +1223,10 @@ index 00000000..009aafda
 +}
 diff --git a/src/unix/wasi-host.h b/src/unix/wasi-host.h
 new file mode 100644
-index 00000000..7ee26086
+index 00000000..3965a896
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,637 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1292,33 +1305,54 @@ index 00000000..7ee26086
 + * an entry the host can suspend; called from another, a poll_oneoff that
 + * waits for clocks only blocks the host's thread instead, if the host can,
 + * and any other such call fails as JSPI makes it (SuspendError). fd_write
-+ * never waits: in blocking mode the host takes every byte.
++ * never waits: in blocking mode the host takes every byte. Around a
++ * suspension in these imports the host saves and restores the module's
++ * __stack_pointer, which it can reach only if the module exports that
++ * global: a module that runs several executions must export it.
 + *
 + * Paths. The module names files by absolute paths in its own name space,
 + * made of the directories the host preopens (preview1 fd_prestat). Each
 + * path record below carries a preopened (or opened) directory descriptor
 + * and a path relative to it, which the host resolves component by
 + * component, following symbolic links, without leaving the preopened
-+ * directory: an escape through ".." or a link fails with -EPERM. The
-+ * module's other absolute paths (a local socket's address, a watched
-+ * path, a child's working directory) are mapped through the preopens in
-+ * the same way. Children run outside this name space: SPAWN's file,
-+ * arguments and environment go to the host as they are.
++ * directory: an escape through ".." or a link fails with -EPERM. A
++ * directory descriptor whose directory has moved since it was opened
++ * fails with -ESTALE. ACCESS and STATFS follow a link in the last
++ * component whatever the record's flags say. The module's other absolute
++ * paths (a local socket's address, a watched path, a child's working
++ * directory) are mapped through the preopens in the same way; a recursive
++ * FS_WATCH below a preopen the host cannot keep it inside fails with
++ * -ENOTSUP. Children run outside this name space: SPAWN's file,
++ * arguments and environment go to the host as they are. A host that
++ * confines the module's paths may refuse SPAWN, and KILL of any process
++ * the module did not start, with -EPERM. A SPAWN without a working
++ * directory or environment gives the child the module's.
 + *
 + * Interrupts. A module may export `interrupt` (no parameters, no result).
-+ * The host calls it, then sets the wake flag, when the user interrupts the
-+ * module (SIGINT, or the terminal's interrupt character in raw mode when
-+ * the module does not read the terminal), while the module is suspended in
-+ * wait or a preview1 import. The export must only record the request.
++ * When the user interrupts the module (SIGINT, or the terminal's interrupt
++ * character in raw mode when the module does not read the terminal, which
++ * then does not arrive as input), the host calls it, then sets the wake
++ * flag: at once if the module is suspended in wait or a preview1 import,
++ * otherwise when the module next enters one (wait of any deadline). A
++ * preview1 import that waits, or would start waiting with an interrupt
++ * pending, returns EINTR once the interrupt is delivered. The export must
++ * only record the request. A module that computes without entering wait
++ * receives no interrupt until it does: to be interruptible it calls wait
++ * with deadline 0 periodically.
 + *
 + * Executions. The module may run several executions (engine stacks) over
 + * one linear memory. The execution that makes a loop poll owns the poll
 + * until it returns; at most one loop poll blocks at a time, and a second
-+ * blocking loop poll (deadline not 0) fails with -EBUSY. Synchronous waits
-+ * are keyed by their tokens and may block alongside a loop poll and each
-+ * other. While an execution is suspended others may run and move the
-+ * linear stack pointer (__stack_pointer); the waiting execution restores
-+ * its own value when the wait returns.
++ * blocking loop poll (deadline not 0) fails with -EBUSY. While a loop
++ * poll blocks, the loop's events (token 0) are its own: a wait of token 0
++ * with deadline 0, or EVENTS of token 0, from another execution returns
++ * none of them. A yield that is not a loop poll (a scheduler letting the
++ * host run) calls wait with deadline 0 and a token that names no operation
++ * (such as UINT64_MAX), which takes no event. Synchronous waits are keyed
++ * by their tokens and may block alongside a loop poll and each other.
++ * While an execution is suspended others may run and move the linear stack
++ * pointer (__stack_pointer); the waiting execution restores its own value
++ * when the wait returns.
 + *
 + * P is a pointer or size of the target: i32 on wasm32, i64 on wasm64.
 + * Records are little endian; their fields have the widths given below, with

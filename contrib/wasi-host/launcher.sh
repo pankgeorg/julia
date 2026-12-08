@@ -11,8 +11,13 @@
 #   WASM_HOST          the loader, run.mjs (default: DIR/run.mjs, then
 #                      DIR/../share/wasi-host/run.mjs, then the run.mjs beside
 #                      this script's own file)
-#   WASM_HOST_OPTIONS  options for the loader, such as --dir=HOST::GUEST
+#   WASM_HOST_OPTIONS  options for the loader, such as --dir=HOST::GUEST,
+#                      split at whitespace, without filename expansion (an
+#                      option cannot contain whitespace)
 #   NODE               Node 24 or later (default: node)
+#
+# Symbolic links to this script are followed with `ls -ld` (POSIX has no
+# readlink); a link whose name or target contains " -> " is not.
 
 dir=$(cd -- "$(dirname -- "$0")" && pwd -P) || exit 127
 name=$(basename -- "$0")
@@ -26,7 +31,18 @@ if [ -z "$host" ]; then
   elif [ -f "$dir/../share/wasi-host/run.mjs" ]; then
     host="$dir/../share/wasi-host/run.mjs"
   else
-    real=$(readlink -f -- "$0" 2>/dev/null) && host="$(dirname -- "$real")/run.mjs"
+    f=$0
+    n=0
+    while [ -L "$f" ] && [ "$n" -lt 40 ]; do
+      link=$(ls -ld -- "$f") || break
+      target=${link#*" -> "}
+      case $target in
+        /*) f=$target ;;
+        *) f=$(dirname -- "$f")/$target ;;
+      esac
+      n=$((n + 1))
+    done
+    host="$(cd -- "$(dirname -- "$f")" && pwd -P)/run.mjs"
   fi
 fi
 if [ ! -f "$module" ]; then
@@ -38,5 +54,6 @@ if [ -z "$host" ] || [ ! -f "$host" ]; then
   exit 127
 fi
 
+set -f
 # shellcheck disable=SC2086
 exec "${NODE:-node}" "$host" $WASM_HOST_OPTIONS --argv0="$self" -- "$module" "$@"

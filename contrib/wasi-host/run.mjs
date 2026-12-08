@@ -6,22 +6,39 @@
 //
 //   --dir=HOST[::GUEST]  preopen host directory HOST as GUEST (default: the
 //                        same name); repeatable. Without it, "/" is preopened.
+//   --allow-processes    let the module start host processes and signal
+//                        processes it did not start
+//   --host-env           give the module the host's environment
+//   --env=NAME[=VALUE]   give the module NAME, with VALUE or the host's
+//                        value; repeatable
 //   --argv0=NAME         the module's argv[0] (default: module.wasm)
 //   --module-name=NAME   check the name of the module's host import module
 //   --trace              log each call of that module to standard error
 //
-// The module sees the host's standard streams as descriptors 0-2, the
-// preopened directories from descriptor 3 on, and the host's environment
-// with PWD set to the host's working directory as the module names it
-// (unset if no preopen contains it). Paths cannot leave the preopens;
-// children the module starts are not confined. Its libuv imports come from
-// the one import module, other than WASI's, that imports wait, wake or io.
+// Two configurations. Without --dir the module is trusted: it sees the
+// whole host file system as "/", the host's environment, and may start and
+// signal processes, as the user running the host. With --dir it sees only
+// the preopened directories; it may not start processes or signal any but
+// its own children, and gets no host environment, unless --allow-processes
+// and --host-env say otherwise. A child runs natively with the authority of
+// the user running the host: its file, arguments and environment are not
+// confined. Either way PWD is the host's working directory as the module
+// names it (unset if no preopen contains it), and a child gets the module's
+// environment and working directory unless the module gives others. Its
+// libuv imports come from the one import module, other than WASI's, that
+// imports wait, wake or io.
 //
-// Interrupts: while the module waits in the host, SIGINT (or the terminal's
-// interrupt character in raw mode when the module is not reading standard
-// input) calls its `interrupt` export, if it has one, and wakes it. A second
-// one within INTERRUPT_GRACE ms ends the run with status 130. While the
-// module computes, the host cannot run, and SIGINT has its default action.
+// Interrupts: SIGINT, or the terminal's interrupt character in raw mode
+// when the module is not reading standard input (the character is then
+// not input), is an interrupt. It is delivered (the `interrupt` export is
+// called, then the module woken) while the module is suspended in the host,
+// and otherwise at its next wait, of any deadline; a preview1 read or poll
+// that is waiting, or starts with one pending, ends with EINTR. A second
+// interrupt within INTERRUPT_GRACE ms ends the run at once with status 130.
+// The host's JavaScript cannot run while the module computes: a SIGINT
+// then waits for the module's next wait if the module has ever yielded
+// (waited with deadline 0), and otherwise has its default action
+// (termination), so that a module that never waits can still be stopped.
 //
 // Exit status: the module's, 130 as above, or 1 when the host detects a
 // failure (a trap, or a wait that nothing can end). When the module ends,
@@ -95,12 +112,14 @@ export function guestPath(preopens, path) {
 
 // Instantiates `bytes` and returns {instance, kernel, sys, is64,
 // moduleName, host, dispose}. `preopens` ([{host, guest}]) are opened in
-// order from descriptor 3. `hostExtra` adds functions to the host import
-// module (for example the runtime's task switch); `extra` adds other import
-// modules. dispose() releases everything the instance holds at the host
-// (see the header for children).
+// order from descriptor 3. `processes`: whether the module may start
+// processes and signal those it did not start. `hostExtra` adds functions
+// to the host import module (for example the runtime's task switch);
+// `extra` adds other import modules. dispose() releases everything the
+// instance holds at the host (see the header for children); if
+// instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
-  preopens = [{ host: '/', guest: '/' }] }) {
+  preopens = [{ host: '/', guest: '/' }], processes = true }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const name = hostModuleName(module, moduleName);
@@ -108,25 +127,32 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
   const mem = new Memory(is64, () => instance.exports.memory);
   const kernel = new Kernel();
   const sys = nodeSystem();
-  for (let fd = 0; fd < 3; fd++) kernel.set(fd, sys.stdio(kernel, fd));
-  for (const { host: dir, guest } of preopens) kernel.preopen(guest, sys.preopen(kernel, dir));
-  const uv = uvHost({ mem, kernel, sys, is64 });
-  const host = { ...uv.imports };
-  if (trace) traceHost(host);
-  const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env })(module) };
-  if (name !== null) {
-    const provided = { ...host, ...hostExtra };
-    const missing = WebAssembly.Module.imports(module)
-      .filter((i) => i.module === name && !(i.name in provided)).map((i) => i.name);
-    if (missing.length > 0) throw new Error(`the host does not provide ${name}.${missing.join(`, ${name}.`)}`);
-    imports[name] = provided;
-  }
-  instance = new WebAssembly.Instance(module, imports);
+  let uv = null;
   const dispose = () => {
     kernel.closeAll();
-    uv.dispose();
+    uv?.dispose();
     sys.dispose();
   };
+  try {
+    for (let fd = 0; fd < 3; fd++) kernel.set(fd, sys.stdio(kernel, fd));
+    for (const { host: dir, guest } of preopens) kernel.preopen(guest, sys.preopen(kernel, dir));
+    uv = uvHost({ mem, kernel, sys, is64, processes, env, cwd: env.PWD ?? '/' });
+    const host = { ...uv.imports };
+    if (trace) traceHost(host);
+    const stackPointer = () => instance?.exports.__stack_pointer ?? null;
+    const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env, stackPointer })(module) };
+    if (name !== null) {
+      const provided = { ...host, ...hostExtra };
+      const missing = WebAssembly.Module.imports(module)
+        .filter((i) => i.module === name && !(i.name in provided)).map((i) => i.name);
+      if (missing.length > 0) throw new Error(`the host does not provide ${name}.${missing.join(`, ${name}.`)}`);
+      imports[name] = provided;
+    }
+    instance = new WebAssembly.Instance(module, imports);
+  } catch (e) {
+    dispose();
+    throw e;
+  }
   return { instance, kernel, sys, is64, moduleName: name, host: uv, dispose };
 }
 
@@ -136,17 +162,24 @@ export function deliverInterrupts({ instance, kernel, sys, host }, fail, grace =
   const interrupt = instance.exports.interrupt;
   if (typeof interrupt !== 'function') return () => {};
   let last = -Infinity;
-  const deliver = () => {
-    const now = sys.now();
-    if (now - last < grace) { fail(130); return; }
-    last = now;
+  kernel.onInterrupt = () => {
     try { interrupt(); } catch {}
     host.imports.wake();
   };
-  const source = sys.interruptSource(deliver);
-  sys.onInterruptChar = () => { if (!host.watching(0)) deliver(); };
-  kernel.onIdle = (waiting) => (waiting ? source.arm() : source.disarm());
-  return () => { kernel.onIdle = null; source.disarm(); sys.onInterruptChar = null; };
+  const request = () => {
+    const now = sys.now();
+    if (now - last < grace) { fail(130); return; }
+    last = now;
+    kernel.interrupt();
+  };
+  const source = sys.interruptSource(request);
+  sys.onInterruptChar = () => {
+    if (host.watching(0) || kernel.reading.has(0)) return false;
+    request();
+    return true;
+  };
+  kernel.onIdle = (waiting) => (waiting || kernel.yields > 0 ? source.arm() : source.disarm());
+  return () => { kernel.onIdle = null; kernel.onInterrupt = null; source.disarm(); sys.onInterruptChar = null; };
 }
 export const INTERRUPT_GRACE = 1000;
 
@@ -162,15 +195,26 @@ function traceHost(host) {
   host.wake = () => { log('wake'); wake(); };
 }
 
+const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
+  + '              [--argv0=NAME] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
+
+// Set when the run ends by a second interrupt: exit without waiting.
+let quit = false;
+
 async function main(argv) {
   let moduleName = null;
   let trace = false;
   let argv0 = null;
+  let allowProcesses = false, hostEnv = false;
   const preopens = [];
+  const vars = [];
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
     if (a === '--') break;
-    if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
+    if (a === '--allow-processes') allowProcesses = true;
+    else if (a === '--host-env') hostEnv = true;
+    else if (a.startsWith('--env=')) vars.push(a.slice('--env='.length));
+    else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
     else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
     else if (a.startsWith('--dir=')) {
       const [dir, guest] = a.slice('--dir='.length).split('::');
@@ -181,26 +225,45 @@ async function main(argv) {
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
-  if (!file) { process.stderr.write('usage: run.mjs [--dir=HOST[::GUEST]]... [--argv0=NAME] [--module-name=NAME] [--trace] module.wasm [args...]\n'); return 2; }
-  if (preopens.length === 0) preopens.push({ host: '/', guest: '/' });
+  if (!file) { process.stderr.write(USAGE); return 2; }
+  const trusted = preopens.length === 0;
+  if (trusted) preopens.push({ host: '/', guest: '/' });
   if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }
-  const env = { ...process.env };
+  const env = trusted || hostEnv ? { ...process.env } : {};
+  for (const v of vars) {
+    const i = v.indexOf('=');
+    if (i > 0) env[v.slice(0, i)] = v.slice(i + 1);
+    else if (process.env[v] !== undefined) env[v] = process.env[v];
+  }
   delete env.PWD;
   const pwd = guestPath(preopens, realpathSync(process.cwd()));
   if (pwd !== null) env.PWD = pwd;
   let inst;
   try {
-    inst = instantiate(readFileSync(file), { args: [argv0 ?? file, ...argv.slice(1)], env, moduleName, trace, preopens });
+    inst = instantiate(readFileSync(file), {
+      args: [argv0 ?? file, ...argv.slice(1)], env, moduleName, trace, preopens,
+      processes: trusted || allowProcesses,
+    });
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
   }
   const { instance, sys } = inst;
+  if (typeof instance.exports._start !== 'function') {
+    process.stderr.write('host: the module exports no _start function\n');
+    inst.dispose();
+    return 1;
+  }
 
   let done;
   const finished = new Promise((resolve) => { done = resolve; });
+  // A second interrupt stops the module at once: nothing it waits for
+  // resumes it, and its output is not waited for.
   const stopInterrupts = deliverInterrupts(inst, (code) => {
     process.stderr.write('host: interrupted\n');
+    quit = true;
+    stopInterrupts?.();
+    inst.dispose();
     done(code);
   });
   const start = WebAssembly.promising(instance.exports._start);
@@ -216,7 +279,7 @@ async function main(argv) {
   const code = await finished;
   process.off('beforeExit', deadlock);
   stopInterrupts();
-  await sys.drainOutput();
+  if (!quit) await sys.drainOutput();
   inst.dispose();
   return code;
 }
@@ -225,6 +288,7 @@ const EXIT_GRACE = 1000;
 
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
   process.exitCode = await main(process.argv.slice(2));
+  if (quit) process.exit();
   setTimeout(() => {
     const left = process.getActiveResourcesInfo().filter((r) => r !== 'Timeout');
     if (left.length > 0) process.stderr.write(`host: left at exit: ${left.join(', ')}\n`);

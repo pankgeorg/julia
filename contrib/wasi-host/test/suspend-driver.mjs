@@ -74,6 +74,39 @@ for (const name of ['read_empty', 'poll_empty']) {
   if (got !== 'SuspendError') problems.push(`${name} (plain) gave ${got}, expected SuspendError`);
   else console.log(`ok ${name} (plain) fails with SuspendError`);
 }
+// Those waits are dropped: input that comes later is the next read's.
+{
+  x.feed();
+  await sleep(50);
+  let got;
+  try { got = x.read_empty(); } catch (e) { got = e.name; }
+  if (got !== 1 || kernel.reading.size !== 0) problems.push(`after SuspendError: read ${got}, ${kernel.reading.size} reads still waiting`);
+  else console.log('ok a wait that failed with SuspendError takes nothing afterwards');
+}
+
+// Two executions: A waits in fd_read; B moves the stack pointer and
+// sleeps; A's read completes while B is suspended.
+{
+  const a = WebAssembly.promising(x.sp_read)();
+  await sleep(50);
+  const b = WebAssembly.promising(x.sp_sleep)(300);
+  await sleep(50);
+  x.feed();
+  const [ra, rb] = await Promise.all([a, b]);
+  if (ra !== 1 || rb !== 1) problems.push(`stack pointer after a preview1 wait: A ${ra}, B ${rb}`);
+  else console.log('ok each execution has its own stack pointer after a preview1 wait');
+}
+
+// Two executions: A blocks in a loop poll; B yields and asks for events
+// while a wake and a resolution complete for A's loop.
+{
+  const a = WebAssembly.promising(x.loop_main)();
+  await sleep(50);
+  const b = WebAssembly.promising(x.yield_loop)(400);
+  const [ra, rb] = await Promise.all([a, b]);
+  if (ra !== 1 || rb !== 0) problems.push(`loop events: A saw both ${ra}, B took ${rb}`);
+  else console.log('ok a blocked loop poll keeps its events while another execution yields');
+}
 
 for (const p of problems) process.stderr.write(`suspend-driver: ${p}\n`);
 await inst.sys.drainOutput();

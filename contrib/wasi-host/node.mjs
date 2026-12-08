@@ -15,7 +15,7 @@ import child_process from 'node:child_process';
 import process from 'node:process';
 
 import { E, FT, POLL, KIND, Desc, PipeEnd, errnoOf } from './kernel.mjs';
-import { FileDesc, seekTo } from './wasi.mjs';
+import { FileDesc, seekTo, fileId } from './wasi.mjs';
 
 const HIGH_WATER = 65536;
 const WRITE_CAPACITY = 1 << 20;
@@ -100,7 +100,8 @@ export class Stdio extends Desc {
     const s = this.stream = process.stdin;
     this.listeners = {
       data: (c) => {
-        if (this.onData) this.onData(c);
+        if (this.onData) c = this.onData(c);
+        if (c.length === 0) return;
         this.inbox.push(u8of(c));
         if (this.inbox.size >= HIGH_WATER) s.pause();
         this.k.notify();
@@ -241,6 +242,22 @@ export class Stdio extends Desc {
 // A TCP or local stream socket. States: new, bound (a server is listening at
 // the host but connections are not accepted yet), listening, connecting,
 // failed, connected.
+// The name to bind a local socket at the host path `host` by: where the
+// host has /proc/self/fd, the socket's directory is held open and named
+// through its descriptor, so that the unlink at close (which Node does by
+// that name) reaches the directory the socket was made in even if the path
+// to it changed since. release() lets the directory go.
+function heldName(host) {
+  const none = { path: host, release() {} };
+  const i = host.lastIndexOf('/');
+  const dir = i <= 0 ? '/' : host.slice(0, i);
+  let fd;
+  try { fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); } catch { return none; }
+  const path = `/proc/self/fd/${fd}/${host.slice(i + 1)}`;
+  if (path.length > 107 || !fs.existsSync(`/proc/self/fd/${fd}`)) { fs.closeSync(fd); return none; }
+  return { path, release: () => { try { fs.closeSync(fd); } catch {} } };
+}
+
 class StreamSocket extends Desc {
   constructor(kernel, family, socket = null, localPath = '') {
     super(family === 'local' ? KIND.LOCAL : KIND.TCP, FT.STREAM);
@@ -294,15 +311,17 @@ class StreamSocket extends Desc {
     server.on('connection', (s) => { this.acceptq.push(s); this.k.notify(); });
     return server;
   }
-  listenOptions(addr) {
-    if (this.family === 'local') return { path: addr.host ?? addr.path };
+  listenOptions(addr, held) {
+    if (this.family === 'local') return { path: held.path };
     return { host: addr.address, port: addr.port, ipv6Only: !!this.opts[14], exclusive: true, backlog: 511 };
   }
   bind(addr, done) {
     if (this.state !== 'new') return -E.INVAL;
     if (addr.family !== this.family) return -E.AFNOSUPPORT;
     const server = this.server = this.makeServer();
-    const onError = (e) => { this.server = null; done(-errnoOf(e)); };
+    const held = this.family === 'local' ? heldName(addr.host ?? addr.path) : null;
+    if (held) server.once('close', held.release);
+    const onError = (e) => { this.server = null; held?.release(); done(-errnoOf(e)); };
     server.once('error', onError);
     server.once('listening', () => {
       server.off('error', onError);
@@ -311,7 +330,7 @@ class StreamSocket extends Desc {
       if (this.family === 'local') this.localPath = addr.path ?? '';
       done(0);
     });
-    server.listen(this.listenOptions(addr));
+    server.listen(this.listenOptions(addr, held));
     return PENDING;
   }
   listen() {
@@ -483,6 +502,7 @@ class DatagramSocket extends Desc {
       if (13 in o) s.setMulticastLoopback(o[13] !== 0);
       if (5 in o) s.setSendBufferSize(o[5]);
       if (6 in o) s.setRecvBufferSize(o[6]);
+      if (this.iface !== undefined) s.setMulticastInterface(this.iface);
     } catch {}
   }
   bind(addr, done) {
@@ -500,8 +520,10 @@ class DatagramSocket extends Desc {
     return PENDING;
   }
   // Node connects a datagram socket asynchronously; what the module does
-  // with the socket meanwhile is done in order once it has (deferred).
-  later(f) { if (this.deferred !== null) this.deferred.push(f); else f(); }
+  // with the socket meanwhile is done in order once it has (deferred). If
+  // the connection fails, those are dropped (`drop` is called instead), the
+  // socket is not connected, and the next receive reports the error.
+  later(f, drop = null) { if (this.deferred !== null) this.deferred.push([f, drop]); else f(); }
   connect(addr) {
     const s = this.ensure();
     if (addr.family === null) {
@@ -515,11 +537,18 @@ class DatagramSocket extends Desc {
     this.err = 0;
     this.later(() => {
       this.deferred = [];
-      s.connect(addr.port, addr.address, () => {
+      s.connect(addr.port, addr.address, (err) => {
         const q = this.deferred;
         this.deferred = null;
+        if (err) {
+          if (this.connected === addr) this.connected = null;
+          this.err = errnoOf(err);
+          for (const [, drop] of q) drop?.();
+          this.k.notify();
+          return;
+        }
         for (let i = 0; i < q.length; i++) {
-          q[i]();
+          q[i][0]();
           if (this.deferred !== null) { this.deferred.push(...q.slice(i + 1)); return; }
         }
       });
@@ -536,11 +565,11 @@ class DatagramSocket extends Desc {
       if (addr.family === null) {
         if (this.connected === null) return -E.DESTADDRREQ;
         this.sending++;
-        this.later(() => s.send(buf, sent));
+        this.later(() => s.send(buf, sent), sent);
       } else {
         if (this.connected !== null) return -E.ISCONN;
         this.sending++;
-        this.later(() => s.send(buf, addr.port, addr.address, sent));
+        this.later(() => s.send(buf, addr.port, addr.address, sent), sent);
       }
     } catch (e) {
       this.sending--;
@@ -578,10 +607,10 @@ class DatagramSocket extends Desc {
   }
   setopt(opt, value) { this.opts[opt] = value; this.applyOpts(); return 0; }
   // Multicast membership (op 1 join, 2 leave, 3 join for a source, 4 leave
-  // for a source) or the sending interface (5). iface: an IPv4 address, or
-  // an IPv6 interface index in scope_id.
+  // for a source) or the sending interface (5, kept until the socket is
+  // bound). iface: an IPv4 address, or an IPv6 interface index in scope_id.
   mcast(op, group, source, iface) {
-    if (!this.bound) return -E.BADF;
+    if (!this.bound && op !== 5) return -E.BADF;
     let name;
     if (this.family === 'inet') {
       if (iface.family === 'inet') name = iface.address;
@@ -591,6 +620,7 @@ class DatagramSocket extends Desc {
       name = `::%${e.name}`;
     }
     const s = this.sock;
+    if (op === 5 && !this.bound) { this.iface = name ?? anyAddress(this.family); return 0; }
     try {
       switch (op) {
         case 1: s.addMembership(group.address, name); break;
@@ -673,12 +703,14 @@ export function nodeSystem() {
     monotonicNs: () => process.hrtime.bigint(),
     cpuNs: () => { const u = process.cpuUsage(); return BigInt(u.user + u.system) * 1000n; },
     now: () => performance.now(),
-    setTimeout, clearTimeout, setImmediate,
+    setTimeout, clearTimeout, setImmediate, clearImmediate,
     // Blocks the host's thread for ms milliseconds.
     sleepSync: (ms) => { Atomics.wait(sleeper, 0, 0, ms); },
     identity: () => ({ uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 }),
     interfaces,
-    // Called when the terminal's interrupt character arrives in raw mode.
+    // Called when the terminal's interrupt character arrives in raw mode;
+    // returns whether it took it as an interrupt (the character is then
+    // not input).
     onInterruptChar: null,
     // Calls f on SIGINT while armed; disarmed, SIGINT has the action it
     // would have without this host's listener (by default, termination).
@@ -691,7 +723,12 @@ export function nodeSystem() {
     },
     stdio: (kernel, nfd) => {
       const d = new Stdio(kernel, nfd);
-      if (nfd === 0) d.onData = (c) => { if (raw && c.includes(3) && sys.onInterruptChar) sys.onInterruptChar(); };
+      if (nfd === 0) {
+        d.onData = (c) => {
+          if (!raw || !c.includes(3) || !sys.onInterruptChar || !sys.onInterruptChar()) return c;
+          return c.filter((b) => b !== 3);
+        };
+      }
       stdios.push(d);
       return d;
     },
@@ -701,7 +738,8 @@ export function nodeSystem() {
     // cannot leave it.
     preopen: (kernel, path) => {
       const root = fs.realpathSync(path);
-      const d = new FileDesc({ fs }, fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY), root, FT.DIR, root);
+      const nfd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+      const d = new FileDesc({ fs }, nfd, root, FT.DIR, root, fileId(fs.fstatSync(nfd, { bigint: true })));
       d.canWrite = false;
       return d;
     },

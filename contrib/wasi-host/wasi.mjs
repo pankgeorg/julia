@@ -7,12 +7,18 @@
 // (timestamps, offsets, rights) are BigInt in both.
 //
 // Paths. A directory descriptor has a root, the host directory of the
-// preopen it came from. A path relative to it is resolved component by
-// component without leaving that root: `..` stops at it and symbolic links
+// preopen it came from, and remembers its own host name and identity
+// (device and inode). Before a path is resolved relative to it, that name
+// is checked again: every component below the root must still be a
+// directory, not a link, and the last must still be the descriptor's own
+// directory; otherwise the call fails with ESTALE (the directory was moved,
+// and the host cannot follow it). A path is then resolved component by
+// component without leaving the root: `..` stops at it and symbolic links
 // are followed only to targets inside it (resolveIn). A root of "/" contains
-// everything, so its paths go to the host as they are. The lookup and the
-// operation that uses its result are separate host calls: a component
-// replaced by a symbolic link in between is not caught.
+// everything: its paths go to the host as they are, after the identity
+// check. The checks and the operation that uses their result are separate
+// host calls: a component replaced by a symbolic link in between, by
+// another process, is not caught.
 //
 // Waiting. fd_read, sock_recv and poll_oneoff wait only when they must: each
 // is a small WebAssembly function (trampoline) that first calls a plain
@@ -21,7 +27,12 @@
 // poll_oneoff that must wait for clocks only, called where the module cannot
 // be suspended, sleeps synchronously instead (sys.sleepSync) if the host has
 // that; any other wait there fails as JSPI makes it (SuspendError). fd_write
-// never waits (a write in blocking mode is taken whole).
+// never waits (a write in blocking mode is taken whole). Around the
+// suspending call the trampoline saves and restores the module's linear
+// stack pointer (its exported global __stack_pointer, if it exports it),
+// which other executions may move while this one is suspended. A wait that
+// starts with an interrupt pending, or during which one is delivered, ends
+// with EINTR.
 
 import { E, FT, POLL, Desc, ExitStatus, errnoOf, unsigned } from './kernel.mjs';
 
@@ -59,12 +70,15 @@ function filetypeOf(st) {
 
 // A file or directory opened by path_open (or a preopened directory).
 export class FileDesc extends Desc {
-  constructor(sys, nfd, path, filetype, root = '/') {
+  // id: {dev, ino} of the open file; rootId: that of `root`.
+  constructor(sys, nfd, path, filetype, root = '/', id = null, rootId = null) {
     super(1 /* KIND.FILE */, filetype);
     this.sys = sys;
     this.nfd = nfd;
     this.path = path;
     this.root = root;
+    this.id = id;
+    this.rootId = rootId ?? id;
     this.pos = 0;
     this.entries = null;
   }
@@ -176,31 +190,65 @@ export function resolveIn(fs, root, base, rel, follow) {
   return joinRoot(root, cur) + (slash ? '/' : '');
 }
 
+const sameFile = (st, id) => id !== null && st.dev === id.dev && st.ino === id.ino;
+export const fileId = (st) => ({ dev: st.dev, ino: st.ino });
+
+// Whether directory descriptor d's host name still names d inside its
+// root: 0, or -errno (-E.STALE when it names something else).
+export function checkBase(fs, d) {
+  try {
+    const B = { bigint: true };
+    if (d.root === '/') return sameFile(fs.statSync(d.path, B), d.id) ? 0 : -E.STALE;
+    if (!inside(d.root, d.path)) return -E.PERM;
+    let p = d.root;
+    let st = fs.lstatSync(p, B);
+    if (!st.isDirectory() || !sameFile(st, d.rootId)) return -E.STALE;
+    for (const c of parts(d.path.slice(d.root.length))) {
+      p = joinRoot(p, [c]);
+      st = fs.lstatSync(p, B);
+      if (!st.isDirectory()) return -E.STALE;
+    }
+    return sameFile(st, d.id) ? 0 : -E.STALE;
+  } catch (e) {
+    return e.code === 'ENOENT' || e.code === 'ENOTDIR' ? -E.STALE : -errnoOf(e);
+  }
+}
+
 // The host path of `rel` relative to directory descriptor `d`, or -errno.
 export function resolveAt(sys, d, rel, follow) {
   if (!(d instanceof FileDesc)) return -E.BADF;
   if (d.filetype !== FT.DIR) return -E.NOTDIR;
+  const base = checkBase(sys.fs, d);
+  if (base < 0) return base;
   return resolveIn(sys.fs, d.root, d.path, rel, follow);
 }
 
-// The host path of the absolute path `guest` of the module's file name
-// space (through the preopened directory with the longest matching name),
-// or -errno.
-export function resolveGuest(kernel, sys, guest, follow) {
-  if (!guest.startsWith('/')) return -E.INVAL;
+// The preopen holding the absolute path `guest` of the module's file name
+// space (the one with the longest matching name): {desc, rel}, or null.
+export function guestPreopen(kernel, guest) {
+  if (!guest.startsWith('/')) return null;
   for (const { guest: name, desc } of kernel.preopens) {
     const prefix = name.endsWith('/') ? name : `${name}/`;
     if (guest !== name && !guest.startsWith(prefix)) continue;
-    return resolveAt(sys, desc, guest.slice(prefix.length) || '.', follow);
+    return { desc, rel: guest.slice(prefix.length) || '.' };
   }
-  return -E.NOENT;
+  return null;
+}
+
+// The host path of the absolute path `guest`, or -errno.
+export function resolveGuest(kernel, sys, guest, follow) {
+  if (!guest.startsWith('/')) return -E.INVAL;
+  const p = guestPreopen(kernel, guest);
+  return p === null ? -E.NOENT : resolveAt(sys, p.desc, p.rel, follow);
 }
 
 // Opens `rel` relative to directory descriptor `d`. o: {read, write, creat,
 // excl, trunc, directory, append, nonblock, sync, dsync, follow}. Returns
 // the new FileDesc or -errno; `mode` applies to a file it creates.
 export function openAt(sys, d, rel, o, mode) {
-  const path = resolveAt(sys, d, rel, o.follow);
+  // An exclusive create never follows a link in the last component.
+  const follow = o.follow && !(o.creat && o.excl);
+  const path = resolveAt(sys, d, rel, follow);
   if (typeof path === 'number') return path;
   const C = sys.fs.constants;
   let flags = o.write ? (o.read ? C.O_RDWR : C.O_WRONLY) : C.O_RDONLY;
@@ -211,15 +259,16 @@ export function openAt(sys, d, rel, o, mode) {
   if (o.append) flags |= C.O_APPEND;
   if (o.sync) flags |= C.O_SYNC;
   if (o.dsync) flags |= C.O_DSYNC;
-  if (!o.follow) flags |= C.O_NOFOLLOW;
+  if (!follow) flags |= C.O_NOFOLLOW;
   let nfd;
   try { nfd = sys.fs.openSync(path, flags, mode); } catch (e) { return -errnoOf(e); }
   let st;
-  try { st = sys.fs.fstatSync(nfd); } catch (e) {
+  try { st = sys.fs.fstatSync(nfd, { bigint: true }); } catch (e) {
     try { sys.fs.closeSync(nfd); } catch {}
     return -errnoOf(e);
   }
-  const f = new FileDesc(sys, nfd, path.endsWith('/') && path !== '/' ? path.slice(0, -1) : path, filetypeOf(st), d.root);
+  const f = new FileDesc(sys, nfd, path.endsWith('/') && path !== '/' ? path.slice(0, -1) : path, filetypeOf(st),
+    d.root, fileId(st), d.rootId);
   f.canRead = o.read || !o.write;
   f.canWrite = o.write;
   f.append = o.append;
@@ -246,16 +295,21 @@ const section = (id, body) => [id, ...leb(body.length), ...body];
 const vec = (items) => [...leb(items.length), ...items.flat()];
 
 // A module exporting f(params) -> i32: r = now(params); if r is not
-// MUST_WAIT, returns it; otherwise returns wait(params). With `sync`, an
-// exception thrown by the call of wait (a SuspendError where the caller
-// cannot be suspended) is caught and sync(params) is called; if that also
-// returns MUST_WAIT the exception is thrown again.
-function trampoline(params, sync) {
+// MUST_WAIT, returns it; otherwise sp = sp_get(), r = wait(params),
+// sp_set(sp), and returns r. With `sync`, an exception thrown by the call
+// of wait (a SuspendError where the caller cannot be suspended) is caught
+// and sync(params) is called; if that also returns MUST_WAIT the exception
+// is thrown again. `sp` is the type of the stack pointer (I32 or I64).
+function trampoline(params, sync, sp) {
   const I32 = 0x7f, EXNREF = 0x69;
   const type = [0x60, ...vec(params.map((t) => [t])), 1, I32];
-  const imports = ['now', 'wait', ...(sync ? ['sync'] : [])].map((n) => [...name('t'), ...name(n), 0x00, 0]);
+  const types = [type, [0x60, 0, 1, sp], [0x60, 1, sp, 0]];
+  const names = ['now', 'wait', ...(sync ? ['sync'] : []), 'sp_get', 'sp_set'];
+  const typeOf = { sp_get: 1, sp_set: 2 };
+  const imports = names.map((n) => [...name('t'), ...name(n), 0x00, typeOf[n] ?? 0]);
+  const GET = names.length - 2, SET = names.length - 1;
   const args = params.flatMap((_, i) => [0x20, ...leb(i)]);
-  const R = params.length, X = params.length + 1;
+  const R = params.length, X = params.length + 1, SP = params.length + (sync ? 2 : 1);
   const isNow = [...args, 0x10, 0, 0x22, ...leb(R), 0x41, 0x7f, 0x47];
   let wait = [...args, 0x10, 1];
   if (sync) {
@@ -272,17 +326,20 @@ function trampoline(params, sync) {
       0x0b,
     ];
   }
-  const code = [...vec([[1, I32], ...(sync ? [[1, EXNREF]] : [])]),
-    ...isNow, 0x04, I32, 0x20, ...leb(R), 0x05, ...wait, 0x0b, 0x0b];
+  const saved = [0x10, ...leb(GET), 0x21, ...leb(SP), ...wait,
+    0x21, ...leb(R), 0x20, ...leb(SP), 0x10, ...leb(SET), 0x20, ...leb(R)];
+  const code = [...vec([[1, I32], ...(sync ? [[1, EXNREF]] : []), [1, sp]]),
+    ...isNow, 0x04, I32, 0x20, ...leb(R), 0x05, ...saved, 0x0b, 0x0b];
   return new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    ...section(1, vec([type])),
+    ...section(1, vec(types)),
     ...section(2, vec(imports)),
     ...section(3, vec([[0]])),
     ...section(7, vec([[...name('f'), 0x00, imports.length]])),
     ...section(10, vec([[...leb(code.length), ...code]]))]));
 }
 
-export function wasi({ mem, kernel, sys, args, env }) {
+// stackPointer() is the module's exported __stack_pointer global, or null.
+export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null }) {
   const k = kernel;
   const n = unsigned;
   const enc = new TextEncoder();
@@ -475,16 +532,16 @@ export function wasi({ mem, kernel, sys, args, env }) {
       return finish(transfer(iovs, count, (u8, done) => (base + done + u8.length > Number.MAX_SAFE_INTEGER ? -E.FBIG : d.pwrite(u8, base + done))), out);
     },
     fd_prestat_get(fd, out) {
-      const d = fileDesc(fd);
-      if (d === null || !d.preopen) return E.BADF;
+      const name = k.prestat[n(fd)];
+      if (name === undefined) return E.BADF;
       mem.setU8(out, 0);
-      mem.setSize(n(out) + mem.S, enc.encode(d.preopen).length);
+      mem.setSize(n(out) + mem.S, enc.encode(name).length);
       return E.SUCCESS;
     },
     fd_prestat_dir_name(fd, p, len) {
-      const d = fileDesc(fd);
-      if (d === null || !d.preopen) return E.BADF;
-      mem.u8.set(enc.encode(d.preopen).subarray(0, n(len)), n(p));
+      const name = k.prestat[n(fd)];
+      if (name === undefined) return E.BADF;
+      mem.u8.set(enc.encode(name).subarray(0, n(len)), n(p));
       return E.SUCCESS;
     },
     fd_read(fd, iovs, count, out) {
@@ -500,6 +557,8 @@ export function wasi({ mem, kernel, sys, args, env }) {
       if (d === null) return E.BADF;
       if (d.filetype !== FT.DIR) return E.NOTDIR;
       return guard(() => {
+        const base = checkBase(sys.fs, d);
+        if (base < 0) return -base;
         if (cookie === 0n || d.entries === null) {
           const list = sys.fs.readdirSync(d.path, { withFileTypes: true });
           d.entries = [['.', FT.DIR], ['..', FT.DIR]].concat(list.map((ent) => [ent.name, filetypeOf(ent)]));
@@ -713,41 +772,74 @@ export function wasi({ mem, kernel, sys, args, env }) {
     };
     const clocks = subs.filter((s) => s.tag === 0).map((s) => s.deadline);
     const deadline = clocks.length > 0 ? clocks.reduce((x, y) => (x < y ? x : y)) : null;
-    return { check, emit, deadline, clocksOnly: clocks.length === subs.length };
+    const reads = subs.filter((s) => s.tag === 1).map((s) => s.fd);
+    return { check, emit, deadline, reads, clocksOnly: clocks.length === subs.length };
   }
 
   const msUntil = (deadline) => Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6));
 
   // The calls that wait (suspending): they start over and wait for a change
-  // between attempts.
-  const readWait = (fd, iovs, count, done) => (async () => {
-    for (;;) {
-      const d = desc(fd);
-      if (!d) return E.BADF;
-      const r = readOnce(d, iovs, count);
-      if (r !== -E.AGAIN || !blocks(d)) return done(r);
-      await k.changed();
-    }
-  })();
+  // between attempts, and end with EINTR when an interrupt is delivered.
+  // A wait the caller could not suspend for (JSPI threw SuspendError in
+  // the trampoline, which then calls abandon()) is dropped: it must not
+  // take input or write results into memory afterwards. `started` is the
+  // wait last begun, which is the one a SuspendError is about.
+  let started = null;
+  const begin = () => (started = { abandoned: false });
+  const abandon = () => {
+    if (started !== null) { started.abandoned = true; started = null; k.notify(); }
+  };
+  const interrupted = () => {
+    if (!k.interruptPending) return false;
+    k.deliverInterrupt();
+    return true;
+  };
+  const readWait = (fd, iovs, count, done) => {
+    if (interrupted()) return E.INTR;
+    const seen = k.interrupts;
+    const w = begin();
+    return k.readingWhile([n(fd)], (async () => {
+      for (;;) {
+        if (w.abandoned) return E.INTR;
+        const d = desc(fd);
+        if (!d) return E.BADF;
+        const r = readOnce(d, iovs, count);
+        if (r !== -E.AGAIN || !blocks(d)) return done(r);
+        if (k.interrupts !== seen) return E.INTR;
+        await k.changed();
+      }
+    })());
+  };
   const waiting = {
     fd_read: (fd, iovs, count, out) => readWait(fd, iovs, count, (r) => finish(r, out)),
     sock_recv: (fd, iovs, count, riflags, outlen, outflags) => readWait(fd, iovs, count, (r) => {
       if (r >= 0) mem.setU16(outflags, 0);
       return finish(r, outlen);
     }),
-    poll_oneoff: (inp, outp, count, neventsp) => (async () => {
+    poll_oneoff: (inp, outp, count, neventsp) => {
       const p = pollRequest(inp, outp, count, neventsp);
       if (typeof p === 'number') return p;
-      for (;;) {
-        const r = p.check();
-        if (r.length > 0) return p.emit(r);
-        await k.until(p.deadline === null ? Infinity : msUntil(p.deadline));
-      }
-    })(),
+      if (interrupted()) return E.INTR;
+      const seen = k.interrupts;
+      const w = begin();
+      return k.readingWhile(p.reads, (async () => {
+        for (;;) {
+          if (w.abandoned) return E.INTR;
+          const r = p.check();
+          if (r.length > 0) return p.emit(r);
+          if (k.interrupts !== seen) return E.INTR;
+          await k.until(p.deadline === null ? Infinity : msUntil(p.deadline));
+        }
+      })());
+    },
   };
-  // Where the caller cannot be suspended: a wait for clocks alone sleeps.
+  // Where the caller cannot be suspended: a wait for clocks alone sleeps;
+  // any other fails (MUST_WAIT: the trampoline throws the SuspendError).
   const synchronous = {
+    fd_read() { abandon(); return MUST_WAIT; },
+    sock_recv() { abandon(); return MUST_WAIT; },
     poll_oneoff(inp, outp, count, neventsp) {
+      abandon();
       const p = pollRequest(inp, outp, count, neventsp);
       if (typeof p === 'number') return p;
       let r = p.check();
@@ -759,6 +851,10 @@ export function wasi({ mem, kernel, sys, args, env }) {
     },
   };
 
+  const zero = mem.is64 ? 0n : 0;
+  const sp_get = () => stackPointer()?.value ?? zero;
+  const sp_set = (v) => { const g = stackPointer(); if (g) g.value = v; };
+
   // Imports for `module`; those that may wait go through a trampoline.
   return (module) => {
     const imports = {};
@@ -768,9 +864,9 @@ export function wasi({ mem, kernel, sys, args, env }) {
       const f = calls[base];
       if (!f) { imports[imp] = () => E.NOSYS; continue; }
       if (!(base in WAITING)) { imports[imp] = f; continue; }
-      const t = { now: f, wait: k.suspending(waiting[base]) };
-      if (synchronous[base]) t.sync = synchronous[base];
-      imports[imp] = new WebAssembly.Instance(trampoline(WAITING[base][mem.is64 ? 1 : 0], !!t.sync), { t }).exports.f;
+      const t = { now: f, wait: k.suspending(waiting[base]), sync: synchronous[base], sp_get, sp_set };
+      const sp = mem.is64 ? 0x7e : 0x7f;
+      imports[imp] = new WebAssembly.Instance(trampoline(WAITING[base][mem.is64 ? 1 : 0], true, sp), { t }).exports.f;
     }
     return imports;
   };

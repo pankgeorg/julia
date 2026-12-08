@@ -4,8 +4,11 @@
 #
 #   python3 interrupt-run.py signal GAPS TIMEOUT command [args...]
 #       sends SIGINT once, then once more after each of the comma-separated
-#       GAPS (seconds; "-" for none); standard input is /dev/null, output a
-#       pipe
+#       GAPS (seconds; "-" for none); standard input is a pipe nobody
+#       writes, output a pipe
+#   python3 interrupt-run.py stalled GAPS TIMEOUT command [args...]
+#       as signal, but standard output is a pipe nobody reads; what the
+#       command writes to standard error is shown
 #   python3 interrupt-run.py char TIMEOUT command [args...]
 #       runs the command on a new pseudo-terminal and types the interrupt
 #       character (^C) once
@@ -23,13 +26,18 @@ import sys
 import time
 
 mode = sys.argv[1]
-if mode == "signal":
+if mode in ("signal", "stalled"):
     gaps = [] if sys.argv[2] == "-" else [float(g) for g in sys.argv[2].split(",")]
     count, timeout = len(gaps) + 1, float(sys.argv[3])
     argv = sys.argv[4:]
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    fd = p.stdout.fileno()
+    if mode == "signal":
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        fd = p.stdout.fileno()
+    else:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        fd = p.stderr.fileno()
     pid = p.pid
+    mode = "signal"
 else:
     timeout = float(sys.argv[2])
     argv = sys.argv[3:]
