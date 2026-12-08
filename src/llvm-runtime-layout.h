@@ -28,6 +28,11 @@ struct JuliaRuntimeLayout {
     uint32_t oldMarked;
     uint32_t permNotRemset;
     uint32_t permOrMarked;
+    uint32_t maxAlign;
+    uint32_t primitive8Align;
+    uint32_t primitive16Align;
+    uint32_t probeFieldOffset;
+    uint32_t probeSize;
     const llvm::MDNode *pools = nullptr;
 
     int classifyPool(uint64_t payload, int &objectSize) const;
