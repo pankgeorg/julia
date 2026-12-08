@@ -1570,6 +1570,7 @@ static void jl_wasm_retire_orphans(jl_ptls_t ptls) JL_NOTSAFEPOINT
 static NOINLINE void jl_wasm_run_task(jl_task_t *t)
 {
     __stack_pointer = (void*)(((uintptr_t)t->ctx.stkbuf + t->ctx.bufsz) & ~(uintptr_t)15);
+    jl_wasm_reserve_excstack(t);
     start_task();
 }
 
@@ -1703,6 +1704,25 @@ JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_
     jl_wasm_update_stack_span();
 }
 
+// The exception stack keeps room for StackOverflowError and the innermost
+// part of its backtrace (rtutils.c), so that raising it at a failed check
+// neither allocates nor reaches a safepoint, and so runs no collection,
+// finalizer or other Julia code on the stack that has run out. Only an
+// overflow raised while two others are being handled finds no room, and is
+// thrown as any other error.
+JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void)
+{
+    jl_task_t *ct = jl_current_task;
+    if (ct == NULL || ct->eh == NULL || jl_get_safe_restore())
+        jl_throw(jl_stackovf_exception);
+    jl_ptls_t ptls = ct->ptls;
+    record_backtrace(ptls, 1);
+    if (!jl_wasm_push_stack_overflow(ct, ptls->bt_data, ptls->bt_size))
+        throw_internal(ct, jl_stackovf_exception);
+    ptls->bt_size = 0;
+    throw_internal(ct, NULL);
+}
+
 // Compiled code calls jl_wasm_stack_check before it writes to its linear frame
 // (codegen.cpp). Neither it nor jl_wasm_stack_overflow has a linear frame, so
 // __stack_pointer is the bottom of the caller's whole frame, which may lie
@@ -1711,11 +1731,6 @@ JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_
 // the stack pointer of its function. Throwing runs no Julia code, so that
 // stack is never in use twice.
 static char jl_wasm_overflow_stack[32 * 1024] __attribute__((aligned(16)));
-
-static JL_NORETURN NOINLINE void jl_wasm_throw_stack_overflow(void)
-{
-    jl_throw(jl_stackovf_exception);
-}
 
 static JL_NORETURN NOINLINE void jl_wasm_stack_overflow(void)
 {
@@ -1950,6 +1965,9 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     jl_set_pgcstack(&ct->gcstack);
     assert(jl_current_task == ct);
     assert(jl_current_task->ptls == ptls);
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_wasm_reserve_excstack(ct);
+#endif
 
 #ifdef _COMPILER_TSAN_ENABLED_
     ct->ctx.tsan_state = __tsan_get_current_fiber();

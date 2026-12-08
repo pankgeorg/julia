@@ -41,6 +41,8 @@ extern "C" {
 #define JL_WASM_SUBTYPE_ENGINE 1408
 #define JL_WASM_INTERSECT_ENGINE 1408
 #define JL_WASM_OBVIOUS_ENGINE 384
+// obviously_disjoint_, which V8's optimizing tier inlines into itself
+#define JL_WASM_DISJOINT_ENGINE 512
 #endif
 
 // stack of bits to keep track of which combination of Union components we are
@@ -852,7 +854,10 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_NOTSAFEPOINT
 static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, int covariant) JL_NOTSAFEPOINT
 {
 #if defined(JL_TASK_SWITCH_WASM)
-    JL_WASM_ENGINE_FRAME(JL_WASM_OBVIOUS_ENGINE);
+    // at the stack limit, "not obviously disjoint"
+    JL_WASM_ENGINE_FRAME_ONLY(JL_WASM_DISJOINT_ENGINE);
+    if (jl_wasm_stack_exhausted(jl_current_task->ptls))
+        return 0;
 #endif
     if (covariant) {
         while (jl_is_typevar(a))
