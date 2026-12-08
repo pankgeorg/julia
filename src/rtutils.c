@@ -388,6 +388,9 @@ static void jl_copy_excstack(jl_excstack_t *dest, jl_excstack_t *src) JL_NOTSAFE
 static void jl_reserve_excstack(jl_task_t *ct, jl_excstack_t **stack JL_REQUIRE_ROOTED_SLOT,
                                 size_t reserved_size) JL_CANSAFEPOINT
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    reserved_size += JL_WASM_OVERFLOW_EXCSTACK;
+#endif
     jl_excstack_t *s = *stack;
     if (s && s->reserved_size >= reserved_size)
         return;
@@ -415,6 +418,41 @@ void jl_push_excstack(jl_task_t *ct, jl_excstack_t **stack JL_REQUIRE_ROOTED_SLO
     rawstack[s->top-2].uintptr = bt_size;
     rawstack[s->top-1].jlvalue = exception;
 }
+
+#if defined(JL_TASK_SWITCH_WASM)
+// The exception stack always has JL_WASM_OVERFLOW_EXCSTACK elements free
+// after its top, so that a StackOverflowError is pushed without allocating.
+void jl_wasm_reserve_excstack(jl_task_t *ct)
+{
+    jl_reserve_excstack(ct, &ct->excstack, ct->excstack ? ct->excstack->top : 0);
+}
+
+// Pushes StackOverflowError with the innermost entries of the backtrace that
+// fit in the room left, keeping half of a full reserve free for an overflow
+// raised while this one is handled. Returns 0, pushing nothing, if there is
+// no room even for the error alone.
+int jl_wasm_push_stack_overflow(jl_task_t *ct, jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT
+{
+    jl_excstack_t *s = ct->excstack;
+    if (s == NULL || s->reserved_size - s->top < 2)
+        return 0;
+    size_t room = s->reserved_size - s->top - 2;
+    if (room >= JL_WASM_OVERFLOW_EXCSTACK)
+        room -= JL_WASM_OVERFLOW_EXCSTACK / 2;
+    size_t n = 0;
+    while (n < bt_size && n + jl_bt_entry_size(bt_data + n) <= room)
+        n += jl_bt_entry_size(bt_data + n);
+    jl_bt_element_t *rawstack = jl_excstack_raw(s);
+#ifdef GC_BARRIER_ON_TASKS
+    jl_gc_wb_object(ct);
+#endif
+    memcpy(rawstack + s->top, bt_data, sizeof(jl_bt_element_t)*n);
+    s->top += n + 2;
+    rawstack[s->top-2].uintptr = n;
+    rawstack[s->top-1].jlvalue = jl_stackovf_exception;
+    return 1;
+}
+#endif
 
 // conversion -----------------------------------------------------------------
 
@@ -1594,6 +1632,14 @@ static size_t jl_static_show_x(JL_STREAM *out, jl_value_t *v, struct recur_list 
 
 static size_t jl_static_show_next_(JL_STREAM *out, jl_value_t *v, jl_value_t *prev, struct recur_list *depth, jl_static_show_config_t ctx) JL_NOTSAFEPOINT
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    // Each level of the recursion through jl_static_show_x_ takes up to 256
+    // bytes more engine stack than linear stack (estimated as in
+    // wasm-frames.cpp); at the stack limit the rest is elided.
+    JL_WASM_ENGINE_FRAME_ONLY(256);
+    if (jl_current_task && jl_wasm_stack_exhausted(jl_current_task->ptls))
+        return jl_printf(out, "...");
+#endif
     // helper for showing a typemap list by following the next pointers
     // while being careful about avoiding any recursion due to malformed (circular) references
     if (v == NULL) {
