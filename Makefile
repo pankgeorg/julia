@@ -360,7 +360,8 @@ install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
 	chmod 755 $(DESTDIR)$(bindir)/julia
 	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
 	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
-	cp -R -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
+	@if [ -d $(DESTDIR)$(datarootdir)/julia/pureblas ]; then chmod -R u+w $(DESTDIR)$(datarootdir)/julia/pureblas; fi
+	cp -pR -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
 else
 install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html
 	@$(MAKE) $(QUIET_MAKE) $(JULIA_BUILD_MODE)
