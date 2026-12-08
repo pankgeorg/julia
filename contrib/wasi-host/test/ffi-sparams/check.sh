@@ -33,10 +33,12 @@ run() {
 compile() {
     local guest=$1 dest=$2 fixture=$3 mode=${4:-runtime}
     mkdir -p "$dest"
+    rm -f "$dest/input.a" "$dest/input.ji"
     printf 'const fixture_mode = :%s\nCore.include(Main, "%s/%s.jl")\nCore.include(Main, "%s/collect.jl")\n' \
         "$mode" "$here" "$fixture" "$here" > "$dest/build.jl"
     run "$guest" -J "$(dirname "$guest")/stage.ji" --compile=min -C "native,$features" --compress-sysimage=no \
-        --output-unopt-bc "$dest/input.a" --output-ji "$dest/input.ji" "$dest/build.jl"
+        --output-unopt-bc "$dest/input.a" --output-ji "$dest/input.ji" "$dest/build.jl" || return
+    test -s "$dest/input.a" && test -s "$dest/input.ji"
 }
 
 emit() {
