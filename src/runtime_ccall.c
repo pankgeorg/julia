@@ -1260,6 +1260,8 @@ static void jl_ffi_callback_type(jl_value_t *rt, jl_svec_t *at, char *type)
     size_t n = 0;
     jl_ffi_class_t c;
     if (jl_is_abstract_ref_type(rt)) {
+        if (jl_tparam0(rt) == (jl_value_t*)jl_any_type)
+            jl_error("@cfunction: return type Ref{Any} is invalid. Use Any or Ptr{Any} instead.");
         type[n++] = JL_FFI_PTR;
     }
     else if (rt == (jl_value_t*)jl_nothing_type || rt == (jl_value_t*)jl_bottom_type) {
@@ -1286,9 +1288,6 @@ static void jl_ffi_callback_type(jl_value_t *rt, jl_svec_t *at, char *type)
             jl_value_t *T = jl_tparam0(t);
             if (jl_has_free_typevars(T))
                 jl_ffi_unsupported("@cfunction", "an argument", t, "a type whose parameters are not known", NULL);
-            if (T != (jl_value_t*)jl_any_type && jl_ffi_is_concrete_immutable(T) &&
-                ((jl_datatype_t*)T)->layout->npointers != 0)
-                jl_ffi_unsupported("@cfunction", "an argument", t, "a struct that holds references to Julia objects", NULL);
             type[n++] = JL_FFI_PTR;
             continue;
         }
@@ -1476,6 +1475,45 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     return result;
 }
 
+static jl_value_t *jl_resolve_callback_type(jl_value_t *t, jl_unionall_t *env, jl_svec_t *sparams)
+{
+    if (!jl_has_typevar_from_unionall(t, env))
+        return t;
+    jl_value_t **vals = jl_svec_data(sparams);
+    jl_unionall_t *ua = env;
+    for (size_t i = 0; jl_is_unionall(ua); i++, ua = (jl_unionall_t*)ua->body) {
+        if (jl_has_typevar(t, ua->var) && jl_sparam_defined_value(vals[i]) == NULL)
+            jl_undefined_var_error(ua->var->name, (jl_value_t*)jl_static_parameter_sym);
+    }
+    jl_value_t *resolved = jl_instantiate_type_in_env(t, env, vals);
+    if (resolved == jl_bottom_type || !jl_is_type(resolved) || jl_has_free_typevars(resolved))
+        jl_error("@cfunction: could not resolve the static parameters of the callback signature");
+    return resolved;
+}
+
+jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_svec_t *at,
+                                     jl_unionall_t *env, jl_svec_t *sparams)
+{
+    jl_svec_t *args = NULL;
+    JL_GC_PUSH4(&fobj, &sparams, &rt, &args);
+    rt = jl_resolve_callback_type(rt, env, sparams);
+    args = jl_svec_copy(at);
+    for (size_t i = 0; i < jl_svec_len(at); i++) {
+        jl_value_t *t = jl_svecref(at, i);
+        jl_value_t *resolved = jl_resolve_callback_type(t, env, sparams);
+        if (resolved != t && jl_is_abstract_ref_type(resolved)) {
+            jl_value_t *element = jl_tparam0(resolved);
+            // All direct object references can share a slot for this callable.
+            if (element != (jl_value_t*)jl_any_type && !jl_ffi_is_concrete_immutable(element))
+                resolved = (jl_value_t*)jl_any_type;
+        }
+        jl_svecset(args, i, resolved);
+    }
+    jl_value_t *result = jl_interpret_cfunction(type, fobj, rt, (jl_value_t*)args, (jl_value_t*)jl_symbol("ccall"));
+    JL_GC_POP();
+    return result;
+}
+
 // Called by the callback function of `slot` with its wasm arguments (each in
 // a 64-bit slot, a 32-bit value in the low half); returns its wasm result.
 uint64_t jl_ffi_callback(size_t slot, const uint64_t *args) JL_CANSAFEPOINT;
@@ -1497,8 +1535,19 @@ uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
     jl_value_t *rt = jl_svecref(types, 0);
     // at most JL_FFI_MAX_CALLBACK_ARGS, checked when the callback was made
     size_t n = jl_svec_len(types) - 1;
+    size_t nroots = n + 1;
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *t = jl_svecref(types, i + 1);
+        if (jl_is_abstract_ref_type(t) && jl_ffi_is_concrete_immutable(jl_tparam0(t))) {
+            size_t count = ((jl_datatype_t*)jl_tparam0(t))->layout->npointers;
+            if (count > (SIZE_MAX - 16) / sizeof(void*) - 2 - nroots)
+                jl_wasm_throw_stack_overflow();
+            nroots += count;
+        }
+    }
+    jl_check_stack_limit_for(ct->ptls, (nroots + 2) * sizeof(void*) + 16);
     jl_value_t **jargs;
-    JL_GC_PUSHARGS(jargs, n + 1);
+    JL_GC_PUSHARGS(jargs, nroots);
     jargs[0] = s->f;
     jl_ffi_class_t rc;
     rc.kind = JL_FFI_IGNORED;
@@ -1511,8 +1560,8 @@ uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
     void *sret = has_sret ? (void*)(uintptr_t)args[0] : NULL;
     if (has_sret && sret == NULL)
         jl_error("cfunction: the result pointer is NULL");
-    // First the references to Julia objects, which nothing roots until they are
-    // in `jargs`; then the values, whose boxes allocate.
+    // Root direct and embedded Julia references before allocating any boxes.
+    size_t root = n + 1;
     for (int pass = 0; pass < 2; pass++) {
         size_t k = has_sret;
         for (size_t i = 0; i < n; i++) {
@@ -1526,10 +1575,18 @@ uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
                 jl_value_t *T = jl_tparam0(t);
                 void *p = (void*)(uintptr_t)w[0];
                 int is_value = T != (jl_value_t*)jl_any_type && jl_ffi_is_concrete_immutable(T);
-                if (pass == (is_value ? 0 : 1))
+                if (pass == 1 && !is_value)
                     continue;
                 if (p == NULL)
                     jl_errorf("cfunction: argument %d, of type Ref, is NULL", (int)i + 1);
+                if (pass == 0 && is_value) {
+                    jl_datatype_t *dt = (jl_datatype_t*)T;
+                    for (size_t j = 0; j < dt->layout->npointers; j++) {
+                        size_t offset = (size_t)jl_ptr_offset(dt, j) * sizeof(void*);
+                        memcpy(&jargs[root++], (const char*)p + offset, sizeof(void*));
+                    }
+                    continue;
+                }
                 if (T == (jl_value_t*)jl_any_type) {
                     jargs[i + 1] = *(jl_value_t**)p;
                     if (jargs[i + 1] == NULL)

@@ -1488,6 +1488,17 @@ static const auto jlinterpretcfunction_func = new JuliaFunction<>{
             Attributes(C, {Attribute::NonNull}),
             {}); },
 };
+#ifdef _CPU_WASM_
+static const auto jlcfunctionwithsparams_func = new JuliaFunction<>{
+    XSTR(jl_cfunction_with_sparams),
+    [](LLVMContext &C) {
+        auto ptr = getPointerTy(C);
+        auto tracked = JuliaType::get_prjlvalue_ty(C);
+        return FunctionType::get(tracked, {ptr, tracked, ptr, ptr, ptr, tracked}, false);
+    },
+    nullptr,
+};
+#endif
 static const auto jlgetcfunctiontrampoline_func = new JuliaFunction<>{
     XSTR(jl_get_cfunction_trampoline),
     [](LLVMContext &C) {
@@ -8694,6 +8705,10 @@ static Function *gen_cfun_wrapper(
     JL_GC_POP();
     assert(AI == cw->arg_end());
 
+#ifdef _CPU_WASM_
+    if (!nest && !sigt)
+        emit_tls_world_age_store(ctx, emit_world_counter_load(ctx, AtomicOrdering::Monotonic));
+#endif
     // Create the call
     jl_cgval_t retval = emit_abi_call(ctx, declrt, sigt, inputargs, nargs + 1);
     bool jlfunc_sret = retval.V && isa<AllocaInst>(retval.V) && !retval.TIndex && retval.inline_roots.empty();
@@ -8775,6 +8790,18 @@ static const char *derive_sigt_name(jl_value_t *jargty)
     return jl_symbol_name(name);
 }
 
+#ifdef _CPU_WASM_
+// A Ref to a mutable type always carries the object itself. Ref{Any} carries
+// a pointer to an object slot, and immutable values may need to be boxed.
+static bool wasm_cfunction_boxed_ref(jl_value_t *arg)
+{
+    if (!jl_is_abstract_ref_type(arg))
+        return false;
+    jl_value_t *element = jl_tparam0(arg);
+    return jl_is_typevar(element) && jl_is_mutable_datatype(jl_unwrap_unionall(((jl_tvar_t*)element)->ub));
+}
+#endif
+
 // Get the LLVM Function* for the C-callable entry point for a certain function
 // and argument types.
 // here argt does not include the leading function type argument
@@ -8789,6 +8816,15 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 
     jl_value_t *rt = declrt;
     jl_value_t *written_rt = declrt;
+#ifdef _CPU_WASM_
+    if (unionall_env && sparam_vals && jl_has_typevar_from_unionall(declrt, unionall_env)) {
+        declrt = jl_instantiate_type_in_env(declrt, unionall_env, jl_svec_data(sparam_vals));
+        JL_GC_PUSH1(&declrt);
+        jl_temporary_root(ctx, declrt);
+        JL_GC_POP();
+        written_rt = rt = declrt;
+    }
+#endif
     if (jl_is_abstract_ref_type(declrt)) {
         declrt = jl_tparam0(declrt);
         if (!verify_ref_type(ctx, declrt, unionall_env, 0, "cfunction")) {
@@ -8808,6 +8844,55 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     jl_value_t *sigt = NULL; // dispatch-sig = type signature with Ref{} annotations removed and applied to the env
     jl_svec_t *argt_inst = NULL;
     JL_GC_PUSH5(&declrt, &sigt, &rt, &closure_types, &argt_inst);
+#ifdef _CPU_WASM_
+    bool boxed_ref_dispatch = false;
+    if (unionall_env && !sparam_vals) {
+        bool dynamic_rt = jl_has_typevar_from_unionall(written_rt, unionall_env);
+        bool dynamic_at = false;
+        bool static_wrapper = fexpr_val.constant && !dynamic_rt;
+        for (size_t i = 0; i < nargt; i++) {
+            jl_value_t *arg = jl_svecref(argt, i);
+            if (jl_has_typevar_from_unionall(arg, unionall_env)) {
+                dynamic_at = true;
+                static_wrapper &= wasm_cfunction_boxed_ref(arg);
+            }
+        }
+        if (dynamic_rt || dynamic_at) {
+            if (!ctx.spvals_ptr) {
+                emit_error(ctx, Twine("@cfunction: no static parameter values in ") + ctx.name);
+                JL_GC_POP();
+                return jl_cgval_t();
+            }
+            if (!static_wrapper) {
+                Value *F = ctx.builder.CreateCall(prepare_call(jlcfunctionwithsparams_func), {
+                        literal_pointer_val(ctx, output_type),
+                        boxed(ctx, fexpr_val),
+                        literal_pointer_val(ctx, written_rt),
+                        literal_pointer_val(ctx, (jl_value_t*)argt),
+                        literal_pointer_val(ctx, (jl_value_t*)unionall_env),
+                        ctx.spvals_ptr
+                    });
+                JL_GC_POP();
+                return mark_julia_type(ctx, F, true, output_type);
+            }
+            argt_inst = jl_svec_copy(argt);
+            for (size_t i = 0; i < nargt; i++) {
+                jl_value_t *arg = jl_svecref(argt, i);
+                if (!jl_has_typevar_from_unionall(arg, unionall_env))
+                    continue;
+                jl_unionall_t *env = unionall_env;
+                for (size_t j = 0; jl_is_unionall(env); j++, env = (jl_unionall_t*)env->body) {
+                    if (jl_has_typevar(arg, env->var))
+                        emit_sparam(ctx, j);
+                }
+                jl_svecset(argt_inst, i, (jl_value_t*)jl_any_type);
+            }
+            argt = argt_inst;
+            unionall_env = NULL;
+            boxed_ref_dispatch = true;
+        }
+    }
+#endif
     // Substitute known static-parameter values into the declared argument
     // types up front: the ABI and argument-unpacking decisions below must be
     // made on the same types the call sites use, and `gen_cfun_wrapper` cannot
@@ -8858,6 +8943,9 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 
     // compute+verify the dispatch signature, and see if it depends on the environment sparams
     bool approx = false;
+#ifdef _CPU_WASM_
+    approx = boxed_ref_dispatch;
+#endif
     sigt = (jl_value_t*)jl_alloc_svec(nargt + 1);
     jl_svecset(sigt, 0, fexpr_val.typ);
     if (!fexpr_val.constant && (!jl_is_concrete_type(fexpr_val.typ) || jl_is_kind(fexpr_val.typ)))
@@ -8888,6 +8976,10 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     if (sigt && !(unionall_env && jl_has_typevar_from_unionall(rt, unionall_env))) {
         unionall_env = NULL;
     }
+#ifdef _CPU_WASM_
+    // The wasm wrapper reaches here only with a fully resolved C signature.
+    unionall_env = NULL;
+#endif
 
     bool nest = (!fexpr_val.constant || unionall_env);
     if (nest && ctx.emission_context.TargetTriple.isWasm()) {
