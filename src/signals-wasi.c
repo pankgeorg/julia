@@ -191,11 +191,6 @@ void jl_install_thread_signal_handler(jl_ptls_t ptls)
     (void)ptls;
 }
 
-void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT
-{
-    (void)parent;
-}
-
 void restore_signals(void)
 {
 }
@@ -211,7 +206,8 @@ JL_DLLEXPORT void jl_install_sigint_handler(void)
 
 JL_DLLEXPORT int jl_repl_raise_sigtstp(void)
 {
-    return 0;
+    // The host interface has no process suspension operation.
+    return UV_ENOSYS;
 }
 
 JL_DLLEXPORT void jl_membarrier(void)
