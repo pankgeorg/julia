@@ -292,12 +292,14 @@ std::string describeFunction(const wasm::WasmFunction &function)
 
 // Every function a member defines must be within the per-function limits that
 // WebAssembly engines share; a module holding one that is not fails to compile.
+// Each violation is reported as found; the image is refused once every member is checked.
+unsigned engineLimitViolations = 0;
+
 void verifyEngineLimits(const object::WasmObjectFile &object, StringRef name)
 {
-    unsigned violations = 0;
     auto violation = [&](const wasm::WasmFunction &function, const Twine &what) {
         errs() << "julia-image: " << name << ": " << describeFunction(function) << ": " << what << '\n';
-        ++violations;
+        ++engineLimitViolations;
     };
     for (const wasm::WasmFunction &function : object.functions()) {
         require(function.SigIndex < object.types().size(), name + ": invalid function type index");
@@ -319,7 +321,12 @@ void verifyEngineLimits(const object::WasmObjectFile &object, StringRef name)
             violation(function, "a body of " + Twine(function.Size) + " bytes, more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_SIZE) + " WebAssembly engines accept");
     }
-    require(violations == 0, name + ": " + Twine(violations) + " WebAssembly engine limit violations");
+}
+
+void requireWithinEngineLimits()
+{
+    require(engineLimitViolations == 0,
+            Twine(engineLimitViolations) + " WebAssembly engine limit violations");
 }
 
 struct HeapMember {
@@ -455,6 +462,7 @@ void verifyManifest(StringRef manifest, StringRef arch = {}, StringRef layoutFil
         verifyObject(object->getMemBufferRef(), width, hash, memberBinding(*header, index, count), role, heap);
         names.push_back(std::move(name));
     }
+    requireWithinEngineLimits();
     for (const auto &name : names)
         outs() << name << '\n';
 }
@@ -808,6 +816,8 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
         StringRef objBytes(obj.data(), obj.size());
         verifyObject(MemoryBufferRef(objBytes, filename), dataLayout.getPointerSizeInBits(), fingerprint, binding,
                      MemberRole::Heap, member);
+        currentMember = {};
+        requireWithinEngineLimits();
         manifestMembers.push_back(json::Object{{"name", filename}, {"sha256", sha256(objBytes)}, {"kind", "raw"},
                                                {"heap_size", member.size}, {"heap_sha256", member.sha256},
                                                {"heap_alignment", member.alignment}});
