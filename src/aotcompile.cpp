@@ -56,6 +56,7 @@ using namespace llvm;
 #include "passes.h"
 #include "serialize.h"
 #include "julia_assert.h"
+#include "wasm-limits.h"
 #include "processor.h"
 
 #ifdef _OS_WINDOWS_
@@ -1669,8 +1670,12 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
             optimizer.run(M);
         }
         // Julia's tracked pointers have been lowered, so the backend owns AS10 again.
-        if (M.getTargetTriple().isWasm())
+        if (M.getTargetTriple().isWasm()) {
             M.setDataLayout(TM->createDataLayout());
+            for (Function &F : M)
+                if (!F.isDeclaration())
+                    jl_wasm_bound_locals(F);
+        }
         assert(!verifyLLVMIR(M));
         bool inject_aliases = false;
         for (auto &F : M.functions()) {

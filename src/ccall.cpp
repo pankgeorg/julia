@@ -1255,6 +1255,20 @@ public:
             return FunctionType::get(sret ? getVoidTy(ctxt) : prt, fargt_sig, false);
     }
 
+#if defined(_CPU_WASM_)
+    // Unless the signature is already refused, refuses it if it lowers to more
+    // parameters than engines accept in a function type.
+    void check_wasm_limit(const char *what) {
+        if (!err_msg.empty() || !ctx->TargetTriple.isWasm())
+            return;
+        uint64_t nparams = jl_wasm_lowered_params(functype(lrt->getContext()), false, false);
+        if (nparams > JL_WASM_MAX_FUNCTION_PARAMS)
+            err_msg = std::string(what) + " takes " + std::to_string(nparams) +
+                      " WebAssembly parameters, but WebAssembly engines accept at most " +
+                      std::to_string(JL_WASM_MAX_FUNCTION_PARAMS);
+    }
+#endif
+
     jl_cgval_t emit_a_ccall(
             jl_codectx_t &ctx,
             const native_sym_arg_t &symarg,
@@ -2095,6 +2109,10 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         }
     }
 
+#if defined(_CPU_WASM_)
+    sig.check_wasm_limit((std::string("ccall: the call to ") +
+                          (symarg.f_name ? symarg.f_name : "a function pointer")).c_str());
+#endif
     jl_cgval_t retval = sig.emit_a_ccall(
             ctx,
             symarg,
