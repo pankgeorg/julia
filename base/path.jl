@@ -817,7 +817,7 @@ function contractuser(path::Union{String, SubString{String}})::String
     # Preserves the original path string after the matched prefix verbatim.
     home_st = stat(homedir())
     ispath(home_st) || return path
-    cache_uid = @static Sys.KERNEL === :WASI ? Libc.getuid() : ccall(:getuid, Cuint, ())
+    cache_uid = @static Sys.KERNEL === :WASI ? nothing : ccall(:getuid, Cuint, ())
     cache_uname = nothing
     cache_home_st = nothing
     # Check the full path (home directory itself, no trailing separator)

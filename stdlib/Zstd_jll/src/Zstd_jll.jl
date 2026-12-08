@@ -74,11 +74,13 @@ function adjust_ENV()
 end
 
 function zstd(f::Function; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = true) # deprecated, for compat only
+    Sys.KERNEL === :WASI && return zstd()
     withenv((adjust_PATH ? adjust_ENV() : ())...) do
         f(zstd())
     end
 end
 function zstdmt(f::Function; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = true) # deprecated, for compat only
+    Sys.KERNEL === :WASI && return zstdmt()
     withenv((adjust_PATH ? adjust_ENV() : ())...) do
         f(zstdmt())
     end
