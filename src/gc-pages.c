@@ -77,6 +77,32 @@ static char *jl_gc_try_alloc_pages_(int pg_cnt) JL_NOTSAFEPOINT
     return mem;
 }
 
+#ifdef _OS_WASI_
+static jl_gc_pagemeta_t *jl_gc_try_alloc_page_block(unsigned pg_cnt) JL_NOTSAFEPOINT
+{
+    char *data = jl_gc_try_alloc_pages_(pg_cnt);
+    if (data == NULL)
+        return NULL;
+    jl_gc_pagemeta_t *meta = (jl_gc_pagemeta_t*)calloc(pg_cnt, sizeof(jl_gc_pagemeta_t));
+    if (meta != NULL) {
+        for (unsigned i = 0; i < pg_cnt; i++) {
+            meta[i].data = data + GC_PAGE_SZ * i;
+            if (!gc_alloc_map_maybe_create(meta[i].data)) {
+                free(meta);
+                meta = NULL;
+                break;
+            }
+        }
+    }
+    if (meta == NULL) {
+        free(data);
+        jl_atomic_fetch_add_relaxed(&gc_heap_stats.bytes_mapped, -(ssize_t)(GC_PAGE_SZ * pg_cnt));
+        jl_atomic_fetch_add_relaxed(&gc_heap_stats.bytes_resident, -(ssize_t)(GC_PAGE_SZ * pg_cnt));
+    }
+    return meta;
+}
+#endif
+
 // Allocate the memory for a new page. Starts with `block_pg_cnt` number
 // of pages. Decrease 4x every time so that there is enough space for a few
 // more chunks (or other allocations). The final page count is recorded
@@ -84,12 +110,24 @@ static char *jl_gc_try_alloc_pages_(int pg_cnt) JL_NOTSAFEPOINT
 // smaller `MIN_BLOCK_PG_ALLOC` a `jl_memory_exception` is thrown.
 // Assumes `gc_pages_lock` is acquired, the lock is released before the
 // exception is thrown.
+#ifdef _OS_WASI_
+STATIC_INLINE jl_gc_pagemeta_t *jl_gc_try_alloc_pages(void) JL_NOTSAFEPOINT_LEAVE_ENTER
+#else
 STATIC_INLINE char *jl_gc_try_alloc_pages(void) JL_NOTSAFEPOINT_LEAVE_ENTER
+#endif
 {
     unsigned pg_cnt = block_pg_cnt;
+#ifdef _OS_WASI_
+    jl_gc_pagemeta_t *mem = NULL;
+#else
     char *mem = NULL;
+#endif
     while (1) {
+#ifdef _OS_WASI_
+        if (__likely((mem = jl_gc_try_alloc_page_block(pg_cnt))))
+#else
         if (__likely((mem = jl_gc_try_alloc_pages_(pg_cnt))))
+#endif
             break;
         size_t min_block_pg_alloc = MIN_BLOCK_PG_ALLOC;
         if (GC_PAGE_SZ * min_block_pg_alloc < jl_page_size)
@@ -170,15 +208,18 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
 #endif
     {
         // must map a new set of pages
+#ifdef _OS_WASI_
+        meta = jl_gc_try_alloc_pages();
+#else
         char *data = jl_gc_try_alloc_pages();
         meta = (jl_gc_pagemeta_t*)malloc_s(block_pg_cnt * sizeof(jl_gc_pagemeta_t));
+#endif
         for (int i = 0; i < block_pg_cnt; i++) {
             jl_gc_pagemeta_t *pg = &meta[i];
+#ifndef _OS_WASI_
             pg->data = data + GC_PAGE_SZ * i;
-#ifdef _OS_WASI_
-            memset(pg->wasi_work, 0, sizeof(pg->wasi_work));
-#endif
             gc_alloc_map_maybe_create(pg->data);
+#endif
             if (i == 0) {
                 gc_alloc_map_set(pg->data, GC_PAGE_ALLOCATED);
             }

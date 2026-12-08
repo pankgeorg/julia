@@ -5,17 +5,12 @@
 #include <string.h>
 #include <assert.h>
 #include <limits.h>
+#ifdef __wasi__
+#include <errno.h>
+#endif
 
 #include "dtypes.h"
 #include "arraylist.h"
-
-#ifdef _OS_WASI_
-#include "../gc-wasi-reserve.h"
-#define malloc_s(sz) jl_gc_wasi_malloc(sz)
-#define LLT_FREE_ARRAYLIST(p) jl_gc_wasi_free(p)
-#else
-#define LLT_FREE_ARRAYLIST(p) LLT_FREE(p)
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,7 +33,7 @@ arraylist_t *arraylist_new(arraylist_t *a, size_t size)
 void arraylist_free(arraylist_t *a)
 {
     if (a->items != &a->_space[0])
-        LLT_FREE_ARRAYLIST(a->items);
+        LLT_FREE(a->items);
     a->len = 0;
     a->max = AL_N_INLINE;
     a->items = &a->_space[0];
@@ -61,11 +56,7 @@ void arraylist_grow(arraylist_t *a, size_t n)
                 nm = 1;
             while (newlen > nm)
                 nm *= 2;
-#ifdef _OS_WASI_
-            void **p = (void**)jl_gc_wasi_realloc(a->items, len * sizeof(void*), nm * sizeof(void*));
-#else
             void **p = (void**)realloc_s(a->items, nm * sizeof(void*));
-#endif
             a->items = p;
             a->max = nm;
         }
@@ -106,7 +97,7 @@ small_arraylist_t *small_arraylist_new(small_arraylist_t *a, uint32_t size)
 void small_arraylist_free(small_arraylist_t *a)
 {
     if (a->items != &a->_space[0])
-        LLT_FREE_ARRAYLIST(a->items);
+        LLT_FREE(a->items);
     a->len = 0;
     a->max = SMALL_AL_N_INLINE;
     a->items = &a->_space[0];
@@ -129,11 +120,7 @@ JL_DLLEXPORT void small_arraylist_grow(small_arraylist_t *a, uint32_t n)
                 nm = 1;
             while (newlen > nm)
                 nm *= 2;
-#ifdef _OS_WASI_
-            void **p = (void**)jl_gc_wasi_realloc(a->items, len * sizeof(void*), nm * sizeof(void*));
-#else
             void **p = (void**)realloc_s(a->items, nm * sizeof(void*));
-#endif
             a->items = p;
             a->max = nm;
         }
@@ -154,6 +141,40 @@ void *small_arraylist_pop(small_arraylist_t *a)
     a->items[a->len] = NULL;
     return p;
 }
+
+#ifdef _OS_WASI_
+static int try_reserve(void ***items, void **space, size_t len, size_t *max, size_t capacity)
+{
+    if (capacity <= *max)
+        return 1;
+    const size_t limit = SIZE_MAX / sizeof(void*);
+    if (capacity > limit)
+        return 0;
+    size_t doubled = *max <= limit / 2 ? *max * 2 : limit;
+    size_t n = capacity > doubled ? capacity : doubled;
+    int inline_items = *items == space;
+    int saved_errno = errno;
+    void **new_items = inline_items ? (void**)malloc(n * sizeof(void*)) : (void**)realloc(*items, n * sizeof(void*));
+    errno = saved_errno;
+    if (new_items == NULL)
+        return 0;
+    if (inline_items)
+        memcpy(new_items, space, len * sizeof(void*));
+    *items = new_items;
+    *max = n;
+    return 1;
+}
+
+int arraylist_try_reserve(arraylist_t *list, size_t capacity)
+{
+    return try_reserve(&list->items, list->_space, list->len, &list->max, capacity);
+}
+
+int small_arraylist_try_reserve(small_arraylist_t *list, size_t capacity)
+{
+    return try_reserve(&list->items, list->_space, list->len, &list->max, capacity);
+}
+#endif
 
 #ifdef __cplusplus
 }

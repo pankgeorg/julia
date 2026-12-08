@@ -216,6 +216,9 @@ STATIC_INLINE int gc_is_tagged_immediate(const void *v) JL_NOTSAFEPOINT
 }
 extern arraylist_t finalizer_list_marked;
 extern arraylist_t to_finalize;
+#ifdef _OS_WASI_
+extern size_t gc_wasi_running_finalizers;
+#endif
 
 void schedule_finalization(void *o, void *f) JL_NOTSAFEPOINT;
 void run_finalizer(jl_task_t *ct, void *o, void *ff) JL_CANSAFEPOINT;

@@ -125,6 +125,7 @@ check-wasm-gc-ceiling: $(wasi_gc_ceiling_stage)/probe.o
 		WASI_COMMAND_OBJECT="$<" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm"
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" queue
+	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" registration
 
 $(wasi_gc_ceiling_stage)/probe.o: $(wasi_gc_ceiling_host)/test/gc-ceiling/probe.c \
 		$(JULIAHOME)/src/julia.h $(JULIAHOME)/src/julia_internal.h $(HEADERS) $(SRCDIR)/Makefile

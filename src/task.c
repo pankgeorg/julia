@@ -1124,11 +1124,15 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
         if (ssize < MINSTKSZ)
             ssize = MINSTKSZ;
         t->ctx.bufsz = ssize;
+#ifdef _OS_WASI_
+        t->ctx.stkbuf = NULL;
+#else
         t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
         if (t->ctx.stkbuf == NULL) {
             t->ctx.bufsz = 0;
             jl_throw(jl_memory_exception);
         }
+#endif
     }
     t->next = jl_nothing;
     t->queue = jl_nothing;
@@ -1170,6 +1174,15 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
 #endif
 #ifdef _COMPILER_ASAN_ENABLED_
     t->ctx.asan_fake_stack = NULL;
+#endif
+#ifdef _OS_WASI_
+    if (ssize != 0) {
+        JL_GC_PUSH1(&t);
+        t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
+        if (t->ctx.stkbuf == NULL)
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
 #endif
     // Last, since it can allocate (and thus run GC): `t` must be fully
     // initialized before this call.

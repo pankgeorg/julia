@@ -169,6 +169,123 @@ static void pressure(void)
     JL_GC_POP();
 }
 
+static int try_weakref(jl_array_t *roots, size_t i)
+{
+    JL_TRY {
+        jl_array_ptr_set(roots, i, (jl_value_t*)jl_gc_new_weakref(jl_nothing));
+    }
+    JL_CATCH {
+        CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
+        return 0;
+    }
+    return 1;
+}
+
+static int try_finalizer(jl_value_t *target)
+{
+    JL_TRY {
+        jl_gc_add_ptr_finalizer(jl_current_task->ptls, target, (void*)count_finalizer);
+    }
+    JL_CATCH {
+        CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
+        return 0;
+    }
+    return 1;
+}
+
+static int try_owned(jl_array_t *roots, size_t i, void *buffer)
+{
+    JL_TRY {
+        jl_array_ptr_set(roots, i, (jl_value_t*)jl_ptr_to_array_1d(jl_array_uint8_type, buffer, 64, 1));
+    }
+    JL_CATCH {
+        CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
+        return 0;
+    }
+    return 1;
+}
+
+// At a full break, each registration fits its tracking list (after the collection the runtime
+// runs when the list cannot grow) or raises OutOfMemoryError; once memory is back it succeeds.
+static void registration(void)
+{
+    jl_ptls_t ptls = jl_current_task->ptls;
+    jl_array_t *roots = NULL, *target = NULL;
+    JL_GC_PUSH2(&roots, &target);
+
+    jl_gc_collect(JL_GC_FULL);
+    small_arraylist_t *refs = &ptls->gc_tls_common.heap.weak_refs;
+    roots = jl_alloc_vec_any(4 * refs->max + 64);
+    size_t n = 0;
+    while (refs->len < refs->max)
+        CHECK(try_weakref(roots, n++));
+    void **filled = fill_libc();
+    void *brk = sbrk(0);
+    printf("ceiling weak registration full len=%zu\n", (size_t)refs->len);
+    fflush(stdout);
+    while (try_weakref(roots, n))
+        CHECK(++n < jl_array_len(roots));
+    CHECK(refs->len == refs->max);
+    CHECK(sbrk(0) == brk);
+    free_libc(filled);
+    CHECK(try_weakref(roots, n));
+    roots = NULL;
+    jl_gc_collect(JL_GC_FULL);
+
+    arraylist_t *finalizers = &ptls->finalizers;
+    target = jl_alloc_vec_any(1);
+    unsigned before = finalized;
+    size_t pairs = 0;
+    while (finalizers->len + 2 <= finalizers->max) {
+        CHECK(try_finalizer((jl_value_t*)target));
+        pairs++;
+    }
+    filled = fill_libc();
+    brk = sbrk(0);
+    printf("ceiling finalizer registration full len=%zu\n", finalizers->len);
+    fflush(stdout);
+    while (try_finalizer((jl_value_t*)target))
+        CHECK(++pairs < ((size_t)1 << 24));
+    CHECK(sbrk(0) == brk);
+    free_libc(filled);
+    CHECK(try_finalizer((jl_value_t*)target));
+    pairs++;
+    target = NULL;
+    jl_gc_collect(JL_GC_FULL);
+    CHECK(finalized - before == pairs);
+
+    jl_gc_collect(JL_GC_FULL);
+    small_arraylist_t *owned = &ptls->gc_tls_common.heap.mallocarrays;
+    size_t nbuffers = 4 * owned->max + 64;
+    roots = jl_alloc_vec_any(nbuffers);
+    void **buffers = (void**)malloc(nbuffers * sizeof(void*));
+    CHECK(buffers != NULL);
+    for (size_t i = 0; i < nbuffers; i++)
+        CHECK((buffers[i] = malloc(64)) != NULL);
+    n = 0;
+    while (owned->len < owned->max) {
+        CHECK(try_owned(roots, n, buffers[n]));
+        n++;
+    }
+    filled = fill_libc();
+    brk = sbrk(0);
+    printf("ceiling owned buffer registration full len=%zu\n", (size_t)owned->len);
+    fflush(stdout);
+    while (try_owned(roots, n, buffers[n]))
+        CHECK(++n < nbuffers);
+    CHECK(owned->len == owned->max);
+    CHECK(sbrk(0) == brk);
+    free_libc(filled);
+    CHECK(try_owned(roots, n, buffers[n]));
+    for (size_t i = n + 1; i < nbuffers; i++)
+        free(buffers[i]);
+    free(buffers);
+    roots = NULL;
+    jl_gc_collect(JL_GC_FULL);
+    printf("ceiling registrations recovered finalized=%u\n", finalized);
+    JL_GC_POP();
+}
+
 static ws_array_t *mark_queue_array(void)
 {
     return jl_atomic_load_relaxed(&jl_current_task->ptls->gc_tls.mark_queue.ptr_queue.array);
@@ -271,6 +388,8 @@ int main(int argc, char **argv)
         timing();
     else if (argc == 2 && !strcmp(argv[1], "queue"))
         grow_queue();
+    else if (argc == 2 && !strcmp(argv[1], "registration"))
+        registration();
     else if (argc == 1)
         pressure();
     else

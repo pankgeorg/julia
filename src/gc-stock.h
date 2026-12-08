@@ -375,22 +375,41 @@ STATIC_INLINE void gc_alloc_map_set(char *_data, uint8_t v) JL_NOTSAFEPOINT
     r0->meta[i] = v;
 }
 
+#ifdef _OS_WASI_
+STATIC_INLINE int gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
+#else
 STATIC_INLINE void gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
+#endif
 {
     uintptr_t data = ((uintptr_t)_data);
     unsigned i;
     i = REGION_INDEX(data);
     pagetable1_t *r1 = alloc_map.meta1[i];
     if (r1 == NULL) {
+#ifdef _OS_WASI_
+        r1 = (pagetable1_t*)calloc(1, sizeof(pagetable1_t));
+        if (r1 == NULL)
+            return 0;
+#else
         r1 = (pagetable1_t*)calloc_s(sizeof(pagetable1_t));
+#endif
         alloc_map.meta1[i] = r1;
     }
     i = REGION1_INDEX(data);
     pagetable0_t *r0 = r1->meta0[i];
     if (r0 == NULL) {
+#ifdef _OS_WASI_
+        r0 = (pagetable0_t*)calloc(1, sizeof(pagetable0_t));
+        if (r0 == NULL)
+            return 0;
+#else
         r0 = (pagetable0_t*)calloc_s(sizeof(pagetable0_t));
+#endif
         r1->meta0[i] = r0;
     }
+#ifdef _OS_WASI_
+    return 1;
+#endif
 }
 
 /*

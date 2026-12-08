@@ -5,9 +5,6 @@
 #include "gc-heap-snapshot.h"
 #include "gc-page-profiler.h"
 #include "gc-stock.h"
-#ifdef _OS_WASI_
-#include "gc-wasi-reserve.h"
-#endif
 #include "julia.h"
 #include "julia_assert.h"
 #include "julia_atomics.h"
@@ -453,19 +450,8 @@ void jl_gc_wasi_reserve_image_remset(size_t count)
     size_t capacity = wasi_image_remset_capacity + count;
     if (capacity < wasi_image_remset_capacity || capacity > SIZE_MAX / sizeof(void*))
         jl_throw(jl_memory_exception);
-    if (capacity > image_remset.max) {
-        size_t max = image_remset.max <= SIZE_MAX / sizeof(void*) / 2 ? image_remset.max * 2 : capacity;
-        if (max < capacity)
-            max = capacity;
-        void **items = image_remset.items == image_remset._space
-            ? malloc(max * sizeof(void*)) : realloc(image_remset.items, max * sizeof(void*));
-        if (items == NULL)
-            jl_throw(jl_memory_exception);
-        if (image_remset.items == image_remset._space)
-            memcpy(items, image_remset._space, image_remset.len * sizeof(void*));
-        image_remset.items = items;
-        image_remset.max = max;
-    }
+    if (!arraylist_try_reserve(&image_remset, capacity))
+        jl_throw(jl_memory_exception);
     wasi_image_remset_capacity = capacity;
 }
 #endif
@@ -477,6 +463,16 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
     jl_weakref_t *wr = (jl_weakref_t*)jl_gc_alloc(ptls, sizeof(void*),
                                                   jl_weakref_type);
     wr->value = value;  // NOTE: wb not needed here
+#ifdef _OS_WASI_
+    small_arraylist_t *refs = &ptls->gc_tls_common.heap.weak_refs;
+    if (__unlikely(!small_arraylist_try_reserve(refs, refs->len + 1))) {
+        JL_GC_PUSH2(&wr, &value);
+        jl_gc_collect(JL_GC_FULL);
+        if (!small_arraylist_try_reserve(refs, refs->len + 1))
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
+#endif
     small_arraylist_push(&ptls->gc_tls_common.heap.weak_refs, wr);
     return wr;
 }
@@ -885,11 +881,16 @@ void jl_gc_reset_alloc_count(void)
     reset_thread_gc_counts();
 }
 
+#ifdef _OS_WASI_
+static size_t jl_gc_free_malloced_buffer(char *d, int flags) JL_NOTSAFEPOINT
+{
+#else
 static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
 {
     assert(jl_is_genericmemory(m));
     assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
     char *d = (char*)m->ptr;
+#endif
     int isaligned = flags & GC_MALLOCD_ALIGNED;
     if (flags & GC_MALLOCD_OFFSET)
         d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
@@ -901,6 +902,13 @@ static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOIN
         free(d);
     return freed_bytes;
 }
+
+#ifdef _OS_WASI_
+static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
+{
+    return jl_gc_free_malloced_buffer((char*)m->ptr, flags);
+}
+#endif
 
 // Free the unmarked malloc'd buffers owned by `ptls2`. May run on any collector
 // thread in parallel with others (each list is only touched by one thread).
@@ -934,6 +942,13 @@ static void gc_account_freed_malloced_memory(size_t freed, size_t nfreed) JL_NOT
     jl_atomic_fetch_add_relaxed((_Atomic(int64_t) *)&gc_num.freed, freed);
     jl_atomic_fetch_add_relaxed((_Atomic(uint64_t) *)&gc_num.freecall, nfreed);
 }
+
+#ifdef _OS_WASI_
+void jl_gc_wasi_discard_memory(char *data, int flags)
+{
+    gc_account_freed_malloced_memory(jl_gc_free_malloced_buffer(data, flags), 1);
+}
+#endif
 
 // pool allocation
 STATIC_INLINE jl_taggedvalue_t *gc_reset_page(jl_ptls_t ptls2, const jl_gc_pool_t *p, jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
@@ -3663,6 +3678,12 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
 
         // 2. walk roots
         gc_mark_roots(mq);
+#ifdef _OS_WASI_
+        if (gc_wasi_running_finalizers != 0) {
+            jl_value_t **begin = (jl_value_t**)to_finalize.items;
+            gc_mark_finlist_(mq, NULL, begin, begin + gc_wasi_running_finalizers);
+        }
+#endif
         if (gc_cblist_root_scanner) {
             gc_invoke_callbacks(jl_gc_cb_root_scanner_t,
                 gc_cblist_root_scanner, (collection));
@@ -3716,7 +3737,11 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         // `to_finalize` list. These objects are only reachable from this list
         // and should not be referenced by any old objects so this won't break
         // the GC invariant.
+#ifdef _OS_WASI_
+        gc_mark_finlist(mq, &to_finalize, gc_wasi_running_finalizers);
+#else
         gc_mark_finlist(mq, &to_finalize, 0);
+#endif
         gc_mark_and_steal(ptls);
         mark_reset_age = 0;
         gc_sync_all_caches(ptls);
@@ -4175,9 +4200,6 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
         gc_cblist_pre_gc, (collection));
 
     if (!jl_atomic_load_acquire(&jl_gc_disable_counter)) {
-#ifdef _OS_WASI_
-        jl_gc_wasi_reserve_enable(1);
-#endif
         JL_LOCK_NOGC(&finalizers_lock); // all the other threads are stopped, so this does not make sense, right? otherwise, failing that, this seems like plausibly a deadlock
         if (_jl_gc_collect(ptls, collection)) {
             // recollect
@@ -4185,14 +4207,6 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
             (void)ret;
             assert(!ret);
         }
-#ifdef _OS_WASI_
-        if (to_finalize.len != 0) {
-            // The finalizer runner needs two slots to link the pending list as a GC frame.
-            arraylist_grow(&to_finalize, 2);
-            to_finalize.len -= 2;
-        }
-        jl_gc_wasi_reserve_enable(0);
-#endif
         JL_UNLOCK_NOGC(&finalizers_lock);
     }
 
@@ -4251,7 +4265,11 @@ void jl_init_thread_heap(jl_ptls_t ptls)
     small_arraylist_new(&common_heap->weak_refs, 0);
     small_arraylist_new(&common_heap->live_tasks, 0);
     for (int i = 0; i < JL_N_STACK_POOLS; i++)
+#ifdef _OS_WASI_
+        small_arraylist_new(&common_heap->free_stacks[i], MAX_LOCAL_STACKS_PER_POOL);
+#else
         small_arraylist_new(&common_heap->free_stacks[i], 0);
+#endif
     small_arraylist_new(&common_heap->mallocarrays, 0);
     small_arraylist_new(&heap->old_weak_refs, 0);
     heap->young_generation_of_bigvals = (bigval_t*)calloc_s(sizeof(bigval_t)); // sentinel
@@ -4904,6 +4922,16 @@ JL_DLLEXPORT size_t jl_gc_max_internal_obj_size(void)
 
 JL_DLLEXPORT void jl_gc_schedule_foreign_sweepfunc(jl_ptls_t ptls, jl_value_t *obj)
 {
+#ifdef _OS_WASI_
+    arraylist_t *list = &ptls->gc_tls.sweep_objs;
+    if (__unlikely(!arraylist_try_reserve(list, list->len + 1))) {
+        JL_GC_PUSH1(&obj);
+        jl_gc_collect(JL_GC_FULL);
+        if (!arraylist_try_reserve(list, list->len + 1))
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
+#endif
     arraylist_push(&ptls->gc_tls.sweep_objs, obj);
 }
 
