@@ -1249,6 +1249,7 @@ void jl_init_rand(void)
 // library does not define. Weak, so that a C library defining them prevails.
 
 extern int uv__wasi_mkstemp(char *path);
+struct rlimit;
 
 JL_DLLEXPORT __attribute__((weak)) int mkstemp(char *path)
 {
@@ -1265,6 +1266,26 @@ JL_DLLEXPORT __attribute__((weak)) int mkfifo(const char *path, mode_t mode)
 {
     (void)path;
     (void)mode;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) mode_t umask(mode_t mask)
+{
+    (void)mask;
+    return (mode_t)wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int getrlimit(int resource, struct rlimit *limit)
+{
+    (void)resource;
+    (void)limit;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int setrlimit(int resource, const struct rlimit *limit)
+{
+    (void)resource;
+    (void)limit;
     return wasi_unavailable();
 }
 
