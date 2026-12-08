@@ -2214,6 +2214,20 @@ struct jl_varinfo_t {
 };
 }  // anonymous namespace
 
+#if defined(_CPU_WASM_)
+// The output that code generation on this thread writes to, while a scope is open.
+static thread_local jl_codegen_output_t *jl_wasm_current_output = nullptr;
+namespace {
+struct jl_wasm_output_scope {
+    jl_codegen_output_t *prev;
+    jl_wasm_output_scope(jl_codegen_output_t &out) : prev(jl_wasm_current_output) { jl_wasm_current_output = &out; }
+    jl_wasm_output_scope(const jl_wasm_output_scope &) = delete;
+    jl_wasm_output_scope &operator=(const jl_wasm_output_scope &) = delete;
+    ~jl_wasm_output_scope() { jl_wasm_current_output = prev; }
+};
+}  // anonymous namespace
+
+#endif
 // information about the context of a piece of code: its enclosing
 // function and module, and visible local variables and labels.
 namespace {
@@ -2221,6 +2235,9 @@ class JL_GC_TRACKED_TYPE jl_codectx_t {
 public:
     IRBuilder<> builder;
     jl_codegen_output_t &emission_context;
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope{emission_context};
+#endif
     Function *f = NULL;
     MDNode* LoopID = NULL;
     // local var info. globals are not in here.
@@ -3345,30 +3362,34 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
 }
 
 #if defined(_CPU_WASM_)
-static cl::opt<bool> WasmSpecsigLimit("julia-wasm-specsig-limit", cl::init(true), cl::Hidden,
-    cl::desc("Give specializations whose signature lowers to too many WebAssembly parameters the generic calling convention (disable only to test detection of the limit)"));
-
-// Whether the specialized signature of `sig` returning `rettype` lowers to more
-// parameters than JL_WASM_MAX_SPECSIG_PARAMS. Engines refuse a function type of
-// more than JL_WASM_MAX_FUNCTION_PARAMS parameters, so such a specialization
-// takes the generic convention (an argument array) instead. uses_specsig asks
-// this, so every definition, call site, invoke wrapper, cfunction adapter and
-// opaque closure agrees on the convention.
-static bool specsig_exceeds_target_limit(jl_codegen_output_t &out, jl_value_t *sig, jl_value_t *rettype, bool is_opaque_closure) JL_CANSAFEPOINT
+// Whether the specialized signature of `sig` returning `rettype` lowers, for the
+// target of the code being generated on this thread, to more parameters than
+// JL_WASM_MAX_SPECSIG_PARAMS. Engines refuse a function type of more than
+// JL_WASM_MAX_FUNCTION_PARAMS parameters, so such a specialization takes the
+// generic convention (an argument array) instead. uses_specsig asks this, so
+// every definition, call site, invoke wrapper, cfunction adapter and opaque
+// closure agrees on the convention. The function argument is counted as one
+// value, as for an opaque closure: an opaque closure's call sites and its
+// definition see different first parameter types, and must decide alike.
+static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) JL_CANSAFEPOINT
 {
-    if (!out.TargetTriple.isWasm() || !WasmSpecsigLimit)
+    jl_codegen_output_t *out = jl_wasm_current_output;
+    assert(out && "uses_specsig outside of code generation");
+    if (!out->TargetTriple.isWasm())
         return false;
-    Module *M = &out.get_module();
+    JL_GC_PUSH2(&sig, &rettype);
+    Module *M = &out->get_module();
     Value *proto = ConstantPointerNull::get(PointerType::get(M->getContext(), 0));
-    jl_returninfo_t returninfo = get_specsig_function(out, M, proto, "", sig, rettype, is_opaque_closure);
-    bool gcstack_arg = out.params->gcstack_arg;
+    jl_returninfo_t returninfo = get_specsig_function(*out, M, proto, "", sig, rettype, /*is_opaque_closure*/true);
+    bool gcstack_arg = out->params->gcstack_arg;
     uint64_t nparams = jl_wasm_lowered_params(returninfo.decl.getFunctionType(),
-                                              gcstack_arg && out.use_swiftcc, gcstack_arg);
+                                              gcstack_arg && out->use_swiftcc, gcstack_arg);
+    JL_GC_POP();
     return nparams > JL_WASM_MAX_SPECSIG_PARAMS;
 }
-#endif
 
-static bool uses_specsig(jl_codegen_output_t &out, jl_value_t *sig, bool needsparams, jl_value_t *rettype, bool prefer_specsig, bool is_opaque_closure) JL_CANSAFEPOINT
+#endif
+static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
 {
     if (needsparams)
         return false;
@@ -3381,7 +3402,7 @@ static bool uses_specsig(jl_codegen_output_t &out, jl_value_t *sig, bool needspa
     if (jl_vararg_kind(jl_tparam(sig, jl_nparams(sig) - 1)) == JL_VARARG_UNBOUND)
         return false;
 #if defined(_CPU_WASM_)
-    if (specsig_exceeds_target_limit(out, sig, rettype, is_opaque_closure))
+    if (specsig_exceeds_target_limit(sig, rettype))
         return false;
 #endif
     // not invalid, consider if specialized signature is worthwhile
@@ -3414,10 +3435,9 @@ static bool uses_specsig(jl_codegen_output_t &out, jl_value_t *sig, bool needspa
     return false; // jlcall sig won't require any box allocations
 }
 
-static std::pair<bool, bool> uses_specsig(jl_codegen_output_t &out, jl_value_t *abi, jl_method_instance_t *lam, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
+static std::pair<bool, bool> uses_specsig(jl_value_t *abi, jl_method_instance_t *lam, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
 {
     bool needsparams = false;
-    bool is_opaque_closure = jl_is_method(lam->def.value) && lam->def.method->is_for_opaque_closure;
     if (jl_is_method(lam->def.method)) {
         if ((size_t)jl_subtype_env_size(lam->def.method->sig) != jl_svec_len(lam->sparam_vals))
             needsparams = true;
@@ -3427,7 +3447,7 @@ static std::pair<bool, bool> uses_specsig(jl_codegen_output_t &out, jl_value_t *
                 needsparams = true;
         }
     }
-    return std::make_pair(uses_specsig(out, abi, needsparams, rettype, prefer_specsig, is_opaque_closure), needsparams);
+    return std::make_pair(uses_specsig(abi, needsparams, rettype, prefer_specsig), needsparams);
 }
 
 
@@ -6276,7 +6296,7 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
                 }
                 else {
                     bool specsig, needsparams;
-                    std::tie(specsig, needsparams) = uses_specsig(ctx.emission_context, get_ci_abi(codeinst), mi, codeinst->rettype, ctx.params->prefer_specsig);
+                    std::tie(specsig, needsparams) = uses_specsig(get_ci_abi(codeinst), mi, codeinst->rettype, ctx.params->prefer_specsig);
                     if (needsparams) {
                         // `jl_invoke` dispatches natively, so a foreign CI must be called through itself
                         Value *r = codeinst->owner != jl_nothing
@@ -6434,7 +6454,7 @@ static jl_cgval_t emit_call(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt, bo
         jl_value_t *oc_rett = jl_tparam1(f.typ);
         if (jl_is_datatype(oc_argt) && jl_tupletype_length_compat(oc_argt, nargs-1)) {
             jl_value_t *sigtype = jl_argtype_with_function_type((jl_value_t*)f.typ, (jl_value_t*)oc_argt);
-            if (uses_specsig(ctx.emission_context, sigtype, false, oc_rett, true, true)) {
+            if (uses_specsig(sigtype, false, oc_rett, true)) {
                 JL_GC_PUSH1(&sigtype);
                 jl_cgval_t r = emit_specsig_oc_call(ctx, f.typ, sigtype, argv, nargs);
                 JL_GC_POP();
@@ -7245,7 +7265,7 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
     }
 
     // method lookup code (similar to emit_invoke, and the inverse of emit_specsig_oc_call)
-    bool specsig = uses_specsig(ctx.emission_context, sigtype, false, rettype, true, true);
+    bool specsig = uses_specsig(sigtype, false, rettype, true);
     std::string name;
     std::string oc;
 
@@ -8355,7 +8375,7 @@ static jl_cgval_t emit_abi_call(jl_codectx_t &ctx, jl_value_t *declrt, jl_value_
         assert(nargs == jl_nparams(sigt));
         bool needsparams = false;
         bool is_opaque_closure = false;
-        bool specsig = uses_specsig(ctx.emission_context, sigt, needsparams, declrt, ctx.params->prefer_specsig, is_opaque_closure);
+        bool specsig = uses_specsig(sigt, needsparams, declrt, ctx.params->prefer_specsig);
         PointerType *T_ptr = ctx.types().T_ptr;
         Type *T_size = ctx.types().T_size;
         Constant *Vnull = ConstantPointerNull::get(T_ptr);
@@ -9504,7 +9524,7 @@ static jl_llvm_functions_t
     ctx.ssavalue_usecount.assign(n_ssavalues, 0);
 
     bool specsig, needsparams;
-    std::tie(specsig, needsparams) = uses_specsig(out, abi, lam, jlrettype, out.params->prefer_specsig);
+    std::tie(specsig, needsparams) = uses_specsig(abi, lam, jlrettype, out.params->prefer_specsig);
 
     // step 3. some variable analysis
     size_t i;
@@ -11138,9 +11158,12 @@ jl_llvm_functions_t jl_emit_codedecls(jl_codegen_output_t &out,
 {
     jl_llvm_functions_t decls{};
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope(out);
+#endif
     bool specsig, needsparams;
     std::tie(specsig, needsparams) = uses_specsig(
-        out, get_ci_abi(codeinst), mi, codeinst->rettype, out.params->prefer_specsig);
+        get_ci_abi(codeinst), mi, codeinst->rettype, out.params->prefer_specsig);
     if (jl_atomic_load_relaxed(&codeinst->invoke) == jl_fptr_const_return_addr) {
         decls.invoke_api = JL_INVOKE_CONST;
     }
@@ -11198,7 +11221,10 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
 static jl_llvm_functions_t jl_emit_oc_wrapper(jl_codegen_output_t &out, jl_method_instance_t *mi, jl_value_t *rettype) JL_CANSAFEPOINT
 {
     jl_llvm_functions_t declarations{JL_INVOKE_ARGS};
-    if (uses_specsig(out, mi->specTypes, false, rettype, true, true)) {
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope(out);
+#endif
+    if (uses_specsig(mi->specTypes, false, rettype, true)) {
         Module *M = &out.get_module();
         jl_codectx_t ctx(out);
         ctx.name = M->getModuleIdentifier().data();
