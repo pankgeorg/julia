@@ -18,6 +18,10 @@ wasi_llvm := $(if $(wasi_codegen),$(addprefix $(build_libdir)/lib,$(addsuffix .a
 wasi_libc := $(shell $(CC) -print-file-name=libc.a)
 wasi_sdk_dir := $(dir $(wasi_libc))
 wasi_emulated := setjmp wasi-emulated-signal wasi-emulated-mman wasi-emulated-process-clocks wasi-emulated-getpid dl
+# Some sysroots package the single-thread pthread implementation separately.
+ifneq (,$(wildcard $(wasi_sdk_dir)libwasi-emulated-pthread.a))
+wasi_emulated += wasi-emulated-pthread
+endif
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
 wasi_driver_inputs := $(wildcard $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a)) \
 	$(shell $(CC) -print-libgcc-file-name)
