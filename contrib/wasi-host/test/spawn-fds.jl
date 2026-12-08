@@ -118,6 +118,7 @@ end
                               catch e; e isa InterruptException || rethrow(); println("interrupted"); end'`)
     try
         @test readline(watcher) == "ready"
+        sleep(0.25)
         kill(watcher, Base.SIGINT)
         @test readline(watcher) == "interrupted"
         @test success(watcher)
