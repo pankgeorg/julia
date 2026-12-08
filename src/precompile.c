@@ -151,7 +151,8 @@ JL_DLLEXPORT void jl_write_compiler_output(void)
         // It would be a waste to allocate a huge buffer only to write it all
         // immediately to the file.
         ios_bufmode(&f, bm_none);
-        ios_write(&f, (const char *)s->buf, (size_t)s->size);
+        if (ios_write(&f, (const char *)s->buf, (size_t)s->size) != (size_t)s->size)
+            jl_errorf("cannot write system image file \"%s\"", outputji);
         ios_close(s);
         free(s);
         ios_bufmode(&f, bm_block);
