@@ -99,7 +99,7 @@ static void pressure(void)
         "        ccall(:jl_gc_managed_malloc, Core.Ptr{Core.Cvoid}, (Core.UInt,), bytes)\n"
         "        return false\n"
         "    catch err\n"
-        "        err === ceiling_oom || Core.throw(err)\n"
+        "        Core.:(===)(err, ceiling_oom) || Core.throw(err)\n"
         "        r = Core.getfield(holder, :ref)\n"
         "        Core.memoryrefset!(r, Core.nothing, :not_atomic, true)\n"
         "        return true\n"
