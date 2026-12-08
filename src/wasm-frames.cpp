@@ -60,6 +60,7 @@ struct WasmFrameShape {
     uint64_t v128 = 0;
     uint64_t max_stack = 0;   // deepest operand stack, in values
     uint64_t max_args = 0;    // most arguments of a call
+    uint64_t max_loads = 0;   // longest run of loads with no store, call or branch between them
     uint64_t frame = 0;       // linear frame taken from __stack_pointer
     bool indirect = false;
     bool simd = false;        // vectors may be on the operand stack
@@ -83,13 +84,17 @@ static unsigned wasm_value_bytes(uint8_t t)
 // V8 (Liftoff, TurboFan) gives each value a slot of 8 bytes and a vector two;
 // SpiderMonkey (baseline, Ion) gives each its size. Arguments past those
 // passed in registers are stored in the caller's frame. Operand stack slots
-// are counted as vectors in a function that uses vectors.
+// are counted as vectors in a function that uses vectors. An optimizing tier
+// may schedule every load of a run with no store, call or branch between them
+// before their uses, so that all their values are live at once: each is
+// counted as one more operand stack slot.
 static uint64_t wasm_engine_frame(const WasmFrameShape &f)
 {
     uint64_t stacked = f.max_args > 4 ? f.max_args - 4 : 0;
     uint64_t slot = f.simd ? 16 : 8;
-    uint64_t v8 = 96 + 8 * (f.values + f.v128) + slot * f.max_stack + 8 * stacked;
-    uint64_t sm = 128 + f.value_bytes + slot * f.max_stack + 16 * stacked;
+    uint64_t operands = f.max_stack + f.max_loads;
+    uint64_t v8 = 96 + 8 * (f.values + f.v128) + slot * operands + 8 * stacked;
+    uint64_t sm = 128 + f.value_bytes + slot * operands + 16 * stacked;
     uint64_t fit = std::max(v8, sm);
     return fit + fit / 8;
 }
@@ -210,6 +215,8 @@ static size_t wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Wa
         if (tail) dead = true; else push(cs.Returns.size());
     };
     auto memarg = [&]() { if (uleb() & 0x40) uleb(); uleb(); };
+    uint64_t loads = 0;
+    auto load = [&]() { loads++; f.max_loads = std::max(f.max_loads, loads); };
     unsigned n = 0;
     int prologue = 0; // 1: __stack_pointer read, 2: then a constant
     uint64_t k = 0;
@@ -223,6 +230,8 @@ static size_t wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Wa
             bad = true;
             break;
         }
+        if ((op >= 0x02 && op <= 0x13) || (op >= 0x36 && op <= 0x3e) || op == 0x1f || op == 0x40)
+            loads = 0;                                              // control, calls, stores, memory.grow
         switch (op) {
         case 0x00: dead = true; break;                              // unreachable
         case 0x01: break;                                           // nop
@@ -294,6 +303,8 @@ static size_t wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Wa
         case 0xfc: {
             uint64_t sub = uleb();
             if (sub <= 7) break;                                    // trunc_sat
+            if (sub == 8 || sub == 10 || sub == 11)
+                loads = 0;                                          // memory.init, copy, fill
             switch (sub) {
             case 8: uleb(); uleb(); pop(3); break;                  // memory.init
             case 9: uleb(); break;                                  // data.drop
@@ -318,6 +329,10 @@ static size_t wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Wa
                 break;
             }
             f.simd = true;
+            if (mem && pushes == 0)
+                loads = 0;                                          // stores
+            else if (mem)
+                load();
             if (mem)
                 memarg();
             skip(bytes);
@@ -326,7 +341,7 @@ static size_t wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Wa
             break;
         }
         default:
-            if (op >= 0x28 && op <= 0x35) { memarg(); break; }      // loads
+            if (op >= 0x28 && op <= 0x35) { memarg(); load(); break; } // loads
             if (op >= 0x36 && op <= 0x3e) { memarg(); pop(2); break; } // stores
             if (op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) ||
                 (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) || (op >= 0xa7 && op <= 0xc4))
