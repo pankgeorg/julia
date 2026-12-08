@@ -94,6 +94,27 @@ endif
 ifneq (,$(filter wasm-seed check-wasm-seed,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm-image.mk
 endif
+ifneq (,$(filter check-wasm-sockets,$(MAKECMDGOALS)))
+wasi_sockets_host := $(JULIAHOME)/contrib/wasi-host
+wasi_sockets_stage := $(abspath $(BUILDDIR)/wasm-sockets-$(JULIA_BUILD_MODE))
+.PHONY: check-wasm-sockets
+ifeq ($(JULIACODEGEN),none)
+check-wasm-sockets: $(wasi_sockets_stage)/sockets-core.o
+	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR="$(wasi_sockets_stage)" \
+		WASI_COMMAND_OBJECT="$<" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
+	cp "$(wasi_sockets_host)/launcher.sh" "$(wasi_sockets_stage)/julia"
+	cd "$(JULIAHOME)/base" && NODE="$(WASI_NODE)" WASM_HOST="$(wasi_sockets_host)/run.mjs" \
+		"$(wasi_sockets_stage)/julia"
+
+$(wasi_sockets_stage)/sockets-core.o: $(wasi_sockets_host)/test/sockets-core.c \
+		$(wasi_sockets_host)/test/check.h $(JULIAHOME)/src/julia.h $(HEADERS) $(SRCDIR)/Makefile
+	mkdir -p "$(@D)"
+	@$(call PRINT_CC,$(CC) $(LOADER_CFLAGS) -O2 -Wno-nullability-completeness -DJL_LIBRARY_EXPORTS_INTERNAL -c $< -o $@)
+else
+check-wasm-sockets:
+	@echo "$@ requires a built WASI runtime with JULIACODEGEN=none" >&2; exit 1
+endif
+endif
 else
 release debug :  % : julia-% libjulia-%
 endif

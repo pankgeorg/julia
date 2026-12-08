@@ -905,6 +905,13 @@ typedef union {
     struct sockaddr_in6 v6;
 } uv_sockaddr_in;
 
+#ifdef _OS_WASI_
+JL_DLLEXPORT int jl_socket_af_inet(int ipv6)
+{
+    return ipv6 ? AF_INET6 : AF_INET;
+}
+#endif
+
 static void jl_sockaddr_fill(uv_sockaddr_in *addr, uint16_t port, void *host, int ipv6)
 {
     memset(addr, 0, sizeof(*addr));
@@ -1118,6 +1125,13 @@ JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
     return 0;
 }
 
+#elif defined(_OS_WASI_)
+JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
+{
+    (void)handle;
+    (void)on;
+    return 0;
+}
 #endif
 
 JL_DLLEXPORT int jl_has_so_reuseport(void)
