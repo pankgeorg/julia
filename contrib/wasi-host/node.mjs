@@ -797,7 +797,9 @@ export function nodeSystem({ self = null } = {}) {
     inherit: (kernel, nfd, info) => {
       let d;
       if (info.kind === KIND.PIPE || info.kind === KIND.TCP || info.kind === KIND.LOCAL) {
-        const socket = new net.Socket({ fd: nfd, readable: info.read, writable: info.write, allowHalfOpen: true });
+        const socket = new net.Socket({
+          fd: nfd, readable: info.read, writable: info.write, allowHalfOpen: true, pauseOnCreate: true,
+        });
         d = new StreamSocket(kernel, info.family ?? 'local', socket, info.localPath);
         d.kind = info.kind;
         d.filetype = info.filetype;
