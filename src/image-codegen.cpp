@@ -12,6 +12,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/MCSubtargetInfo.h>
 #include <llvm/Object/Archive.h>
@@ -28,6 +29,7 @@
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 
 using namespace llvm;
 
@@ -35,6 +37,8 @@ namespace {
 
 constexpr StringLiteral manifestName = "manifest.json";
 constexpr StringLiteral bindingSection = "julia.image.member";
+constexpr StringLiteral memberInitName = "jl_image_member_init";
+constexpr StringLiteral heapChecksumFlag = "julia.image.checksum";
 constexpr StringLiteral unpackerName = "jl_image_unpack_uncomp";
 constexpr StringLiteral embeddedHeapRequired = ": WASI requires an embedded, uncompressed heap (jl_image_unpack_uncomp)";
 constexpr int manifestVersion = 2;
@@ -86,7 +90,7 @@ std::string sha256(StringRef contents)
     return toHex(SHA256::hash(arrayRefFromStringRef(contents)), /*LowerCase=*/true);
 }
 
-std::string inputSetHash(ArrayRef<MemoryBufferRef> inputs)
+std::array<uint8_t, 32> inputSetDigest(ArrayRef<MemoryBufferRef> inputs)
 {
     SHA256 hash;
     hash.update("julia-image-input-set-v1\n");
@@ -100,7 +104,7 @@ std::string inputSetHash(ArrayRef<MemoryBufferRef> inputs)
         append(input.getBufferIdentifier());
         append(input.getBuffer());
     }
-    return toHex(hash.final(), /*LowerCase=*/true);
+    return hash.final();
 }
 
 bool isLowerHex(StringRef value, unsigned digits)
@@ -207,6 +211,7 @@ void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, S
     if (sysimg)
         verifyEmbeddedHeap(*object, symbols, width, name);
     const WasmSymbol *constructor = nullptr;
+    unsigned memberInits = 0;
     for (const wasm::WasmInitFunc &init : object->linkingData().InitFunctions) {
         require(init.Symbol < symbols.size(), name + ": invalid init function index");
         const WasmSymbol *symbol = symbols[init.Symbol];
@@ -215,8 +220,12 @@ void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, S
             require(!constructor, name + ": duplicate runtime-layout constructor");
             constructor = symbol;
         }
+        if (init.Priority == 0 && symbol->isTypeFunction() && symbol->isDefined() &&
+                symbol->Info.Name == memberInitName)
+            ++memberInits;
     }
     require(constructor, name + ": missing runtime-layout constructor");
+    require(memberInits == 1, name + ": expected one image member registration constructor");
     auto index = constructor->Info.ElementIndex - object->getNumImportedFunctions();
     require(index < object->functions().size(), name + ": invalid runtime-layout constructor index");
     auto body = object->functions()[index].Body;
@@ -352,6 +361,39 @@ void validateMember(const Module &M, size_t index, size_t count, StringRef name)
     }
 }
 
+uint32_t heapChecksum(const Module &M, StringRef name)
+{
+    auto *value = mdconst::dyn_extract_or_null<ConstantInt>(M.getModuleFlag(heapChecksumFlag));
+    require(value && value->getBitWidth() == 32, name + ": member is not bound to a heap checksum");
+    return value->getZExtValue();
+}
+
+// The startup check of a statically linked image: the member registers its index, the
+// member count, the checksum of the heap it was produced with and the producer input
+// digest with the runtime (jl_register_image_member) before main runs.
+void addMemberRegistration(Module &M, size_t index, size_t count, uint32_t checksum,
+                           ArrayRef<uint8_t> digest)
+{
+    auto &C = M.getContext();
+    auto *voidTy = Type::getVoidTy(C);
+    auto *i32Ty = Type::getInt32Ty(C);
+    auto *bytes = ConstantDataArray::get(C, digest);
+    auto *digestVar = new GlobalVariable(M, bytes->getType(), true, GlobalValue::PrivateLinkage, bytes,
+                                         "jl_image_member_digest");
+    auto *init = Function::Create(FunctionType::get(voidTy, false), GlobalValue::InternalLinkage,
+                                  memberInitName, M);
+    auto profile = getJuliaWasmTargetProfile(M);
+    init->addFnAttr("target-cpu", profile.cpu);
+    init->addFnAttr("target-features", profile.features);
+    auto registerMember = M.getOrInsertFunction("jl_register_image_member", voidTy, i32Ty, i32Ty, i32Ty,
+                                                PointerType::getUnqual(C));
+    IRBuilder<> builder(BasicBlock::Create(C, "entry", init));
+    builder.CreateCall(registerMember, {ConstantInt::get(i32Ty, index), ConstantInt::get(i32Ty, count),
+                                        ConstantInt::get(i32Ty, checksum), digestVar});
+    builder.CreateRetVoid();
+    appendToGlobalCtors(M, init, 0);
+}
+
 void checkInputBinding(const Module &M, StringRef name)
 {
     if (auto *sections = M.getNamedMetadata("wasm.custom_sections")) {
@@ -434,6 +476,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                 "archive members missing or out of order, expected " + Twine(name));
     }
     // Validate the entire archive while keeping at most one member materialized.
+    SmallVector<uint32_t, 8> checksums;
     for (auto [index, buffer] : llvm::enumerate(inputs)) {
         StringRef name = currentMember = buffer.getBufferIdentifier();
         LLVMContext context;
@@ -454,8 +497,18 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                     name + ": target profile disagrees with requested CPU or features");
             applyJuliaWasmTargetProfile(*module, profile);
             checkInputBinding(*module, name);
+            checksums.push_back(heapChecksum(*module, name));
+            if (index == inputs.size() - 1) {
+                auto *heap = dyn_cast_or_null<ConstantInt>(initializer(*module, "jl_system_image_checksum"));
+                require(heap && heap->getZExtValue() == checksums.back(),
+                        name + ": heap checksum disagrees with the member binding");
+            }
         }
     }
+    if (wasm) {
+        require(llvm::all_equal(checksums), "archive members were produced with different heaps");
+    }
+    auto digest = inputSetDigest(inputs);
 
     while (directory.size() > 1 && sys::path::is_separator(directory.back()))
         directory = directory.drop_back();
@@ -471,7 +524,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             {"version", manifestVersion}, {"triple", triple.str()},
             {"pointer_width", dataLayout.getPointerSizeInBits()},
             {"runtime_layout_fingerprint", formatv("{0:x-16}", fingerprint).str()},
-            {"producer_input_sha256", inputSetHash(inputs)},
+            {"producer_input_sha256", toHex(digest, /*LowerCase=*/true)},
             {"tool", "julia-image " JULIA_VERSION_STRING}, {"llvm", LLVM_VERSION_STRING},
             {"profile", json::Object{
                 {"cpu", cpu}, {"features", features}, {"opt_level", optlevel},
@@ -490,6 +543,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             binding = memberBinding(manifestHeader, index, inputs.size());
             auto *sections = module->getOrInsertNamedMetadata("wasm.custom_sections");
             sections->addOperand(MDNode::get(context, {MDString::get(context, bindingSection), MDString::get(context, binding)}));
+            addMemberRegistration(*module, index, inputs.size(), checksums[index], digest);
         }
 
         auto outputs = check(emitImageMember(*module, *machine, optlevel, bitcode, object, assembly));

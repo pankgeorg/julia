@@ -17,42 +17,6 @@ static bool isTrackedValue(Value *V) {
     return PT && PT->getAddressSpace() == AddressSpace::Tracked;
 }
 
-static bool isSpecialPtr(Type *Ty) {
-    PointerType *PTy = dyn_cast<PointerType>(Ty);
-    if (!PTy)
-        return false;
-    unsigned AS = PTy->getAddressSpace();
-    return AddressSpace::FirstSpecial <= AS && AS <= AddressSpace::LastSpecial;
-}
-
-// return how many Special pointers are in T (count > 0),
-// and if there is anything else in T (all == false)
-CountTrackedPointers::CountTrackedPointers(Type *T, bool ignore_loaded) {
-    if (isa<PointerType>(T)) {
-        if (isSpecialPtr(T)) {
-            if (ignore_loaded && T->getPointerAddressSpace() == AddressSpace::Loaded)
-                return;
-            count++;
-            if (T->getPointerAddressSpace() != AddressSpace::Tracked)
-                derived = true;
-        }
-    } else if (isa<StructType>(T) || isa<ArrayType>(T) || isa<VectorType>(T)) {
-        for (Type *ElT : T->subtypes()) {
-            auto sub = CountTrackedPointers(ElT, ignore_loaded);
-            count += sub.count;
-            all &= sub.all;
-            derived |= sub.derived;
-        }
-        if (isa<ArrayType>(T))
-            count *= cast<ArrayType>(T)->getNumElements();
-        else if (isa<VectorType>(T)) {
-            ElementCount EC = cast<VectorType>(T)->getElementCount();
-            count *= EC.getKnownMinValue();
-        }
-    }
-    if (count == 0)
-        all = false;
-}
 
 static bool hasLoadedTy(Type *T) {
     if (isa<PointerType>(T)) {
@@ -68,40 +32,7 @@ static bool hasLoadedTy(Type *T) {
 }
 
 
-static unsigned getCompositeNumElements(Type *T) {
-    if (auto *ST = dyn_cast<StructType>(T))
-        return ST->getNumElements();
-    else if (auto *AT = dyn_cast<ArrayType>(T))
-        return AT->getNumElements();
-    else {
-        ElementCount EC = cast<VectorType>(T)->getElementCount();
-        return EC.getKnownMinValue();
-    }
-}
 
-// Walk through a Type, and record the element path to every tracked value inside
-static void TrackCompositeType(Type *T, SmallVector<unsigned, 0> &Idxs, SmallVector<SmallVector<unsigned, 0>, 0> &Numberings) {
-    if (isa<PointerType>(T)) {
-        if (isSpecialPtr(T))
-            Numberings.push_back(Idxs);
-    }
-    else if (isa<StructType>(T) || isa<ArrayType>(T) || isa<VectorType>(T)) {
-        unsigned Idx, NumEl = getCompositeNumElements(T);
-        for (Idx = 0; Idx < NumEl; Idx++) {
-            Idxs.push_back(Idx);
-            Type *ElT = GetElementPtrInst::getTypeAtIndex(T, Idx);
-            TrackCompositeType(ElT, Idxs, Numberings);
-            Idxs.pop_back();
-        }
-    }
-}
-
-SmallVector<SmallVector<unsigned, 0>, 0> TrackCompositeType(Type *T) {
-    SmallVector<unsigned, 0> Idxs;
-    SmallVector<SmallVector<unsigned, 0>, 0> Numberings;
-    TrackCompositeType(T, Idxs, Numberings);
-    return Numberings;
-}
 
 
 // Walk through simple expressions until we hit something that requires root numbering

@@ -622,6 +622,16 @@ static void JL_NORETURN jl_interp_ccall_unsupported(const char *what, jl_value_t
               jl_symbol_name(((jl_datatype_t*)u)->name->name));
 }
 
+// Whether a value of primitive type `t` narrower than 32 bits is sign-extended.
+// Core.Signed is looked up while boot.jl runs, before jl_signed_type is set.
+static int jl_interp_ccall_signed(jl_value_t *t)
+{
+    jl_value_t *signed_type = (jl_value_t*)jl_signed_type;
+    if (signed_type == NULL)
+        signed_type = jl_get_global(jl_core_module, jl_symbol("Signed"));
+    return signed_type != NULL && jl_subtype(t, signed_type);
+}
+
 static int jl_interp_ccall_arg(jl_value_t *t, jl_value_t *v, uint64_t *slot)
 {
     if (jl_is_abstract_ref_type(t)) {
@@ -651,10 +661,9 @@ static int jl_interp_ccall_arg(jl_value_t *t, jl_value_t *v, uint64_t *slot)
     if (!jl_isa(v, t))
         jl_type_error("ccall argument", t, v);
     const void *p = jl_data_ptr(v);
-    int sgn = jl_subtype(t, (jl_value_t*)jl_signed_type);
     switch (jl_datatype_size(t)) {
-    case 1: *slot = sgn ? (uint64_t)(int64_t)*(const int8_t*)p : *(const uint8_t*)p; break;
-    case 2: *slot = sgn ? (uint64_t)(int64_t)*(const int16_t*)p : *(const uint16_t*)p; break;
+    case 1: *slot = jl_interp_ccall_signed(t) ? (uint64_t)(int64_t)*(const int8_t*)p : *(const uint8_t*)p; break;
+    case 2: *slot = jl_interp_ccall_signed(t) ? (uint64_t)(int64_t)*(const int16_t*)p : *(const uint16_t*)p; break;
     case 4: *slot = *(const uint32_t*)p; break;
     default: *slot = *(const uint64_t*)p; break;
     }
