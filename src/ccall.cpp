@@ -1260,19 +1260,38 @@ public:
     }
 
 #if defined(_CPU_WASM_)
+    // Whether code is generated for a target with the simd128 feature, which
+    // passes a vector of at most 128 bits as one value.
+    static bool jl_wasm_target_simd128() {
+        static const bool simd128 = [] {
+            StringRef features = jl_get_llvm_target(jl_options.cpu_target, true).cpu_features;
+            SmallVector<StringRef, 8> flags;
+            features.split(flags, ',', -1, false);
+            bool enabled = false;
+            for (StringRef flag : flags) {
+                if (flag == "+simd128")
+                    enabled = true;
+                else if (flag == "-simd128")
+                    enabled = false;
+            }
+            return enabled;
+        }();
+        return simd128;
+    }
+
     // Unless the signature is already refused, refuses it if it lowers to more
     // parameters than engines accept in a function type.
     void check_wasm_limit(const char *what) {
         if (!err_msg.empty() || !ctx->TargetTriple.isWasm())
             return;
-        uint64_t nparams = jl_wasm_lowered_params(functype(lrt->getContext()), false, false);
+        uint64_t nparams = jl_wasm_lowered_params(functype(lrt->getContext()), false, false, jl_wasm_target_simd128());
         if (nparams > JL_WASM_MAX_FUNCTION_PARAMS)
             err_msg = std::string(what) + " takes " + std::to_string(nparams) +
                       " WebAssembly parameters, but WebAssembly engines accept at most " +
                       std::to_string(JL_WASM_MAX_FUNCTION_PARAMS);
     }
-#endif
 
+#endif
     jl_cgval_t emit_a_ccall(
             jl_codectx_t &ctx,
             const native_sym_arg_t &symarg,

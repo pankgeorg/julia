@@ -1402,7 +1402,17 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
             nparams++;
         for (size_t i = 0; i < jl_svec_len(at); i++) {
             jl_value_t *t = jl_svecref(at, i);
-            nparams += jl_is_vararg(t) ? 1 : jl_ffi_callback_words(t);
+            if (jl_is_vararg(t)) {
+                nparams++;
+                continue;
+            }
+            if (!jl_is_abstract_ref_type(t)) {
+                jl_ffi_class_t c;
+                const char *why = jl_ffi_classify(t, &c);
+                if (why)
+                    jl_ffi_unsupported("@cfunction", "an argument", t, why, &c);
+            }
+            nparams += jl_ffi_callback_words(t);
         }
         if (nparams > JL_WASM_MAX_FUNCTION_PARAMS)
             jl_errorf("@cfunction: the callback takes %zu WebAssembly parameters, but WebAssembly engines accept at most %d",

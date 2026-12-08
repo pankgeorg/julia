@@ -3371,6 +3371,7 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
 // closure agrees on the convention. The function argument is counted as one
 // value, as for an opaque closure: an opaque closure's call sites and its
 // definition see different first parameter types, and must decide alike.
+// Vectors are counted as without SIMD, which never gives fewer values.
 static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) JL_CANSAFEPOINT
 {
     jl_codegen_output_t *out = jl_wasm_current_output;
@@ -3383,7 +3384,7 @@ static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) J
     jl_returninfo_t returninfo = get_specsig_function(*out, M, proto, "", sig, rettype, /*is_opaque_closure*/true);
     bool gcstack_arg = out->params->gcstack_arg;
     uint64_t nparams = jl_wasm_lowered_params(returninfo.decl.getFunctionType(),
-                                              gcstack_arg && out->use_swiftcc, gcstack_arg);
+                                              gcstack_arg && out->use_swiftcc, gcstack_arg, /*simd128*/false);
     JL_GC_POP();
     return nparams > JL_WASM_MAX_SPECSIG_PARAMS;
 }

@@ -40,10 +40,11 @@ class Function;
 class FunctionType;
 class Type;
 }
-// The number of WebAssembly values a value of type T lowers to.
-uint64_t jl_wasm_lowered_values(llvm::Type *T);
+// The number of WebAssembly values a value of type T lowers to, for a target
+// with or without the simd128 feature.
+uint64_t jl_wasm_lowered_values(llvm::Type *T, bool simd128);
 // The number of parameters a function of type FT takes once lowered to WebAssembly.
-uint64_t jl_wasm_lowered_params(llvm::FunctionType *FT, bool swiftcc, bool has_swiftself);
+uint64_t jl_wasm_lowered_params(llvm::FunctionType *FT, bool swiftcc, bool has_swiftself, bool simd128);
 // Keeps F, optimized for a WebAssembly target, within JL_WASM_MAX_FUNCTION_LOCALS.
 void jl_wasm_bound_locals(llvm::Function &F);
 #endif

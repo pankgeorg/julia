@@ -16,23 +16,31 @@
 
 using namespace llvm;
 
-// One per scalar, one per 64 bits of a wider integer or float, and one per
-// element of a vector or an aggregate. A vector is counted as without SIMD,
-// which never gives fewer.
-uint64_t jl_wasm_lowered_values(Type *T)
+// One per scalar and one per 64 bits of a wider integer or float, and one per
+// element of an aggregate. Without SIMD, one per element of a vector, which the
+// backend scalarizes. With SIMD, one per 128 bits of a vector: exact for the
+// vectors of 8- to 64-bit lanes the backend splits or widens to v128 values, and
+// fewer for vectors of other lanes, which it promotes, so a count compared with
+// a limit never refuses what the backend accepts.
+uint64_t jl_wasm_lowered_values(Type *T, bool simd128)
 {
     if (T->isVoidTy())
         return 0;
     if (auto *ST = dyn_cast<StructType>(T)) {
         uint64_t n = 0;
         for (Type *E : ST->elements())
-            n += jl_wasm_lowered_values(E);
+            n += jl_wasm_lowered_values(E, simd128);
         return n;
     }
     if (auto *AT = dyn_cast<ArrayType>(T))
-        return AT->getNumElements() * jl_wasm_lowered_values(AT->getElementType());
-    if (auto *VT = dyn_cast<FixedVectorType>(T))
-        return VT->getNumElements() * jl_wasm_lowered_values(VT->getElementType());
+        return AT->getNumElements() * jl_wasm_lowered_values(AT->getElementType(), simd128);
+    if (auto *VT = dyn_cast<FixedVectorType>(T)) {
+        Type *E = VT->getElementType();
+        if (!simd128)
+            return VT->getNumElements() * jl_wasm_lowered_values(E, simd128);
+        uint64_t lane = E->isPointerTy() ? 32 : E->getPrimitiveSizeInBits().getFixedValue();
+        return (VT->getNumElements() * lane + 127) / 128;
+    }
     if (T->isPointerTy())
         return 1;
     uint64_t bits = T->getPrimitiveSizeInBits().getFixedValue();
@@ -44,12 +52,12 @@ uint64_t jl_wasm_lowered_values(Type *T)
 // are passed in memory, at an address passed as one more parameter; and a
 // swiftcc function always takes a swiftself and a swifterror parameter, which
 // the backend adds when the IR does not have them.
-uint64_t jl_wasm_lowered_params(FunctionType *FT, bool swiftcc, bool has_swiftself)
+uint64_t jl_wasm_lowered_params(FunctionType *FT, bool swiftcc, bool has_swiftself, bool simd128)
 {
     uint64_t n = 0;
     for (Type *P : FT->params())
-        n += jl_wasm_lowered_values(P);
-    if (jl_wasm_lowered_values(FT->getReturnType()) > 1)
+        n += jl_wasm_lowered_values(P, simd128);
+    if (jl_wasm_lowered_values(FT->getReturnType(), simd128) > 1)
         n += 1;
     if (FT->isVarArg())
         n += 1;
@@ -60,10 +68,10 @@ uint64_t jl_wasm_lowered_params(FunctionType *FT, bool swiftcc, bool has_swiftse
 
 // The backend keeps each value it cannot leave on the operand stack in a local
 // of its function. A function of more values than half the locals limit (each
-// counted as the WebAssembly values it lowers to; the other half is left for
-// values the backend makes while lowering) keeps every value not used only by
-// the instruction after it in its stack frame, in linear memory, at the cost of
-// a store and a load per use. The loads are volatile: the backend would
+// counted as the WebAssembly values it lowers to without SIMD; the other half is
+// left for values the backend makes while lowering) keeps every value not used
+// only by the instruction after it in its stack frame, in linear memory, at the
+// cost of a store and a load per use. The loads are volatile: the backend would
 // otherwise forward each stored value to them and keep it in a local after all.
 // As in Reg2Mem, critical edges are split first, so the store of an invoke's
 // result has a normal destination of its own, and values are demoted before the
@@ -73,9 +81,9 @@ void jl_wasm_bound_locals(Function &F)
 {
     uint64_t nvalues = 0;
     for (Argument &A : F.args())
-        nvalues += jl_wasm_lowered_values(A.getType());
+        nvalues += jl_wasm_lowered_values(A.getType(), false);
     for (Instruction &I : instructions(F))
-        nvalues += jl_wasm_lowered_values(I.getType());
+        nvalues += jl_wasm_lowered_values(I.getType(), false);
     if (nvalues <= JL_WASM_MAX_FUNCTION_LOCALS / 2)
         return;
     SplitAllCriticalEdges(F);
