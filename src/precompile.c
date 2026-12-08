@@ -151,8 +151,13 @@ JL_DLLEXPORT void jl_write_compiler_output(void)
         // It would be a waste to allocate a huge buffer only to write it all
         // immediately to the file.
         ios_bufmode(&f, bm_none);
+#ifdef _OS_WASI_
+        // The host can refuse part of a write; a truncated image must not be left in place.
         if (ios_write(&f, (const char *)s->buf, (size_t)s->size) != (size_t)s->size)
             jl_errorf("cannot write system image file \"%s\"", outputji);
+#else
+        ios_write(&f, (const char *)s->buf, (size_t)s->size);
+#endif
         ios_close(s);
         free(s);
         ios_bufmode(&f, bm_block);
