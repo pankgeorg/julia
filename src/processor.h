@@ -7,6 +7,7 @@
 
 #include "julia.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -190,7 +191,7 @@ JL_DLLEXPORT jl_value_t *jl_get_cpu_features(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_sysimage_cpu_target(void) JL_CANSAFEPOINT;
 // Check if the CPU has native FMA instructions;
 // For debugging only
-JL_DLLEXPORT jl_value_t *jl_cpu_has_fma(int bits);
+JL_DLLEXPORT bool jl_cpu_has_fma(int bits);
 // Check if codegen for the JIT target enables every LLVM feature in the
 // comma-separated list `features`
 JL_DLLEXPORT int jl_cpu_has_features(const char *features) JL_NOTSAFEPOINT;
