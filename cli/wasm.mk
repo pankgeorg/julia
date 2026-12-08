@@ -88,6 +88,7 @@ $(wasi_work)/config $(wasi_work)/ffi-config $(wasi_work)/image-config: wasm-link
 wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc $(wasi_work)/ffi-config
 wasi_functions := $(addprefix $(wasi_work)/,$(addsuffix .functions,$(wasi_libraries)))
 wasi_wanted := $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_libraries)))
+wasi_referenced_data := $(addprefix $(wasi_work)/,$(addsuffix .data,libc $(wasi_c_packages)))
 $(wasi_work)/julia.functions $(wasi_work)/julia.data: $(wasi_runtime) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(if $(filter %.data,$@),--data) $(wasi_nm) $(wasi_runtime) > $@
 $(wasi_work)/libc.functions: $(wasi_sdk) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
@@ -103,6 +104,9 @@ $(wasi_work)/roots.sources: wasm-link-config-force | $(wasi_work)
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 $(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@
+$(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
+		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $(wasi_work)/roots.sources > $@
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_work)/stdio.decl $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
 		--root-declarations $(wasi_work)/stdio.decl > $@
@@ -190,10 +194,10 @@ $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
 		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
-$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_work)/libc.data $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
+$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
 	$(WASI_PYTHON) $(wasi_ffi) descriptor $< --roots $(wasi_work)/roots.rsp \
 		--library-data $(call wasi_lib_aliases,julia) $(wasi_work)/julia.data \
-		--library-data $(call wasi_lib_aliases,libc) $(wasi_work)/libc.data \
+		$(foreach l,libc $(wasi_c_packages),--library-data $(call wasi_lib_aliases,$l) $(wasi_work)/$l.data) \
 		$(foreach l,$(wasi_libraries),--library $(call wasi_lib_aliases,$l) $(wasi_work)/$l.functions) \
 		--declarations $(wasi_wanted) > $@
 

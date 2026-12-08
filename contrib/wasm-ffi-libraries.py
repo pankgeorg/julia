@@ -163,11 +163,13 @@ def write_symbols(args):
 
 
 def write_referenced_data(args):
-    reference = re.compile(r'\bcglobal\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
-                           r'\bdlsym\s*\([^\n]*?,\s*:([A-Za-z_][A-Za-z_0-9]*)')
-    names = {global_name or lookup_name
+    symbol = r'(?::([A-Za-z_][A-Za-z_0-9]*)|"([A-Za-z_][A-Za-z_0-9]*)")'
+    reference = re.compile(r'\bcglobal\s*\(\s*\(?\s*' + symbol +
+                           r'|\bdlsym(?:_e)?\s*\([^\n]*?,\s*' + symbol)
+    names = {name
              for path in Path(args.sources).read_text().splitlines()
-             for global_name, lookup_name in reference.findall(Path(path).read_text(encoding='utf-8'))}
+             for match in reference.findall(Path(path).read_text(encoding='utf-8'))
+             for name in match if name}
     # llvm-nm reports weak wasm data and function symbols alike as W.
     result = subprocess.run([args.readobj, '--symbols', *args.archives],
                             stdout=subprocess.PIPE, text=True, check=True)
