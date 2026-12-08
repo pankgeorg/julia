@@ -25,9 +25,11 @@ struct mapping {
     int fd;
     int source_fd;
     int shared_file;
+    int *unmap_result;
 };
 
 static struct mapping *mappings;
+static int finalizer_error;
 
 int __real_close(int fd);
 
@@ -140,7 +142,7 @@ static int flush_mapping(struct mapping *m, size_t start, size_t length)
 
 static void flush_live_mappings(void)
 {
-    int error = 0;
+    int error = finalizer_error;
     for (struct mapping *m = mappings; m; m = m->next) {
         if (flush_mapping(m, 0, m->length) < 0 && !error)
             error = errno;
@@ -274,7 +276,7 @@ int msync(void *addr, size_t length, int flags)
     return mapping_error(ENOMEM);
 }
 
-int __wrap_munmap(void *addr, size_t length)
+static int unmap(void *addr, size_t length, int finalizing)
 {
     for (struct mapping **link = &mappings; *link; link = &(*link)->next) {
         struct mapping *m = *link;
@@ -286,12 +288,47 @@ int __wrap_munmap(void *addr, size_t length)
         *link = m->next;
         if (m->fd >= 0)
             __real_close(m->fd);
+        if (finalizing) {
+            if (m->unmap_result) {
+                *m->unmap_result = error;
+                error = 0;
+            }
+            else if (error && !finalizer_error) {
+                finalizer_error = error;
+            }
+        }
         free(m->original);
         free(m->data);
         free(m);
         return error ? mapping_error(error) : 0;
     }
     return mapping_error(EINVAL);
+}
+
+int __wrap_munmap(void *addr, size_t length)
+{
+    return unmap(addr, length, 0);
+}
+
+int jl_wasi_munmap_finalizer(void *addr, size_t length)
+{
+    return unmap(addr, length, 1);
+}
+
+void jl_wasi_munmap_result(void *addr, int *result, int reset)
+{
+    for (struct mapping *m = mappings; m; m = m->next) {
+        if ((uintptr_t)addr - (uintptr_t)m->data >= m->length)
+            continue;
+        if (reset) {
+            if (m->unmap_result == result)
+                m->unmap_result = NULL;
+        }
+        else if (!m->unmap_result) {
+            m->unmap_result = result;
+        }
+        return;
+    }
 }
 
 int __wrap_close(int fd)

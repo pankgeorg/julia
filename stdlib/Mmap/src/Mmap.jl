@@ -519,7 +519,10 @@ function mmap(io::IO,
         # convert mmapped region to Julia Array at `ptr + (offset - offset_page)` since file was mapped at offset_page
         A = unsafe_wrap(Array, convert(Ptr{T}, UInt(ptr) + UInt(offset - offset_page)), dims)
         finalizer(A.ref.mem) do _
-            @static if Sys.isunix()
+            @static if Sys.KERNEL === :WASI
+                ustatus = ccall(:jl_wasi_munmap_finalizer, Cint, (Ptr{Cvoid}, Csize_t), ptr, mmaplen)
+                systemerror(:munmap, ustatus != 0)
+            elseif Sys.isunix()
                 ustatus = ccall(:munmap, Cint, (Ptr{Cvoid}, Int), ptr, mmaplen)
                 systemerror(:munmap, ustatus != 0)
             else
@@ -628,6 +631,23 @@ function mmap(::Type{BitArray{N}}, dims::NTuple{N, Integer}; kwargs...) where {N
 end
 
 
+@static if Sys.KERNEL === :WASI
+    function wasi_munmap!(mem)
+        result = Ref{Cint}(0)
+        GC.@preserve mem result begin
+            ptr = pointer(mem)
+            try
+                ccall(:jl_wasi_munmap_result, Cvoid, (Ptr{Cvoid}, Ref{Cint}, Cint), ptr, result, 0)
+                finalize(mem)
+            finally
+                ccall(:jl_wasi_munmap_result, Cvoid, (Ptr{Cvoid}, Ref{Cint}, Cint), ptr, result, 1)
+            end
+        end
+        result[] == 0 || systemerror(:munmap, result[])
+        return nothing
+    end
+end
+
 """
     Mmap.munmap!(A)
 
@@ -635,8 +655,8 @@ Eagerly release the memory mapping backing `A` (an `Array` or `BitArray` returne
 by `mmap`). After this call, `A` must not be accessed. Equivalent to what happens
 when `A` is garbage-collected, but deterministic.
 """
-munmap!(A::Array) = finalize(A.ref.mem)
-munmap!(B::BitArray) = finalize(B.chunks.ref.mem)
+munmap!(A::Array) = @static Sys.KERNEL === :WASI ? wasi_munmap!(A.ref.mem) : finalize(A.ref.mem)
+munmap!(B::BitArray) = @static Sys.KERNEL === :WASI ? wasi_munmap!(B.chunks.ref.mem) : finalize(B.chunks.ref.mem)
 
 # msync flags for unix
 const MS_ASYNC = 1
