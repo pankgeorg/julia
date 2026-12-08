@@ -88,11 +88,31 @@ static void cohort(jl_value_t *body, size_t n, int check_transfer)
         jl_task_t *next = (jl_task_t*)jl_array_ptr_ref(tasks, i);
         void *stack = old->ctx.stkbuf;
         jl_array_ptr_set(next_on_done, 0, (jl_value_t*)next);
+        // Leave no memory for a new stack, so that `next` can start only on
+        // `old`'s, and nothing the handoff allocates can succeed.
+        void **filled = NULL;
+        size_t filled_bytes = 0;
+        for (size_t size = (size_t)64 << 20; size >= sizeof(void*); ) {
+            void **block = (void**)malloc(size);
+            if (block == NULL) {
+                size /= 2;
+                continue;
+            }
+            *block = filled;
+            filled = block;
+            filled_bytes += size;
+        }
+        mark("filled", filled_bytes);
         jl_switchto(&old);
         assert(old->_state == JL_TASK_STATE_DONE && old->ctx.stkbuf == NULL);
         assert(next->ctx.started && next->ctx.stkbuf == stack);
         jl_switchto(&next);
         assert(next->_state == JL_TASK_STATE_DONE);
+        while (filled != NULL) {
+            void **block = filled;
+            filled = (void**)*block;
+            free(block);
+        }
         mark("transferred", i);
         first = 1;
     }
