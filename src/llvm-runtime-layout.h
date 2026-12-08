@@ -34,6 +34,7 @@ struct JuliaRuntimeLayout {
 };
 
 JuliaRuntimeLayout getJuliaRuntimeLayout(const llvm::Module &M);
+uint64_t getJuliaRuntimeLayoutFingerprint(const llvm::Module &M);
 void addJuliaRuntimeLayout(llvm::Module &M);
 
 #endif

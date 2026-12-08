@@ -14,10 +14,12 @@ namespace llvm { class TargetMachine; }
 struct JuliaWasmTargetProfile {
     std::string cpu;
     std::string features;
+
+    ~JuliaWasmTargetProfile() JL_NOTSAFEPOINT = default;
 };
 
-JuliaWasmTargetProfile getJuliaWasmTargetProfile(const Module &M);
-void applyJuliaWasmTargetProfile(Module &M, const JuliaWasmTargetProfile &profile);
+JuliaWasmTargetProfile getJuliaWasmTargetProfile(const Module &M) JL_NOTSAFEPOINT;
+void applyJuliaWasmTargetProfile(Module &M, const JuliaWasmTargetProfile &profile) JL_NOTSAFEPOINT;
 std::unique_ptr<TargetMachine> createJuliaWasmTargetMachine(
     const Module &M, const JuliaWasmTargetProfile &profile, unsigned optlevel);
 

@@ -6,7 +6,9 @@
 #include "julia_internal.h"
 #include "runtime-layout.h"
 
-JL_HIDDEN void jl_check_runtime_layout(uint64_t expected)
+JL_HIDDEN uint64_t jl_runtime_layout_fingerprint(void) JL_NOTSAFEPOINT;
+
+JL_HIDDEN uint64_t jl_runtime_layout_fingerprint(void)
 {
     uint64_t hash = JL_RUNTIME_LAYOUT_HASH_INIT;
     hash = jl_hash_runtime_layout_word(hash, JL_RUNTIME_LAYOUT_VERSION);
@@ -16,17 +18,14 @@ JL_HIDDEN void jl_check_runtime_layout(uint64_t expected)
 #undef HASH_FIELD
     for (unsigned payload = 0; payload <= GC_MAX_SZCLASS;) {
         int object_size;
-        int offset = jl_gc_classify_pools(payload, &object_size);
+        int offset = jl_gc_classify_stock_pools(payload, &object_size);
         unsigned upper_bound = object_size - sizeof(jl_taggedvalue_t);
         hash = jl_hash_runtime_layout_word(hash, upper_bound);
         hash = jl_hash_runtime_layout_word(hash, object_size);
         hash = jl_hash_runtime_layout_word(hash, offset);
         payload = upper_bound + 1;
     }
-    if (hash != expected) {
-        fputs("Julia image runtime layout does not match the linked runtime\n", stderr);
-        abort();
-    }
+    return hash;
 }
 
 #endif

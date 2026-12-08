@@ -1016,13 +1016,20 @@ inline jl_value_t *jl_gc_alloc_(jl_ptls_t ptls, size_t sz, void *ty)
 
 int jl_gc_classify_pools(size_t sz, int *osize)
 {
-    if (sz > GC_MAX_SZCLASS)
-        return -1;
-    size_t allocsz = sz + sizeof(jl_taggedvalue_t);
-    int klass = jl_gc_szclass(allocsz);
-    *osize = jl_gc_sizeclasses[klass];
-    return (int)(intptr_t)(&((jl_ptls_t)0)->gc_tls.heap.norm_pools[klass]);
+    return jl_gc_classify_stock_pools(sz, osize);
 }
+
+#ifdef _OS_WASI_
+JL_HIDDEN uint64_t jl_runtime_layout_fingerprint(void) JL_NOTSAFEPOINT;
+
+JL_HIDDEN void jl_check_runtime_layout(uint64_t expected)
+{
+    if (jl_runtime_layout_fingerprint() != expected) {
+        fputs("Julia image runtime layout does not match the linked runtime\n", stderr);
+        abort();
+    }
+}
+#endif
 
 // sweep phase
 
