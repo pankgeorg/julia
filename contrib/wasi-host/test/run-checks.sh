@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -17,7 +17,9 @@
 
 set -u
 LIBUV_TESTS=0
+SPAWN_FDS_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
+if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -46,14 +48,27 @@ oks() { # N command...
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
 
-check "portable modules: no Node import or global, services as listed, loaded without Node" \
-  oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
+if [ "$SPAWN_FDS_ONLY" = 0 ]; then
+  check "portable modules: no Node import or global, services as listed, loaded without Node" \
+    oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
+fi
 
 # Checks that call the host interface directly include libuv's wasi-host.h.
 HOSTINC=(-I"$LIBUV_SRC/src/unix" "-DUV_WASI_HOST_MODULE=\"$MODULE\"")
 
 for W in 32 64; do
   lib=LIBUV$W; lib=${!lib}
+  mkdir -p "$WORK/cwd$W"
+  cd "$WORK/cwd$W"
+  t=t16-spawn-fds
+  if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
+      -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+    check "wasm$W $t" oks 6 timeout 30 "$NODE" "$HOST" "$WORK/$t-$W.wasm"
+    check "wasm$W $t with --self-spawn" oks 6 timeout 30 "$NODE" "$HOST" --self-spawn "$WORK/$t-$W.wasm"
+  else
+    failed+=("build $t-$W")
+  fi
+  if [ "$SPAWN_FDS_ONLY" = 1 ]; then continue; fi
   for t in t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-paths t11-teardown \
            t12-interrupt t13-exepath t14-suspend t15-sockets; do
     $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "${HOSTINC[@]}" "$HERE/$t.c" \

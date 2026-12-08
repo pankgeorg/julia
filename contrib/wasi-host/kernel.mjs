@@ -166,8 +166,8 @@ export class Kernel {
   // Records a preopened directory under its name in the module (absolute).
   // The name belongs to the descriptor slot: replacing or closing that
   // descriptor removes it.
-  preopen(guest, desc) {
-    const fd = this.alloc(desc, 3);
+  preopen(guest, desc, from = 3) {
+    const fd = this.alloc(desc, from);
     this.prestat[fd] = guest;
     this.preopens.push({ guest, desc, fd });
     this.preopens.sort((a, b) => b.guest.length - a.guest.length);
