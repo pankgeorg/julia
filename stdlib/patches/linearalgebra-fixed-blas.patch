@@ -1,45 +1,43 @@
 diff --git a/Project.toml b/Project.toml
-index 3b6f2e7..126eb04 100644
+index 3b6f2e7..d352b6a 100644
 --- a/Project.toml
 +++ b/Project.toml
-@@ -2,11 +2,6 @@ name = "LinearAlgebra"
- uuid = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
- version = "1.14.0"
+@@ -4,8 +4,6 @@ version = "1.14.0"
  
--[deps]
--Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+ [deps]
+ Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 -OpenBLAS_jll = "4536629a-c528-5b80-bd46-f80d51c5b363"
 -libblastrampoline_jll = "8e850b90-86db-534c-a0d3-1478176c7d93"
--
+ 
  [compat]
  ParallelTestRunner = "2.8.2"
- 
 diff --git a/src/LinearAlgebra.jl b/src/LinearAlgebra.jl
-index c6c80f1..5cfc9c1 100644
+index c6c80f1..92d575e 100644
 --- a/src/LinearAlgebra.jl
 +++ b/src/LinearAlgebra.jl
-@@ -23,9 +23,17 @@ using Base: IndexLinear, promote_eltype, promote_op, print_matrix,
+@@ -23,10 +23,19 @@ using Base: IndexLinear, promote_eltype, promote_op, print_matrix,
  using Base.Checked: checked_mul
  using Base.Broadcast: Broadcasted, broadcasted
  using Base.PermutedDimsArrays: CommutativeOps
 -using OpenBLAS_jll
 -using libblastrampoline_jll
--import Libdl
+ import Libdl
+ 
 +const FIXED_BLAS_PROVIDER = isdefined(Base.BuildSettings, :FIXED_BLAS_PROVIDER) ?
 +    Base.BuildSettings.FIXED_BLAS_PROVIDER : nothing
 +
 +@static if FIXED_BLAS_PROVIDER === nothing
 +    using OpenBLAS_jll
 +    using libblastrampoline_jll
-+    import Libdl
 +    const blas_library = libblastrampoline
 +else
 +    const blas_library = FIXED_BLAS_PROVIDER
 +end
- 
++
  export
  # Modules
-@@ -833,7 +841,7 @@ function versioninfo(io::IO=stdout)
+     BLAS,
+@@ -833,7 +842,7 @@ function versioninfo(io::IO=stdout)
      indent = "  "
      config = BLAS.get_config()
      build_flags = join(string.(config.build_flags), ", ")
@@ -48,7 +46,7 @@ index c6c80f1..5cfc9c1 100644
      for lib in config.loaded_libs
          interface = uppercase(string(lib.interface))
          println(io, indent, "--> ", lib.libname, " (", interface, ")")
-@@ -843,15 +851,14 @@ function versioninfo(io::IO=stdout)
+@@ -843,15 +852,14 @@ function versioninfo(io::IO=stdout)
      println(io, indent, "Threads.maxthreadid() = ", Base.Threads.maxthreadid())
      println(io, indent, "LinearAlgebra.BLAS.get_num_threads() = ", BLAS.get_num_threads())
      println(io, "Relevant environment variables:")
@@ -72,7 +70,7 @@ index c6c80f1..5cfc9c1 100644
      printed_at_least_one_env_var = false
      print_var(io, indent, name) = println(io, indent, name, " = ", ENV[name])
      for name in env_var_names
-@@ -869,86 +876,88 @@ function versioninfo(io::IO=stdout)
+@@ -869,86 +877,88 @@ function versioninfo(io::IO=stdout)
      return nothing
  end
  
@@ -724,11 +722,13 @@ index 15134d9..582ef47 100644
                      Ref{BlasInt}, Ptr{$elty}, Ref{BlasInt},
 diff --git a/src/fixed_blas.jl b/src/fixed_blas.jl
 new file mode 100644
-index 0000000..1911573
+index 0000000..e118c4f
 --- /dev/null
 +++ b/src/fixed_blas.jl
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,102 @@
 +# This file is a part of Julia. License is MIT: https://julialang.org/license
++
++using ..LinearAlgebra: Libdl
 +
 +const LBT_INTERFACE_LP64 = 32
 +const LBT_INTERFACE_ILP64 = 64
@@ -818,13 +818,15 @@ index 0000000..1911573
 +    return lib == only(config.loaded_libs) ? collect(config.exported_symbols) : String[]
 +end
 +
++const _fixed_blas_library = OncePerProcess{Ptr{Cvoid}}(() -> Libdl.dlopen(String(libblas)))
++
 +function lbt_get_forward(symbol_name, interface, f2c=LBT_F2C_PLAIN)
 +    interface in (:ilp64, LBT_INTERFACE_ILP64) || return C_NULL
 +    f2c in (:plain, LBT_F2C_PLAIN) || return C_NULL
 +    name = Symbol(_fixed_blas_symbol(symbol_name))
 +    entries = _fixed_blas_exports(Val(FIXED_BLAS_PROVIDER))
 +    any(entry -> first(entry) === name, entries) || return C_NULL
-+    return cglobal((name, libblas), Cvoid)
++    return Libdl.dlsym(_fixed_blas_library(), name)
 +end
 diff --git a/src/fixed_blas_signatures.jl b/src/fixed_blas_signatures.jl
 new file mode 100644
