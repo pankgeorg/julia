@@ -707,6 +707,11 @@ void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage)
         }
     });
 
+#ifdef _OS_WASI_
+    // Nothing reads the code generation state after this point: the serializer and
+    // jl_dump_native use the module and the descriptor's own tables.
+    data->out.reset();
+#endif
     jl_typeinf_timing_end(start, 0);
     return data;
 }
@@ -2302,7 +2307,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // it uses the large code model and we may potentially
     // want less optimizations there.
     // make sure to emit the native object format, even if FORCE_ELF was set in codegen
+#ifdef _OS_WASI_
+    Triple TheTriple = dataM.getTargetTriple();
+#else
     Triple TheTriple = data->out->TargetTriple;
+#endif
     if (TheTriple.isOSWindows()) {
         TheTriple.setObjectFormat(Triple::COFF);
     } else if (TheTriple.isOSDarwin()) {
@@ -2448,7 +2457,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         dataM.setDataLayout(DL);
         prepareWasmModule(dataM);
         dataM.setPICLevel(PICLevel::BigPIC);
+#ifdef _OS_WASI_
+        auto &Context = dataM.getContext();
+#else
         auto &Context = data->out->get_context();
+#endif
 
         Type *T_psize = PointerType::getUnqual(Context);
 
