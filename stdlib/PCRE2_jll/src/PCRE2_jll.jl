@@ -15,7 +15,9 @@ artifact_dir::String = ""
 
 libpcre2_8_path::String = ""
 const libpcre2_8 = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libpcre2-8"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libpcre2-8-0.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libpcre2-8.0.dylib")
@@ -36,6 +38,7 @@ get_libpcre2_8_path() = libpcre2_8_path
 
 function __init__()
     global libpcre2_8_path = string(libpcre2_8.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libpcre2_8_path)
     push!(LIBPATH_list, LIBPATH[])
