@@ -170,14 +170,16 @@ Return the current user's home directory.
 !!! note
     `homedir` determines the home directory via `libuv`'s `uv_os_homedir`. For details
     (for example on how to specify the home directory via environment variables), see the
-    [`uv_os_homedir` documentation](http://docs.libuv.org/en/v1.x/misc.html#c.uv_os_homedir).
+    [`uv_os_homedir` documentation](http://docs.libuv.org/en/v1.x/misc.html#c.uv_os_homedir).$(Sys.KERNEL === :WASI ?
+        "\n    On WASI, `homedir()` uses `HOME` and falls back to `/` when it is unset." : "")
 
     homedir(username::AbstractString)::Union{String,Nothing}
 
 Return the home directory for the given `username`, or `nothing` if the user does not exist.
 On Unix, this performs a lookup via `getpwnam_r`. On Windows, the user's SID is resolved and
 the profile path is read from the registry; if that fails, the profile directory is inferred
-from the current user's home directory.
+from the current user's home directory.$(Sys.KERNEL === :WASI ?
+    " Only the synthetic user `wasi` has a home directory on WASI." : "")
 
 See also [`Sys.username`](@ref).
 """
@@ -782,6 +784,7 @@ else # !Sys.iswindows()
 function homedir(username::AbstractString)
     current = _current_passwd()
     current !== nothing && username == current.username && return current.homedir
+    Sys.KERNEL === :WASI && return nothing
     # Thread-safe user lookup via getpwnam_r.
     # pwd_storage holds the struct passwd; 256 bytes is a generous upper bound
     # for all supported platforms (Linux x86-64: ~56 bytes, macOS arm64: ~80 bytes).
@@ -879,6 +882,9 @@ function expanduser(path::Union{String, SubString{String}})::String
         if Sys.iswindows()
             sep = path[first(m)]
             home = replace(home, path_separator_re => sep)
+        end
+        if Sys.KERNEL === :WASI && home == "/"
+            return String(SubString(path, first(m)))
         end
         return home * SubString(path, first(m))
     end
