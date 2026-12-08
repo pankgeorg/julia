@@ -81,6 +81,9 @@ export class FileDesc extends Desc {
     this.rootId = rootId ?? id;
     this.pos = 0;
     this.entries = null;
+    // Whether the host descriptor was opened with O_APPEND: the append flag
+    // can also be set later, which the host descriptor does not carry.
+    this.nativeAppend = false;
   }
   read(u8) {
     if (!this.canRead) return -E.BADF;
@@ -95,7 +98,8 @@ export class FileDesc extends Desc {
     if (!this.canWrite) return -E.BADF;
     try {
       if (this.append) {
-        const n = this.sys.fs.writeSync(this.nfd, u8, 0, u8.length, null);
+        const end = this.nativeAppend ? null : Number(this.sys.fs.fstatSync(this.nfd).size);
+        const n = this.sys.fs.writeSync(this.nfd, u8, 0, u8.length, end);
         this.pos = Number(this.sys.fs.fstatSync(this.nfd).size);
         return n;
       }
@@ -272,6 +276,7 @@ export function openAt(sys, d, rel, o, mode) {
   f.canRead = o.read || !o.write;
   f.canWrite = o.write;
   f.append = o.append;
+  f.nativeAppend = o.append;
   f.nonblock = o.nonblock;
   return f;
 }
@@ -339,7 +344,7 @@ function trampoline(params, sync, sp) {
 }
 
 // stackPointer() is the module's exported __stack_pointer global, or null.
-export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null }) {
+export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, preopenStart = 3 }) {
   const k = kernel;
   const n = unsigned;
   const enc = new TextEncoder();
@@ -533,7 +538,13 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null })
     },
     fd_prestat_get(fd, out) {
       const name = k.prestat[n(fd)];
-      if (name === undefined) return E.BADF;
+      if (name === undefined) {
+        // wasi-libc stops at BADF and skips tags other than directory.
+        if (n(fd) < 3 || n(fd) >= preopenStart) return E.BADF;
+        mem.setU8(out, 0xff);
+        mem.setSize(n(out) + mem.S, 0);
+        return E.SUCCESS;
+      }
       mem.setU8(out, 0);
       mem.setSize(n(out) + mem.S, enc.encode(name).length);
       return E.SUCCESS;
@@ -752,8 +763,8 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null })
         }
         const d = k.get(s.fd);
         if (!d) { ready.push([s, E.BADF, 0]); continue; }
-        const bits = d.poll();
         const want = s.tag === 1 ? POLL.IN : POLL.OUT;
+        const bits = d.poll(want);
         if (bits & (want | POLL.ERR | POLL.HUP)) ready.push([s, 0, (bits & POLL.HUP) ? 1 : 0]);
       }
       return ready;

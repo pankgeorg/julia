@@ -204,7 +204,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     for (const [fd, mask] of watches) {
       const d = k.get(fd);
       if (!d) continue;
-      const bits = d.poll() & (mask | POLL.ERR | POLL.HUP);
+      const bits = d.poll(mask) & (mask | POLL.ERR | POLL.HUP);
       if (bits) out.push({ token: BigInt(fd) + 1n, kind: EV.READY, status: 0, value: BigInt(bits) });
     }
     return out;
