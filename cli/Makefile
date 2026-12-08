@@ -19,8 +19,10 @@ LOADER_LIBPATHS := -L$(build_private_libdir) $(LOADER_LIBPATHS)
 else ifeq ($(OS),Linux)
 LOADER_CFLAGS += -DGLIBCXX_LEAST_VERSION_SYMBOL=\"$(shell echo "$(CSL_NEXT_GLIBCXX_VERSION)" | cut -d'|' -f1 | sed 's/\\//g')\"
 else ifeq ($(OS),WASI)
-# the C library's emulated signals, memory mapping, clocks and process ids
-LOADER_CFLAGS += $(JCPPFLAGS)
+# The loader is part of a hosted program, the WASI command, whose start file calls
+# main by the C library's convention; the runtime's preprocessor flags select the
+# C library's emulated signals, memory mapping, clocks and process ids.
+LOADER_CFLAGS := $(filter-out -ffreestanding,$(LOADER_CFLAGS)) $(JCPPFLAGS)
 endif
 
 ifeq ($(OS),WINNT)
