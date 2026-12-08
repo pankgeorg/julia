@@ -589,12 +589,13 @@ static void jl_set_io_wait(int v)
     jl_task_t *ct = jl_current_task;
     ct->ptls->io_wait = v;
 #ifdef _OS_WASI_
-    // The host ends a WASI wait that an interrupt arrives in with EINTR; the
-    // interrupt is delivered here, as a signal is during the wait elsewhere,
-    // before the caller retries.
+    // An interrupt is delivered when an io wait ends without transferring
+    // anything (the host ends a wait that one arrives in with EINTR; a
+    // descriptor in non-blocking mode, which the caller retries after a
+    // sleep, returns EAGAIN), as a signal is during the wait elsewhere.
     if (v)
         errno = 0;
-    else if (errno == EINTR)
+    else if (errno == EINTR || errno == EAGAIN)
         jl_wasm_safepoint_poll(ct->ptls);
 #endif
 }
