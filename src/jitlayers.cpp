@@ -1856,9 +1856,9 @@ void optimizeDLSyms(Module &M) {
     JuliaOJIT::DLSymOptimizer(true)(M);
 }
 
-void fixupTM(TargetMachine &TM) {
+void fixupTM(TargetMachine &TM, int optlevel) {
     auto TheTriple = TM.getTargetTriple();
-    if (jl_options.opt_level < 2) {
+    if (optlevel < 2) {
         // Try GlobalISel on AArch64 - it's the default in LLVM at -O0 and
         // is apparently generally faster than SelectionDAG while producing good code.
         // Use fallback mode so unsupported patterns fall back to SelectionDAG.

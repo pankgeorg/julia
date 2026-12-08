@@ -938,7 +938,7 @@ private:
 };
 extern JuliaOJIT *jl_ExecutionEngine;
 
-void fixupTM(TargetMachine &TM) JL_NOTSAFEPOINT;
+void fixupTM(TargetMachine &TM, int optlevel = jl_options.opt_level) JL_NOTSAFEPOINT;
 
 void optimizeDLSyms(Module &M) JL_CANSAFEPOINT_ENTER_LEAVE;
 

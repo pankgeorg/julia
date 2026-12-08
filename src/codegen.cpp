@@ -147,6 +147,7 @@ typedef Instruction TerminatorInst;
 #endif
 
 #include "jitlayers.h"
+#include "aotcompile.h"
 #include "processor.h"
 #include "julia_assert.h"
 
@@ -11355,26 +11356,9 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
     abort();
 }
 
-extern "C" void jl_init_llvm(void)
+void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
+                                 ArrayRef<const char *> args, const char *env)
 {
-    jl_page_size = jl_getpagesize();
-    install_bad_alloc_error_handler(jl_report_llvm_bad_alloc);
-    jl_default_debug_info_kind = jl_default_cgparams.debug_info_kind = (int) DICompileUnit::DebugEmissionKind::FullDebug;
-    jl_default_cgparams.debug_info_level = (int) jl_options.debug_level;
-    // Backtraces rebuild inlined frames from the CodeInstance debuginfo, using the
-    // statement index in the DWARF column, so code only needs a line table for the
-    // outermost frame, which saves most of its DWARF. Assert builds keep the inline
-    // scopes, and so does the JIT when a debugger or profiler listens to it.
-#ifdef JL_NDEBUG
-    jl_default_cgparams.debug_info_inline_scopes = 0;
-#else
-    jl_default_cgparams.debug_info_inline_scopes = 1;
-#endif
-    InitializeNativeTarget();
-    InitializeNativeTargetAsmPrinter();
-    InitializeNativeTargetAsmParser();
-    InitializeNativeTargetDisassembler();
-
     // Initialize passes
     PassRegistry &Registry = *PassRegistry::getPassRegistry();
     initializeCore(Registry);
@@ -11406,11 +11390,7 @@ extern "C" void jl_init_llvm(void)
             cl::value_desc("filename"));
     }
 
-    const char *const argv[1] = {"julia"};
-    cl::ParseCommandLineOptions(1, argv, "",
-                                /*Errs=*/nullptr,
-                                /*VFS=*/nullptr,
-                                "JULIA_LLVM_ARGS");
+    cl::ParseCommandLineOptions(args.size(), args.data(), "", nullptr, nullptr, env);
 
     // Set preferred non-default options
     cl::Option *clopt;
@@ -11431,13 +11411,8 @@ extern "C" void jl_init_llvm(void)
     // __fixdfti) up to the widest integer type the platform supports natively
     // in C (_BitInt excluded). Wider FP conversions must be expanded inline.
     clopt = llvmopts.lookup("expand-fp-convert-bits");
-    if (clopt && clopt->getNumOccurrences() == 0) {
-#ifdef _HAS_INT128_
-        cl::ProvidePositionalOption(clopt, "128", 1);
-#else
-        cl::ProvidePositionalOption(clopt, "64", 1);
-#endif
-    }
+    if (clopt && clopt->getNumOccurrences() == 0)
+        cl::ProvidePositionalOption(clopt, fp_convert_bits == 128 ? "128" : "64", 1);
 
     // LLVM 23 enabled at-point dereferenceability (llvm/llvm-project#204795).
     // Keep the previous behavior until LLVM can account for Julia's GC lifetimes.
@@ -11449,7 +11424,7 @@ extern "C" void jl_init_llvm(void)
     // the instruction-referencing LiveDebugValues analysis (the x86-64 default) to
     // track, but it still solves its dataflow problem for every function.
     clopt = llvmopts.lookup("experimental-debug-variable-locations");
-    if (clopt && clopt->getNumOccurrences() == 0 && jl_options.debug_level < 2)
+    if (clopt && clopt->getNumOccurrences() == 0 && debug_level < 2)
         cl::ProvidePositionalOption(clopt, "false", 1);
 
     clopt = llvmopts.lookup("time-passes");
@@ -11467,6 +11442,35 @@ extern "C" void jl_init_llvm(void)
             jl_timing_trace_file = static_cast<cl::opt<std::string>*>(clopt)->getValue();
         timeTraceProfilerInitialize(jl_timing_trace_granularity, "julia");
     }
+}
+
+extern "C" void jl_init_llvm(void)
+{
+    jl_page_size = jl_getpagesize();
+    install_bad_alloc_error_handler(jl_report_llvm_bad_alloc);
+    jl_default_debug_info_kind = jl_default_cgparams.debug_info_kind = (int) DICompileUnit::DebugEmissionKind::FullDebug;
+    jl_default_cgparams.debug_info_level = (int) jl_options.debug_level;
+    // Backtraces rebuild inlined frames from the CodeInstance debuginfo, using the
+    // statement index in the DWARF column, so code only needs a line table for the
+    // outermost frame, which saves most of its DWARF. Assert builds keep the inline
+    // scopes, and so does the JIT when a debugger or profiler listens to it.
+#ifdef JL_NDEBUG
+    jl_default_cgparams.debug_info_inline_scopes = 0;
+#else
+    jl_default_cgparams.debug_info_inline_scopes = 1;
+#endif
+    InitializeNativeTarget();
+    InitializeNativeTargetAsmPrinter();
+    InitializeNativeTargetAsmParser();
+    InitializeNativeTargetDisassembler();
+
+    const char *const argv[] = {"julia"};
+#ifdef _HAS_INT128_
+    constexpr unsigned fp_convert_bits = 128;
+#else
+    constexpr unsigned fp_convert_bits = 64;
+#endif
+    jl_init_llvm_codegen_options(jl_options.debug_level, fp_convert_bits, argv, "JULIA_LLVM_ARGS");
 
     jl_ExecutionEngine = new JuliaOJIT();
 
