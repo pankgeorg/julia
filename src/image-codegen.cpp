@@ -5,10 +5,12 @@
 #include "julia_version.h"
 #include "llvm-runtime-layout.h"
 #include "passes.h"
+#include "wasm-limits.h"
 
 #include <array>
 #include <cstdlib>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
@@ -186,6 +188,59 @@ void verifyEmbeddedHeap(const object::WasmObjectFile &object,
     require(references == 1, name + embeddedHeapRequired);
 }
 
+// A function of a member as the engines' limits are reported: its name,
+// demangled, and for Julia code the name the code generator derived it from.
+std::string describeFunction(const wasm::WasmFunction &function)
+{
+    StringRef name = !function.SymbolName.empty() ? function.SymbolName : function.DebugName;
+    if (name.empty())
+        return ("function #" + Twine(function.Index)).str();
+    std::string described = demangle(name);
+    for (StringRef prefix : {"julia_", "jfptr_", "japi1_", "japi3_", "jlcapi_", "tojlinvoke", "j_", "jlplt_"}) {
+        if (name.starts_with(prefix)) {
+            StringRef base = name.drop_front(prefix.size()).rtrim("0123456789");
+            if (base.ends_with("_"))
+                base = base.drop_back();
+            if (!base.empty())
+                described += (" (Julia `" + base + "`)").str();
+            break;
+        }
+    }
+    return described;
+}
+
+// Every function a member defines must be within the per-function limits that
+// WebAssembly engines share; a module holding one that is not fails to compile.
+void verifyEngineLimits(const object::WasmObjectFile &object, StringRef name)
+{
+    unsigned violations = 0;
+    auto violation = [&](const wasm::WasmFunction &function, const Twine &what) {
+        errs() << "julia-image: " << name << ": " << describeFunction(function) << ": " << what << '\n';
+        ++violations;
+    };
+    for (const wasm::WasmFunction &function : object.functions()) {
+        require(function.SigIndex < object.types().size(), name + ": invalid function type index");
+        const wasm::WasmSignature &signature = object.types()[function.SigIndex];
+        uint64_t params = signature.Params.size(), results = signature.Returns.size();
+        uint64_t locals = params;
+        for (const wasm::WasmLocalDecl &decl : function.Locals)
+            locals += decl.Count;
+        if (params > JL_WASM_MAX_FUNCTION_PARAMS)
+            violation(function, Twine(params) + " parameters, more than the " + Twine(JL_WASM_MAX_FUNCTION_PARAMS) +
+                      " WebAssembly engines accept");
+        if (results > JL_WASM_MAX_FUNCTION_RESULTS)
+            violation(function, Twine(results) + " results, more than the " + Twine(JL_WASM_MAX_FUNCTION_RESULTS) +
+                      " WebAssembly engines accept");
+        if (locals > JL_WASM_MAX_FUNCTION_LOCALS)
+            violation(function, Twine(locals) + " locals (parameters included), more than the " +
+                      Twine(JL_WASM_MAX_FUNCTION_LOCALS) + " WebAssembly engines accept");
+        if (function.Size > JL_WASM_MAX_FUNCTION_SIZE)
+            violation(function, "a body of " + Twine(function.Size) + " bytes, more than the " +
+                      Twine(JL_WASM_MAX_FUNCTION_SIZE) + " WebAssembly engines accept");
+    }
+    require(violations == 0, name + ": " + Twine(violations) + " WebAssembly engine limit violations");
+}
+
 void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, StringRef binding, bool sysimg)
 {
     using namespace object;
@@ -205,6 +260,7 @@ void verifyObject(MemoryBufferRef input, unsigned width, uint64_t fingerprint, S
         }
     }
     require(bindings == 1, name + ": expected one Julia image member section");
+    verifyEngineLimits(*object, name);
     SmallVector<const WasmSymbol *, 8> symbols;
     for (const auto &symbol : object->symbols())
         symbols.push_back(&object->getWasmSymbol(symbol));
