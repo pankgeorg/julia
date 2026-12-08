@@ -43,7 +43,7 @@ jit_link=(-Wl,--export-table -Wl,--growable-table)
 "$sdk/clang" "${target[@]}" -O2 -c "$here/control-object.c" -o "$obj/control.o"
 "$sdk/clang" --target=wasm"$other"-wasip1 --sysroot="$WASI_SYSROOT" -O2 \
     -c "$here/control-object.c" -o "$obj/other-width.o"
-python3 "$here/unknown-reloc.py" "$obj/control.o" "$obj/unknown-reloc.o"
+python3 "$here/malformed-objects.py" "$obj/control.o" "$obj"
 "$sdk/clang++" "${cpp[@]}" --embed-dir="$obj" -c "$here/control.cpp" -o "$obj/control-main.o"
 "$sdk/clang++" "${target[@]}" -o "$out/control-$width.wasm" "$obj/control-main.o" "$obj/link.o" \
     "$llvm/lib/"libLLVM*.a "${jit_link[@]}" "${link[@]}"

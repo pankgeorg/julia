@@ -5,6 +5,7 @@
 #include "julia_internal.h"
 #include "wasm-host.h"
 #include "wasm-jit-link.h"
+#include "wasm-jit-object.h"
 #include "llvm/Object/Wasm.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
@@ -694,8 +695,9 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
     if (bytes.size() > ChunkBudget)
         return Status::ChunkLimit;
 
-    if (bytes.size() < 8)
-        return Status::BadObject;
+    Status status = object_input::validate(bytes);
+    if (status != Status::Ok)
+        return status;
 
     Error error = Error::success();
     WasmObjectFile object({StringRef(bytes.data(), bytes.size()), "runtime object"}, error);
@@ -708,7 +710,7 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
     SmallVector<Binding, 16> bindings;
     Reservation reservation{stats.retired_slots};
     LinkedCode prepared;
-    Status status = prepare(object, symbols, entries, reservation, prepared, module, bindings, stats);
+    status = prepare(object, symbols, entries, reservation, prepared, module, bindings, stats);
     stats.prepare_ns = jl_hrtime() - start;
     stats.module_bytes = module.size();
     if (status != Status::Ok)

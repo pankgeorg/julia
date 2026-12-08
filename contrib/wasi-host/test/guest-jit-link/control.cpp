@@ -19,6 +19,18 @@ static const unsigned char unknown_reloc[] = {
 #embed "unknown-reloc.o"
 };
 
+static const unsigned char truncated[] = {
+#embed "truncated.o"
+};
+static const unsigned char bad_subsection[] = {
+#embed "bad-subsection.o"
+};
+static const unsigned char bad_reloc_index[] = {
+#embed "bad-reloc-index.o"
+};
+
+extern "C" uintptr_t jl_wasm_jit_grow_table(uintptr_t);
+
 extern "C" uint64_t jl_hrtime()
 {
     timespec now{};
@@ -50,10 +62,12 @@ static void rejected(ArrayRef<char> object, const Symbols &symbols, Status expec
 {
     LinkedCode code;
     LinkStats stats;
+    auto before = jl_wasm_jit_grow_table(0);
     auto status = link(object, symbols, {"fixture_entry"}, code, stats);
     printf("rejection %d expected=%d %s (%s)\n", int(status), int(expected), status_message(status), stats.symbol);
     require(status == expected && code.entries.empty() && code.data == nullptr, "expected unpublished failure");
     require(stats.retired_slots == (expected == Status::Instantiate ? 2 : 0), "unexpected retired slots");
+    require(jl_wasm_jit_grow_table(0) == before + stats.retired_slots, "unexpected table growth");
 }
 
 template<size_t N>
@@ -79,6 +93,9 @@ int main(int argc, char **argv)
     }
     rejected(bytes(wrong_width), symbols, Status::WrongWidth);
     rejected(bytes(unknown_reloc), symbols, Status::Relocation);
+    rejected(bytes(truncated), symbols, Status::BadObject);
+    rejected(bytes(bad_subsection), symbols, Status::BadObject);
+    rejected(bytes(bad_reloc_index), symbols, Status::BadObject);
     const std::vector<char> oversized(ChunkBudget + 1);
     rejected(oversized, symbols, Status::ChunkLimit);
     Symbols unresolved = symbols;
