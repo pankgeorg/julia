@@ -1337,6 +1337,11 @@ JL_DLLEXPORT __attribute__((weak)) uid_t geteuid(void)
     return UV_WASI_SYNTHETIC_ID;
 }
 
+JL_DLLEXPORT __attribute__((weak)) gid_t getgid(void)
+{
+    return UV_WASI_SYNTHETIC_ID;
+}
+
 JL_DLLEXPORT __attribute__((weak)) gid_t getegid(void)
 {
     return UV_WASI_SYNTHETIC_ID;

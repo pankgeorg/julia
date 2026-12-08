@@ -419,18 +419,20 @@ diff --git a/src/unix/core.c b/src/unix/core.c
 index cfd4c7a2..71666891 100644
 --- a/src/unix/core.c
 +++ b/src/unix/core.c
-@@ -40,8 +40,10 @@
+@@ -40,8 +40,12 @@
  #include <limits.h> /* INT_MAX, PATH_MAX, IOV_MAX */
  #include <sys/uio.h> /* writev */
  #include <sys/resource.h> /* getrusage */
-+#if !defined(__wasi__)
++#if defined(__wasi__)
++#include "wasi-host.h"
++#else
  #include <pwd.h>
  #include <grp.h>
 +#endif
  #include <sys/utsname.h>
  #include <sys/time.h>
  #include <time.h> /* clock_gettime */
-@@ -427,6 +429,10 @@ int uv_run(uv_loop_t* loop, uv_run_mode mode) {
+@@ -427,6 +431,10 @@ int uv_run(uv_loop_t* loop, uv_run_mode mode) {
  
      uv__metrics_inc_loop_count(loop);
  
@@ -441,7 +443,7 @@ index cfd4c7a2..71666891 100644
      uv__io_poll(loop, timeout);
  
      /* Process immediate callbacks (e.g. write_cb) a small fixed number of
-@@ -983,7 +989,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
+@@ -983,7 +991,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
    rusage->ru_stime.tv_sec = usage.ru_stime.tv_sec;
    rusage->ru_stime.tv_usec = usage.ru_stime.tv_usec;
  
@@ -450,7 +452,7 @@ index cfd4c7a2..71666891 100644
    rusage->ru_maxrss = usage.ru_maxrss;
    rusage->ru_ixrss = usage.ru_ixrss;
    rusage->ru_idrss = usage.ru_idrss;
-@@ -1157,6 +1163,18 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
+@@ -1157,6 +1165,18 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
    /* No temp environment variables defined */
    #if defined(__ANDROID__)
      buf = "/data/local/tmp";
@@ -469,15 +471,15 @@ index cfd4c7a2..71666891 100644
    #else
      buf = "/tmp";
    #endif
-@@ -1182,6 +1200,35 @@ return_buffer:
+@@ -1182,6 +1202,40 @@ return_buffer:
  }
  
  
 +#if defined(__wasi__)
 +static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
 +  const char username[] = "wasi";
-+  const char* home;
-+  size_t home_size;
++  int home_size;
++  int r;
 +  char* entry;
 +
 +  if (pwd == NULL)
@@ -485,16 +487,21 @@ index cfd4c7a2..71666891 100644
 +  if (uid != UV_WASI_SYNTHETIC_ID)
 +    return UV_ENOENT;
 +
-+  home = getenv("HOME");
-+  if (home == NULL)
-+    home = "/";
-+  home_size = strlen(home) + 1;
++  home_size = uv__wasi_host_io(UV__WASI_OP_HOME, NULL, 0, NULL, 0, 0);
++  if (home_size < 0)
++    return home_size;
 +  entry = uv__malloc(sizeof(username) + home_size);
 +  if (entry == NULL)
 +    return UV_ENOMEM;
++  r = uv__wasi_host_io(UV__WASI_OP_HOME, NULL, 0,
++                       entry + sizeof(username), home_size, 0);
++  if (r != 0) {
++    uv__free(entry);
++    return r;
++  }
 +
 +  pwd->username = memcpy(entry, username, sizeof(username));
-+  pwd->homedir = memcpy(entry + sizeof(username), home, home_size);
++  pwd->homedir = entry + sizeof(username);
 +  pwd->uid = uid;
 +  pwd->gid = UV_WASI_SYNTHETIC_ID;
 +  pwd->shell = NULL;
@@ -505,7 +512,7 @@ index cfd4c7a2..71666891 100644
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1324,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1331,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
  
    return 0;
  }
@@ -536,7 +543,7 @@ index cfd4c7a2..71666891 100644
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1597,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1604,36 @@ int uv_cpumask_size(void) {
  #endif
  }
  
@@ -573,7 +580,7 @@ index cfd4c7a2..71666891 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
  
-@@ -1682,6 +1778,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1785,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
  
    return 0;
  }
@@ -1312,7 +1319,7 @@ new file mode 100644
 index 00000000..3965a896
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,637 @@
+@@ -0,0 +1,640 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1657,7 +1664,10 @@ index 00000000..3965a896
 +  UV__WASI_OP_IFADDRS = 39,
 +  /* see uv__wasi_mcast_req_t -> {} ; multicast membership and interface
 +   * of a datagram socket. */
-+  UV__WASI_OP_MCAST = 40
++  UV__WASI_OP_MCAST = 40,
++  /* Operation 41 is reserved for code installation. */
++  /* {} -> {home as a C string}, or its byte count if res_cap is zero. */
++  UV__WASI_OP_HOME = 42
 +};
 +
 +typedef struct {

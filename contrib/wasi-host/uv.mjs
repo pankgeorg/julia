@@ -31,7 +31,7 @@ const OP = {
   FDINFO: 19, TTY_MODE: 20, TTY_SIZE: 21, SIGNAL: 22, FS_WATCH: 23,
   FS_UNWATCH: 24, SYSINFO: 25, DUP: 26, SHUTDOWN: 27, NREAD: 28, FORGET: 29,
   EVENTS: 30, STAT: 31, CHMOD: 32, CHOWN: 33, ACCESS: 34, STATFS: 35, OPEN: 36,
-  MKDIR: 37, DUP2: 38, IFADDRS: 39, MCAST: 40,
+  MKDIR: 37, DUP2: 38, IFADDRS: 39, MCAST: 40, HOME: 42,
 };
 const PATH_FOLLOW = 1, PATH_EMPTY = 2;
 const OPEN = { READ: 1, WRITE: 2, CREAT: 4, EXCL: 8, TRUNC: 16, DIRECTORY: 32, APPEND: 64, NONBLOCK: 128, SYNC: 256, DSYNC: 512 };
@@ -47,6 +47,7 @@ const ADDR_SIZE = 144;
 const AF = { 0: null, 1: 'inet', 2: 'inet6', 3: 'local' };
 const AF_WIRE = { inet: 1, inet6: 2, local: 3 };
 const NO_ID = 0xffffffff;
+const SYNTHETIC_ID = 65534;
 
 function ipv4Bytes(s) { return s.split('.').map(Number); }
 
@@ -91,6 +92,8 @@ function ipv6String(b) {
 export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd = '/' }) {
   const k = kernel;
   const S = mem.S;
+  const { uid: hostUid, gid: hostGid } = sys.identity();
+  const home = new TextEncoder().encode(env.HOME ?? '/');
   const queue = [];                // events for loop polls, not yet returned
   const watches = new Map();       // fd -> UV__WASI_POLL_* bits
   const results = new Map();       // token -> [Uint8Array] for TAKE
@@ -183,8 +186,8 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     mem.setU64(p + 40, b(st.blksize));
     mem.setU64(p + 48, b(st.blocks));
     mem.setU32(p + 56, Number(st.mode));
-    mem.setU32(p + 60, Number(st.uid));
-    mem.setU32(p + 64, Number(st.gid));
+    mem.setU32(p + 60, Number(st.uid) === hostUid ? SYNTHETIC_ID : Number(st.uid));
+    mem.setU32(p + 64, Number(st.gid) === hostGid ? SYNTHETIC_ID : Number(st.gid));
     mem.setU32(p + 68, 0);
     mem.setU64(p + 72, b(st.atimeNs));
     mem.setU64(p + 80, b(st.mtimeNs));
@@ -192,10 +195,9 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
   };
   // The status of a descriptor that is not a file at the host.
   const streamStat = (d) => {
-    const { uid, gid } = sys.identity();
     const now = BigInt(Date.now()) * 1000000n;
     return { dev: 0, ino: 0, nlink: 1, size: d.nread(), rdev: 0, blksize: 4096, blocks: 0,
-      mode: d.kind === KIND.PIPE ? S_IFIFO | 0o600 : S_IFSOCK | 0o777, uid, gid,
+      mode: d.kind === KIND.PIPE ? S_IFIFO | 0o600 : S_IFSOCK | 0o777, uid: hostUid, gid: hostGid,
       atimeNs: now, mtimeNs: now, ctimeNs: now };
   };
 
@@ -640,8 +642,9 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     [OP.CHOWN](req) {
       const t = pathTarget(req);
       if (typeof t === 'number') return t;
-      const id = (v) => (v === NO_ID ? -1 : v);
-      const uid = id(mem.u32(req + PATH_HDR)), gid = id(mem.u32(req + PATH_HDR + 4));
+      const id = (v, host) => v === NO_ID ? -1 : v === SYNTHETIC_ID ? host : v;
+      const uid = id(mem.u32(req + PATH_HDR), hostUid);
+      const gid = id(mem.u32(req + PATH_HDR + 4), hostGid);
       return guard(() => {
         if (t.desc) {
           const nfd = nativeFd(t.desc);
@@ -729,6 +732,15 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       const p = Number(req);
       const iface = readAddr(p + 8 + 2 * ADDR_SIZE);
       return d.mcast(mem.u32(p + 4), readAddr(p + 8), readAddr(p + 8 + ADDR_SIZE), iface);
+    },
+    [OP.HOME](req, res, token, resCap) {
+      const size = home.length + 1;
+      if (resCap === 0) return size;
+      if (resCap < size) return -E.NOBUFS;
+      const p = Number(res);
+      mem.u8.set(home, p);
+      mem.u8[p + home.length] = 0;
+      return DONE;
     },
   };
 
