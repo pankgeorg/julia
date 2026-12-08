@@ -3,6 +3,7 @@
 #include "check.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <wasi/api.h>
 #ifdef SPAWN_FDS_JULIA_CORE
 #include "julia.h"
@@ -209,6 +210,59 @@ static void check_read_ahead(void) {
   OK("a connection the parent had read from reaches the child with the bytes the parent had not read");
 }
 
+/* Descriptor 6 is the file "0123456789" at position 2; descriptor 7 the
+   same file, opened without O_APPEND and given it afterwards. */
+static int child_files(void) {
+  char buf[2];
+  struct stat st;
+  CHECK_EQ(fcntl(6, F_GETFL) & O_APPEND, 0);
+  CHECK(fcntl(7, F_GETFL) & O_APPEND);
+  CHECK_EQ(pread(6, buf, 2, 4), 2);
+  CHECK(memcmp(buf, "45", 2) == 0);
+  CHECK_EQ(pwrite(6, "x", 1, 0), 1);
+  CHECK_EQ(fsync(6), 0);
+  CHECK_EQ(fdatasync(6), 0);
+  CHECK_EQ(read(6, buf, 1), 1);
+  CHECK_EQ(buf[0], '2');
+  CHECK_EQ(lseek(6, 0, SEEK_CUR), 3);
+  CHECK_EQ(write(7, "Z", 1), 1);
+  CHECK_EQ(fstat(6, &st), 0);
+  CHECK_EQ(st.st_size, 11);
+  CHECK_EQ(close(6), 0);
+  CHECK_EQ(close(7), 0);
+  return 26;
+}
+
+/* A child's regular files keep regular-file operations and status flags;
+   each process has its own position, the child's starting at the
+   parent's. */
+static void check_files(void) {
+  uv_stdio_container_t stdio[8] = {{UV_IGNORE}, {UV_INHERIT_FD, {.file = 1}}, {UV_INHERIT_FD, {.file = 2}}};
+  uv_process_t process;
+  char text[16];
+  int plain = open("spawn-files.txt", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  int tail = open("spawn-files.txt", O_WRONLY);
+  CHECK(plain >= 0 && tail >= 0);
+  CHECK_EQ(write(plain, "0123456789", 10), 10);
+  CHECK_EQ(lseek(plain, 2, SEEK_SET), 2);
+  CHECK_EQ(fcntl(tail, F_SETFL, O_APPEND), 0);
+  stdio[6].flags = stdio[7].flags = UV_INHERIT_FD;
+  stdio[6].data.file = plain;
+  stdio[7].data.file = tail;
+  CHECK_EQ(start("files", stdio, 8, NULL, &process), 0);
+  finish();
+  CHECK_EQ(status, 26);
+  CHECK_EQ(read(plain, text, 1), 1);
+  CHECK_EQ(text[0], '2');
+  CHECK_EQ(write(tail, "!", 1), 1);
+  CHECK_EQ(pread(plain, text, sizeof(text), 0), 12);
+  CHECK(memcmp(text, "x123456789Z!", 12) == 0);
+  CHECK_EQ(close(plain), 0);
+  CHECK_EQ(close(tail), 0);
+  CHECK_EQ(unlink("spawn-files.txt"), 0);
+  OK("inherited regular files keep pread, pwrite, fsync and a later O_APPEND; positions are per process");
+}
+
 static int child(void) {
   char byte;
   errno = 0;
@@ -260,6 +314,7 @@ int main(int argc, char** argv) {
   self = argv[0];
   if (argc > 1 && strcmp(argv[1], "env") == 0) return child_env();
   if (argc > 1 && strcmp(argv[1], "rest") == 0) return child_rest();
+  if (argc > 1 && strcmp(argv[1], "files") == 0) return child_files();
   if (argc > 1) return child();
   check_preopen(3);
   loop = uv_default_loop();
@@ -319,6 +374,7 @@ int main(int argc, char** argv) {
   OK("sparse inherited files, connected sockets, created pipes and relocated preopens");
   check_env();
   check_read_ahead();
+  check_files();
 #ifndef SPAWN_FDS_JULIA_CORE
   CHECK_EQ(uv_loop_close(loop), 0);
 #endif

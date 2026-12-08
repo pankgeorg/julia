@@ -273,6 +273,15 @@ export class Stdio extends Desc {
   nread() { return this.inbox.size; }
 }
 
+// A regular file a child instance was given: the same open file at the
+// host (shared contents and status flags), with its own position, which
+// starts where the parent's was. Descriptors 0 to 2 stay open at the host
+// after the module closes them.
+class InheritedFile extends FileDesc {
+  release() { if (this.nfd > 2) super.release(); }
+  drain() { return Promise.resolve(); }
+}
+
 // A TCP or local stream socket. States: new, bound (a server is listening at
 // the host but connections are not accepted yet), listening, connecting,
 // failed, connected.
@@ -796,6 +805,15 @@ export function nodeSystem({ self = null } = {}) {
         d.canRead = info.read;
         d.canWrite = info.write;
         d.shared = true;
+      } else if (info.file) {
+        d = new InheritedFile({ fs }, nfd, '', FT.FILE, '/', fileId(fs.fstatSync(nfd, { bigint: true })));
+        d.canRead = info.read;
+        d.canWrite = info.write;
+        d.pos = info.pos ?? 0;
+        d.append = info.append;
+        d.nativeAppend = info.nativeAppend;
+        inherited.push(d);
+        return d;
       } else {
         d = new Stdio(kernel, nfd, info);
       }
@@ -858,10 +876,12 @@ export function nodeSystem({ self = null } = {}) {
           readAhead[fd] = d;
         }
         stdio.push(target);
+        const file = d instanceof FileDesc && d.filetype === FT.FILE;
         mapping.push({
           kind: d.kind, filetype: d.filetype, family: d.family, localPath: d.localPath, peerPath: d.peerPath,
           read, write: d.canWrite && fd !== 0,
-          pos: fd > 2 && !d.append ? d.pos : undefined,
+          pos: file || (fd > 2 && !d.append) ? d.pos : undefined,
+          file, append: !!d.append, nativeAppend: !!d.nativeAppend,
         });
       }
       // Another instance starts natively with the host's own environment;

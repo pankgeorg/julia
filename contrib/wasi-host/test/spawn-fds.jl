@@ -75,6 +75,31 @@ end
     end
 end
 
+@testset "Inherited regular files" begin
+    mktempdir() do dir
+        path = joinpath(dir, "log")
+        open(path, "w") do io
+            write(io, "header\n")
+            flush(io)
+            code = """
+                f = Base.Filesystem.File(RawFD(3))
+                print(position(f))
+                write(f, "child\\n")
+                close(f)
+                """
+            @test read(Base.CmdRedirect(`$julia -e $code`, io, 3, false), String) == "7"
+            @test position(io) == 7
+        end
+        @test read(path, String) == "header\nchild\n"
+        open(path, "a") do io
+            code = "f = Base.Filesystem.File(RawFD(3)); write(f, \"appended\\n\"); close(f)"
+            run(Base.CmdRedirect(`$julia -e $code`, io, 3, false))
+            write(io, "parent\n")
+        end
+        @test read(path, String) == "header\nchild\nappended\nparent\n"
+    end
+end
+
 @testset "Child environment and native start-up" begin
     code = """
         native = isfile("/proc/self/environ") ? read("/proc/self/environ", String) : ""

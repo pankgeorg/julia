@@ -81,6 +81,9 @@ export class FileDesc extends Desc {
     this.rootId = rootId ?? id;
     this.pos = 0;
     this.entries = null;
+    // Whether the host descriptor was opened with O_APPEND: the append flag
+    // can also be set later, which the host descriptor does not carry.
+    this.nativeAppend = false;
   }
   read(u8) {
     if (!this.canRead) return -E.BADF;
@@ -95,7 +98,8 @@ export class FileDesc extends Desc {
     if (!this.canWrite) return -E.BADF;
     try {
       if (this.append) {
-        const n = this.sys.fs.writeSync(this.nfd, u8, 0, u8.length, null);
+        const end = this.nativeAppend ? null : Number(this.sys.fs.fstatSync(this.nfd).size);
+        const n = this.sys.fs.writeSync(this.nfd, u8, 0, u8.length, end);
         this.pos = Number(this.sys.fs.fstatSync(this.nfd).size);
         return n;
       }
@@ -272,6 +276,7 @@ export function openAt(sys, d, rel, o, mode) {
   f.canRead = o.read || !o.write;
   f.canWrite = o.write;
   f.append = o.append;
+  f.nativeAppend = o.append;
   f.nonblock = o.nonblock;
   return f;
 }
