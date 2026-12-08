@@ -1310,14 +1310,6 @@ JL_DLLEXPORT __attribute__((weak)) int shm_unlink(const char *name)
     return wasi_unavailable();
 }
 
-JL_DLLEXPORT __attribute__((weak)) int msync(void *addr, size_t length, int flags)
-{
-    (void)addr;
-    (void)length;
-    (void)flags;
-    return wasi_unavailable();
-}
-
 JL_DLLEXPORT __attribute__((weak)) int madvise(void *addr, size_t length, int advice)
 {
     (void)addr;
