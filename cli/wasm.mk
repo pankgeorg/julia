@@ -110,7 +110,10 @@ $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 # Generated BigInt and BigFloat wrappers construct names from the public C APIs.
 wasi_libc_root_decl := $(addprefix $(wasi_work)/,stdio.decl inet.decl)
 wasi_root_decl := $(wasi_libc_root_decl) $(addprefix $(wasi_work)/, \
-	$(addsuffix .decl,$(wasi_c_packages)))
+	$(addsuffix .decl,$(filter-out mpfr,$(wasi_c_packages))) mpfr-api.decl)
+# The WASI C runtime has no floating-point environment for MPFR's long double API.
+$(wasi_work)/mpfr-api.decl: $(wasi_work)/mpfr.decl $(wasi_rules)
+	awk '$$1 !~ /^mpfr_.*_ld(_|$$)/' $< > $@
 wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
