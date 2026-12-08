@@ -718,6 +718,16 @@ STATIC_INLINE uint8_t JL_CONST_FUNC jl_gc_szclass_align8(unsigned sz) JL_NOTSAFE
 #define GC_MAX_SZCLASS (2032-sizeof(void*))
 static_assert(ARRAY_CACHE_ALIGN_THRESHOLD > GC_MAX_SZCLASS, "");
 
+STATIC_INLINE int jl_gc_classify_stock_pools(size_t sz, int *osize) JL_NOTSAFEPOINT
+{
+    if (sz > GC_MAX_SZCLASS)
+        return -1;
+    size_t allocsz = sz + sizeof(jl_taggedvalue_t);
+    int klass = jl_gc_szclass(allocsz);
+    *osize = jl_gc_sizeclasses[klass];
+    return (int)(intptr_t)(&((jl_ptls_t)0)->gc_tls.heap.norm_pools[klass]);
+}
+
 // A GenericMemory whose data fits a GC pool together with its header is allocated as a single
 // object, with the data at this offset. Larger ones get their data from
 // `jl_gc_malloc_genericmemory_data`.

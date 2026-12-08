@@ -23,7 +23,7 @@ void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
 llvm::Expected<std::unique_ptr<llvm::TargetMachine>> createAOTTargetMachine(
     const llvm::Triple &triple, llvm::StringRef cpu, llvm::StringRef features,
     llvm::TargetOptions options, int optlevel);
-AOTOutputs emitImageMember(llvm::Module &M, llvm::TargetMachine &TM, int optlevel,
-                           bool bitcode, bool object, bool assembly);
+llvm::Expected<AOTOutputs> emitImageMember(llvm::Module &M, llvm::TargetMachine &TM, int optlevel,
+                                          bool bitcode, bool object, bool assembly);
 
 #endif

@@ -1590,21 +1590,26 @@ static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
     MPM.run(M, AM.MAM);
 }
 
-static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_)
+static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_, bool standalone)
 {
     raw_svector_ostream OS(buf);
     legacy::PassManager emitter;
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
-    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
-        report_fatal_error(asm_ ? "target cannot emit assembly" : "target cannot emit objects");
+    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false)) {
+        if (standalone)
+            return createStringError(inconvertibleErrorCode(), asm_ ? "target cannot emit assembly" : "target cannot emit objects");
+        jl_safe_printf("ERROR: target does not support generation of %s files\n",
+                       asm_ ? "assembly" : "object");
+    }
     emitter.run(M);
+    return Error::success();
 }
 
 // Perform the actual optimization and emission of the output files
-static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
+static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
         bool unopt, bool opt, bool obj, bool asm_, int optlevel,
-        const OptimizationOptions &options) {
+        const OptimizationOptions &options, bool standalone) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
     auto TM = std::unique_ptr<TargetMachine>(
@@ -1709,19 +1714,16 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         timers.obj.startTimer();
         TimeTraceScope EmitScope("AOT Emit Object", M.getModuleIdentifier());
         // WebAssembly emission records target features in the input module.
-        if (asm_ && M.getTargetTriple().isWasm()) {
-            auto objectModule = CloneModule(M);
-            emit_native(*objectModule, *TM, out.obj, false);
-        }
-        else {
-            emit_native(M, *TM, out.obj, false);
-        }
+        auto objectModule = asm_ && M.getTargetTriple().isWasm() ? CloneModule(M) : nullptr;
+        if (auto error = emit_native(objectModule ? *objectModule : M, *TM, out.obj, false, standalone))
+            return std::move(error);
         timers.obj.stopTimer();
     }
 
     if (asm_) {
         timers.asm_.startTimer();
-        emit_native(M, *TM, out.asm_, true);
+        if (auto error = emit_native(M, *TM, out.asm_, true, standalone))
+            return std::move(error);
         timers.asm_.stopTimer();
     }
 
@@ -1735,15 +1737,15 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &TM, ShardTimers &tim
     options.sanitize_memory = jl_options.target_sanitize_memory;
     options.sanitize_thread = jl_options.target_sanitize_thread;
     options.sanitize_address = jl_options.target_sanitize_address;
-    return add_output_impl(M, TM, timers, unopt, opt, obj, asm_, jl_options.opt_level, options);
+    return cantFail(add_output_impl(M, TM, timers, unopt, opt, obj, asm_, jl_options.opt_level, options, false));
 }
 
-AOTOutputs emitImageMember(Module &M, TargetMachine &TM, int optlevel,
-                           bool bitcode, bool object, bool assembly)
+Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
+                                    bool bitcode, bool object, bool assembly)
 {
     ShardTimers timers;
     return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
-                           OptimizationOptions::defaults(true, true));
+                           OptimizationOptions::defaults(true, true), true);
 }
 
 // serialize module to bitcode
