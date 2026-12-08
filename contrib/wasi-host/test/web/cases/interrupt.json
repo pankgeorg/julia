@@ -1,0 +1,65 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia",
+   "-e",
+   "Base.exit_on_sigint(false); function f(); println(\"spinning\"); try; i = 0; while true; i += 1; end; catch e; println(typeof(e)); end; println(\"after\"); end; f(); f()"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "dirs": [
+   "/home/web",
+   "/tmp"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "spinning\n",
+   "timeout": 600
+  },
+  {
+   "sleep": 3
+  },
+  {
+   "interrupt": true
+  },
+  {
+   "expect": "InterruptException\nafter\n",
+   "timeout": 60
+  },
+  {
+   "expect": "spinning\n",
+   "timeout": 60
+  },
+  {
+   "sleep": 2
+  },
+  {
+   "interrupt": true
+  },
+  {
+   "expect": "InterruptException\nafter\n",
+   "timeout": 60
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

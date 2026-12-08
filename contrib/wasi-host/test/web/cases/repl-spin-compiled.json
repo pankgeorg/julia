@@ -1,0 +1,56 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp",
+   "TERM": "xterm-256color"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "dirs": [
+   "/home/web",
+   "/tmp"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   }
+  ],
+  "terminal": {
+   "cols": 80,
+   "rows": 24
+  }
+ },
+ "steps": [
+  {
+   "expect": "julia> ",
+   "timeout": 300
+  },
+  {
+   "sleep": 3
+  },
+  {
+   "send": "Main.W1Spin.spin()\r"
+  },
+  {
+   "sleep": 5
+  },
+  {
+   "send": "\u0003"
+  },
+  {
+   "expect": "InterruptException",
+   "timeout": 20
+  }
+ ]
+}

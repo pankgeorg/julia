@@ -1,0 +1,47 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia",
+   "--compiled-modules=existing",
+   "/home/web/services.jl",
+   "a1",
+   "a2"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "dirs": [
+   "/home/web",
+   "/tmp"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   },
+   {
+    "path": "/home/web/services.jl",
+    "url": "/h/test/web/services.jl"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "SERVICES DONE",
+   "timeout": 600
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}
