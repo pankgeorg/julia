@@ -46,13 +46,17 @@ call_arg1(f, x::Word{1}) = ccall(f, UInt32, (Word{1},), x)
 call_arg2(f, x::Word{2}) = ccall(f, UInt32, (Word{2},), x)
 call_ret(f) = ccall(f, Word{3}, ())
 
+Core.eval(CallbackTypes, :(string_n(n::Integer) = $(Expr(:foreigncall, QuoteNode(:jl_alloc_string),
+    Ref{String}, Core.svec(UInt), 0, QuoteNode((:ccall, 0x04ee, false)), :(Base.convert(UInt, n))))))
+
 function call_variadic()
     s = ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), "variadic positive: %d\n")
     return ccall((:printf, "libc"), Base.Cint, (Ptr{UInt8}, Base.Cint...), s, Base.Cint(42))
 end
 
 const templates = ((make_ref, Tuple{Tag{Int32}}), (make_boxed_ref, Tuple{Tag{Box{Int32}}}),
-                   (make_arg, Tuple{Tag{Word{1}}}), (make_ret, Tuple{UInt8,Tag{Word{3}}}))
+                   (make_arg, Tuple{Tag{Word{1}}}), (make_ret, Tuple{UInt8,Tag{Word{3}}}),
+                   (string_n, Tuple{UInt}))
 const specializations = (
     Tuple{typeof(make_ref),Tag{Int64}}, Tuple{typeof(make_arg),Tag{Word{2}}},
     Tuple{typeof(make_ret),Int32,Tag{Word{3}}},

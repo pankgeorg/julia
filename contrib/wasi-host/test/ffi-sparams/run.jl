@@ -2,7 +2,7 @@
 
 using .CallbackTypes: Box, HoldsBox, Tag, Word, word, bits, make_ref, make_boxed_ref, make_arg, make_ret,
     call_ref32, call_ref64, call_ref_any, call_ref_box, call_ref_holds_box, call_arg1, call_arg2,
-    call_ret, call_variadic
+    call_ret, call_variadic, string_n
 
 @assert ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
 let world = ccall(:jl_get_world_counter, UInt, ())
@@ -39,5 +39,6 @@ let ref32 = make_ref(Tag{Int32}()), ref64 = make_ref(Tag{Int64}()), refany = mak
         ccall(:jl_gc_collect, Cvoid, (Base.Cint,), 1)
     end
 end
+@assert Core.sizeof(string_n(UInt(3))) == 3
 @assert call_variadic() > 0
 Core.println("compiled callback types: ok")
