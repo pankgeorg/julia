@@ -1,10 +1,11 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
+#if defined(__wasi__) && defined(JL_NO_LLVM)
 #include "platform.h"
-
-#ifndef JL_NO_LLVM
+#else
 #include <llvm/Config/llvm-config.h>
 #include "julia_assert.h"
+#include "platform.h"
 
 // The LLVM version used, JL_LLVM_VERSION, is represented as a 5-digit integer
 // of the form ABBCC, where A is the major version, B is minor, and C is patch.

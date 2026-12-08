@@ -1,0 +1,122 @@
+# Emitting a code image on a host
+
+`make julia-image` builds an opt-in tool in `usr/bin` with the host's LLVM-enabled Julia build.
+It is excluded from `make install`.
+The tool links the AOT pipeline and backend emission code into the executable.
+It initializes LLVM without starting Julia or creating a JIT. Native replay is
+tested on AArch64 Linux with the default AOT compiler settings. WebAssembly emission requires
+the WebAssembly backend in the host LLVM build.
+
+```sh
+contrib/wasm-runtime-layout.sh llvm-ar wasm-ld node wasm32 libjulia-internal.a > runtime-layout.txt
+julia-image emit --runtime-layout runtime-layout.txt --heap input.ji wasm32-wasip1 generic '+exception-handling,+tail-call' 2 1 input.a image object bitcode
+julia-image verify image/manifest.json
+contrib/link-wasm-image.sh julia-image wasm-ld wasm32 runtime-layout.txt image/manifest.json image.o
+```
+
+The `emit` arguments are the triple, CPU, LLVM feature string, optimization level (0–3),
+debug level (0–2), input archive, new output directory and one or more output kinds
+(`object`, `bitcode`, `assembly`). Write `-` for an empty feature string. The supported cross
+triples are wasm32 and wasm64 WASI preview 1. Use the same LLVM version, optimization level, debug level and resolved target profile as the
+producer. WebAssembly emission uses
+static relocation, the small code model, standard WebAssembly exception handling, SjLj and
+tail calls.
+
+WASI emission requires `--runtime-layout FILE`. Generate this file from the exact target runtime
+release archive selected for the final link. The script extracts the archive's layout object,
+links it as a small module and calls the same fingerprint function used by the runtime's startup
+check. The module needs no imports
+or Julia initialization. Use a Node version with memory64 support for a wasm64 runtime.
+Native replay omits this option.
+
+Use the self-contained `--output-unopt-bc` archive from `jl_dump_native`. Its order is
+`text_unopt#0.bc` through `text_unopt#N.bc`, then `metadata_unopt.bc` and `sysimg_unopt.bc`.
+The producer assigns fvar and gvar ordinals, preannotates multiversioning and partitions the
+text before writing the archive. Every WebAssembly member carries the target triple, Julia
+IR DataLayout, runtime-layout record and matching CPU/features, and a `julia.image.checksum`
+flag equal to the checksum of the heap written with it. WASI requires the heap written
+separately, as raw bytes: use `--output-unopt-bc` together with `--output-ji` and
+`--compress-sysimage=no`, and pass the `.ji` file to `--heap`. `sysimg` then carries a 32-bit
+`jl_system_image_checksum`, `jl_image_unpack` pointing to `jl_image_unpack_split`, and
+declarations of `jl_system_image_data`, with the alignment the heap needs, and of a
+target-word-sized `jl_system_image_size`. A statically linked WASI runtime links the heap into
+the module as data, so its split unpacker takes the heap from those two symbols. The tool checks
+that the heap's header is one the target runtime reads (image format version, byte order, pointer
+size, operating system, architecture, Julia version, GC ABI, split flag, payload bounds and the
+payload start at the alignment the runtime requires), recomputes its checksum, which must equal
+every member's flag, and emits it as a last member, `heap.o`, that defines both symbols at the
+alignment `sysimg` declares, which must be at least that required alignment.
+
+The tool validates the full archive before generating outputs. It stages the results next to the
+destination and publishes the directory with one rename after emission and verification succeed.
+WASI object output includes `manifest.json`. Version 3 has a `header` with the normalized target
+triple, pointer width in bits, a 16-digit hexadecimal runtime-layout fingerprint, codegen profile,
+tool version, LLVM version, and lowercase `producer_input_sha256`. That digest covers the bytes
+`julia-image-input-set-v1` followed by LF and, for each bitcode member in order, the member's
+basename and contents, then the name `sysimg.ji` and the heap's contents. Each of those two fields is prefixed by its byte count as a little-endian
+unsigned 64-bit integer. The `members` array holds the object basenames and lowercase SHA-256
+digests in archive order, followed by `heap.o` with `kind` `raw` and the heap's size, SHA-256
+and alignment. Each object carries a `julia.image.member` custom section containing
+its zero-based index, total member count and the compact header JSON, joined by `:` and terminated
+by LF. This puts the same producer digest in each object and the manifest.
+
+The verifier checks the ordered filenames and hashes, the per-object header binding and the
+priority-zero constructor's fingerprint. It also checks that `sysimg` defines the checksum and
+the unpacker relocation to the split unpacker and not the heap, and that `heap.o` defines the
+heap at exactly the manifest's alignment, which must be at least the runtime's, with the
+manifest's size and SHA-256. On success it prints the verified basenames in linker order. The link
+script also compares the manifest's architecture and fingerprint with the selected runtime.
+It passes the verified members in order to `wasm-ld -r` and publishes the relocatable result
+as an input to the final link with the runtime and imports.
+
+Keep the image symbols and constructors reachable in the final link. Before restoring
+Julia state, the loader must run WASI startup (or reactor initialization) so the constructors
+compare the recorded layout against the linked runtime. Carry the producer input digest into
+the trusted final-link record and associate it with the verified manifest and the digest of
+the final wasm module. The heap object registers with the same startup check as the code
+objects, so a heap from another producer run is rejected before restore. Startup then checks the
+linked heap itself before restoring it: the header as `jl_read_verify_header` reads it, the split
+flag, a payload that ends exactly at the linked size and starts, like the linked data, at the
+alignment the serializer laid it out for, and the payload's CRC-32C recomputed over the linked
+bytes against the checksum the code was compiled with.
+
+## Building the WASI Compiler seed
+
+Build `julia-image` on the host with `make julia-image` in a separate native Julia build.
+Configure a WASI build directory with `make O=/absolute/path/to/wasm-build configure` and
+put these settings in that directory's `Make.user`:
+
+```make
+XC_HOST := wasm32-wasip1
+JULIACODEGEN := LLVM
+WASI_TOOLCHAIN_BINDIR := /path/to/llvm/bin
+WASI_SYSROOT := /path/to/wasi-sysroot
+LLVM_HOST_TABLEGEN := /path/to/host/llvm-tblgen
+WASI_NODE := /path/to/node24
+WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
+```
+
+Use a distinct build directory with `XC_HOST := wasm64-wasip1` for wasm64. The SDK
+needs the target libc, C++ runtime, compiler-rt and WASI emulation archives. Use matching
+LLVM tools, including native TableGen. The seed rules use GNU Make 4.3 or later.
+
+Run `make -C /absolute/path/to/wasm-build julia-wasm-seed` to build the dependencies and
+`usr/bin/julia-build.wasm`, interpret `Base_compiler.jl` without pre-inference, and emit the
+seed. For a release build, `cli/wasm-release/stage0` contains the guest's `stage.a` and
+`stage.ji`, the verified `emitted/manifest.json` and its members, and the linked `julia.wasm`.
+The linked module carries the Compiler definitions and can produce the next stage.
+`make check-wasm-seed` boots it and runs a small interpreted program.
+
+`WASI_RUNNER` is the command prefix for running a module and its Julia arguments from
+the source tree's `base` directory. By default it uses `WASI_NODE` with
+`contrib/wasi-host/run.mjs`, 16 MiB engine and JSPI stacks, an identity preopen of `/`,
+and `JULIA_NUM_THREADS=1`. Override the entire prefix to use other host flags or
+mounts. Guest paths passed by Make are absolute and need corresponding preopens.
+`WASI_IMAGE_FEATURES` selects features for the guest and host emission. The guest's
+`native` CPU maps to LLVM's `generic` WASI target.
+`WASI_IMAGE_GUEST_FLAGS` adds Julia options, such as a heap-size hint.
+`WASI_IMAGE_OPTLEVEL` sets the host emission optimization level.
+
+The seed is a bootstrap image with a partial Base. A full command installation
+requires the final system image. The compiler-free WASI link and install rules
+accept a manifest via `WASI_IMAGE_MANIFEST` in a separate `JULIACODEGEN=none` build.
