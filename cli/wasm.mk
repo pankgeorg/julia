@@ -107,9 +107,12 @@ $(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sou
 $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $(wasi_work)/roots.sources > $@
-$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_work)/stdio.decl $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
+# Generated BigInt and BigFloat wrappers construct names from the public C APIs.
+wasi_root_decl := $(wasi_work)/stdio.decl
+wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
+$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
-		--root-declarations $(wasi_work)/stdio.decl > $@
+		--root-declarations $(wasi_root_decl) --numeric-sources $(wasi_numeric_sources) > $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \
