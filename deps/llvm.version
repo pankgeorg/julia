@@ -10,6 +10,8 @@ LLVM_VER := 23.1.4
 LLVM_BRANCH=julia-23.1.4-2
 # Git ref in `LLVM_GIT_URL` repository
 LLVM_SHA1=julia-23.1.4-2
+# Commit behind LLVM_SHA1, used for the bitcode producer string in source tarballs.
+LLVM_WASI_VC_REVISION := 998dcd33d849921c6d45fba9ae02d89401bc51b3
 
 ## Following options are used to automatically fetch patchset from Julia's fork.  This is
 ## useful if you want to build an external LLVM while still applying Julia's patches.
