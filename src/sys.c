@@ -1244,6 +1244,13 @@ void jl_init_rand(void)
 // POSIX functions that Base and the runtime call by name and that the WASI C
 // library does not define. Weak, so that a C library defining them prevails.
 
+extern int uv__wasi_mkstemp(char *path);
+
+JL_DLLEXPORT __attribute__((weak)) int mkstemp(char *path)
+{
+    return uv__wasi_mkstemp(path);
+}
+
 // WASI has no user database: the module runs as user 0.
 JL_DLLEXPORT __attribute__((weak)) uid_t getuid(void)
 {

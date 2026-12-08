@@ -437,7 +437,21 @@ index cfd4c7a2..71666891 100644
    rusage->ru_maxrss = usage.ru_maxrss;
    rusage->ru_ixrss = usage.ru_ixrss;
    rusage->ru_idrss = usage.ru_idrss;
-@@ -1182,6 +1188,11 @@ return_buffer:
+@@ -1157,6 +1163,13 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
+   /* No temp environment variables defined */
+   #if defined(__ANDROID__)
+     buf = "/data/local/tmp";
++  #elif defined(__wasi__)
++    {
++      struct stat st;
++      if (stat("/tmp", &st) != 0 || !S_ISDIR(st.st_mode))
++        return uv_cwd(buffer, size);
++    }
++    buf = "/tmp";
+   #else
+     buf = "/tmp";
+   #endif
+@@ -1182,6 +1195,11 @@ return_buffer:
  }
  
  
@@ -449,7 +463,7 @@ index cfd4c7a2..71666891 100644
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1288,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1295,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
  
    return 0;
  }
@@ -462,7 +476,7 @@ index cfd4c7a2..71666891 100644
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1543,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1550,36 @@ int uv_cpumask_size(void) {
  #endif
  }
  
@@ -499,7 +513,7 @@ index cfd4c7a2..71666891 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
  
-@@ -1682,6 +1724,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1731,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
  
    return 0;
  }
