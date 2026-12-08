@@ -7730,7 +7730,7 @@ static std::string get_function_name(bool specsig, bool needsparams, const char 
 }
 
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
-        Module *M, jl_codegen_output_t &out) JL_CANSAFEPOINT;
+        Module *M, jl_codegen_output_t &out, bool callptr_sig = false) JL_CANSAFEPOINT;
 
 Function *get_or_emit_fptr1(StringRef preal_decl, Module *M)
 {
@@ -8837,11 +8837,14 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 
 // generate a julia-callable function that calls f (AKA lam)
 // if is_opaque_closure, then generate the OC invoke, rather than a real invoke
+// callptr_sig: the wrapper has the type of jl_callptr_t (with the CodeInstance, unused)
+// rather than that of jl_fptr_args_t.
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
-        Module *M, jl_codegen_output_t &out)
+        Module *M, jl_codegen_output_t &out, bool callptr_sig)
 {
     ++GeneratedInvokeWrappers;
-    Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, funcName, M);
+    Function *w = Function::Create(callptr_sig ? get_func2_sig(M->getContext()) : get_func_sig(M->getContext()),
+                                   GlobalVariable::ExternalLinkage, funcName, M);
     jl_init_function(w, out);
     jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
@@ -8851,7 +8854,8 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
     Value *funcArg = &*AI++;
     Value *argArray = &*AI++;
     Value *argCount = &*AI++; (void)argCount; // unused
-    //Value *mfunc = &*AI++; (void)mfunc; // unused
+    if (callptr_sig)
+        ++AI; // the CodeInstance, unused
     assert(AI == w->arg_end());
 
     jl_codectx_t ctx(out);
@@ -9477,9 +9481,11 @@ static jl_llvm_functions_t
 
         declarations.invoke_api = JL_INVOKE_SPECSIG;
         auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name);
+        // The runtime calls `invoke` as jl_callptr_t; a WebAssembly indirect call must
+        // have the callee's exact type.
         gen_invoke_wrapper(lam, abi, jlrettype, jlrettype, returninfo, retarg,
                            ctx.is_opaque_closure, invoke_name, M,
-                           ctx.emission_context);
+                           ctx.emission_context, ctx.emission_context.TargetTriple.isWasm());
         declarations.invoke = M->getFunction(invoke_name);
         // TODO: add attributes: maybe_mark_argument_dereferenceable(Arg, argType)
         // TODO: add attributes: dereferenceable<sizeof(void*) * nreq>
