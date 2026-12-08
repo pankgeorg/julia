@@ -56,10 +56,9 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
 
 ifeq ($(OS),WASI)
 STDLIBS_EXT := $(filter-out SuiteSparse SparseArrays,$(STDLIBS_EXT))
-LinearAlgebra_PATCH := $(SRCDIR)/patches/linearalgebra-fixed-blas.patch
 endif
 
-$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$($(module)_PATCH))))
+$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(and $(filter WASI,$(OS)),$(filter LinearAlgebra,$(module))),$(SRCDIR)/patches/linearalgebra-fixed-blas.patch))))
 
 ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
 $(error ERROR duplicated STDLIBS in list)
@@ -83,6 +82,16 @@ endif
 endif
 
 getall get: $(addprefix get-, $(STDLIBS_EXT) $(JLL_NAMES))
+
+ifeq ($(OS),WASI)
+install: remove-excluded-stdlibs
+.PHONY: remove-excluded-stdlibs
+remove-excluded-stdlibs:
+	@for module in OpenBLAS_jll libblastrampoline_jll SuiteSparse_jll SuiteSparse SparseArrays; do \
+		rm -rf "$(build_datarootdir)/julia/stdlib/$(VERSDIR)/$$module" \
+			"$(build_prefix)/manifest/$(VERSDIR)/$$module" || exit; \
+	done
+endif
 
 install: version-check $(addprefix install-, $(STDLIBS_EXT) $(JLL_NAMES)) $(STDLIBS_LINK_TARGETS) remove-gpl-libs
 .PHONY: version-check

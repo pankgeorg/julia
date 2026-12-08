@@ -13,7 +13,7 @@ endef
 $(foreach pin,$(shell awk 'NF >= 5 && $$1 != "\043" { print $$2 "|" $$4 "|" $$6 }' $(PUREBLAS_PINS)),\
 	$(eval $(call pureblas-source,$(word 1,$(subst |, ,$(pin))),$(word 2,$(subst |, ,$(pin))),$(word 3,$(subst |, ,$(pin))))))
 
-$(PUREBLAS_STAGE)/Manifest.toml: $(SRCDIR)/pureblas.mk $(wildcard $(PUREBLAS_FILES)/*) $(PUREBLAS_ARCHIVES)
+$(PUREBLAS_STAGE)/Manifest.toml: $(SRCDIR)/pureblas.mk $(SRCDIR)/tools/verify-git-tree.py $(wildcard $(PUREBLAS_FILES)/*) $(PUREBLAS_ARCHIVES)
 	$(PYTHON) "$(PUREBLAS_FILES)/stage.py" "$(SRCCACHE)/pureblas" "$(PUREBLAS_STAGE)"
 
 UNINSTALL_pureblas := pureblas pureblas-uninstaller $(PUREBLAS_STAGE)
