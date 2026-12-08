@@ -46,7 +46,7 @@ wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
 wasi_image_dir := $(dir $(wasi_manifest))
 $(wasi_work)/runtime-layout.txt: $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh \
 		$(wasi_work)/image-config $(wasi_image_tools)
-	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< > $@.tmp
+	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< $(WASI_MODE) > $@.tmp
 	mv $@.tmp $@
 $(wasi_image): $(wasi_manifest) $(wasi_image_dir) $(wildcard $(wasi_image_dir)*.o) \
 		$(wasi_work)/runtime-layout.txt $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
