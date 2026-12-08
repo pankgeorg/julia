@@ -340,7 +340,9 @@ function validate_sharedmemory_args(name::AbstractString, size::Integer, readonl
         throw(ArgumentError("Size of SharedMemory files must be greater than 0."))
 end
 
-function check_can_grow(io::IO, szfile::Csize_t, readonly::Bool, grow::Bool)
+const FileSize = Sys.KERNEL === :WASI ? UInt64 : Csize_t
+
+function check_can_grow(io::IO, szfile::FileSize, readonly::Bool, grow::Bool)
     requestedSizeLarger = szfile > filesize(io)
     if requestedSizeLarger
         readonly && throw(ArgumentError("unable to increase file size to $szfile due to read-only permissions"))
@@ -448,7 +450,7 @@ function mmap(io::IO,
     mmaplen = (offset - offset_page) + len
 
     file_desc = gethandle(io)
-    szfile = convert(Csize_t, checked_add_offset(len, offset))
+    szfile = convert(FileSize, checked_add_offset(len, offset))
 
     io isa SharedMemory && io.ismapped &&
         throw(ArgumentError("SharedMemory is single-use; this object has already been mapped"))
@@ -461,6 +463,14 @@ function mmap(io::IO,
             check_can_grow(io, szfile, readonly, grow) && grow!(io, offset, len)
             ptr = ccall(:jl_mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, OS_HANDLE, Int64),
                 C_NULL, mmaplen, prot, flags, file_desc, offset_page)
+            @static if Sys.KERNEL === :WASI
+                if reinterpret(Int, ptr) == -1
+                    err = Base.Libc.errno()
+                    if err == -Base.UV_ENOMEM
+                        throw(IOError("Failed to create memory map: WASI copies the full mapping into linear memory, with a second copy for shared writes", err))
+                    end
+                end
+            end
             systemerror(:mmap, reinterpret(Int, ptr) == -1)
         else
             readonly = isreadonly(io)
