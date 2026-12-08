@@ -1,5 +1,7 @@
 ; This file is a part of Julia. License is MIT: https://julialang.org/license
 
+; REQUIRES: webassembly, runtime-layout-tools
+
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures,CheckJuliaRuntimeLayout,function(AllocOpt),RemoveNI,function(LateLowerGCFrame,FinalLowerGC),LowerPTLSPass<imaging>,RemoveJuliaAddrspaces,function(DemoteFloat16)' -S %s -o %t.ll
 ; RUN: FileCheck %s < %t.ll
 ; RUN: llc -filetype=obj -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.ll -o %t.o
@@ -18,7 +20,7 @@
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='LowerPTLSPass<no-imaging>' -S %s | FileCheck %s --check-prefix=NOIMAGE
 
-; The layout constants were measured with Inputs/runtime-layout.c compiled for wasm32-unknown-wasip1.
+; The layout constants were measured with contrib/runtime-layout.c compiled for wasm32-unknown-wasip1.
 target triple = "wasm32-unknown-wasip1"
 target datalayout = "e-m:e-p:32:32-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:11:12:13:20"
 
