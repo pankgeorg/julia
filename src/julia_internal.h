@@ -1618,16 +1618,15 @@ void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOT
 // page, and the engine's stack of its execution, which wasm cannot see and
 // whose exhaustion unwinds every frame without running a handler. The linear
 // stack meters both: the limit lies `jl_wasm_stack_span` bytes below the top
-// of the task's linear stack, the engine's stack less JL_WASM_ENGINE_RESERVE
-// (task.c), and every function that can recur takes at least as much linear
-// stack as the engine frames it brings to the cycle: compiled code by the size
-// of its frame record (wasm-frames.cpp), runtime functions on
-// a cycle with frames that do not meter themselves by JL_WASM_ENGINE_FRAME.
-// The engine stack in use when the linear stack reaches the limit is then at
-// most the span plus what was in use when the task's linear stack was empty,
-// plus the frames entered since the last check, which the reserve covers with
-// what raising the error takes. JL_STACK_LIMIT_RESERVE is linear stack below
-// the limit for the same purpose.
+// of the task's linear stack, the engine's stack less a reserve (task.c), and
+// every function that can recur takes at least as much linear stack as the
+// engine frames it brings to the cycle: compiled code by the size of its frame
+// record (wasm-frames.cpp), runtime functions on a cycle with frames that do
+// not meter themselves by JL_WASM_ENGINE_FRAME. The engine stack in use when
+// the linear stack reaches the limit is then at most the span plus what was in
+// use when the task's linear stack was empty, plus the frames entered since
+// the last check, which the reserve covers with what raising the error takes.
+// JL_STACK_LIMIT_RESERVE is linear stack below the limit for the same purpose.
 #define JL_STACK_LIMIT_RESERVE (64*1024)
 extern size_t jl_wasm_stack_span;
 // ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)

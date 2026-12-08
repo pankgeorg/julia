@@ -1656,24 +1656,51 @@ JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *s
     jl_wasm_execution_loop(self);
 }
 
-// Each execution's engine stack, as the host gives it (wasm-host.h), less
-// what is kept for the frames entered since the last check and for raising
-// the error, is the linear stack a task may use (julia_internal.h); half of it
-// when the stack is small.
+// The linear stack a task may use (julia_internal.h) is its execution's
+// engine stack, as the host gives it (wasm-host.h), less a reserve, or half of
+// the engine stack when that is less than twice the reserve. When the check
+// before a frame fails, the engine stack in use is at most what the linear
+// stack accounts for plus the frames entered since the last check that
+// passed, and raising the error takes more. The reserve covers both: the
+// largest such step of compiled code, which each image object registers
+// (wasm-frames.cpp), and JL_WASM_ENGINE_RESERVE, for the runtime's own steps
+// (each at most a metered frame, JL_WASM_ENGINE_FRAME) and the runtime's work
+// between two checks, raising the error included.
 #define JL_WASM_ENGINE_STACK_DEFAULT ((size_t)984 * 1024)
 #define JL_WASM_ENGINE_STACK_MIN ((size_t)64 * 1024)
 #define JL_WASM_ENGINE_STACK_MAX ((size_t)1 << 30)
 #define JL_WASM_ENGINE_RESERVE ((size_t)64 * 1024)
-#define JL_WASM_STACK_SPAN(bytes) \
-    ((bytes) >= 2 * JL_WASM_ENGINE_RESERVE ? (bytes) - JL_WASM_ENGINE_RESERVE : (bytes) / 2)
-size_t jl_wasm_stack_span = JL_WASM_STACK_SPAN(JL_WASM_ENGINE_STACK_DEFAULT);
+static size_t jl_wasm_engine_stack = JL_WASM_ENGINE_STACK_DEFAULT;
+static size_t jl_wasm_engine_step, jl_wasm_engine_step_out;
+size_t jl_wasm_stack_span = JL_WASM_ENGINE_STACK_DEFAULT - JL_WASM_ENGINE_RESERVE;
 
 JL_DLLEXPORT char *jl_wasm_stack_limit;
 
+static void jl_wasm_update_stack_span(void) JL_NOTSAFEPOINT
+{
+    size_t bytes = jl_wasm_engine_stack;
+    size_t reserve = JL_WASM_ENGINE_RESERVE + jl_wasm_engine_step + jl_wasm_engine_step_out;
+    jl_wasm_stack_span = bytes >= 2 * reserve ? bytes - reserve : bytes / 2;
+}
+
 JL_WASM_HOST_EXPORT("engine_stack") void jl_wasm_set_engine_stack(size_t bytes)
 {
-    if (bytes >= JL_WASM_ENGINE_STACK_MIN && bytes <= JL_WASM_ENGINE_STACK_MAX)
-        jl_wasm_stack_span = JL_WASM_STACK_SPAN(bytes);
+    if (bytes >= JL_WASM_ENGINE_STACK_MIN && bytes <= JL_WASM_ENGINE_STACK_MAX) {
+        jl_wasm_engine_stack = bytes;
+        jl_wasm_update_stack_span();
+    }
+}
+
+// `step`: the most engine stack the frames an object's functions enter
+// between two checks take; `step_out`: the most its functions without a check
+// take before the runtime's dispatch leaves the object (wasm-frames.cpp).
+JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_NOTSAFEPOINT
+{
+    if (step > jl_wasm_engine_step)
+        jl_wasm_engine_step = step;
+    if (step_out > jl_wasm_engine_step_out)
+        jl_wasm_engine_step_out = step_out;
+    jl_wasm_update_stack_span();
 }
 
 // Compiled code calls jl_wasm_stack_check before it writes to its linear frame

@@ -3,6 +3,7 @@
 #include "llvm-version.h"
 
 #include <llvm/ADT/StringMap.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Object/Wasm.h>
@@ -10,6 +11,9 @@
 #include <llvm/Support/MathExtras.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
+
+#include <functional>
 
 #include "aotcompile.h"
 
@@ -19,21 +23,29 @@ using namespace llvm;
 // on a stack of their own that the module cannot see, and exhausting it
 // unwinds every frame without running a handler (wasm-host.h). The runtime
 // keeps each task's linear stack within the engine stack it was told of, less
-// a reserve (julia_internal.h), and so keeps the engine stack within it as
-// long as every function that can recur takes at least as much linear stack as
-// the engine frames it brings to the cycle. Each function F with a frame
-// record (codegen.cpp) is therefore given a linear frame of at least
+// a reserve (task.c), and so keeps the engine stack within it as long as
+// every function that can recur takes at least as much linear stack as the
+// engine frames it brings to the cycle. Each function F with a frame record
+// (codegen.cpp) is therefore given a linear frame of at least
 //   engine(F) + JL_WASM_DISPATCH_ENGINE (if F calls the runtime or calls
-//   indirectly) + its entry
+//   indirectly) + entry(F)
 // bytes: its own engine frame, the runtime's dispatch it may call
-// (jl_apply_generic, jl_invoke, jl_invoke_oc), and the largest engine frame of
-// what may call it from the runtime's dispatch: a function of the same object
-// without a record that calls it (a jlcall wrapper), or, if the runtime may
-// hold its address, jl_fptr_args or jl_fptr_sparam (JL_WASM_ENTRY_ENGINE). The
-// two constants bound those runtime functions' engine frames by the same
-// estimate. Runtime functions that call back into Julia by any other path
-// meter their own frames and the dispatch they make (JL_WASM_ENGINE_FRAME in
-// julia_internal.h).
+// (jl_apply_generic, jl_invoke, jl_invoke_oc), and the most engine stack the
+// frames that lead to F without checking take: a chain of functions of the
+// same object without a record that call it (jlcall wrappers, adapters), or,
+// if the runtime may hold its address, jl_fptr_args or jl_fptr_sparam
+// (JL_WASM_ENTRY_ENGINE). The two constants bound those runtime functions'
+// engine frames by the same estimate. Runtime functions that call back into
+// Julia by any other path meter their own frames and the dispatch they make
+// (JL_WASM_ENGINE_FRAME in julia_internal.h).
+// A function's check runs after the engine has allocated its frame, so the
+// engine stack can exceed what the linear stack accounts for by the frames
+// entered since the last check that passed: engine(F) + entry(F) for any F,
+// recorded or not, plus, where a function without a record calls the runtime's
+// dispatch, its own step and the dispatch before the step of the callee. The
+// largest of each is registered with the runtime when the module is
+// instantiated (jl_wasm_register_engine_step), and the runtime adds them to
+// the reserve it keeps below the engine stack.
 #define JL_WASM_DISPATCH_ENGINE 256
 #define JL_WASM_ENTRY_ENGINE 224
 
@@ -378,13 +390,13 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
         }
     }
     const DataLayout &DL = M.getDataLayout();
+    Function *step_ctor = nullptr;
+    CallInst *step_call = nullptr;
     for (int round = 0; ; round++) {
         auto clone = CloneModule(M);
         obj.clear();
         if (auto error = emit(*clone, obj))
             return error;
-        if (records.empty())
-            return Error::success();
         auto bin = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(obj.data(), obj.size()), "wasm frames"));
         if (!bin)
             return bin.takeError();
@@ -420,9 +432,14 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
             symbol_function.push_back(ws.isTypeFunction() ? (int64_t)ws.Info.ElementIndex : -1);
         }
         SmallVector<WasmFrameShape, 0> shapes(fns.size());
-        SmallVector<uint64_t, 0> entry(fns.size(), 0);
+        SmallVector<uint64_t, 0> engine(fns.size(), 0);
         SmallVector<AllocaInst*, 0> rec(fns.size(), nullptr);
+        SmallVector<bool, 0> skip(fns.size(), false);
         for (size_t i = 0; i < fns.size(); i++) {
+            if (step_ctor && fns[i].SymbolName == step_ctor->getName()) {
+                skip[i] = true;
+                continue;
+            }
             size_t at = wasm_frame_shape(*wobj, fns[i], func_sigs, sp_global, shapes[i]);
             if (at < fns[i].Body.size()) {
                 wasm_frame_shape_rest(*wobj, fns[i], code_relocs, symbol_function, at, shapes[i]);
@@ -430,21 +447,64 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
                     errs() << "warning: the engine frame of " << fns[i].SymbolName
                            << " is bounded conservatively: its code is not decoded from offset " << at << "\n";
             }
+            engine[i] = wasm_engine_frame(shapes[i]);
             auto it = records.find(fns[i].SymbolName);
-            if (it == records.end())
-                continue;
-            rec[i] = it->second;
-            Function *F = rec[i]->getFunction();
-            if (!F->hasLocalLinkage() || F->hasAddressTaken())
-                entry[i] = JL_WASM_ENTRY_ENGINE;
+            if (it != records.end())
+                rec[i] = it->second;
         }
+        // The callers without a record of each function in this object.
+        SmallVector<SmallVector<uint32_t, 2>, 0> plain_callers(fns.size());
         for (size_t i = 0; i < fns.size(); i++) {
+            if (rec[i] || skip[i])
+                continue;
+            for (uint32_t c : shapes[i].callees)
+                if (c >= nimported)
+                    plain_callers[c - nimported].push_back(i);
+        }
+        // entry(F): the most engine stack the frames without a check that
+        // lead to F from the last frame that checked take, F's own excluded:
+        // a chain of callers without a record in this object (wrappers and
+        // adapters), or jl_fptr_args or jl_fptr_sparam if the runtime may
+        // hold F's address and F has a record.
+        SmallVector<uint64_t, 0> entry(fns.size(), 0);
+        SmallVector<uint8_t, 0> state(fns.size(), 0);
+        std::function<uint64_t(size_t)> entry_of = [&](size_t i) -> uint64_t {
+            if (state[i] == 2)
+                return entry[i];
+            if (state[i] == 1) {
+                if (round == 0)
+                    errs() << "warning: functions without a frame record call each other through "
+                           << fns[i].SymbolName << ": their recursion is not metered\n";
+                return 0;
+            }
+            state[i] = 1;
+            uint64_t e = 0;
+            if (rec[i]) {
+                Function *F = rec[i]->getFunction();
+                if (!F->hasLocalLinkage() || F->hasAddressTaken())
+                    e = JL_WASM_ENTRY_ENGINE;
+            }
+            for (uint32_t g : plain_callers[i])
+                e = std::max(e, engine[g] + entry_of(g));
+            state[i] = 2;
+            return entry[i] = e;
+        };
+        // The largest step between two checks that ends in this object, and
+        // the largest that leaves it through the runtime's dispatch from a
+        // function without a record, to end in a frame of any object.
+        uint64_t step = 0, step_out = 0;
+        for (size_t i = 0; i < fns.size(); i++) {
+            if (skip[i])
+                continue;
+            uint64_t s = engine[i] + entry_of(i);
+            step = std::max(step, s);
             if (rec[i])
                 continue;
-            uint64_t e = wasm_engine_frame(shapes[i]);
+            bool dispatch = shapes[i].indirect;
             for (uint32_t c : shapes[i].callees)
-                if (c >= nimported && rec[c - nimported])
-                    entry[c - nimported] = std::max(entry[c - nimported], e);
+                dispatch |= c < nimported && calls_runtime[c];
+            if (dispatch)
+                step_out = std::max(step_out, s + JL_WASM_DISPATCH_ENGINE);
         }
         bool grown = false;
         for (size_t i = 0; i < fns.size(); i++) {
@@ -453,7 +513,7 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
             bool dispatch = shapes[i].indirect;
             for (uint32_t c : shapes[i].callees)
                 dispatch |= c < nimported && calls_runtime[c];
-            uint64_t need = wasm_engine_frame(shapes[i]) + (dispatch ? JL_WASM_DISPATCH_ENGINE : 0) + entry[i];
+            uint64_t need = engine[i] + (dispatch ? JL_WASM_DISPATCH_ENGINE : 0) + entry[i];
             AllocaInst *AI = rec[i];
             uint64_t size = DL.getTypeAllocSize(AI->getAllocatedType()).getFixedValue();
             // The record lies in the linear frame: the frame is at least its
@@ -464,6 +524,28 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
             uint64_t grow = alignTo(need - frame, 16);
             AI->setAllocatedType(ArrayType::get(Type::getInt8Ty(M.getContext()), size + grow));
             grown = true;
+        }
+        // The steps do not depend on the records' sizes; they are registered
+        // when the module is instantiated, before any of it runs.
+        if (step == 0 && step_out == 0 && !step_ctor)
+            return Error::success();
+        Type *T_size = DL.getIntPtrType(M.getContext());
+        if (!step_ctor) {
+            FunctionCallee reg = M.getOrInsertFunction("jl_wasm_register_engine_step",
+                FunctionType::get(Type::getVoidTy(M.getContext()), {T_size, T_size}, false));
+            step_ctor = Function::Create(FunctionType::get(Type::getVoidTy(M.getContext()), false),
+                                         GlobalValue::InternalLinkage, "jl_wasm_engine_step", M);
+            IRBuilder<> b(BasicBlock::Create(M.getContext(), "top", step_ctor));
+            step_call = b.CreateCall(reg, {ConstantInt::get(T_size, 0), ConstantInt::get(T_size, 0)});
+            b.CreateRetVoid();
+            appendToGlobalCtors(M, step_ctor, 65535);
+        }
+        for (unsigned a = 0; a < 2; a++) {
+            Constant *v = ConstantInt::get(T_size, a == 0 ? step : step_out);
+            if (step_call->getArgOperand(a) != v) {
+                step_call->setArgOperand(a, v);
+                grown = true;
+            }
         }
         if (!grown)
             return Error::success();
