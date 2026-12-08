@@ -163,11 +163,13 @@ def write_symbols(args):
 
 
 def write_referenced_data(args):
-    reference = re.compile(r'\bcglobal\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
-                           r'\bdlsym\s*\([^\n]*?,\s*:([A-Za-z_][A-Za-z_0-9]*)')
-    names = {global_name or lookup_name
+    symbol = r'(?::([A-Za-z_][A-Za-z_0-9]*)|"([A-Za-z_][A-Za-z_0-9]*)")'
+    reference = re.compile(r'\bcglobal\s*\(\s*\(?\s*' + symbol +
+                           r'|\bdlsym(?:_e)?\s*\([^\n]*?,\s*' + symbol)
+    names = {name
              for path in Path(args.sources).read_text().splitlines()
-             for global_name, lookup_name in reference.findall(Path(path).read_text(encoding='utf-8'))}
+             for match in reference.findall(Path(path).read_text(encoding='utf-8'))
+             for name in match if name}
     # llvm-nm reports weak wasm data and function symbols alike as W.
     result = subprocess.run([args.readobj, '--symbols', *args.archives],
                             stdout=subprocess.PIPE, text=True, check=True)
@@ -185,12 +187,37 @@ def lines(path):
     return Path(path).read_text().split()
 
 
+def numeric_references(path, symbols):
+    source = Path(path).read_text(encoding='utf-8')
+    names = set(re.findall(r'(?<![:\w]):([A-Za-z_]\w*)', source))
+    choices = '(?:' + '|'.join(sorted(names)) + ')'
+    templates = []
+    for prefix in re.findall(r'\bSymbol\(\s*:(__gmp[zq]_),', source):
+        templates.append(prefix + choices)
+    for constructor in re.findall(r'\$\(\s*string\(\s*(:mpfr_[^()]*)\)\s*\)', source):
+        parts = (part.strip() for part in constructor.split(','))
+        templates.append(''.join(re.escape(part[1:]) if part.startswith(':') else choices
+                                 for part in parts))
+    return {name for template in templates for name in symbols if re.fullmatch(template, name)}
+
+
 def write_link_flags(args):
     symbols = {name for path in args.symbols for name in lines(path)}
-    call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
-                      r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
-    names = {bare or macro for path in Path(args.sources).read_text().splitlines()
-             for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
+    symbol = r'([A-Za-z_][A-Za-z_0-9]*)'
+    call = re.compile(r'\bccall\s*\(\s*\(?\s*(?::' + symbol + r'|"'
+                      + symbol + r'")\s*[,)]|@ccall\s+(?:(?:\w+|"[^"\n]*")\.)?'
+                      + symbol + r'\s*\(')
+    irrational = re.compile(r'(?m)^[ \t]*(?:Base\.)?@irrational[ \t]+\S+[ \t]+' +
+                            symbol + r'[ \t]*$')
+    names = set()
+    for path in Path(args.sources).read_text().splitlines():
+        source = Path(path).read_text(encoding='utf-8')
+        names.update(name for match in call.findall(source) for name in match if name)
+        names.update('mpfr_const_' + name for name in irrational.findall(source))
+    for path in args.root_declarations:
+        names.update(line.split()[0] for line in Path(path).read_text().splitlines() if line)
+    for path in args.numeric_sources:
+        names.update(numeric_references(path, symbols))
     for name in sorted(names & symbols):
         print(f'--undefined={name}')
 
@@ -282,6 +309,8 @@ def main():
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
     flags.add_argument('--sources', required=True)
+    flags.add_argument('--root-declarations', action='append', default=[])
+    flags.add_argument('--numeric-sources', nargs='+', default=[])
     flags.set_defaults(run=write_link_flags)
     descriptor = commands.add_parser('descriptor')
     descriptor.add_argument('--library', nargs=2, action='append', required=True)

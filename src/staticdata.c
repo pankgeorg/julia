@@ -4392,12 +4392,17 @@ static void JL_NORETURN jl_linked_heap_invalid(const char *reason) JL_NOTSAFEPOI
     abort();
 }
 
-// The linked heap is restored in place, so before restore it must be a system image heap
-// written separately from its code by this runtime's format, its payload must be exactly
-// the rest of the linked data and aligned as the serializer laid it out, and the payload
-// must match the checksum its code was compiled with.
+// The linked heap is restored in place, so it must be uncompressed: a system image heap
+// written separately from its code (unpacked by jl_image_unpack_split) or embedded in the
+// image's data (jl_image_unpack_uncomp), in this runtime's format, with the header's split
+// flag matching the unpacker the code names. Its payload must be exactly the rest of the
+// linked data, aligned as the serializer laid it out, and must match the checksum its code
+// was compiled with.
 static void jl_verify_linked_heap(uint32_t expected)
 {
+    int split = jl_image_unpack == jl_image_unpack_split;
+    if (!split && jl_image_unpack != jl_image_unpack_uncomp)
+        jl_linked_heap_invalid("it is compressed, and a linked heap is restored in place");
     const char *data = (const char*)jl_system_image_data;
     size_t size = jl_system_image_size;
     if ((uintptr_t)data % JL_CACHE_BYTE_ALIGNMENT != 0)
@@ -4408,8 +4413,11 @@ static void jl_verify_linked_heap(uint32_t expected)
     int64_t dataendpos = 0, datastartpos = 0;
     if (jl_read_verify_header(&f, &flags, &checksum, &dataendpos, &datastartpos) != 0)
         jl_linked_heap_invalid("its header was not written by this runtime");
-    if (!(flags & JI_FLAG_SPLIT) || (flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE)))
-        jl_linked_heap_invalid("it is not a system image heap written separately from its code");
+    if (flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE))
+        jl_linked_heap_invalid("it is not a system image heap");
+    if (split != !!(flags & JI_FLAG_SPLIT))
+        jl_linked_heap_invalid(split ? "its code unpacks a heap written separately, but the heap was embedded" :
+                                       "its code unpacks an embedded heap, but the heap was written separately");
     if (datastartpos < ios_pos(&f) || datastartpos > dataendpos || (uint64_t)dataendpos != size ||
         datastartpos % JL_CACHE_BYTE_ALIGNMENT != 0)
         jl_linked_heap_invalid("its payload bounds disagree with the linked data");

@@ -52,3 +52,31 @@ index 425cbb2..13d33e5 100644
 -end
  
  end # module StrictMode
+diff --git a/src/preferences.jl b/src/preferences.jl
+--- a/src/preferences.jl
++++ b/src/preferences.jl
+@@ -131 +131 @@
+-_eprint(msg::String) = ccall(:jl_safe_printf, Cvoid, (Cstring,), msg)
++_eprint(msg::String) = ccall(:jl_safe_printf, Cvoid, (Cstring, Cstring...), msg)
+diff --git a/src/memsafe.jl b/src/memsafe.jl
+--- a/src/memsafe.jl
++++ b/src/memsafe.jl
+@@ -117,6 +117,6 @@
+     function _mmap_anon(nbytes::Int)
+         ptr = ccall(
+-            :mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, Cint, Int),
++            :mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, Cint, Int64),
+             C_NULL, nbytes, _PROT_READ | _PROT_WRITE, _MAP_PRIVATE | _MAP_ANON, -1, 0
+         )
+         ptr == Ptr{Cvoid}(-1) && error("StrictMode @assert_memsafe: mmap($nbytes bytes) failed (errno $(Base.Libc.errno()))")
+diff --git a/src/memsafe.jl b/src/memsafe.jl
+--- a/src/memsafe.jl
++++ b/src/memsafe.jl
+@@ -522,6 +522,7 @@
+         @nospecialize(f), args::Tuple; using_module::Union{Nothing, Symbol},
+         align::Union{Nothing, Int} = nothing, timeout::Union{Nothing, Real} = nothing, reuse::Bool = true,
+     )
++    Base.uv_error("StrictMode guard pages", Base.UV_ENOSYS)
+     # The child `include`s the file that defines `f`. When that file also runs this probe, every child
+     # would start another, without end, so a child refuses to start one.
+     haskey(ENV, _MEMSAFE_CHILD_ENV) && error(

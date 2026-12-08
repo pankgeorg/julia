@@ -1041,8 +1041,6 @@ JL_DLLEXPORT jl_datatype_t *jl_new_primitivetype(jl_value_t *name, jl_module_t *
     jl_datatype_t *bt = jl_new_datatype((jl_sym_t*)name, module, super, parameters,
                                         jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 0, 0);
     uint32_t nbytes = (nbits + 7) / 8;
-    uint32_t alignm = next_power_of_two(nbytes);
-# if defined(_CPU_X86_) && !defined(_OS_WINDOWS_)
     // datalayout strings are often weird: on 64-bit they usually follow fairly simple rules,
     // but on x86 32 bit platforms, sometimes 5 to 8 byte types are
     // 32-bit aligned even though the MAX_ALIGN (for types 9+ bytes) is 16
@@ -1050,12 +1048,7 @@ JL_DLLEXPORT jl_datatype_t *jl_new_primitivetype(jl_value_t *name, jl_module_t *
     // https://llvm.org/doxygen/ARMTargetMachine_8cpp.html#adb29b487708f0dc2a940345b68649270
     // https://llvm.org/doxygen/AArch64TargetMachine_8cpp.html#a003a58caf135efbf7273c5ed84e700d7
     // https://llvm.org/doxygen/X86TargetMachine_8cpp.html#aefdbcd6131ef195da070cef7fdaf0532
-    // 32-bit alignment is weird
-    if (alignm == 8)
-        alignm = 4;
-# endif
-    if (alignm > MAX_ALIGN)
-        alignm = MAX_ALIGN;
+    uint32_t alignm = JL_PRIMITIVE_ALIGN(next_power_of_two(nbytes));
     // memoize isprimitivetype, since it is much easier than checking
     // (dta->name->names == svec() && dta->layout && dta->layout->size != 0)
     // and we easily have a free bit for it in the DataType flags
