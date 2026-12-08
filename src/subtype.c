@@ -39,7 +39,7 @@ extern "C" {
 // these frames, so the values are measured (the largest over the tiers of V8
 // and SpiderMonkey, arm64) and an eighth added, not estimated.
 #define JL_WASM_SUBTYPE_ENGINE 1408
-#define JL_WASM_INTERSECT_ENGINE 1408
+#define JL_WASM_INTERSECT_ENGINE 1600
 #define JL_WASM_OBVIOUS_ENGINE 384
 // obviously_disjoint_, which V8's optimizing tier inlines into itself
 #define JL_WASM_DISJOINT_ENGINE 512
