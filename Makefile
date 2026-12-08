@@ -151,8 +151,26 @@ julia-sysbase-release julia-sysbase-debug : julia-sysbase-% : julia-src-% $(TOP_
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT) -f sysimage.mk sysbase-$*
 
 .PHONY: julia-debug julia-release
+ifeq ($(OS),WASI)
+.PHONY: julia-wasm-build julia-wasm wasi-image-error
+wasi-image-error:
+	@echo "$(wasi_image_error)" >&2; exit 1
+ifeq ($(JULIACODEGEN),LLVM)
+julia-wasm-build: julia-$(JULIA_BUILD_MODE)
+julia-wasm:
+	@echo "julia-wasm requires a build directory with JULIACODEGEN=none" >&2; exit 1
+else
+julia-wasm-build:
+	@echo "julia-wasm-build requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
+julia-wasm: julia-$(JULIA_BUILD_MODE)
+endif
+julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
+	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$* \
+		WASI_IMAGE_OBJECTS="$(abspath $(WASI_IMAGE_OBJECTS))" WASI_IMAGE_MANIFEST="$(abspath $(WASI_IMAGE_MANIFEST))"
+else
 julia-debug julia-release : julia-% : julia-sysimg-% julia-src-% julia-symlink julia-libccalltest \
                                       julia-libccalllazyfoo julia-libccalllazybar julia-libllvmcalltest julia-base-cache
+endif
 
 .PHONY: stdlibs-cache-release stdlibs-cache-debug
 stdlibs-cache-release stdlibs-cache-debug : stdlibs-cache-% : julia-%
@@ -169,7 +187,11 @@ checkbounds-pkgimages: stdlibs-cache-checkbounds
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT) -f pkgimage.mk checkbounds-pkgimages JULIA_BUILD_MODE=$(JULIA_BUILD_MODE)
 
 .PHONY: debug release
+ifeq ($(OS),WASI)
+debug release: %: julia-%
+else
 debug release : % : julia-% stdlibs-cache-%
+endif
 
 .PHONY: docs
 docs: julia-sysimg-$(JULIA_BUILD_MODE) stdlibs-cache-$(JULIA_BUILD_MODE)
@@ -332,6 +354,21 @@ endef
 
 
 .PHONY: install
+ifeq ($(OS),WASI)
+ifneq ($(wasi_image_error),)
+install: wasi-image-error
+else
+install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
+	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base
+	$(INSTALL_F) $(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(JULIAHOME)/contrib/wasi-host/launcher.sh > $(DESTDIR)$(bindir)/julia
+	chmod 755 $(DESTDIR)$(bindir)/julia
+	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
+	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
+	@if [ -d $(DESTDIR)$(datarootdir)/julia/pureblas ]; then chmod -R u+w $(DESTDIR)$(datarootdir)/julia/pureblas; fi
+	cp -pR -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
+endif
+else
 install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html
 	@$(MAKE) $(QUIET_MAKE) $(JULIA_BUILD_MODE)
 	@for subdir in $(bindir) $(datarootdir)/julia/stdlib/$(VERSDIR) $(docdir) $(man1dir) $(includedir)/julia $(libdir) $(private_libdir) $(sysconfdir) $(private_libexecdir); do \
@@ -658,6 +695,7 @@ endif
 
 ifeq ($(DARWIN_FRAMEWORK),1)
 	$(MAKE) -C $(JULIAHOME)/contrib/mac/framework frameworknoinstall
+endif
 endif
 
 distclean:
