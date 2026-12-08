@@ -103,6 +103,18 @@ void jl_wasm_yield_point(jl_ptls_t ptls)
     jl_wasm_safepoint_poll(ptls);
 }
 
+void jl_wasm_io_yield_point(jl_ptls_t ptls)
+{
+    if (jl_wasm_may_suspend(ptls)) {
+        jl_wasm_yield_to_host();
+        jl_wasm_last_yield = uv_hrtime();
+        jl_wasm_safepoint_poll(ptls);
+    }
+    else {
+        jl_wasm_yield_point(ptls);
+    }
+}
+
 // Compiled code counts jl_wasm_loop_budget down at each call (task.c) and on
 // the backward edges of its loops (wasm-loop-poll.cpp), and calls
 // jl_wasm_loop_poll when it goes below zero. The budget adapts so that polls

@@ -303,6 +303,7 @@ int jl_wasm_execution_may_suspend(void) JL_NOTSAFEPOINT;
 #endif
 #if defined(_OS_WASI_)
 void jl_wasm_yield_point(jl_ptls_t ptls);
+void jl_wasm_io_yield_point(jl_ptls_t ptls);
 #endif
 
 //--------------------------------------------------

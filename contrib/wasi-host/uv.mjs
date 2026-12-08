@@ -25,6 +25,7 @@ import { E, POLL, KIND, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
 import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
 
 const OP = {
+  FD_LEASE: 43,
   SOCKET: 1, BIND: 2, LISTEN: 3, CONNECT: 4, GETSOCKNAME: 5, GETPEERNAME: 6,
   SETSOCKOPT: 7, GETSOCKOPT: 8, SENDTO: 9, RECVFROM: 10, PIPE: 11, SPAWN: 12,
   KILL: 13, GETADDRINFO: 14, GETNAMEINFO: 15, TAKE: 16, CANCEL: 17, POLL: 18,
@@ -93,6 +94,8 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
   const S = mem.S;
   const queue = [];                // events for loop polls, not yet returned
   const watches = new Map();       // fd -> UV__WASI_POLL_* bits
+  const leases = new Map();
+  let nextLease = 0n;
   const results = new Map();       // token -> [Uint8Array] for TAKE
   const ops = new Map();           // token -> the pending operation
   const watchers = new Map();      // token -> fs watcher
@@ -594,6 +597,18 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       mem.setI32(res, k.alloc(d));
       return DONE;
     },
+    [OP.FD_LEASE](req, res) {
+      const lease = mem.u64(req);
+      const fd = mem.i32(req + 8);
+      if (lease !== 0n) return leases.get(fd) === lease ? DONE : -E.BADF;
+      const desc = k.get(fd);
+      if (!desc) return -E.BADF;
+      const copy = k.alloc(desc);
+      leases.set(copy, ++nextLease);
+      mem.setU64(res, nextLease);
+      mem.setI32(res + 8, copy);
+      return DONE;
+    },
     [OP.SHUTDOWN](req) {
       const d = k.get(mem.i32(req));
       if (!d) return -E.BADF;
@@ -758,6 +773,12 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     if (sync && r !== PENDING) syncOps.delete(token);
     return r;
   }
+
+  const clearWatch = k.onClose;
+  k.onClose = (fd) => {
+    clearWatch(fd);
+    leases.delete(fd);
+  };
 
   // Whether the module watches fd for readiness to read.
   const watching = (fd) => ((watches.get(fd) ?? 0) & POLL.IN) !== 0;
