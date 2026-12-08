@@ -155,6 +155,7 @@ export class Kernel {
     this.resumes = 0;
     this.onIdle = null;
     this.closed = false;
+    this.stopped = false;
     this.interrupts = 0;
     this.interruptPending = false;
     this.onInterrupt = null;
@@ -173,7 +174,7 @@ export class Kernel {
     return fd;
   }
   interrupt() {
-    if (this.closed || !this.onInterrupt) return;
+    if (this.closed || this.stopped || !this.onInterrupt) return;
     if (this.waiting > 0) this.deliverInterrupt();
     else this.interruptPending = true;
   }
@@ -204,7 +205,7 @@ export class Kernel {
       if (!(r instanceof Promise)) return r;
       if (this.waiting++ === 0 && this.onIdle) this.onIdle(true);
       const resume = (settle) => {
-        if (this.closed) return new Promise(() => {});
+        if (this.closed || this.stopped) return new Promise(() => {});
         this.resumes++;
         if (--this.waiting === 0 && this.onIdle) this.onIdle(false);
         return settle();
@@ -253,6 +254,12 @@ export class Kernel {
     if (from === to) return to;
     this.set(to, desc);
     return to;
+  }
+  // Nothing that waits resumes any more; descriptors stay open, so that
+  // output already written can still drain.
+  stop() {
+    this.stopped = true;
+    this.interruptPending = false;
   }
   // Closes every descriptor and the kernel: what waits is dropped, and
   // never resumes.

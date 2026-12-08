@@ -761,6 +761,8 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
 
   // Whether the module watches fd for readiness to read.
   const watching = (fd) => ((watches.get(fd) ?? 0) & POLL.IN) !== 0;
+  // The descriptors the module watches for readiness to read.
+  const watchedForReading = () => [...watches.keys()].filter(watching);
 
   // Releases what this module holds at the host: watches, pending
   // operations and their results, and the event queue.
@@ -778,7 +780,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     woken = false;
   }
 
-  return { imports: { wait: k.suspending(wait), wake, io }, watching, dispose };
+  return { imports: { wait: k.suspending(wait), wake, io }, watching, watchedForReading, dispose };
 }
 
 export { KIND };

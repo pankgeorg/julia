@@ -983,6 +983,12 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
         else {
             eval_stmt_value(stmt, s);
         }
+#if defined(_OS_WASI_)
+        // No other thread can interrupt a loop, so the loop polls, and may let
+        // the host run.
+        if (next_ip <= ip)
+            jl_wasm_yield_point(ct->ptls);
+#endif
         ip = eval_phi(stmts, s, ns, next_ip);
     }
     abort();

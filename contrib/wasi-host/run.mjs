@@ -54,6 +54,7 @@ import { Kernel, Memory, ExitStatus } from './kernel.mjs';
 import { wasi } from './wasi.mjs';
 import { uvHost } from './uv.mjs';
 import { nodeSystem } from './node.mjs';
+import { juliaHost } from './julia.mjs';
 
 // Whether the module's memory (defined or imported) is a memory64.
 export function memoryIs64(bytes) {
@@ -103,14 +104,14 @@ export function hostModuleName(module, expected = null) {
 // ([{host, guest}]), or null.
 export function guestPath(preopens, path) {
   for (const { host, guest } of preopens) {
-    if (host === '/') return path;
+    if (host === '/') return guest === '/' ? path : path === '/' ? guest : guest + path;
     if (path === host) return guest;
     if (path.startsWith(`${host}/`)) return (guest === '/' ? '' : guest) + path.slice(host.length);
   }
   return null;
 }
 
-// Instantiates `bytes` and returns {instance, kernel, sys, is64,
+// Instantiates `bytes` and returns {instance, module, kernel, sys, is64,
 // moduleName, host, dispose}. `preopens` ([{host, guest}]) are opened in
 // order from descriptor 3. `processes`: whether the module may start
 // processes and signal those it did not start. `hostExtra` adds functions
@@ -153,7 +154,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
     dispose();
     throw e;
   }
-  return { instance, kernel, sys, is64, moduleName: name, host: uv, dispose };
+  return { instance, module, kernel, sys, is64, moduleName: name, host: uv, dispose };
 }
 
 // Delivers interrupts to `instance` as the header describes; `fail(code)`
@@ -173,8 +174,16 @@ export function deliverInterrupts({ instance, kernel, sys, host }, fail, grace =
     kernel.interrupt();
   };
   const source = sys.interruptSource(request);
+  // The terminal is read through any descriptor that refers to it (the
+  // module may read a duplicate of descriptor 0).
+  const terminal = kernel.get(0);
+  const readsTerminal = () => {
+    for (const fd of kernel.reading.keys()) if (kernel.get(fd) === terminal) return true;
+    for (const fd of host.watchedForReading()) if (kernel.get(fd) === terminal) return true;
+    return false;
+  };
   sys.onInterruptChar = () => {
-    if (host.watching(0) || kernel.reading.has(0)) return false;
+    if (readsTerminal()) return false;
     request();
     return true;
   };
@@ -238,11 +247,26 @@ async function main(argv) {
   delete env.PWD;
   const pwd = guestPath(preopens, realpathSync(process.cwd()));
   if (pwd !== null) env.PWD = pwd;
+  let done;
+  const finished = new Promise((resolve) => { done = resolve; });
   let inst;
+  // The run ends: nothing the module waits for resumes it any more, while
+  // what it wrote can still drain.
+  const finish = (code) => {
+    julia.dispose();
+    inst?.kernel.stop();
+    done(code);
+  };
+  const failed = (error) => {
+    if (error instanceof ExitStatus) return finish(error.code);
+    process.stderr.write(`host: ${error?.stack ?? error}\n`);
+    finish(1);
+  };
+  const julia = juliaHost({ fail: failed });
   try {
     inst = instantiate(readFileSync(file), {
       args: [argv0 ?? file, ...argv.slice(1)], env, moduleName, trace, preopens,
-      processes: trusted || allowProcesses,
+      processes: trusted || allowProcesses, hostExtra: julia.imports,
     });
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
@@ -254,27 +278,29 @@ async function main(argv) {
     inst.dispose();
     return 1;
   }
+  try {
+    julia.attach(instance, inst.module, inst.moduleName);
+  } catch (e) {
+    process.stderr.write(`host: ${e.message}\n`);
+    inst.dispose();
+    return 1;
+  }
 
-  let done;
-  const finished = new Promise((resolve) => { done = resolve; });
   // A second interrupt stops the module at once: nothing it waits for
   // resumes it, and its output is not waited for.
   const stopInterrupts = deliverInterrupts(inst, (code) => {
     process.stderr.write('host: interrupted\n');
     quit = true;
     stopInterrupts?.();
+    julia.dispose();
     inst.dispose();
     done(code);
   });
   const start = WebAssembly.promising(instance.exports._start);
-  start().then(() => done(0), (error) => {
-    if (error instanceof ExitStatus) return done(error.code);
-    process.stderr.write(`host: ${error?.stack ?? error}\n`);
-    done(1);
-  });
+  start().then(() => finish(0), failed);
   // The host's event loop emptied while the module still waits: nothing
   // can end that wait.
-  const deadlock = () => { process.stderr.write('host: deadlock, the module waits for an event that cannot come\n'); done(1); };
+  const deadlock = () => { process.stderr.write('host: deadlock, the module waits for an event that cannot come\n'); finish(1); };
   process.once('beforeExit', deadlock);
   const code = await finished;
   process.off('beforeExit', deadlock);
