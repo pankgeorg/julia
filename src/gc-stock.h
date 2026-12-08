@@ -96,6 +96,16 @@ typedef struct _jl_gc_chunk_t {
 
 #define GC_REMSET_PTR_TAG (0x1)             // lowest bit of `jl_value_t *` is tagged if it's in the remset
 
+#ifdef _OS_WASI_
+enum { GC_WASI_PENDING, GC_WASI_REMEMBERED, GC_WASI_NWORKLISTS };
+#define GC_WASI_BITMAP_WORDS (GC_PAGE_SZ / sizeof(void*) / 64)
+
+typedef struct {
+    struct _jl_gc_pagemeta_t *next;
+    uint64_t bits[GC_WASI_BITMAP_WORDS];
+} gc_wasi_page_work_t;
+#endif
+
 // Metadata structure that is paired with each pool-allocated page
 typedef struct _jl_gc_pagemeta_t {
     // Pointer to the next metadata structure in the linked list
@@ -137,6 +147,9 @@ typedef struct _jl_gc_pagemeta_t {
     uint16_t thread_n;        // Thread id of the heap that owns this page (the last owner
                               // while the page waits to be adopted, see `gc_adopt_page`)
     char *data;               // Pointer to the start of the regions where objects are allocated
+#ifdef _OS_WASI_
+    gc_wasi_page_work_t wasi_work[GC_WASI_NWORKLISTS];
+#endif
 } jl_gc_pagemeta_t;
 
 extern jl_gc_page_stack_t global_page_pool_lazily_freed;

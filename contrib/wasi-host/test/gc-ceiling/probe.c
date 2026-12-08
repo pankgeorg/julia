@@ -2,13 +2,23 @@
 
 #ifdef __wasi__
 
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "julia.h"
+#include "julia_internal.h"
 #include "julia_gcext.h"
+
+// Checks stay active whatever the build's assertion setting.
+#define CHECK(cond) ((cond) ? (void)0 : check_failed(#cond, __LINE__))
+
+static void check_failed(const char *what, int line)
+{
+    fprintf(stderr, "probe.c:%d: check failed: %s\n", line, what);
+    fflush(stderr);
+    abort();
+}
 
 void libsupport_init(void);
 void jl_init_(jl_image_buf_t);
@@ -27,7 +37,7 @@ static unsigned finalized;
 
 static void count_finalizer(void *object)
 {
-    assert(object != NULL);
+    CHECK(object != NULL);
     finalized++;
 }
 
@@ -43,7 +53,7 @@ static void **fill_libc(void)
         *block = first;
         first = block;
     }
-    assert(sbrk(65536) == (void*)-1);
+    CHECK(sbrk(65536) == (void*)-1);
     return first;
 }
 
@@ -66,11 +76,11 @@ static void expect_oom(void)
     jl_excstack_t *stack = jl_current_task->excstack;
     JL_TRY {
         new_block(BLOCK_BYTES);
-        assert(!"allocation succeeded at the ceiling");
+        CHECK(!"allocation succeeded at the ceiling");
     }
     JL_CATCH {
-        assert(jl_current_exception(jl_current_task) == jl_memory_exception);
-        assert(jl_current_task->excstack == stack);
+        CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
+        CHECK(jl_current_task->excstack == stack);
     }
 }
 
@@ -82,8 +92,8 @@ static void catch_in_julia(jl_value_t *drop, jl_array_t *holder, jl_value_t *byt
         fputc('\n', stderr);
         exit(1);
     }
-    assert(result == jl_true);
-    assert(jl_array_ptr_ref(holder, 0) == jl_nothing);
+    CHECK(result == jl_true);
+    CHECK(jl_array_ptr_ref(holder, 0) == jl_nothing);
 }
 
 static void pressure(void)
@@ -106,7 +116,7 @@ static void pressure(void)
         "    end\n"
         "end\n"
         "ceiling_drop");
-    assert(drop != NULL);
+    CHECK(drop != NULL);
     bytes = jl_box_ulong(BLOCK_BYTES);
     catch_in_julia(drop, holder, jl_box_ulong(SIZE_MAX));
     size_t full_pages = 0;
@@ -135,21 +145,21 @@ static void pressure(void)
         size_t pages = __builtin_wasm_memory_size(0);
         if (round == 1)
             full_pages = pages;
-        assert(pages == full_pages);
+        CHECK(pages == full_pages);
         printf("ceiling full %u pages=%zu\n", round, pages);
         fflush(stdout);
         jl_gc_collect(JL_GC_FULL);
-        assert(sbrk(0) == brk);
-        assert(((jl_weakref_t*)jl_array_ptr_ref(weakrefs, 0))->value == jl_nothing);
+        CHECK(sbrk(0) == brk);
+        CHECK(((jl_weakref_t*)jl_array_ptr_ref(weakrefs, 0))->value == jl_nothing);
         expect_oom();
         catch_in_julia(drop, holder, bytes);
         printf("ceiling caught %u\n", round);
         objects = NULL;
         block = new_block(BLOCK_BYTES);
-        assert(finalized == round * ROOTS);
+        CHECK(finalized == round * ROOTS);
         jl_array_data(block, unsigned char)[0] = 0x5a;
-        assert(sbrk(0) == brk);
-        assert(__builtin_wasm_memory_size(0) == full_pages);
+        CHECK(sbrk(0) == brk);
+        CHECK(__builtin_wasm_memory_size(0) == full_pages);
         printf("ceiling recovered %u finalized=%u\n", round, finalized);
         free_libc(filled);
         block = NULL;
@@ -157,6 +167,11 @@ static void pressure(void)
         jl_gc_collect(JL_GC_FULL);
     }
     JL_GC_POP();
+}
+
+static ws_array_t *mark_queue_array(void)
+{
+    return jl_atomic_load_relaxed(&jl_current_task->ptls->gc_tls.mark_queue.ptr_queue.array);
 }
 
 static jl_array_t *queue_roots;
@@ -171,29 +186,58 @@ static void enqueue_roots(int collection)
 
 static void grow_queue(void)
 {
-    const size_t count = 300000;
-    jl_array_t *roots = NULL;
-    JL_GC_PUSH1(&roots);
-    int enabled = jl_gc_enable(0);
-    roots = jl_alloc_vec_any(count);
-    for (size_t i = 0; i < count; i++)
-        jl_array_ptr_set(roots, i, (jl_value_t*)jl_alloc_vec_any(1));
-    queue_roots = roots;
-    jl_gc_set_cb_root_scanner(enqueue_roots, 1);
-    void **filled = fill_libc();
-    void *brk = sbrk(0);
-    jl_gc_enable(enabled);
-    printf("ceiling queue full pages=%zu\n", __builtin_wasm_memory_size(0));
-    fflush(stdout);
-    jl_gc_collect(JL_GC_FULL);
-    assert(queued >= count);
-    assert(sbrk(0) == brk);
-    jl_gc_set_cb_root_scanner(enqueue_roots, 0);
-    queue_roots = NULL;
-    roots = NULL;
-    jl_gc_collect(JL_GC_FULL);
-    free_libc(filled);
-    printf("ceiling queue recovered queued=%zu\n", queued);
+    const size_t counts[] = {2200000, 3200000};
+    const size_t depth = 50000;
+    jl_array_t *roots = NULL, *chain = NULL;
+    jl_weakref_t *deep_leaf = NULL, *big_leaf = NULL;
+    JL_GC_PUSH4(&roots, &chain, &deep_leaf, &big_leaf);
+    for (size_t round = 0; round < sizeof(counts) / sizeof(*counts); round++) {
+        size_t count = counts[round];
+        int enabled = jl_gc_enable(0);
+        chain = jl_alloc_vec_any(1);
+        deep_leaf = jl_gc_new_weakref((jl_value_t*)chain);
+        for (size_t i = 0; i < depth; i++) {
+            jl_array_t *link = jl_alloc_vec_any(1);
+            jl_array_ptr_set(link, 0, (jl_value_t*)chain);
+            chain = link;
+        }
+        roots = jl_alloc_vec_any(count);
+        for (size_t i = 0; i < count; i++)
+            jl_array_ptr_set(roots, i, (jl_value_t*)jl_alloc_vec_any(1));
+        jl_array_ptr_set((jl_array_t*)jl_array_ptr_ref(roots, count - 2), 0, (jl_value_t*)chain);
+        chain = NULL;
+        char data[4096] = {0};
+        jl_value_t *big = jl_pchar_to_string(data, sizeof(data));
+        big_leaf = jl_gc_new_weakref(big);
+        jl_array_ptr_set(roots, count - 1, big);
+
+        queue_roots = roots;
+        queued = 0;
+        jl_gc_set_cb_root_scanner(enqueue_roots, 1);
+        void **filled = fill_libc();
+        void *brk = sbrk(0);
+        jl_gc_enable(enabled);
+        printf("ceiling queue full round=%zu roots=%zu depth=%zu pages=%zu\n",
+               round + 1, count, depth, __builtin_wasm_memory_size(0));
+        fflush(stdout);
+        ws_array_t *queue = mark_queue_array();
+        size_t capacity = queue->capacity;
+        jl_gc_collect(JL_GC_FULL);
+        CHECK(mark_queue_array() == queue && queue->capacity == capacity);
+        CHECK(queued >= count);
+        CHECK(deep_leaf->value != jl_nothing);
+        CHECK(big_leaf->value != jl_nothing);
+        CHECK(sbrk(0) == brk);
+        jl_gc_set_cb_root_scanner(enqueue_roots, 0);
+        queue_roots = NULL;
+        roots = NULL;
+        jl_gc_collect(JL_GC_FULL);
+        CHECK(deep_leaf->value == jl_nothing);
+        CHECK(big_leaf->value == jl_nothing);
+        CHECK(sbrk(0) == brk);
+        free_libc(filled);
+        printf("ceiling queue recovered queued=%zu\n", queued);
+    }
     JL_GC_POP();
 }
 

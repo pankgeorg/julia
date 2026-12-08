@@ -175,6 +175,9 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
         for (int i = 0; i < block_pg_cnt; i++) {
             jl_gc_pagemeta_t *pg = &meta[i];
             pg->data = data + GC_PAGE_SZ * i;
+#ifdef _OS_WASI_
+            memset(pg->wasi_work, 0, sizeof(pg->wasi_work));
+#endif
             gc_alloc_map_maybe_create(pg->data);
             if (i == 0) {
                 gc_alloc_map_set(pg->data, GC_PAGE_ALLOCATED);

@@ -8,10 +8,6 @@
 #include "julia_atomics.h"
 #include "assert.h"
 
-#ifdef _OS_WASI_
-#include "gc-wasi-reserve.h"
-#endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -33,13 +29,8 @@ typedef struct {
 
 static inline ws_array_t *create_ws_array(size_t capacity, int32_t eltsz) JL_NOTSAFEPOINT
 {
-#ifdef _OS_WASI_
-    ws_array_t *a = (ws_array_t *)jl_gc_wasi_malloc(sizeof(ws_array_t));
-    a->buffer = (char *)jl_gc_wasi_malloc(capacity * eltsz);
-#else
     ws_array_t *a = (ws_array_t *)malloc_s(sizeof(ws_array_t));
     a->buffer = (char *)malloc_s(capacity * eltsz);
-#endif
     a->capacity = capacity;
     a->mask = capacity - 1;
     return a;
@@ -47,13 +38,8 @@ static inline ws_array_t *create_ws_array(size_t capacity, int32_t eltsz) JL_NOT
 
 static inline void free_ws_array(ws_array_t *a)
 {
-#ifdef _OS_WASI_
-    jl_gc_wasi_free(a->buffer);
-    jl_gc_wasi_free(a);
-#else
     free(a->buffer);
     free(a);
-#endif
 }
 
 typedef struct {
@@ -83,6 +69,20 @@ static inline ws_array_t *ws_queue_push(ws_queue_t *q, void *elt, int32_t eltsz)
     jl_atomic_store_relaxed(&q->bottom, b + 1);
     return old_ary;
 }
+
+#ifdef _OS_WASI_
+static inline int ws_queue_try_push(ws_queue_t *q, void *elt, int32_t eltsz) JL_NOTSAFEPOINT
+{
+    int64_t b = jl_atomic_load_relaxed(&q->bottom);
+    int64_t t = jl_atomic_load_relaxed(&q->top);
+    ws_array_t *ary = jl_atomic_load_relaxed(&q->array);
+    if (b - t >= ary->capacity)
+        return 0;
+    memcpy(ary->buffer + (b & ary->mask) * eltsz, elt, eltsz);
+    jl_atomic_store_relaxed(&q->bottom, b + 1);
+    return 1;
+}
+#endif
 
 FORCE_INLINE void ws_queue_pop(ws_queue_t *q, void *dest, int32_t eltsz) JL_NOTSAFEPOINT
 {
