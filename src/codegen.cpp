@@ -8789,8 +8789,8 @@ static const char *derive_sigt_name(jl_value_t *jargty)
     jl_sym_t *name = ((jl_typename_t*)tn)->singletonname;
     return jl_symbol_name(name);
 }
-
 #ifdef _CPU_WASM_
+
 // A Ref to a mutable type always carries the object itself. Ref{Any} carries
 // a pointer to an object slot, and immutable values may need to be boxed.
 static bool wasm_cfunction_boxed_ref(jl_value_t *arg)

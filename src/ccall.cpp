@@ -1602,8 +1602,8 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
 }
 
 const int fc_args_start = 6;
-
 #ifdef _OS_WASI_
+
 static bool wasm_check_variadic_callee(jl_codectx_t &ctx, const native_sym_arg_t &symarg)
 {
     if (!symarg.f_name || (symarg.f_lib_expr && !symarg.f_lib))
