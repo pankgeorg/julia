@@ -1131,6 +1131,9 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
 #endif
     // don't pass the request on to our own children
     uv_os_unsetenv("JULIA_EXIT_WITH_PARENT_PID");
+#ifdef _OS_WASI_
+    jl_safe_printf("WARNING: JULIA_EXIT_WITH_PARENT_PID is unsupported on WASI\n");
+#endif
 #if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     // detaching from rr re-executes us under another parent
     if (!valid || (jl_options.rr_detach && jl_running_under_rr(0)))
