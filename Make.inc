@@ -577,6 +577,19 @@ JULIACODEGEN ?= none
 JULIACODEGEN_JIT ?= 0
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
+# Node runs the link-time FFI generators and the WASI launcher.
+WASI_NODE ?= node
+# Build the native tool with `make julia-image` in a separate build directory.
+WASI_JULIA_IMAGE ?= julia-image
+# Supply relocatable image objects in link order, or a julia-image manifest.
+WASI_IMAGE_OBJECTS ?=
+WASI_IMAGE_MANIFEST ?=
+# Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
+# from the image, static data and stack reservation.
+WASI_STACK_SIZE ?= 8388608
+WASI_INITIAL_MEMORY ?=
+WASI_MAX_MEMORY ?= $(if $(filter wasm64,$(ARCH)),17179869184,4294967296)
+WASI_EXPORTS ?= __stack_pointer
 LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMProfileData \
 	LLVMFrontendHLSL LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoBTF LLVMDebugInfoGSYM \
 	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
@@ -1862,9 +1875,9 @@ endif
 
 ifeq ($(OS), WASI)
 # WASI preview 1 has no signals, memory mapping, process clocks or process ids; the
-# C library emulates the parts the runtime uses. The main stack is 1 MiB of linear memory.
+# C library emulates the parts the runtime uses.
 JCPPFLAGS_COMMON += -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
-JLDFLAGS += -Wl,-z,stack-size=1048576
+JLDFLAGS += -Wl,-z,stack-size=$(WASI_STACK_SIZE)
 OSLIBS += -lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks -lwasi-emulated-getpid
 endif
 

@@ -28,11 +28,12 @@ import { join } from 'node:path';
 
 const argv = process.argv.slice(2);
 let cc = null, namesFile = null;
-const headers = [], sources = [], cflags = [];
+const headers = [], optionalHeaders = [], sources = [], cflags = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--cc') cc = argv[++i];
   else if (argv[i] === '--names') namesFile = argv[++i];
   else if (argv[i] === '--include') headers.push(argv[++i]);
+  else if (argv[i] === '--probe-include') optionalHeaders.push(argv[++i]);
   else if (argv[i] === '--source') sources.push(argv[++i]);
   else if (argv[i] === '--') { cflags.push(...argv.slice(i + 1)); break; }
   else throw new Error(`unknown argument ${argv[i]}`);
@@ -41,7 +42,10 @@ if (!cc || !namesFile)
   throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--source FILE.c]... -- CFLAGS...');
 const names = readFileSync(namesFile, 'utf8').split('\n').map(s => s.trim()).filter(s => s.length > 0);
 const wanted = new Set(names);
-const ptr = cflags.some(f => /wasm64/.test(f)) ? 'j' : 'i';
+const target = cflags.find(f => f.startsWith('--target='));
+if (!/^--target=wasm(32|64)(-|$)/.test(target))
+  throw new Error('an explicit --target=wasm32-* or --target=wasm64-* is required');
+const ptr = target.startsWith('--target=wasm64') ? 'j' : 'i';
 
 function compile(file, extra) {
   return spawnSync(cc, [...cflags, '-w', '-ferror-limit=0', '-fno-color-diagnostics', ...extra, file],
@@ -95,9 +99,16 @@ function record(name, type) {
 
 const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'ffi-decl-'));
 try {
-  if (headers.length > 0) {
+  if (headers.length > 0 || optionalHeaders.length > 0) {
     const source = join(dir, 'decl.c');
-    const prelude = headers.map(h => `#include ${/^[<"]/.test(h) ? h : `"${h}"`}\n`).join('');
+    const include = h => `#include ${/^[<"]/.test(h) ? h : `"${h}"`}\n`;
+    let prelude = headers.map(include).join('');
+    for (const header of optionalHeaders) {
+      const candidate = prelude + include(header);
+      writeFileSync(source, candidate);
+      if (compile(source, ['-std=gnu2x', '-fsyntax-only']).status === 0)
+        prelude = candidate;
+    }
     const preludeLines = prelude.split('\n').length - 1;
     const write = list => writeFileSync(source, prelude +
       list.map((n, k) => `void *jl_ffi_decl_${k}(void) { return (void*)&${n}; }\n`).join(''));
@@ -122,8 +133,8 @@ try {
       let m = lines[i].match(/^define .*@jl_ffi_decl_(\d+)\(\)/);
       if (m) {
         for (let j = i + 1; j < lines.length && lines[j] !== '}'; j++) {
-          const r = lines[j].match(/^\s*ret ptr @("?)([^\s"]+)\1\s*$/);
-          if (r) target.set(Number(m[1]), r[2]);
+          const r = lines[j].match(/^\s*ret ptr @(?:"([^"]+)"|([^\s,]+))(?:, ![^\n]+)?\s*$/);
+          if (r) target.set(Number(m[1]), r[1] ?? r[2]);
         }
         continue;
       }

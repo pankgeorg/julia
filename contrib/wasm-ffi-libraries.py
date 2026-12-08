@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+C_TYPES = {'v': 'void', 'i': 'int32_t', 'j': 'int64_t', 'f': 'float', 'd': 'double'}
+WASM_TYPES = {0x7f: 'i', 0x7e: 'j', 0x7d: 'f', 0x7c: 'd'}
+
+
+class Section:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def byte(self):
+        value = self.data[self.pos]
+        self.pos += 1
+        return value
+
+    def leb(self):
+        value = shift = 0
+        while True:
+            byte = self.byte()
+            value |= (byte & 0x7f) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    def name(self):
+        size = self.leb()
+        start = self.pos
+        self.pos += size
+        return self.data[start:self.pos].decode()
+
+    def skip_limits(self):
+        flags = self.leb()
+        self.leb()
+        if flags & 1:
+            self.leb()
+
+
+def wasm_sections(path):
+    with open(path, 'rb') as module:
+        if module.read(8) != b'\0asm\1\0\0\0':
+            raise ValueError(f'{path}: expected a WebAssembly module')
+        while kind := module.read(1):
+            size = shift = 0
+            while True:
+                byte = module.read(1)[0]
+                size |= (byte & 0x7f) << shift
+                if byte < 0x80:
+                    break
+                shift += 7
+            if kind[0] in (1, 2, 3, 5, 7):
+                yield kind[0], Section(module.read(size))
+            else:
+                module.seek(size, 1)
+
+
+def exported_functions(path):
+    types, functions, exports = [], [], {}
+    memory64 = False
+    for kind, section in wasm_sections(path):
+        if kind == 1:
+            for _ in range(section.leb()):
+                if section.byte() != 0x60:
+                    raise ValueError('unsupported WebAssembly type form')
+                params = ''.join(WASM_TYPES.get(section.byte(), '?') for _ in range(section.leb()))
+                results = ''.join(WASM_TYPES.get(section.byte(), '?') for _ in range(section.leb()))
+                types.append((results or 'v') + params if len(results) < 2 else '?')
+        elif kind == 2:
+            for _ in range(section.leb()):
+                section.name()
+                section.name()
+                import_kind = section.byte()
+                if import_kind == 0:
+                    functions.append(section.leb())
+                elif import_kind == 1:
+                    section.byte()
+                    section.skip_limits()
+                elif import_kind == 2:
+                    section.skip_limits()
+                elif import_kind in (3, 4):
+                    section.byte()
+                    section.leb()
+                else:
+                    raise ValueError(f'unsupported WebAssembly import kind {import_kind}')
+        elif kind == 3:
+            functions.extend(section.leb() for _ in range(section.leb()))
+        elif kind == 5:
+            if section.leb() != 1:
+                raise ValueError('expected one linear memory in the command module')
+            memory64 = bool(section.leb() & 4)
+        elif kind == 7:
+            for _ in range(section.leb()):
+                name, export_kind, index = section.name(), section.byte(), section.leb()
+                if export_kind == 0:
+                    exports[name] = types[functions[index]]
+    return exports, 'j' if memory64 else 'i'
+
+
+def write_symbols(args):
+    kinds = set('DBR' if args.data else 'TW')
+    result = subprocess.run([args.nm, '-g', '--defined-only', '-P', *args.archives],
+                            check=True, stdout=subprocess.PIPE, text=True)
+    symbols = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] in kinds:
+            name = fields[0]
+            if not name.startswith('_Z') and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) and (
+                    not args.data or name.startswith(('jl_', 'ijl_'))):
+                symbols.add(name)
+    print(*sorted(symbols), sep='\n')
+
+
+def lines(path):
+    return Path(path).read_text().split()
+
+
+def write_link_flags(args):
+    symbols = {name for path in args.symbols for name in lines(path)}
+    if args.sources:
+        call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
+                          r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
+        names = {bare or macro for path in args.sources
+                 for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
+        for name in sorted(names & symbols):
+            print(f'--undefined={name}')
+    else:
+        for name in sorted(symbols):
+            print(f'--export-if-defined={name}')
+
+
+def write_descriptor(args):
+    exports, intptr = exported_functions(args.module)
+    data = set(lines(args.data))
+    declarations = {}
+    for path in args.declarations:
+        for line in Path(path).read_text().splitlines():
+            if line:
+                name, signature = line.split()
+                declarations.setdefault(name, set()).add(signature)
+
+    print('''#include <stddef.h>
+#include <stdint.h>
+typedef struct { const char *name; void *address; const char *signature; } jl_linked_symbol_t;
+typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
+typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
+    counts = []
+    for index, (aliases, path) in enumerate(args.library):
+        functions = {name for name in lines(path) if name in exports and '?' not in exports[name]}
+        symbols = sorted(functions | (data if index == 0 else set()))
+        counts.append(len(symbols))
+        for number, name in enumerate(symbols):
+            label = f'ffi_{index}_{number}'
+            asm_name = f'__asm__("{name}")'
+            if name in functions:
+                result, *params = exports[name]
+                params = ', '.join(C_TYPES[param] for param in params) or 'void'
+                print(f'extern {C_TYPES[result]} {label}({params}) {asm_name};')
+            else:
+                print(f'extern char {label} {asm_name};')
+        names = ', '.join(json.dumps(alias) for alias in aliases.split(','))
+        print(f'static const char *const names{index}[] = {{ {names}, NULL }};')
+        print(f'static const jl_linked_symbol_t symbols{index}[] = {{')
+        for number, name in enumerate(symbols):
+            signature = 'NULL'
+            if name in functions:
+                actual = exports[name]
+                if declarations.get(name) == {actual}:
+                    signature = json.dumps(actual)
+                elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
+                    signature = json.dumps(actual[:-1] + '.')
+                else:
+                    signature = json.dumps(actual + '?')
+            print(f'    {{ "{name}", (void *)&ffi_{index}_{number}, {signature} }},')
+        print('};')
+    print('static const jl_linked_library_t libraries[] = {')
+    for index, count in enumerate(counts):
+        print(f'    {{ names{index}, symbols{index}, {count} }},')
+    print('};')
+    print(f'const jl_linked_libraries_t jl_linked_libraries = {{ libraries, {len(counts)} }};')
+    print(f'WASM FFI: {sum(counts)} linked symbols', file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Generate WASI static library descriptors')
+    commands = parser.add_subparsers(required=True)
+    symbols = commands.add_parser('symbols')
+    symbols.add_argument('--data', action='store_true')
+    symbols.add_argument('nm')
+    symbols.add_argument('archives', nargs='+')
+    symbols.set_defaults(run=write_symbols)
+    flags = commands.add_parser('link-flags')
+    flags.add_argument('symbols', nargs='+')
+    flags.add_argument('--sources', nargs='+')
+    flags.set_defaults(run=write_link_flags)
+    descriptor = commands.add_parser('descriptor')
+    descriptor.add_argument('--library', nargs=2, action='append', required=True)
+    descriptor.add_argument('--declarations', nargs='+', required=True)
+    descriptor.add_argument('module')
+    descriptor.add_argument('data')
+    descriptor.set_defaults(run=write_descriptor)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == '__main__':
+    main()
