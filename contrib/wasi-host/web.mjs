@@ -16,7 +16,14 @@
 //   kill              signal 0 or a signal the module listens for, to its
 //                     own pid; ESRCH otherwise
 //   watch             ENOSYS
-//   cpuNs             the monotonic clock (no CPU time on the web platform)
+//   cpuNs             the time since the module started (no CPU time on the
+//                     web platform)
+//   sysinfo           total memory navigator.deviceMemory GiB, else 4 GiB;
+//                     free memory the same; load average zero; resident
+//                     size zero; uptime the time since the page started
+//   statfs            capacity twice what the MemFS holds, at least 2^18
+//                     blocks (memfs.mjs)
+//   fsync, fdatasync  succeed; nothing outlasts the page
 //   sleepSync         only where Atomics.wait may block (a worker with
 //                     SharedArrayBuffer, i.e. cross-origin isolated)
 
@@ -34,8 +41,35 @@ const SIGINT = 2, SIGWINCH = 28;
 // stream reports itself not writable.
 const OUT_QUEUE = 1 << 20;
 
-const isIPv4 = (s) => /^(\d{1,3})(\.\d{1,3}){3}$/.test(s) && s.split('.').every((x) => Number(x) < 256);
-const isIPv6 = (s) => s.includes(':') && /^[0-9a-fA-F:.%a-zA-Z0-9]+$/.test(s);
+// Numeric addresses as inet_pton reads them: IPv4 as four decimal parts of
+// at most 255; IPv6 as eight groups of one to four hexadecimal digits, the
+// last two of which may be an IPv4 address, with at most one "::" standing
+// for one or more zero groups, and an optional "%zone". Anything else is a
+// name.
+const isIPv4 = (s) => /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(s);
+function isIPv6(s) {
+  const zone = s.indexOf('%');
+  if (zone >= 0) {
+    if (!/^[0-9A-Za-z._~-]+$/.test(s.slice(zone + 1))) return false;
+    s = s.slice(0, zone);
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return false;
+  const groups = (h, last) => {
+    if (h === '') return 0;
+    const parts = h.split(':');
+    let n = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (last && i === parts.length - 1 && isIPv4(parts[i])) n += 2;
+      else if (/^[0-9A-Fa-f]{1,4}$/.test(parts[i])) n += 1;
+      else return -1;
+    }
+    return n;
+  };
+  if (halves.length === 1) return groups(s, true) === 8;
+  const head = groups(halves[0], false), tail = groups(halves[1], true);
+  return head >= 0 && tail >= 0 && head + tail <= 7;
+}
 const ipVersion = (s) => (isIPv4(s) ? 4 : isIPv6(s) ? 6 : 0);
 
 // A standard stream: input the embedder pushes (push, end), output it

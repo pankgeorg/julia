@@ -1,5 +1,10 @@
 # What the module sees of each host service, one line each:
 #   SERVICE name: result
+# On the web platform (web.mjs) some answers are synthetic: CPU time is the
+# time since the module started, free memory is total memory (itself
+# navigator.deviceMemory, else 4 GiB), the load average is zero, the file
+# system's capacity is twice what it holds (at least 2^18 blocks of 4 KiB),
+# and fsync returns without making anything outlast the page.
 using Sockets, Random
 show_result(name, f) = println("SERVICE ", name, ": ", try
         r = f()
@@ -28,6 +33,9 @@ show_result("getaddrinfo(\"localhost\")", () -> getaddrinfo("localhost"))
 show_result("getaddrinfo(\"127.0.0.1\")", () -> getaddrinfo("127.0.0.1"))
 show_result("getaddrinfo(\"example.org\")", () -> getaddrinfo("example.org"))
 show_result("getnameinfo(ip\"127.0.0.1\")", () -> getnameinfo(ip"127.0.0.1"))
+for name in ["1:2:3", "12345::1", "256.1.1.1", ":::", "1::2::3", "::ffff:1.2.3.4", "fe80::1%eth0"]
+    show_result("getaddrinfo($(repr(name)))", () -> getaddrinfo(name))
+end
 show_result("connect(\"127.0.0.1\", 80)", () -> connect(ip"127.0.0.1", 80))
 show_result("listen(8080)", () -> listen(8080))
 show_result("UDPSocket() bind", () -> bind(UDPSocket(), ip"127.0.0.1", 0))
