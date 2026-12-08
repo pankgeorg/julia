@@ -286,6 +286,89 @@ static void registration(void)
     JL_GC_POP();
 }
 
+static void nest_emergencies(const char *errors, jl_excstack_t *stack, void *brk)
+{
+    if (*errors == '\0')
+        return;
+    size_t top = stack->top;
+    JL_TRY {
+        if (*errors == 'S')
+            jl_wasm_throw_stack_overflow();
+        jl_throw(jl_memory_exception);
+    }
+    JL_CATCH {
+        jl_value_t *expected = *errors == 'S' ? jl_stackovf_exception : jl_memory_exception;
+        CHECK(jl_current_exception(jl_current_task) == expected);
+        CHECK(jl_current_task->excstack == stack);
+        CHECK(stack->top >= top + 2);
+        CHECK(sbrk(0) == brk);
+        nest_emergencies(errors + 1, stack, brk);
+        CHECK(jl_current_exception(jl_current_task) == expected);
+    }
+    CHECK(stack->top == top);
+}
+
+static void seed_exception_stack(jl_excstack_t *stack, size_t free_words)
+{
+    CHECK(stack->top == 0);
+    stack->top = (stack->reserved_size - free_words) & ~(size_t)1;
+    jl_bt_element_t *entries = jl_excstack_raw(stack);
+    for (size_t i = 0; i < stack->top; i += 2) {
+        entries[i].uintptr = 0;
+        entries[i + 1].jlvalue = jl_nothing;
+    }
+}
+
+// Makes the exception stack too large for a pool cell, so growing it needs the C heap.
+static void enlarge_exception_stack(void)
+{
+    jl_bt_element_t bt[1024];
+    memset(bt, 0, sizeof(bt));
+    jl_push_excstack(jl_current_task, &jl_current_task->excstack, jl_nothing, bt, 1024);
+    jl_current_task->excstack->top = 0;
+}
+
+static void emergencies(int fatal)
+{
+    enlarge_exception_stack();
+    jl_excstack_t *stack = jl_current_task->excstack;
+    void **filled = fill_libc();
+    void *brk = sbrk(0);
+    if (fatal) {
+        seed_exception_stack(stack, 0);
+        nest_emergencies("O", stack, brk);
+        CHECK(!"emergency stack exhaustion returned");
+    }
+    const char *cases[] = {"OS", "SO", "OSOSOSOS", "SOSOSOSO", "OOOOOOOO", "SSSSSSSS"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        seed_exception_stack(stack, strlen(cases[i]) * 2);
+        for (int repeat = 0; repeat < 2; repeat++)
+            nest_emergencies(cases[i], stack, brk);
+        stack->top = 0;
+        printf("ceiling nested %s twice\n", cases[i]);
+    }
+    free_libc(filled);
+    // Beyond the reserve, the exception stack grows by allocating once memory is available.
+    seed_exception_stack(stack, 0);
+    size_t seeded = stack->top;
+    JL_TRY {
+        jl_throw(jl_memory_exception);
+    }
+    JL_CATCH {
+        CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
+        CHECK(jl_current_task->excstack != stack);
+        CHECK(jl_current_task->excstack->top >= seeded + 2);
+        JL_TRY {
+            jl_wasm_throw_stack_overflow();
+        }
+        JL_CATCH {
+            CHECK(jl_current_exception(jl_current_task) == jl_stackovf_exception);
+        }
+    }
+    jl_current_task->excstack->top = 0;
+    puts("ceiling nested beyond the reserve grew the exception stack");
+}
+
 static ws_array_t *mark_queue_array(void)
 {
     return jl_atomic_load_relaxed(&jl_current_task->ptls->gc_tls.mark_queue.ptr_queue.array);
@@ -390,6 +473,10 @@ int main(int argc, char **argv)
         grow_queue();
     else if (argc == 2 && !strcmp(argv[1], "registration"))
         registration();
+    else if (argc == 2 && !strcmp(argv[1], "emergency"))
+        emergencies(0);
+    else if (argc == 2 && !strcmp(argv[1], "emergency-fatal"))
+        emergencies(1);
     else if (argc == 1)
         pressure();
     else

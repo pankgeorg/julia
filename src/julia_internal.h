@@ -1665,9 +1665,11 @@ extern void *__attribute__((address_space(1))) __stack_pointer;
 // StackOverflowError without allocating (rtutils.c).
 #define JL_WASM_OVERFLOW_EXCSTACK 256
 void jl_wasm_reserve_excstack(jl_task_t *ct);
-int jl_wasm_push_stack_overflow(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
 #ifdef _OS_WASI_
-int jl_wasi_push_out_of_memory(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+int jl_wasi_push_emergency_exception(jl_task_t *ct, jl_value_t *exception,
+                                     struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+#else
+int jl_wasm_push_stack_overflow(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
 #endif
 // Raises StackOverflowError where a stack check fails (task.c).
 JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void);

@@ -126,6 +126,9 @@ check-wasm-gc-ceiling: $(wasi_gc_ceiling_stage)/probe.o
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm"
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" queue
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" registration
+	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" emergency
+	cd "$(JULIAHOME)/base" && { "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" emergency-fatal 2>&1 || true; } | \
+		grep -q "fatal: exception stack reserve exhausted"
 
 $(wasi_gc_ceiling_stage)/probe.o: $(wasi_gc_ceiling_host)/test/gc-ceiling/probe.c \
 		$(JULIAHOME)/src/julia.h $(JULIAHOME)/src/julia_internal.h $(HEADERS) $(SRCDIR)/Makefile
