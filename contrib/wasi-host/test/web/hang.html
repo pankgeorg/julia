@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>never reports</title>
+<script type="module">
+// Keeps the browser busy and never reports: for the harness's own checks of
+// how a run that does not end is ended.
+await fetch('/log', { method: 'POST', body: 'hanging' });
+const w = new Worker(URL.createObjectURL(new Blob(['for (;;) {}'], { type: 'text/javascript' })));
+</script>

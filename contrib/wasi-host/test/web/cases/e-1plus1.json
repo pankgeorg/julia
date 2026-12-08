@@ -1,0 +1,37 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia",
+   "-e",
+   "println(1+1)"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "dirs": [
+   "/home/web",
+   "/tmp"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "exit": 0,
+   "timeout": 900
+  }
+ ]
+}

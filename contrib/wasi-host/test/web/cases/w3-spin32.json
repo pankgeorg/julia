@@ -1,0 +1,41 @@
+{
+ "config": {
+  "module": "/w3-32/instance.wasm",
+  "env": {
+   "PWD": "/",
+   "HOME": "/"
+  },
+  "args": [
+   "instance.wasm",
+   "spin"
+  ]
+ },
+ "steps": [
+  {
+   "expect": "SPIN\n",
+   "timeout": 120
+  },
+  {
+   "sleep": 1
+  },
+  {
+   "interrupt": true
+  },
+  {
+   "expect": "spin ended after [0-9]+ ms: InterruptException\n",
+   "timeout": 20
+  },
+  {
+   "expect": "frame 0: spin at w3.jl:[0-9]+",
+   "timeout": 20
+  },
+  {
+   "expect": "w3 check: ok\n",
+   "timeout": 60
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

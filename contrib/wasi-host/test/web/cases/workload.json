@@ -1,0 +1,45 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia",
+   "--compiled-modules=existing",
+   "/home/web/workload.jl"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "dirs": [
+   "/home/web",
+   "/tmp"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   },
+   {
+    "path": "/home/web/workload.jl",
+    "url": "/h/test/web/workload.jl"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "CHECKS DONE",
+   "timeout": 600
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}
