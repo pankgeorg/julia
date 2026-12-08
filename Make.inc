@@ -606,6 +606,17 @@ LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMP
 	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
 	LLVMMCParser LLVMTextAPI LLVMBitReader LLVMAsmParser LLVMMC LLVMCore LLVMDebugInfoDWARFLowLevel \
 	LLVMBinaryFormat LLVMRemarks LLVMTargetParser LLVMBitstreamReader LLVMSupport LLVMDemangle
+LLVM_WASI_CODEGEN ?= 0
+ifeq ($(LLVM_WASI_CODEGEN),1)
+LLVM_WASI_TARGETS := WebAssembly
+LLVM_WASI_LIBS += LLVMPasses LLVMWebAssemblyCodeGen LLVMWebAssemblyDesc LLVMWebAssemblyInfo \
+	LLVMWebAssemblyUtils LLVMTarget LLVMCodeGen LLVMCodeGenTypes LLVMSelectionDAG LLVMGlobalISel \
+	LLVMMIRParser LLVMAsmPrinter LLVMAggressiveInstCombine LLVMInstCombine LLVMScalarOpts LLVMipo \
+	LLVMVectorize LLVMInstrumentation LLVMIRPrinter LLVMObjCARCOpts LLVMCoroutines LLVMCFGuard \
+	LLVMHipStdPar LLVMFrontendOpenMP LLVMFrontendOffloading LLVMFrontendOpenACC LLVMFrontendAtomic \
+	LLVMFrontendDriver LLVMFrontendDirective LLVMCGData LLVMObjectYAML LLVMSandboxIR
+LLVM_WASI_LIBS := $(sort $(LLVM_WASI_LIBS))
+endif
 override USE_CROSS_FLISP := 1
 # Host tools use their own configuration and share the target build's jobserver.
 host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \
