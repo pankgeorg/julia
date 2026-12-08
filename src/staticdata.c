@@ -3815,6 +3815,7 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
         collected = jl_collect_and_infer_code(trim, external_linkage, jl_atomic_load_acquire(&jl_world_counter),
                                               allmodules, newmodules, all, module_init_order, ext_foreign_cis);
         image_code = collected;
+        jl_drop_template_dispatch((jl_array_t*)jl_svecref(collected, 0));
     }
     if (_native_data != NULL)
         *_native_data = jl_create_native((jl_array_t*)jl_svecref(collected, 0), external_linkage);

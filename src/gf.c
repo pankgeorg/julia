@@ -3262,6 +3262,50 @@ void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world)
     free(env.prev);
 }
 
+// For an image that compiles both the template of a method (its unspecialized
+// MethodInstance) and specializations of it: end the method-cache entries that send a
+// call of a compiled specialization's signature to the template, as adding code to the
+// JIT does (jl_add_codeinsts_to_jit), so that dispatch in the image finds the
+// specialization. A run without compilation (--compile=min) records such entries
+// (jl_compile_method_very_internal). `codeinfos` is the list of code instances and
+// sources compiled into the image (jl_collect_and_infer_code).
+void jl_drop_template_dispatch(jl_array_t *codeinfos) JL_CANSAFEPOINT
+{
+    size_t i, n = jl_array_nrows(codeinfos);
+    htable_t templates;
+    htable_new(&templates, 0);
+    for (i = 0; i < n; i++) {
+        jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+        if (!jl_is_code_instance(item))
+            continue;
+        jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)item);
+        if (jl_is_method(mi->def.method) && mi == jl_atomic_load_relaxed(&mi->def.method->unspecialized))
+            ptrhash_put(&templates, mi, mi);
+    }
+    jl_array_t *pairs = NULL;
+    JL_GC_PUSH1(&pairs);
+    if (templates.size > 0) {
+        pairs = jl_alloc_vec_any(0);
+        for (i = 0; i < n; i++) {
+            jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+            if (!jl_is_code_instance(item))
+                continue;
+            jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)item);
+            if (!jl_is_method(mi->def.method))
+                continue;
+            jl_method_instance_t *unspec = jl_atomic_load_relaxed(&mi->def.method->unspecialized);
+            if (unspec == NULL || unspec == mi || ptrhash_get(&templates, unspec) == HT_NOTFOUND)
+                continue;
+            jl_array_ptr_1d_push(pairs, (jl_value_t*)unspec);
+            jl_array_ptr_1d_push(pairs, mi->specTypes);
+        }
+        if (jl_array_nrows(pairs) > 0)
+            jl_method_table_invalidate_deferred(pairs, 0);
+    }
+    JL_GC_POP();
+    htable_free(&templates);
+}
+
 struct disable_mt_env {
     jl_method_t *replaced;
     size_t max_world;
