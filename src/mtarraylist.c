@@ -42,6 +42,36 @@ static void mtarraylist_resizeto(small_mtarraylist_t *a, size_t len, size_t newl
     }
 }
 
+#ifdef _OS_WASI_
+// Like mtarraylist_resizeto, but returns 0 instead of aborting when memory is short.
+int mtarraylist_try_reserve(small_arraylist_t *_a, size_t newlen) JL_NOTSAFEPOINT
+{
+    small_mtarraylist_t *a = (small_mtarraylist_t*)_a;
+    size_t max = a->max;
+    if (newlen <= max)
+        return 1;
+    size_t nm = max * 2;
+    if (nm == 0)
+        nm = 1;
+    while (newlen > nm)
+        nm *= 2;
+    void *olditems = (void*)jl_atomic_load_relaxed(&a->items);
+    int inline_items = olditems == (void*)&a->_space[0];
+    small_arraylist_t *lazily_freed = &jl_current_task->ptls->lazily_freed_mtarraylist_buffers;
+    if (!inline_items && !small_arraylist_try_reserve(lazily_freed, lazily_freed->len + 1))
+        return 0;
+    void *p = calloc(nm, sizeof(void*));
+    if (p == NULL)
+        return 0;
+    memcpy(p, olditems, jl_atomic_load_relaxed(&a->len) * sizeof(void*));
+    jl_atomic_store_release(&a->items, (_Atomic(void*)*)p);
+    a->max = nm;
+    if (!inline_items)
+        small_arraylist_push(lazily_freed, olditems);
+    return 1;
+}
+#endif
+
 // single-threaded
 void mtarraylist_push(small_arraylist_t *_a, void *elt)
 {
