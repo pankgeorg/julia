@@ -1,6 +1,7 @@
 # Emitting a code image on a host
 
 `make julia-image` builds an opt-in tool in `usr/bin` with the host's LLVM-enabled Julia build.
+It is excluded from `make install`.
 The tool links the AOT pipeline and backend emission code into the executable.
 It initializes LLVM without starting Julia or creating a JIT. Native replay is
 tested on AArch64 Linux with the default AOT compiler settings. WebAssembly emission requires
