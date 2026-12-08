@@ -621,9 +621,7 @@ host_make = env $(addprefix -u ,$(host_make_unset)) \
 	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
 else
 JULIACODEGEN := LLVM
-USE_LLVM ?= 1
 endif
-JULIACODEGEN_JIT ?= 1
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
@@ -1638,8 +1636,10 @@ else
   UTF8PROC_INC := $(build_includedir)
 endif
 
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
 libuv_headers = $(1)/uv.h $(wildcard $(1)/uv/*.h)
 FLISP_DEP_HEADERS = $(call libuv_headers,$(LIBUV_INC)) $(UTF8PROC_INC)/utf8proc.h
+endif
 
 LIBTARGET_PARSING := $(build_libdir)/libtarget_parsing.a
 
@@ -1671,7 +1671,11 @@ USE_BINARYBUILDER ?= 0
 endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
+ifeq ($(OS),WASI)
 FC_VERSION := $(if $(filter-out -%,$(FC)),$(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3))
+else
+FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+endif
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC

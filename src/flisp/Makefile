@@ -21,14 +21,17 @@ NATIVE_BUILDDIR :=
 ifeq ($(BUILDING_HOST_TOOLS), 1)
 NATIVE_BUILDDIR := $(BUILDDIR)/..
 LLT_BUILDDIR := $(BUILDDIR)/../$(LLTDIR)/host
-OSLIBS := $(filter-out %-version-script=$(BUILDROOT)/src/julia.expmap,$(OSLIBS))
 else
 NATIVE_BUILDDIR := $(BUILDDIR)
 LLT_BUILDDIR := $(BUILDDIR)/$(LLTDIR)
 endif
 
+ifeq ($(WASI_HOST_TOOLS),1)
+OSLIBS := $(filter-out %-version-script=$(BUILDROOT)/src/julia.expmap,$(OSLIBS))
+endif
+
 HEADERS := $(wildcard *.h) $(LIBUV_INC)/uv.h $(wildcard $(LLTDIR)/*.h) $(wildcard $(LLTDIR)/*.inc)
-ifneq (,$(filter WASI,$(OS))$(filter 1,$(BUILDING_HOST_TOOLS)))
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
 HEADERS := $(wildcard $(SRCDIR)/*.h $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.inc) $(FLISP_DEP_HEADERS)
 endif
 
@@ -89,7 +92,7 @@ $(LLT_release): $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.c
 $(LLT_debug): $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.c
 	$(MAKE) -C $(NATIVE_BUILDDIR)/$(LLTDIR) $(subst $(abspath $(NATIVE_BUILDDIR)/$(LLTDIR))/,,$(abspath $(LLT_debug)))
 
-ifeq ($(BUILDING_HOST_TOOLS),1)
+ifeq ($(WASI_HOST_TOOLS),1)
 $(LLT_release) $(LLT_debug): $(wildcard $(LLTSRCDIR)/*.inc) $(LLTSRCDIR)/Makefile $(FLISP_DEP_HEADERS)
 endif
 
@@ -137,10 +140,10 @@ $(BUILDDIR)/host/Makefile:
 ifeq ($(OS),WASI)
 .PHONY: $(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE)
 $(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE): $(BUILDDIR)/host/Makefile | $(BUILDDIR)/host/flisp.boot
-	+$(host_make) -C $(BUILDDIR)/host $(EXENAME)$(BUILD_EXE) XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)"
+	+$(host_make) -C $(BUILDDIR)/host $(EXENAME)$(BUILD_EXE) WASI_HOST_TOOLS=1 XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)"
 else
-$(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE): $(BUILDDIR)/host/Makefile | $(BUILDDIR)/host/flisp.boot
-	$(MAKE) -C $(BUILDDIR)/host $(EXENAME)$(BUILD_EXE)
+$(BUILDDIR)/host/$(EXENAME): $(BUILDDIR)/host/Makefile | ${BUILDDIR}/host/flisp.boot
+	$(MAKE) -C $(BUILDDIR)/host $(EXENAME)
 endif
 
 
