@@ -162,6 +162,25 @@ def write_symbols(args):
     print(*sorted(symbols), sep='\n')
 
 
+def write_referenced_data(args):
+    reference = re.compile(r'\bcglobal\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
+                           r'\bdlsym\s*\([^\n]*?,\s*:([A-Za-z_][A-Za-z_0-9]*)')
+    names = {global_name or lookup_name
+             for path in Path(args.sources).read_text().splitlines()
+             for global_name, lookup_name in reference.findall(Path(path).read_text(encoding='utf-8'))}
+    # llvm-nm reports weak wasm data and function symbols alike as W.
+    result = subprocess.run([args.readobj, '--symbols', *args.archives],
+                            stdout=subprocess.PIPE, text=True, check=True)
+    data = set()
+    for symbol in re.findall(r'(?ms)^  Symbol \{(.*?)^  \}', result.stdout):
+        if 'Type: DATA ' in symbol and 'UNDEFINED ' not in symbol and 'BINDING_LOCAL ' not in symbol:
+            name = re.search(r'(?m)^    Name: (.+)$', symbol).group(1)
+            if name in names:
+                data.add(name)
+    for name in sorted(data):
+        print(name)
+
+
 def lines(path):
     return Path(path).read_text().split()
 
@@ -179,7 +198,7 @@ def write_link_flags(args):
 def write_descriptor(args):
     functions_by_name, intptr = linked_functions(args.module)
     roots = {line.split('=', 1)[1] for line in lines(args.roots)}
-    data = set(lines(args.data))
+    data = {aliases: set(lines(path)) for aliases, path in args.library_data}
     declarations = {}
     for path in args.declarations:
         for line in Path(path).read_text().splitlines():
@@ -219,7 +238,7 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
     counts = []
     for index, (aliases, functions) in enumerate(libraries):
         functions = functions - unsupported
-        symbols = sorted(functions | (data if index == 0 else set()))
+        symbols = sorted(functions | data.get(aliases, set()))
         counts.append(len(symbols))
         for number, name in enumerate(symbols):
             label = f'ffi_{index}_{number}'
@@ -255,6 +274,11 @@ def main():
     symbols.add_argument('nm')
     symbols.add_argument('archives', nargs='+')
     symbols.set_defaults(run=write_symbols)
+    data = commands.add_parser('referenced-data')
+    data.add_argument('readobj')
+    data.add_argument('archives', nargs='+')
+    data.add_argument('--sources', required=True)
+    data.set_defaults(run=write_referenced_data)
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
     flags.add_argument('--sources', required=True)
@@ -264,7 +288,7 @@ def main():
     descriptor.add_argument('--declarations', nargs='+', required=True)
     descriptor.add_argument('--roots', required=True)
     descriptor.add_argument('module')
-    descriptor.add_argument('data')
+    descriptor.add_argument('--library-data', nargs=2, action='append', default=[])
     descriptor.set_defaults(run=write_descriptor)
     args = parser.parse_args()
     args.run(args)
