@@ -702,23 +702,11 @@ static const char *jl_git_commit(void) JL_CANSAFEPOINT
 }
 
 
-// "magic" string and version header of .ji file
-static const int JI_FORMAT_VERSION = 18;
-static const char JI_MAGIC[] = "\373jli\r\n\032\n"; // based on PNG signature
-static const uint16_t BOM = 0xFEFF; // byte-order marker
-
-// This .ji is for an incremental image and not a system image.
-static const uint32_t JI_FLAG_PKGIMAGE = 1 << 0;
-// This .ji must be loaded from the associated native image (.so/.dylib/.dll).
-static const uint32_t JI_FLAG_SPLIT = 1 << 1;
-// This split .ji has no code, so no native image was written and it is loaded on its own.
-static const uint32_t JI_FLAG_NO_NATIVE = 1 << 2;
-
 static int64_t write_header(ios_t *s, uint32_t flags) JL_CANSAFEPOINT
 {
     ios_write(s, JI_MAGIC, strlen(JI_MAGIC));
     write_uint16(s, JI_FORMAT_VERSION);
-    ios_write(s, (char *) &BOM, 2);
+    ios_write(s, (char *) &JI_BOM, 2);
     write_uint8(s, sizeof(void*));
     ios_write(s, JL_BUILD_UNAME, strlen(JL_BUILD_UNAME)+1);
     ios_write(s, JL_BUILD_ARCH, strlen(JL_BUILD_ARCH)+1);
@@ -1036,7 +1024,7 @@ JL_DLLEXPORT int jl_read_verify_header(ios_t *s, uint32_t *flags, uint32_t *chec
     uint16_t bom;
     if (!(readstr_verify(s, JI_MAGIC, 0) &&
           read_uint16(s) == JI_FORMAT_VERSION &&
-          ios_read(s, (char *) &bom, 2) == 2 && bom == BOM &&
+          ios_read(s, (char *) &bom, 2) == 2 && bom == JI_BOM &&
           read_uint8(s) == sizeof(void*) &&
           readstr_verify(s, JL_BUILD_UNAME, 1) &&
           readstr_verify(s, JL_BUILD_ARCH, 1) &&

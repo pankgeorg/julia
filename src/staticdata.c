@@ -4264,8 +4264,8 @@ error:
 JL_DLLEXPORT void jl_image_unpack_split(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
 {
 #if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
-    // A WebAssembly module has no file beside it: the split heap is linked into the
-    // module as jl_system_image_data, and is restored in place like an embedded one.
+    // The split heap of a statically linked WebAssembly image is linked into the module
+    // as jl_system_image_data, checked at startup, and restored in place like an embedded one.
     jl_image_unpack_uncomp(handle, image);
     image->is_split = 1;
 #else
@@ -4377,6 +4377,39 @@ static void JL_NORETURN jl_image_members_mismatch(const char *reason) JL_NOTSAFE
     abort();
 }
 
+static void JL_NORETURN jl_linked_heap_invalid(const char *reason) JL_NOTSAFEPOINT
+{
+    fprintf(stderr, "Julia image heap cannot be restored: %s\n", reason);
+    abort();
+}
+
+// The linked heap is restored in place, so before restore it must be a system image heap
+// written separately from its code by this runtime's format, its payload must be exactly
+// the rest of the linked data and aligned as the serializer laid it out, and the payload
+// must match the checksum its code was compiled with.
+static void jl_verify_linked_heap(uint32_t expected)
+{
+    const char *data = (const char*)jl_system_image_data;
+    size_t size = jl_system_image_size;
+    if ((uintptr_t)data % JL_CACHE_BYTE_ALIGNMENT != 0)
+        jl_linked_heap_invalid("the linked data is not aligned for restore");
+    ios_t f;
+    ios_static_buffer(&f, (char*)data, size);
+    uint32_t flags = 0, checksum = 0;
+    int64_t dataendpos = 0, datastartpos = 0;
+    if (jl_read_verify_header(&f, &flags, &checksum, &dataendpos, &datastartpos) != 0)
+        jl_linked_heap_invalid("its header was not written by this runtime");
+    if (!(flags & JI_FLAG_SPLIT) || (flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE)))
+        jl_linked_heap_invalid("it is not a system image heap written separately from its code");
+    if (datastartpos < ios_pos(&f) || datastartpos > dataendpos || (uint64_t)dataendpos != size ||
+        datastartpos % JL_CACHE_BYTE_ALIGNMENT != 0)
+        jl_linked_heap_invalid("its payload bounds disagree with the linked data");
+    if (checksum != expected)
+        jl_image_members_mismatch("the heap comes from another producer run");
+    if (jl_crc32c(0, data + datastartpos, dataendpos - datastartpos) != checksum)
+        jl_linked_heap_invalid("its payload does not match its checksum");
+}
+
 static void jl_verify_image_members(void)
 {
     size_t n = jl_n_image_members;
@@ -4408,14 +4441,7 @@ static void jl_verify_image_members(void)
     }
     if (first->checksum != jl_system_image_checksum)
         jl_image_members_mismatch("the heap comes from another producer run");
-    ios_t f;
-    ios_static_buffer(&f, (char*)jl_system_image_data, jl_system_image_size);
-    uint32_t flags = 0, checksum = 0;
-    int64_t dataendpos = 0, datastartpos = 0;
-    if (jl_read_verify_header(&f, &flags, &checksum, &dataendpos, &datastartpos) != 0)
-        jl_image_members_mismatch("the heap header is invalid");
-    if (checksum != first->checksum)
-        jl_image_members_mismatch("the heap comes from another producer run");
+    jl_verify_linked_heap(first->checksum);
 }
 #endif
 
