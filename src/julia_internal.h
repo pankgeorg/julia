@@ -17,7 +17,7 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <uv.h>
-#ifdef JL_NO_LLVM
+#if defined(_OS_WASI_) && defined(JL_NO_LLVM)
 typedef struct LLVMOpaqueContext *LLVMContextRef;
 typedef struct LLVMOpaqueModule *LLVMModuleRef;
 typedef struct LLVMOpaqueValue *LLVMValueRef;
@@ -737,7 +737,7 @@ STATIC_INLINE uint8_t JL_CONST_FUNC jl_gc_szclass_align8(unsigned sz) JL_NOTSAFE
 #define GC_MAX_SZCLASS (2032-sizeof(void*))
 static_assert(ARRAY_CACHE_ALIGN_THRESHOLD > GC_MAX_SZCLASS, "");
 
-#ifndef WITH_THIRD_PARTY_HEAP
+#if defined(_OS_WASI_) && !defined(WITH_THIRD_PARTY_HEAP)
 STATIC_INLINE int jl_gc_classify_stock_pools(size_t sz, int *osize) JL_NOTSAFEPOINT
 {
     if (sz > GC_MAX_SZCLASS)
@@ -1035,7 +1035,7 @@ JL_DLLEXPORT void jl_typeassert(jl_value_t *x, jl_value_t *t) JL_CANSAFEPOINT;
 JL_CALLABLE(jl_f_tuple) JL_CANSAFEPOINT;
 void jl_install_default_signal_handlers(void) JL_NOTSAFEPOINT;
 void restore_signals(void) JL_NOTSAFEPOINT;
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT;
 #endif
 void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
@@ -1620,18 +1620,40 @@ STATIC_INLINE int jl_is_known_closed(jl_value_t *t) JL_NOTSAFEPOINT
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
 void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOTSAFEPOINT;
 #if defined(JL_TASK_SWITCH_WASM)
-// Linear stacks have no guard page, so the stack is bounded by explicit checks
-// against a limit that leaves room for raising the overflow error.
+// A task runs on two stacks (task.c): its linear stack, which has no guard
+// page, and the engine's stack of its execution, which wasm cannot see and
+// whose exhaustion unwinds every frame without running a handler. The linear
+// stack meters both: an interpreter frame takes at least as much linear stack
+// as engine stack, and a compiled frame pads its linear frame to cover its
+// engine frame (codegen.cpp), so a limit `jl_wasm_stack_span` bytes below the
+// top of the task's linear stack, a fraction of the engine's stack, is reached
+// before either is exhausted. The limit also leaves room for raising the error.
 #define JL_STACK_LIMIT_RESERVE (64*1024)
+extern size_t jl_wasm_stack_span;
+// ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)
+extern JL_DLLEXPORT char *jl_wasm_stack_limit;
 STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
 {
     char *lo = (char*)t->ctx.stkbuf;
-    ptls->stack_limit = lo == NULL ? NULL : lo + JL_STACK_LIMIT_RESERVE;
+    char *limit = NULL;
+    if (lo != NULL) {
+        size_t size = t->ctx.bufsz;
+        limit = lo + JL_STACK_LIMIT_RESERVE;
+        if (size > JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span)
+            limit = lo + size - jl_wasm_stack_span;
+    }
+    ptls->stack_limit = limit;
+    jl_wasm_stack_limit = limit;
 }
 extern void *__attribute__((address_space(1))) __stack_pointer;
-// At the recursive C entry points (interpreter, flisp, inference): a linear
-// stack has no guard page. Interim until W3, which covers stack overflow in
-// compiled frames and checks interpreter frames before they are written.
+// At the recursive C entry points (interpreter, flisp, inference, subtyping), before a
+// frame of `size` more bytes is written; compiled code checks in its prologue.
+STATIC_INLINE void jl_check_stack_limit_for(jl_ptls_t ptls, size_t size)
+{
+    uintptr_t sp = (uintptr_t)__stack_pointer, limit = (uintptr_t)ptls->stack_limit;
+    if (sp < limit || sp - limit < size)
+        jl_throw(jl_stackovf_exception);
+}
 STATIC_INLINE void jl_check_stack_limit(jl_ptls_t ptls)
 {
     if ((char*)__stack_pointer < ptls->stack_limit)
@@ -2550,15 +2572,13 @@ void jl_task_frame_noreturn(jl_task_t *ct) JL_CANSAFEPOINT;
 void scheduler_delete_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void surprise_wakeup(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
+#if defined(JL_TASK_SWITCH_WASM)
 // Frees the stack of a task the GC found unreachable. With wasm task switching
 // the execution suspended in such a task has frames on that stack until it
 // has retired, and the stack is freed then.
-#if defined(JL_TASK_SWITCH_WASM)
 int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 #define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) \
     do { if (!jl_wasm_orphan_task(t, stkbuf, bufsz)) _jl_free_stack(ptls, stkbuf, bufsz); } while (0)
-#else
-#define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) _jl_free_stack(ptls, stkbuf, bufsz)
 #endif
 JL_DLLEXPORT int jl_id_start_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 JL_DLLEXPORT int jl_id_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h

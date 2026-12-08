@@ -1,0 +1,15 @@
+{
+  "config": {
+    "module": "/m64/instance.wasm",
+    "args": ["instance.wasm", "bake"],
+    "env": {"PWD": "/", "HOME": "/"}
+  },
+  "steps": [
+    {"expect": "image instance: booted", "timeout": 60},
+    {"expect": "before GC: CodeInstance from the image, invoke compiled, specptr set", "timeout": 60},
+    {"expect": "after full GC: CodeInstance from the image, invoke compiled, specptr set", "timeout": 60},
+    {"expect": "\\nbump\\(box\\) returned 41 and 42\\n", "timeout": 60},
+    {"expect": "\\nimage check: ok\\n", "timeout": 60},
+    {"exit": 0, "timeout": 60}
+  ]
+}

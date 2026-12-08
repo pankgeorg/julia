@@ -377,8 +377,10 @@ public:
     virtual bool use_sret(jl_datatype_t *ty, LLVMContext &ctx) JL_CANSAFEPOINT = 0;
     virtual bool needPassByRef(jl_datatype_t *ty, AttrBuilder&, LLVMContext &ctx, Type* llvm_t) JL_CANSAFEPOINT = 0;
     virtual Type *preferred_llvm_type(jl_datatype_t *ty, bool isret, LLVMContext &ctx) const JL_CANSAFEPOINT = 0;
+#ifdef _CPU_WASM_
     // Why a value of type `ty` cannot be passed or returned by value, or "".
     virtual std::string by_value_error(jl_datatype_t *ty) const JL_CANSAFEPOINT { return ""; }
+#endif
 };
 
 // Determine if object of bitstype ty maps to a native x86 SIMD type (__m128, __m256, or __m512) in C
@@ -425,7 +427,9 @@ static bool is_vector_type(jl_datatype_t *dt) JL_CANSAFEPOINT
 #include "abi_win64.cpp"
 #include "abi_x86_64.cpp"
 #include "abi_x86.cpp"
+#ifdef _CPU_WASM_
 #include "abi_wasm.cpp"
+#endif
 
 #if defined ABI_LLVM
   typedef ABI_LLVMLayout DefaultAbiState;
@@ -1274,7 +1278,9 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
     else
         abi.reset(new DefaultAbiState());
     sret = 0;
+#ifdef _CPU_WASM_
     std::string err;
+#endif
     LLVMContext &LLVMCtx = lrt->getContext();
     if (type_is_ghost(lrt)) {
         prt = lrt = getVoidTy(LLVMCtx);
@@ -1285,10 +1291,12 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
             prt = lrt; // passed as pointer
             abi->use_sret(jl_voidpointer_type, LLVMCtx);
         }
+#ifdef _CPU_WASM_
         else if (!(err = abi->by_value_error((jl_datatype_t*)rt)).empty()) {
             return make_errmsg(fname, 0, (" type " + std::string(jl_symbol_name(((jl_datatype_t*)rt)->name->name)) +
                                           " cannot be returned by value: " + err).c_str());
         }
+#endif
         else if (abi->use_sret((jl_datatype_t*)rt, LLVMCtx)) {
             AttrBuilder retattrs(LLVMCtx);
             if (!ctx->TargetTriple.isOSWindows()) {
@@ -1356,11 +1364,13 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
 
         // Whether or not LLVM wants us to emit a pointer to the data
         assert(t && "LLVM type should not be null");
+#ifdef _CPU_WASM_
         if (!isboxed && !jl_is_cpointer_type(tti) &&
                 !(err = abi->by_value_error((jl_datatype_t*)tti)).empty()) {
             return make_errmsg(fname, i + 1, (" type " + std::string(jl_symbol_name(((jl_datatype_t*)tti)->name->name)) +
                                               " cannot be passed by value: " + err).c_str());
         }
+#endif
         if (nreqargs > 0 && i == nreqargs)
             abi->varargs = true;
         bool byRef = abi->needPassByRef((jl_datatype_t*)tti, ab, LLVMCtx, t);
@@ -1382,13 +1392,21 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
             // but we don't really want to expect the user to know that,
             // so attempt to do that coercion here
             if (!llvmcall && cc == CallingConv::C) {
+#ifdef _CPU_WASM_
                 // On WebAssembly a struct passed as its single element is not
                 // promoted: `va_arg` reads it at the element's own size.
                 bool promote = !ctx->TargetTriple.isWasm() || jl_is_primitivetype(tti);
                 if (promote && pat->isIntegerTy() && pat->getPrimitiveSizeInBits() < sizeof(int) * 8)
+#else
+                if (pat->isIntegerTy() && pat->getPrimitiveSizeInBits() < sizeof(int) * 8)
+#endif
                     pat = getInt32Ty(lrt->getContext());
                 // Default argument promotion does not widen `_Float16` or `__bf16`.
+#ifdef _CPU_WASM_
                 if (promote && pat->isFloatTy())
+#else
+                if (pat->isFloatTy())
+#endif
                     pat = getDoubleTy(lrt->getContext());
                 ab.removeAttribute(Attribute::SExt);
                 ab.removeAttribute(Attribute::ZExt);
@@ -1424,12 +1442,14 @@ std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
             RetAttrs = RetAttrs.addAttribute(LLVMCtx, Attribute::SExt);
         }
     }
+#ifdef _CPU_WASM_
     else if (ctx->TargetTriple.isWasm() && rt != jl_bottom_type && !sret &&
              jl_is_primitivetype(rt) && lrt->isIntegerTy() && jl_datatype_nbits((jl_datatype_t*)rt) < 32) {
         // The callee extends an integer result narrower than 32 bits.
         bool issigned = jl_signed_type && jl_subtype(rt, (jl_value_t*)jl_signed_type);
         RetAttrs = RetAttrs.addAttribute(LLVMCtx, issigned ? Attribute::SExt : Attribute::ZExt);
     }
+#endif
     if (rt == jl_bottom_type)
         FnAttrs = FnAttrs.addAttribute(LLVMCtx, Attribute::NoReturn);
 
@@ -1962,12 +1982,21 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 not_deferred,
                 checkBB, contBB);
         ctx.builder.SetInsertPoint(checkBB);
+#ifdef _OS_WASI_
+        if (ctx.emission_context.TargetTriple.isOSWASI()) {
+            emit_wasi_safepoint(ctx.builder, get_current_ptls(ctx));
+        }
+        else {
+#endif
         auto signal_page_load = ctx.builder.CreateLoad(
                 ctx.types().T_size,
                 emit_ptrgep(ctx, get_current_signal_page_from_ptls(ctx.builder, get_current_ptls(ctx), ctx.tbaa().tbaa_const),
                     -sizeof(size_t)),
                 true);
         setName(ctx.emission_context, signal_page_load, "signal_page_load");
+#ifdef _OS_WASI_
+        }
+#endif
         ctx.builder.CreateBr(contBB);
         contBB->insertInto(ctx.f);
         ctx.builder.SetInsertPoint(contBB);

@@ -3,45 +3,56 @@
 // parameters end.
 //
 //   node wasm-ffi-declarations.mjs --cc CLANG --names FILE [--include HEADER]...
-//                                  [--source FILE.c]... -- CFLAGS...
+//                         [--probe-include HEADER]... [--source FILE]...
+//                         [--depfile FILE --dep-target TARGET] -- CFLAGS...
 //
 // FILE lists function names, one per line. A translation unit includes each
 // HEADER and takes the address of each name; the compiler's LLVM IR for it
 // declares the function the name refers to (through any macro) with its C ABI
 // parameters. Each SOURCE, a file the library is compiled from, is compiled to
 // LLVM IR as well, and its external definitions are read the same way, so that a
-// function declared only where it is defined is found.
+// function declared only where it is defined is found. Headers passed with
+// --probe-include are added if they compile with the headers included so far.
 //
 // Prints "name type" for every name found, the type written as the runtime
 // reads it: the letter of the result ('v' none, 'i' i32, 'j' i64, 'f' f32,
 // 'd' f64), the letters of the parameters, and for a variadic function '.' after
 // the fixed ones, standing for the pointer the variable arguments are passed
 // through. A name is left out, its declaration not known, when nothing declares
-// it, when a header defines it inline, when a parameter has no wasm value type,
+// it, when a header only defines a private inline copy, when a parameter has no wasm value type,
 // or when it is found with two different types. CFLAGS select the target
 // (--target=wasm32-* or wasm64-*) and the include paths and macros the headers
 // and sources need.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const argv = process.argv.slice(2);
-let cc = null, namesFile = null;
-const headers = [], sources = [], cflags = [];
+let cc = null, namesFile = null, depfile = null, depTarget = null;
+const headers = [], optionalHeaders = [], sources = [], cflags = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--cc') cc = argv[++i];
   else if (argv[i] === '--names') namesFile = argv[++i];
   else if (argv[i] === '--include') headers.push(argv[++i]);
+  else if (argv[i] === '--probe-include') optionalHeaders.push(argv[++i]);
   else if (argv[i] === '--source') sources.push(argv[++i]);
+  else if (argv[i] === '--depfile') depfile = argv[++i];
+  else if (argv[i] === '--dep-target') depTarget = argv[++i];
   else if (argv[i] === '--') { cflags.push(...argv.slice(i + 1)); break; }
   else throw new Error(`unknown argument ${argv[i]}`);
 }
 if (!cc || !namesFile)
-  throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--source FILE.c]... -- CFLAGS...');
+  throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--probe-include HEADER]... [--source FILE]... [--depfile FILE --dep-target TARGET] -- CFLAGS...');
+if (Boolean(depfile) !== Boolean(depTarget) || (depfile && (sources.length || !(headers.length || optionalHeaders.length))))
+  throw new Error('dependency output requires a header scan and both --depfile and --dep-target');
 const names = readFileSync(namesFile, 'utf8').split('\n').map(s => s.trim()).filter(s => s.length > 0);
 const wanted = new Set(names);
-const ptr = cflags.some(f => /wasm64/.test(f)) ? 'j' : 'i';
+const target = spawnSync(cc, [...cflags, '-print-target-triple'], { encoding: 'utf8' });
+const width = target.stdout?.match(/^wasm(32|64)-/);
+if (target.status !== 0 || !width)
+  throw new Error(`expected a WebAssembly compiler target: ${target.error ?? target.stderr ?? target.stdout}`);
+const ptr = width[1] === '64' ? 'j' : 'i';
 
 function compile(file, extra) {
   return spawnSync(cc, [...cflags, '-w', '-ferror-limit=0', '-fno-color-diagnostics', ...extra, file],
@@ -86,6 +97,12 @@ function irType(before, params) {
   return type + (variadic ? '.' : '');
 }
 
+function externalDefinition(line) {
+  const m = line.match(/^define (.*?)@("?)([^\s"(]+)\2\((.*)\)[^(){}]*\{$/);
+  if (!m || /\b(internal|private|available_externally|linkonce|linkonce_odr)\b/.test(m[1])) return null;
+  return [m[3], irType(m[1], m[4].replace(/ %[\w.]+/g, ''))];
+}
+
 const found = new Map(), conflicting = new Set();
 function record(name, type) {
   if (!wanted.has(name)) return;
@@ -95,9 +112,16 @@ function record(name, type) {
 
 const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'ffi-decl-'));
 try {
-  if (headers.length > 0) {
+  if (headers.length > 0 || optionalHeaders.length > 0) {
     const source = join(dir, 'decl.c');
-    const prelude = headers.map(h => `#include ${/^[<"]/.test(h) ? h : `"${h}"`}\n`).join('');
+    const include = h => `#include ${/^[<"]/.test(h) ? h : `"${h}"`}\n`;
+    let prelude = headers.map(include).join('');
+    for (const header of optionalHeaders) {
+      const candidate = prelude + include(header);
+      writeFileSync(source, candidate);
+      if (compile(source, ['-std=gnu2x', '-fsyntax-only']).status === 0)
+        prelude = candidate;
+    }
     const preludeLines = prelude.split('\n').length - 1;
     const write = list => writeFileSync(source, prelude +
       list.map((n, k) => `void *jl_ffi_decl_${k}(void) { return (void*)&${n}; }\n`).join(''));
@@ -114,28 +138,34 @@ try {
     }
     const declared = names.filter((_, k) => !failing.has(k));
     write(declared);
-    const ir = compile(source, ['-std=gnu2x', '-S', '-emit-llvm', '-O0', '-o', '-']);
+    const deps = join(dir, 'decl.d');
+    const depFlags = depfile ? ['-MD', '-MP', '-MF', deps, '-MQ', depTarget] : [];
+    const ir = compile(source, ['-std=gnu2x', '-S', '-emit-llvm', '-O0', '-o', '-', ...depFlags]);
     if (ir.status !== 0) throw new Error(`the declarations do not compile:\n${ir.stderr.slice(0, 4000)}`);
+    if (depfile) {
+      // The generated translation unit vanishes after this scan.
+      writeFileSync(depfile + '.tmp', readFileSync(deps, 'utf8').replace(source.replaceAll(' ', '\\ '), ''));
+      renameSync(depfile + '.tmp', depfile);
+    }
     const lines = ir.stdout.split('\n');
-    const target = new Map(), declarations = new Map(), defined = new Set();
+    const target = new Map(), declarations = new Map();
     for (let i = 0; i < lines.length; i++) {
       let m = lines[i].match(/^define .*@jl_ffi_decl_(\d+)\(\)/);
       if (m) {
         for (let j = i + 1; j < lines.length && lines[j] !== '}'; j++) {
-          const r = lines[j].match(/^\s*ret ptr @("?)([^\s"]+)\1\s*$/);
-          if (r) target.set(Number(m[1]), r[2]);
+          const r = lines[j].match(/^\s*ret ptr @(?:"([^"]+)"|([^\s,]+))(?:, ![^\n]+)?\s*$/);
+          if (r) target.set(Number(m[1]), r[1] ?? r[2]);
         }
         continue;
       }
       m = lines[i].match(/^declare (.*?)@("?)([^\s"(]+)\2\((.*)\)[^)]*$/);
       if (m) { declarations.set(m[3], irType(m[1], m[4])); continue; }
-      m = lines[i].match(/^define .*@("?)([^\s"(]+)\1\(/);
-      if (m) defined.add(m[2]);
+      const def = externalDefinition(lines[i]);
+      if (def) declarations.set(...def);
     }
     for (let k = 0; k < declared.length; k++) {
       const fn = target.get(k);
-      // a header's inline definition is not the function the library defines
-      if (fn === undefined || defined.has(fn) || !declarations.has(fn)) continue;
+      if (!declarations.has(fn)) continue;
       record(declared[k], declarations.get(fn));
     }
   }
@@ -143,9 +173,8 @@ try {
     const ir = compile(file, ['-S', '-emit-llvm', '-O0', '-Xclang', '-disable-llvm-passes', '-o', '-']);
     if (ir.status !== 0) throw new Error(`${file} does not compile:\n${ir.stderr.slice(0, 4000)}`);
     for (const line of ir.stdout.split('\n')) {
-      const m = line.match(/^define (.*?)@("?)([^\s"(]+)\2\((.*)\)[^(){}]*\{$/);
-      if (!m || /\b(internal|private|available_externally|linkonce|linkonce_odr)\b/.test(m[1])) continue;
-      record(m[3], irType(m[1], m[4].replace(/ %[\w.]+/g, '')));
+      const def = externalDefinition(line);
+      if (def) record(...def);
     }
   }
 } finally {

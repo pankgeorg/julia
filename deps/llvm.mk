@@ -7,8 +7,11 @@ ifneq ($(USE_BINARYBUILDER_LLVM), 1)
 LLVM_GIT_URL:=https://github.com/JuliaLang/llvm-project.git
 LLVM_TAR_URL=https://api.github.com/repos/JuliaLang/llvm-project/tarball/$1
 ifeq ($(OS),WASI)
-$(eval $(call dir_target,$(SRCCACHE)/llvm-wasi))
-$(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE),llvm-wasi/))
+LLVM_WASI_SRCCACHE := $(SRCCACHE)/llvm-wasi
+$(eval $(call dir_target,$(LLVM_WASI_SRCCACHE)))
+$(eval $(subst $$(BUILDDIR)/,$$(BUILDDIR)/llvm-wasi/, \
+  $(subst $$(SRCCACHE),$$(LLVM_WASI_SRCCACHE), \
+    $(call git-external,llvm,LLVM,CMakeLists.txt,,$(LLVM_WASI_SRCCACHE)))))
 else
 $(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE)))
 endif
@@ -19,16 +22,20 @@ endif
 # symlinks. We don't particularly care either way - we just need to symlinks
 # to succeed. We could guard this by a uname check, but it's harmless elsewhere,
 # so let's not incur the additional overhead.
+ifeq ($(OS),WASI)
+$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
+LLVM_BUILDDIR := $(BUILDDIR)/llvm-wasi/$(LLVM_SRC_DIR)
+else
 $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
-
 LLVM_BUILDDIR := $(BUILDDIR)/$(LLVM_SRC_DIR)
+endif
 
 ifeq ($(OS),WASI)
 
 LLVM_HOST_TABLEGEN ?= $(or $(wildcard $(BUILDROOT)/usr/host/tools/llvm-tblgen$(BUILD_EXE)), \
 	$(wildcard $(WASI_TOOLCHAIN_PREFIX)llvm-tblgen$(BUILD_EXE)),llvm-tblgen$(BUILD_EXE))
 LLVM_WASI_JOBS ?= 4
-LLVM_WASI_BUILD := $(LLVM_SRC_DIR)/build_$(XC_HOST)
+LLVM_WASI_BUILD := llvm-wasi/$(LLVM_SRC_DIR)/build_$(XC_HOST)
 LLVM_WASI_INSTALLED_TARGET := $(patsubst build_%,%,$(filter build_wasm%-wasip1,\
 	$(notdir $(firstword $(file <$(build_prefix)/manifest/llvm)))))
 ifneq ($(filter-out $(XC_HOST),$(LLVM_WASI_INSTALLED_TARGET)),)
@@ -63,12 +70,12 @@ LLVM_WASI_CMAKE := \
 	-DLLVM_INCLUDE_DOCS=OFF -DLLVM_INCLUDE_RUNTIMES=OFF
 
 # Only the build-local source tree receives the WASI patches.
-$(LLVM_WASI_SOURCE)/source-patched: $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted \
+$(LLVM_WASI_SOURCE)/source-patched: $(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted \
 		$(SRCDIR)/llvm.mk $(LLVM_WASI_PATCHES)
 	rm -rf "$(LLVM_WASI_SOURCE)"
 	mkdir -p "$(LLVM_WASI_SOURCE)/llvm"
-	cp -a $(addprefix "$(SRCCACHE)/$(LLVM_SRC_DIR)/",cmake libc third-party) "$(LLVM_WASI_SOURCE)"
-	set -e; for entry in "$(SRCCACHE)/$(LLVM_SRC_DIR)/llvm/"*; do \
+	cp -a $(addprefix "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/",cmake libc third-party) "$(LLVM_WASI_SOURCE)"
+	set -e; for entry in "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/llvm/"*; do \
 		case "$${entry##*/}" in test) continue;; esac; \
 		cp -a "$$entry" "$(LLVM_WASI_SOURCE)/llvm"; \
 	done
@@ -111,7 +118,7 @@ clean-llvm:
 distclean-llvm: clean-llvm
 
 get-llvm: $(LLVM_SRC_FILE)
-extract-llvm: $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted
+extract-llvm: $(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted
 configure-llvm: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured
 compile-llvm: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-compiled
 fastcheck-llvm:

@@ -1652,6 +1652,47 @@ JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *s
     jl_wasm_execution_loop(self);
 }
 
+// The share of each execution's engine stack, as the host gives it
+// (wasm-host.h), that a task's linear stack may use (julia_internal.h).
+#define JL_WASM_ENGINE_STACK_DEFAULT ((size_t)984 * 1024)
+#define JL_WASM_ENGINE_STACK_MIN ((size_t)64 * 1024)
+#define JL_WASM_ENGINE_STACK_MAX ((size_t)1 << 30)
+size_t jl_wasm_stack_span = JL_WASM_ENGINE_STACK_DEFAULT / 4 * 3;
+
+JL_DLLEXPORT char *jl_wasm_stack_limit;
+
+JL_WASM_HOST_EXPORT("engine_stack") void jl_wasm_set_engine_stack(size_t bytes)
+{
+    if (bytes >= JL_WASM_ENGINE_STACK_MIN && bytes <= JL_WASM_ENGINE_STACK_MAX)
+        jl_wasm_stack_span = bytes / 4 * 3;
+}
+
+// Compiled code calls jl_wasm_stack_check before it writes to its linear frame
+// (codegen.cpp). Neither it nor jl_wasm_stack_overflow has a linear frame, so
+// __stack_pointer is the bottom of the caller's whole frame, which may lie
+// below the task's stack when the check fails: the error is thrown on a stack
+// of its own, which the handler catching it leaves, as a wasm catch restores
+// the stack pointer of its function. Throwing runs no Julia code, so that
+// stack is never in use twice.
+static char jl_wasm_overflow_stack[32 * 1024] __attribute__((aligned(16)));
+
+static JL_NORETURN NOINLINE void jl_wasm_throw_stack_overflow(void)
+{
+    jl_throw(jl_stackovf_exception);
+}
+
+static JL_NORETURN NOINLINE void jl_wasm_stack_overflow(void)
+{
+    __stack_pointer = jl_wasm_overflow_stack + sizeof(jl_wasm_overflow_stack);
+    jl_wasm_throw_stack_overflow();
+}
+
+JL_DLLEXPORT void jl_wasm_stack_check(void)
+{
+    if ((uintptr_t)__stack_pointer < (uintptr_t)jl_wasm_stack_limit)
+        jl_wasm_stack_overflow();
+}
+
 // The task that ran on this execution has ended, and `ctx_switch` has made
 // `next` current.
 static void JL_NORETURN jl_wasm_task_ended(jl_task_t *next) JL_NOTSAFEPOINT

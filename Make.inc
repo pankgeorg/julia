@@ -577,6 +577,30 @@ JULIACODEGEN ?= none
 JULIACODEGEN_JIT ?= 0
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
+# Node runs the link-time FFI generators and the WASI launcher.
+WASI_NODE ?= node
+# The linked-library descriptor generator requires Python 3.8 or newer.
+WASI_PYTHON ?= python3
+# Build the native tool with `make julia-image` in a separate build directory.
+WASI_JULIA_IMAGE ?= julia-image
+# Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
+WASI_IMAGE_OBJECTS ?=
+WASI_IMAGE_MANIFEST ?=
+ifneq ($(word 2,$(WASI_IMAGE_OBJECTS)),)
+wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supply image members via WASI_IMAGE_MANIFEST.
+else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
+wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
+ifneq ($(JULIACODEGEN),LLVM)
+wasi_image_error := The compiler-free WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+endif
+endif
+# Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
+# from the image, static data and stack reservation.
+WASI_STACK_SIZE ?= 8388608
+WASI_INITIAL_MEMORY ?=
+WASI_MAX_MEMORY ?= $(if $(filter wasm64,$(ARCH)),17179869184,4294967296)
+WASI_EXPORTS ?= __stack_pointer
 LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMProfileData \
 	LLVMFrontendHLSL LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoBTF LLVMDebugInfoGSYM \
 	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
@@ -597,9 +621,7 @@ host_make = env $(addprefix -u ,$(host_make_unset)) \
 	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
 else
 JULIACODEGEN := LLVM
-USE_LLVM ?= 1
 endif
-JULIACODEGEN_JIT ?= 1
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
@@ -1614,8 +1636,10 @@ else
   UTF8PROC_INC := $(build_includedir)
 endif
 
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
 libuv_headers = $(1)/uv.h $(wildcard $(1)/uv/*.h)
 FLISP_DEP_HEADERS = $(call libuv_headers,$(LIBUV_INC)) $(UTF8PROC_INC)/utf8proc.h
+endif
 
 LIBTARGET_PARSING := $(build_libdir)/libtarget_parsing.a
 
@@ -1647,7 +1671,11 @@ USE_BINARYBUILDER ?= 0
 endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
+ifeq ($(OS),WASI)
 FC_VERSION := $(if $(filter-out -%,$(FC)),$(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3))
+else
+FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+endif
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC
@@ -1862,9 +1890,9 @@ endif
 
 ifeq ($(OS), WASI)
 # WASI preview 1 has no signals, memory mapping, process clocks or process ids; the
-# C library emulates the parts the runtime uses. The main stack is 1 MiB of linear memory.
+# C library emulates the parts the runtime uses.
 JCPPFLAGS_COMMON += -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
-JLDFLAGS += -Wl,-z,stack-size=1048576
+JLDFLAGS += -Wl,-z,stack-size=$(WASI_STACK_SIZE)
 OSLIBS += -lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks -lwasi-emulated-getpid
 endif
 
