@@ -1520,6 +1520,10 @@ uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
         ret = (uint64_t)(uintptr_t)r;
     else if (sret != NULL)
         memcpy(sret, jl_data_ptr(r), jl_datatype_size(rt));
+    else if (rc.kind == JL_FFI_SCALAR && jl_is_primitivetype(rt))
+        // the caller reads an integer narrower than 32 bits as extended by its
+        // signedness (signext and zeroext results)
+        ret = jl_ffi_load_scalar(rc.scalar, jl_data_ptr(r));
     else if (rc.kind == JL_FFI_SCALAR)
         memcpy(&ret, jl_data_ptr(r), jl_datatype_size(rt));
     ct->world_age = last_age;
