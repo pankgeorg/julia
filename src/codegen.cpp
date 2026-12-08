@@ -7668,7 +7668,7 @@ static Value *get_current_task(jl_codectx_t &ctx)
 // which compares the bottom of the whole frame with the stack limit
 // (julia_internal.h). The record's alloca carries !julia.wasm_frame: once the
 // function is compiled to wasm it is grown so that the linear frame meters the
-// function's engine frame (aotcompile.cpp, size_wasm_frames).
+// function's engine frame (wasm-frames.cpp).
 static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
 {
     Type *T_size = ctx.types().T_size;

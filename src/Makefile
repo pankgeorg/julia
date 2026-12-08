@@ -99,6 +99,12 @@ ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
 # cache, disassembler, optimization pipeline or passes that run after emission.
 CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
 endif
+ifeq ($(OS),WASI)
+ifneq ($(JULIACODEGEN_JIT),0)
+# Objects emitted for wasm have their frame records sized (aotcompile.cpp).
+CODEGEN_SRCS += wasm-frames
+endif
+endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
 CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
@@ -830,6 +836,13 @@ $(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSIN
 $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
+# The emitter's aotcompile also sizes the frame records of the wasm objects it emits.
+IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-frames.o
+$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-frames.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+$(BUILDDIR)/wasm-frames.o: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/aotcompile.image.o: $(SRCDIR)/aotcompile.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
+		$(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
 ifneq ($(USE_SYSTEM_LMDB),1)
 $(build_bindir)/julia-image$(EXE): $(LIBLMDB)
 endif
