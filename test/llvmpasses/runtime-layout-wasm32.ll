@@ -17,6 +17,7 @@
 ; RUN: sed 's/!95 = !{!96}/!95 = !{!96, !96}/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning' -disable-output 2>&1 | FileCheck %s --check-prefix=BADTARGET
 ; RUN: sed 's/, !93, !94/, !94/; s/, !90}/}/' %s | opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures' -S | FileCheck %s --check-prefix=TARGET
 ; RUN: sed 's/!{!0, !92/!{!92/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=MISSING
+; RUN: sed '/^!1 =/s/i32 32, !2}/i32 48, !2}/' %s | not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(AllocOpt)' -disable-output 2>&1 | FileCheck %s --check-prefix=BADPROBE
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='LowerPTLSPass<no-imaging>' -S %s | FileCheck %s --check-prefix=NOIMAGE
 
@@ -30,6 +31,7 @@ target datalayout = "e-m:e-p:32:32-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:1
 ; BADPROFILE: LLVM ERROR: Julia WebAssembly CPU flags disagree with the target specification
 ; BADTARGET: LLVM ERROR: Julia WebAssembly images require one CPU target
 ; MISSING: LLVM ERROR: Julia runtime layout record is required for a cross-target module
+; BADPROBE: LLVM ERROR: invalid Julia runtime layout
 ; SIMD: i32x4.add
 ; MISMATCH: LLVM ERROR: Julia runtime layout disagrees with module target or pointer size
 ; OBJECT: Format: WASM
@@ -255,7 +257,7 @@ define void @simd_add(ptr %out, ptr %a, ptr %b) {
 !95 = !{!96}
 !96 = !{!"generic", !"+exception-handling,+tail-call,+simd128", i32 0, i32 0}
 !0 = !{i32 1, !"julia.runtime.layout", !1}
-!1 = !{i32 1, !"wasm32-unknown-wasip1", i32 4, i32 128, i32 136, i32 16, i32 128, i32 1, i32 2, i32 0, i32 0, i32 4, i32 8, i32 16, i32 2028, i32 16, i32 4, i32 3, i32 4, i32 9, !2}
+!1 = !{i32 2, !"wasm32-unknown-wasip1", i32 4, i32 128, i32 136, i32 16, i32 128, i32 1, i32 2, i32 0, i32 0, i32 4, i32 8, i32 16, i32 2028, i32 16, i32 4, i32 3, i32 4, i32 9, i32 16, i32 8, i32 16, i32 16, i32 32, !2}
 !2 = !{!3, !4, !5, !6, !7, !8, !9, !10, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !21, !22, !23, !24, !25, !26, !27, !28, !29, !30, !31, !32, !33, !34, !35, !36, !37, !38, !39, !40, !41, !42, !43}
 !3 = !{i32 4, i32 8, i32 372}
 !4 = !{i32 12, i32 16, i32 384}

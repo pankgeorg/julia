@@ -150,6 +150,9 @@ typedef Instruction TerminatorInst;
 #include "aotcompile.h"
 #include "processor.h"
 #include "julia_assert.h"
+#if defined(_CPU_WASM_)
+#include "wasm-limits.h"
+#endif
 
 #undef DEBUG_TYPE //LLVM occasionally likes to set DEBUG_TYPE in a header...
 #define DEBUG_TYPE "julia_irgen_codegen"
@@ -2211,6 +2214,20 @@ struct jl_varinfo_t {
 };
 }  // anonymous namespace
 
+#if defined(_CPU_WASM_)
+// The output that code generation on this thread writes to, while a scope is open.
+static thread_local jl_codegen_output_t *jl_wasm_current_output = nullptr;
+namespace {
+struct jl_wasm_output_scope {
+    jl_codegen_output_t *prev;
+    jl_wasm_output_scope(jl_codegen_output_t &out) : prev(jl_wasm_current_output) { jl_wasm_current_output = &out; }
+    jl_wasm_output_scope(const jl_wasm_output_scope &) = delete;
+    jl_wasm_output_scope &operator=(const jl_wasm_output_scope &) = delete;
+    ~jl_wasm_output_scope() { jl_wasm_current_output = prev; }
+};
+}  // anonymous namespace
+
+#endif
 // information about the context of a piece of code: its enclosing
 // function and module, and visible local variables and labels.
 namespace {
@@ -2218,6 +2235,9 @@ class JL_GC_TRACKED_TYPE jl_codectx_t {
 public:
     IRBuilder<> builder;
     jl_codegen_output_t &emission_context;
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope{emission_context};
+#endif
     Function *f = NULL;
     MDNode* LoopID = NULL;
     // local var info. globals are not in here.
@@ -3341,6 +3361,38 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
     F->addFnAttrs(attr);
 }
 
+#if defined(_CPU_WASM_)
+// Whether the specialized signature of `sig` returning `rettype` lowers, for the
+// target of the code being generated on this thread, to more parameters than
+// JL_WASM_MAX_SPECSIG_PARAMS. Engines refuse a function type of more than
+// JL_WASM_MAX_FUNCTION_PARAMS parameters, so such a specialization takes the
+// generic convention (an argument array) instead. uses_specsig asks this, so
+// every definition, call site, invoke wrapper, cfunction adapter and opaque
+// closure agrees on the convention. An opaque closure's call sites see its type
+// as the first parameter, and its definition the tuple type of its captures; for
+// either the first parameter is counted as the closure object it is passed as, so
+// both decide alike (a callable tuple is counted so too, which never gives fewer
+// values). Vectors are counted as without SIMD, which never gives fewer values.
+static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) JL_CANSAFEPOINT
+{
+    jl_codegen_output_t *out = jl_wasm_current_output;
+    assert(out && "uses_specsig outside of code generation");
+    if (!out->TargetTriple.isWasm())
+        return false;
+    JL_GC_PUSH2(&sig, &rettype);
+    jl_value_t *first = jl_tparam0(sig);
+    bool is_opaque_closure = jl_is_opaque_closure_type(first) || jl_is_tuple_type(first);
+    Module *M = &out->get_module();
+    Value *proto = ConstantPointerNull::get(PointerType::get(M->getContext(), 0));
+    jl_returninfo_t returninfo = get_specsig_function(*out, M, proto, "", sig, rettype, is_opaque_closure);
+    bool gcstack_arg = out->params->gcstack_arg;
+    uint64_t nparams = jl_wasm_lowered_params(returninfo.decl.getFunctionType(),
+                                              gcstack_arg && out->use_swiftcc, gcstack_arg, /*simd128*/false);
+    JL_GC_POP();
+    return nparams > JL_WASM_MAX_SPECSIG_PARAMS;
+}
+
+#endif
 static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
 {
     if (needsparams)
@@ -3353,6 +3405,10 @@ static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype,
         return false;
     if (jl_vararg_kind(jl_tparam(sig, jl_nparams(sig) - 1)) == JL_VARARG_UNBOUND)
         return false;
+#if defined(_CPU_WASM_)
+    if (specsig_exceeds_target_limit(sig, rettype))
+        return false;
+#endif
     // not invalid, consider if specialized signature is worthwhile
     // n.b. sig is sometimes wrong for OC (tparam0 might be the captures type of the specialization, even though what gets passed in that slot is an OC object), so prefer_specsig is always set (instead of recomputing tparam0 using get_oc_type)
     if (prefer_specsig)
@@ -7217,7 +7273,12 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
     std::string name;
     std::string oc;
 
+#if defined(_CPU_WASM_)
+    // A target over the parameter limit has no specialized signature to declare.
+    StringRef protoname = specsig ? ctx.emission_context.get_call_target(ci, true, false) : StringRef();
+#else
     StringRef protoname = ctx.emission_context.get_call_target(ci, true, false);
+#endif
     StringRef proto_oc = ctx.emission_context.get_call_target(ci, false, false);
 
     // Get the fptr1 OC
@@ -7512,8 +7573,16 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
                     jl_cgval_t fptr;
                     if (specF)
                         fptr = mark_julia_type(ctx, specF, false, jl_voidpointer_type);
+#if defined(_CPU_WASM_)
+                    // As jl_new_opaque_closure stores a jl_fptr_args entry point:
+                    // in both fields, which is how jl_f_opaque_closure_call tells
+                    // it from a jl_callptr_t, the type a call through it must have.
+                    else
+                        fptr = jlcall_ptr;
+#else
                     else
                         fptr = mark_julia_type(ctx, Constant::getNullValue(ctx.types().T_size), false, jl_voidpointer_type);
+#endif
 
                     // TODO: Inline the env at the end of the opaque closure and generate a descriptor for GC
                     jl_cgval_t env = emit_new_struct(ctx, env_t, ncapture_args, ArrayRef<jl_cgval_t>(argv).drop_front(nargs-ncapture_args));
@@ -7666,17 +7735,17 @@ static Value *get_current_task(jl_codectx_t &ctx)
 // being the statement running, 1 on entry (stackwalk.c). Before anything is
 // written to its linear frame, the function calls jl_wasm_stack_check (task.c),
 // which compares the bottom of the whole frame with the stack limit
-// (julia_internal.h); the record pads the frame to meter the function's engine
-// stack (JL_WASM_FRAME_BYTES).
-#define JL_WASM_FRAME_BYTES 256
-
+// (julia_internal.h). The record's alloca carries !julia.wasm_frame: once the
+// function is compiled to wasm it is grown so that the linear frame meters the
+// function's engine frame (wasm-frames.cpp).
 static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
 {
     Type *T_size = ctx.types().T_size;
     unsigned ptrsz = ctx.types().sizeof_ptr;
     Align align(ptrsz);
-    AllocaInst *rec = emit_static_alloca(ctx, ArrayType::get(T_size, JL_WASM_FRAME_BYTES / ptrsz), align, false);
+    AllocaInst *rec = emit_static_alloca(ctx, ArrayType::get(T_size, 4), align, false);
     setName(ctx.emission_context, rec, "wasm_frame");
+    rec->setMetadata("julia.wasm_frame", MDNode::get(ctx.builder.getContext(), {}));
     ctx.wasm_frame = rec;
     auto slot = [&](unsigned i) { return ctx.builder.CreateConstInBoundsGEP1_32(T_size, rec, i); };
     ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 1) | 1), slot(0), align);
@@ -8778,6 +8847,9 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 
     function_sig_t sig("cfunction", lrt, rt, retboxed, false, argt, unionall_env, false, CallingConv::C, false, &ctx.emission_context);
     assert(sig.fargt.size() + sig.sret == sig.fargt_sig.size());
+#if defined(_CPU_WASM_)
+    sig.check_wasm_limit("cfunction: the C function");
+#endif
     if (!sig.err_msg.empty()) {
         emit_error(ctx, sig.err_msg);
         JL_GC_POP();
@@ -8943,6 +9015,9 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
     { // scope block for sig
         function_sig_t sig("cfunction", lcrt, crt, toboxed, false,
                            argtypes, NULL, false, CallingConv::C, false, &out);
+#if defined(_CPU_WASM_)
+        sig.check_wasm_limit((std::string("@ccallable: ") + name).c_str());
+#endif
         if (sig.err_msg.empty()) {
             //Safe b/c out holds context lock
             Function *cw = gen_cfun_wrapper(&out.get_module(), out, sig, ff, name, declrt, sigt, NULL, NULL, NULL);
@@ -11095,6 +11170,9 @@ jl_llvm_functions_t jl_emit_codedecls(jl_codegen_output_t &out,
 {
     jl_llvm_functions_t decls{};
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope(out);
+#endif
     bool specsig, needsparams;
     std::tie(specsig, needsparams) = uses_specsig(
         get_ci_abi(codeinst), mi, codeinst->rettype, out.params->prefer_specsig);
@@ -11155,6 +11233,9 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
 static jl_llvm_functions_t jl_emit_oc_wrapper(jl_codegen_output_t &out, jl_method_instance_t *mi, jl_value_t *rettype) JL_CANSAFEPOINT
 {
     jl_llvm_functions_t declarations{JL_INVOKE_ARGS};
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope(out);
+#endif
     if (uses_specsig(mi->specTypes, false, rettype, true)) {
         Module *M = &out.get_module();
         jl_codectx_t ctx(out);

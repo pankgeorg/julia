@@ -104,6 +104,14 @@ CODEGEN_SRCS += wasm-jit wasm-jit-link pipeline llvm-simdloop llvm-ptls llvm-pro
 	llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify $(GC_CODEGEN_SRCS)
 endif
 endif
+ifeq ($(OS),WASI)
+# Code generated for wasm is kept within the limits of wasm engines (wasm-limits.h).
+CODEGEN_SRCS += wasm-limits
+ifneq ($(JULIACODEGEN_JIT),0)
+# Objects emitted for wasm have their frame records sized (aotcompile.cpp).
+CODEGEN_SRCS += wasm-frames
+endif
+endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
 CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
@@ -576,8 +584,9 @@ $(BUILDDIR)/codegen-stubs.o $(BUILDDIR)/codegen-stubs.dbg.obj $(BUILDDIR)/codege
 $(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(SRCDIR)/aotcompile.h
 ifeq ($(OS),WASI)
 $(BUILDDIR)/codegen.static.o $(BUILDDIR)/codegen.static.dbg.obj: $(addprefix $(SRCDIR)/,\
-	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h)
-$(BUILDDIR)/aotcompile.static.o $(BUILDDIR)/aotcompile.static.dbg.obj: $(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h)
+	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h wasm-limits.h)
+$(BUILDDIR)/aotcompile.static.o $(BUILDDIR)/aotcompile.static.dbg.obj: $(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h)
+$(addprefix $(BUILDDIR)/,wasm-limits.o wasm-limits.dbg.obj wasm-limits.static.o wasm-limits.static.dbg.obj runtime_ccall.o runtime_ccall.dbg.obj runtime_ccall.static.o runtime_ccall.static.dbg.obj): $(SRCDIR)/wasm-limits.h
 $(BUILDDIR)/debuginfo.static.o $(BUILDDIR)/debuginfo.static.dbg.obj: $(addprefix $(SRCDIR)/,debuginfo.h processor.h jitlayers.h llvm-codegen-shared.h objcache.h debug-registry.h)
 $(BUILDDIR)/llvm-multiversioning.static.o $(BUILDDIR)/llvm-multiversioning.static.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/processor.h
 $(BUILDDIR)/jitlayers.static.o $(BUILDDIR)/jitlayers.static.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h julia-task-dispatcher.h objcache.h processor.h)
@@ -837,9 +846,19 @@ ifeq ($(JULIACODEGEN)_$(XC_HOST),LLVM_)
 julia-image: $(build_bindir)/julia-image$(EXE)
 
 $(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
-$(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h
+$(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h $(SRCDIR)/wasm-limits.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
+# The emitter's aotcompile also keeps the wasm functions it emits within the limits of wasm
+# engines and sizes their frame records.
+IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o \
+	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o
+$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+$(BUILDDIR)/wasm-limits.o: $(SRCDIR)/wasm-limits.h
+$(BUILDDIR)/wasm-frames.o: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/aotcompile.image.o: $(SRCDIR)/aotcompile.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
+		$(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
 ifneq ($(USE_SYSTEM_LMDB),1)
 $(build_bindir)/julia-image$(EXE): $(LIBLMDB)
 endif

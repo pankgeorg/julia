@@ -1,5 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+@assert ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
+ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+Core.println("seed boot: full GC complete in the compiler-free command")
 @assert isdefined(Base, :Compiler)
 let instances = Base.RefValue(0), inferred = Base.RefValue(0)
     function count_instances(mi)

@@ -13,7 +13,11 @@ static_assert(JL_GC_ENCODE_PUSHARGS(0) == 0 && JL_GC_ENCODE_PUSHARGS(1) == 4);
 static_assert(offsetof(jl_taggedvalue_t, header) == 0 && sizeof(jl_taggedvalue_t) == sizeof(void*));
 static_assert(GC_PERM_BITS == 15);
 
-#define JL_RUNTIME_LAYOUT_VERSION 1
+// The layout rules for Julia objects are probed with a struct of an 8-byte and a
+// 16-byte primitive: the offset of its second field and its size.
+#define JL_LAYOUT_PROBE_OFFSET LLT_ALIGN(8, JL_PRIMITIVE_ALIGN(16))
+
+#define JL_RUNTIME_LAYOUT_VERSION 2
 #define JL_RUNTIME_LAYOUT_FIELDS(X, gc_state_alignment) \
     X(taskGCStack, offsetof(jl_task_t, gcstack)) \
     X(taskPTLS, offsetof(jl_task_t, ptls)) \
@@ -31,7 +35,12 @@ static_assert(GC_PERM_BITS == 15);
     X(tagSize, sizeof(jl_taggedvalue_t)) \
     X(oldMarked, GC_OLD_MARKED) \
     X(permNotRemset, GC_PERM_NOT_REMSET) \
-    X(permOrMarked, GC_PERM | GC_MARKED)
+    X(permOrMarked, GC_PERM | GC_MARKED) \
+    X(maxAlign, MAX_ALIGN) \
+    X(primitive8Align, JL_PRIMITIVE_ALIGN(8)) \
+    X(primitive16Align, JL_PRIMITIVE_ALIGN(16)) \
+    X(probeFieldOffset, JL_LAYOUT_PROBE_OFFSET) \
+    X(probeSize, LLT_ALIGN(JL_LAYOUT_PROBE_OFFSET + 16, JL_PRIMITIVE_ALIGN(16)))
 
 #define JL_RUNTIME_LAYOUT_HASH_INIT UINT64_C(14695981039346656037)
 
