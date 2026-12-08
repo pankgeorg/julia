@@ -133,9 +133,13 @@ julia-libllvmcalltest: julia-deps
 julia-src-release julia-src-debug : julia-src-% : julia-deps julia_flisp.boot.inc.phony julia-cli-%
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/src $*
 
+ifneq (,$(filter julia-image,$(MAKECMDGOALS)))
+ifeq ($(JULIACODEGEN)_$(XC_HOST),LLVM_)
 .PHONY: julia-image
 julia-image: julia-src-release
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/src julia-image
+endif
+endif
 
 .PHONY: julia-cli-release julia-cli-debug
 julia-cli-release julia-cli-debug: julia-cli-% : julia-deps

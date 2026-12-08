@@ -59,9 +59,11 @@ enum jl_memory_order {
 /**
  * Cache line size
 */
+#if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
 // WebAssembly has no cache line size of its own; images for it are laid out for this
 // one, which tools built for another host read through this name.
 #define JL_WASM_CACHE_BYTE_ALIGNMENT 64
+#endif
 #if (defined(_CPU_AARCH64_) && defined(_OS_DARWIN_)) || defined(_CPU_PPC64_)  // Apple silicon and PPC7+ have 128 byte cache lines
 #define JL_CACHE_BYTE_ALIGNMENT 128
 #elif defined(_CPU_WASM_)
