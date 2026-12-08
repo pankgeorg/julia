@@ -147,6 +147,16 @@ end
     end
 end
 
+@testset "Other commands under the default host policy" begin
+    @test read(`sh -c 'echo native'`, String) == "native\n"
+    err = try
+        run(`/nonexistent/spawn-fds-command`)
+    catch e
+        e
+    end
+    @test err isa Base.IOError && err.code == Base.UV_ENOENT
+end
+
 @testset "Child environment and native start-up" begin
     code = """
         native = isfile("/proc/self/environ") ? read("/proc/self/environ", String) : ""

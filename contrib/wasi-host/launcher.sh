@@ -56,4 +56,4 @@ fi
 
 set -f
 # shellcheck disable=SC2086
-exec "${NODE:-node}" "$host" $WASM_HOST_OPTIONS --self-spawn --argv0="$self" -- "$module" "$@"
+exec "${NODE:-node}" "$host" $WASM_HOST_OPTIONS --argv0="$self" -- "$module" "$@"
