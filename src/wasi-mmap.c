@@ -42,6 +42,29 @@ static int same_file(const struct stat *a, const struct stat *b)
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
+static int check_mapping_conflict(const struct stat *st, int shared, int writable, int growing)
+{
+    for (struct mapping *m = mappings; m; m = m->next) {
+        if (m->shared_file && same_file(st, &m->file) &&
+            ((shared && writable) || (m->fd >= 0 && (shared || growing))))
+            return mapping_error(EBUSY);
+    }
+    return 0;
+}
+
+int jl_wasi_mmap_grow(int fd, int prot, int flags, int64_t extent)
+{
+    struct stat st;
+    if (fstat(fd, &st) < 0)
+        return -1;
+    if (!S_ISREG(st.st_mode) || extent <= st.st_size)
+        return 0;
+    int shared = (flags & MAP_TYPE) == MAP_SHARED;
+    if (check_mapping_conflict(&st, shared, prot & PROT_WRITE, 1) < 0)
+        return -1;
+    return ftruncate(fd, extent);
+}
+
 static int read_mapping(int fd, void *data, size_t length, off_t offset, int require_all)
 {
     unsigned char *p = (unsigned char *)data;
@@ -180,14 +203,8 @@ void *__wrap_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t 
             if (length > remaining)
                 backed = remaining;
         }
-        if (shared) {
-            for (struct mapping *m = mappings; m; m = m->next) {
-                if (m->shared_file && same_file(&st, &m->file) && (writable || m->fd >= 0)) {
-                    errno = EBUSY;
-                    return MAP_FAILED;
-                }
-            }
-        }
+        if (shared && check_mapping_conflict(&st, shared, writable, 0) < 0)
+            return MAP_FAILED;
     }
 
     struct mapping *m = (struct mapping *)calloc(1, sizeof(*m));

@@ -340,9 +340,7 @@ function validate_sharedmemory_args(name::AbstractString, size::Integer, readonl
         throw(ArgumentError("Size of SharedMemory files must be greater than 0."))
 end
 
-const FileSize = Sys.KERNEL === :WASI ? UInt64 : Csize_t
-
-function check_can_grow(io::IO, szfile::FileSize, readonly::Bool, grow::Bool)
+function check_can_grow(io::IO, szfile::(Sys.KERNEL === :WASI ? UInt64 : Csize_t), readonly::Bool, grow::Bool)
     requestedSizeLarger = szfile > filesize(io)
     if requestedSizeLarger
         readonly && throw(ArgumentError("unable to increase file size to $szfile due to read-only permissions"))
@@ -366,6 +364,10 @@ function checked_add_offset(len::Integer, offset::Integer)
     total, overflow = Base.Checked.add_with_overflow(promote(len, offset)...)
     overflow && throw(ArgumentError("requested size $len plus offset $offset too large, would overflow typeof(size) == $(typeof(len))"))
     return total
+end
+
+@static if Sys.KERNEL === :WASI
+    file_extent(len, offset) = UInt64(checked_add_offset(Int64(len), Int64(offset)))
 end
 
 # core implementation of mmap
@@ -450,7 +452,11 @@ function mmap(io::IO,
     mmaplen = (offset - offset_page) + len
 
     file_desc = gethandle(io)
-    szfile = convert(FileSize, checked_add_offset(len, offset))
+    szfile = @static if Sys.KERNEL === :WASI
+        file_extent(len, offset)
+    else
+        convert(Csize_t, checked_add_offset(len, offset))
+    end
 
     io isa SharedMemory && io.ismapped &&
         throw(ArgumentError("SharedMemory is single-use; this object has already been mapped"))
@@ -460,7 +466,15 @@ function mmap(io::IO,
     try
         @static if Sys.isunix()
             prot, flags, readonly = settings(file_desc, shared)
-            check_can_grow(io, szfile, readonly, grow) && grow!(io, offset, len)
+            if check_can_grow(io, szfile, readonly, grow)
+                @static if Sys.KERNEL === :WASI
+                    status = ccall(:jl_wasi_mmap_grow, Cint, (RawFD, Cint, Cint, Int64),
+                        file_desc, prot, flags, szfile)
+                    systemerror(:ftruncate, status != 0)
+                else
+                    grow!(io, offset, len)
+                end
+            end
             ptr = ccall(:jl_mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, OS_HANDLE, Int64),
                 C_NULL, mmaplen, prot, flags, file_desc, offset_page)
             @static if Sys.KERNEL === :WASI
