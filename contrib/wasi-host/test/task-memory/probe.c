@@ -108,9 +108,14 @@ static void cohort(jl_value_t *body, size_t n, int check_transfer)
     jl_gc_collect(JL_GC_FULL);
     mark("suspended", i);
     size_t first = 0;
-    if (check_transfer && ssize == 0 && i > 0 && i < n) {
+    // A start that failed after allocating its task's stack leaves that stack
+    // with the task; the handoff is checked on a task without one.
+    size_t k = i;
+    while (k < n && ((jl_task_t*)jl_array_ptr_ref(tasks, k))->ctx.stkbuf != NULL)
+        k++;
+    if (check_transfer && ssize == 0 && i > 0 && k < n) {
         jl_task_t *old = (jl_task_t*)jl_array_ptr_ref(tasks, 0);
-        jl_task_t *next = (jl_task_t*)jl_array_ptr_ref(tasks, i);
+        jl_task_t *next = (jl_task_t*)jl_array_ptr_ref(tasks, k);
         void *stack = old->ctx.stkbuf;
         jl_array_ptr_set(next_on_done, 0, (jl_value_t*)next);
         // Leave no memory for a new stack, so that `next` can start only on
