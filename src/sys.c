@@ -1181,6 +1181,8 @@ JL_DLLEXPORT void jl_raise_debugger(void)
 #if defined(_OS_WINDOWS_)
     if (IsDebuggerPresent() == 1)
         DebugBreak();
+#elif defined(_OS_WASI_)
+    // a WASI module has no debugger to stop in, and SIGTRAP would end it
 #else
     raise(SIGTRAP);
 #endif // _OS_WINDOWS_

@@ -1227,7 +1227,13 @@ JL_DLLEXPORT int jl_tty_set_mode(uv_tty_t *handle, int mode)
     if (handle->type != UV_TTY) return 0;
     uv_tty_mode_t mode_enum = UV_TTY_MODE_NORMAL;
     if (mode)
+#ifdef _OS_WASI_
+        // WASI's libuv takes only UV_TTY_MODE_RAW, until it folds the raw
+        // modes into one as on Unix (plan step W3, libuv)
+        mode_enum = UV_TTY_MODE_RAW;
+#else
         mode_enum = UV_TTY_MODE_RAW_VT;
+#endif
     // TODO: do we need lock?
     return uv_tty_set_mode(handle, mode_enum);
 }
