@@ -135,9 +135,11 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
     jit_triple = @static if Sys.KERNEL === :WASI
         Sys.MACHINE
     else
-        _jit = ccall(:JLJITGetJuliaOJIT, Ptr{Cvoid}, ())
-        unsafe_string(ccall(:JLJITGetTripleString, Cstring, (Ptr{Cvoid},), _jit))
+        let _jit = ccall(:JLJITGetJuliaOJIT, Ptr{Cvoid}, ())
+            unsafe_string(ccall(:JLJITGetTripleString, Cstring, (Ptr{Cvoid},), _jit))
+        end
     end
+    jit_cpu = @static Sys.KERNEL === :WASI ? nothing : first(Base.current_image_targets()).name
 
     println(io, "Platform Info:")
     println(io, "  OS: ", Sys.iswindows() ? "Windows" : Sys.isapple() ?
@@ -185,7 +187,6 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
     end
     println(io, "  WORD_SIZE: ", Sys.WORD_SIZE)
     @static if Sys.KERNEL !== :WASI
-        jit_cpu = first(Base.current_image_targets()).name
         println(io, "  LLVM: libLLVM-", Base.libllvm_version, " (", Sys.JIT, ", ", jit_cpu, ")")
     end
     virtual_cores = Sys.EFFECTIVE_CPU_THREADS != Sys.CPU_THREADS ?
