@@ -52,6 +52,164 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 }
 
 
+#if defined(_CPU_WASM_)
+// wasm has no unwinder the runtime can call and keeps no return addresses in
+// linear memory, so a backtrace walks the task's GC-frame chain. A frame of kind
+// JL_GCFRAME_INTERP is preceded by a word locating its code: the interpreter's
+// frame address (even, zero until the frame is enabled), or, in a frame that
+// code compiled for wasm pushes for itself, (pc << 1) | 1, where pc is the
+// 1-based statement of the call being made (0 when unknown) and the frame's
+// first root is the CodeInstance. Other frames, and compiled functions that push
+// no such frame, are not shown; neither are C frames.
+//
+// A compiled frame is recorded as a native entry whose address is a record of
+// its CodeInstance and pc. Records are interned for the life of the process, so
+// equal frames have equal entries, and they are only reached by this mutator.
+typedef struct {
+    jl_code_instance_t *ci;
+    size_t pc;
+} jl_wasm_codeloc_t;
+
+#define JL_WASM_CODELOC_CHUNK 1024
+static jl_wasm_codeloc_t jl_wasm_codeloc_unknown;
+static jl_wasm_codeloc_t **jl_wasm_codeloc_chunks;
+static size_t jl_wasm_codeloc_nchunks;
+static size_t jl_wasm_codeloc_count;
+static jl_wasm_codeloc_t **jl_wasm_codeloc_table; // open addressing, size a power of 2
+static size_t jl_wasm_codeloc_tablesz;
+
+static size_t jl_wasm_codeloc_hash(jl_code_instance_t *ci, size_t pc) JL_NOTSAFEPOINT
+{
+    return (size_t)(((uint64_t)(uintptr_t)ci >> 3) * 0x9E3779B97F4A7C15ull ^ (uint64_t)pc * 0xC2B2AE3D27D4EB4Full);
+}
+
+static int jl_wasm_codeloc_insert(jl_wasm_codeloc_t **table, size_t sz, jl_wasm_codeloc_t *r) JL_NOTSAFEPOINT
+{
+    for (size_t i = jl_wasm_codeloc_hash(r->ci, r->pc) & (sz - 1); ; i = (i + 1) & (sz - 1)) {
+        if (table[i] == NULL) {
+            table[i] = r;
+            return 1;
+        }
+    }
+}
+
+static jl_wasm_codeloc_t *jl_wasm_codeloc(jl_code_instance_t *ci, size_t pc) JL_NOTSAFEPOINT
+{
+    size_t sz = jl_wasm_codeloc_tablesz;
+    if (sz != 0) {
+        for (size_t i = jl_wasm_codeloc_hash(ci, pc) & (sz - 1); jl_wasm_codeloc_table[i] != NULL; i = (i + 1) & (sz - 1)) {
+            jl_wasm_codeloc_t *r = jl_wasm_codeloc_table[i];
+            if (r->ci == ci && r->pc == pc)
+                return r;
+        }
+    }
+    if (2 * (jl_wasm_codeloc_count + 1) > sz) {
+        size_t newsz = sz == 0 ? 2 * JL_WASM_CODELOC_CHUNK : 2 * sz;
+        jl_wasm_codeloc_t **table = (jl_wasm_codeloc_t**)calloc(newsz, sizeof(*table));
+        if (table == NULL)
+            return &jl_wasm_codeloc_unknown;
+        for (size_t i = 0; i < sz; i++)
+            if (jl_wasm_codeloc_table[i] != NULL)
+                jl_wasm_codeloc_insert(table, newsz, jl_wasm_codeloc_table[i]);
+        free(jl_wasm_codeloc_table);
+        jl_wasm_codeloc_table = table;
+        jl_wasm_codeloc_tablesz = sz = newsz;
+    }
+    size_t k = jl_wasm_codeloc_count % JL_WASM_CODELOC_CHUNK;
+    if (k == 0) {
+        jl_wasm_codeloc_t **chunks = (jl_wasm_codeloc_t**)realloc(jl_wasm_codeloc_chunks, (jl_wasm_codeloc_nchunks + 1) * sizeof(*chunks));
+        if (chunks == NULL)
+            return &jl_wasm_codeloc_unknown;
+        jl_wasm_codeloc_chunks = chunks;
+        jl_wasm_codeloc_t *chunk = (jl_wasm_codeloc_t*)malloc(JL_WASM_CODELOC_CHUNK * sizeof(*chunk));
+        if (chunk == NULL)
+            return &jl_wasm_codeloc_unknown;
+        jl_wasm_codeloc_chunks[jl_wasm_codeloc_nchunks++] = chunk;
+    }
+    jl_wasm_codeloc_t *r = &jl_wasm_codeloc_chunks[jl_wasm_codeloc_nchunks - 1][k];
+    r->ci = ci;
+    r->pc = pc;
+    jl_wasm_codeloc_count++;
+    jl_wasm_codeloc_insert(jl_wasm_codeloc_table, sz, r);
+    return r;
+}
+
+// The record `ip` names, or NULL if it names none.
+static jl_wasm_codeloc_t *jl_wasm_codeloc_at(uintptr_t ip) JL_NOTSAFEPOINT
+{
+    if (ip == (uintptr_t)&jl_wasm_codeloc_unknown)
+        return &jl_wasm_codeloc_unknown;
+    for (size_t c = 0; c < jl_wasm_codeloc_nchunks; c++) {
+        uintptr_t lo = (uintptr_t)jl_wasm_codeloc_chunks[c];
+        size_t n = c + 1 == jl_wasm_codeloc_nchunks ? (jl_wasm_codeloc_count - 1) % JL_WASM_CODELOC_CHUNK + 1 : JL_WASM_CODELOC_CHUNK;
+        if (ip >= lo && ip < lo + n * sizeof(jl_wasm_codeloc_t) && (ip - lo) % sizeof(jl_wasm_codeloc_t) == 0)
+            return (jl_wasm_codeloc_t*)ip;
+    }
+    return NULL;
+}
+
+// Records the frames of the chain from *ppgcstack outwards into bt_data, as
+// jl_unw_stepn does; returns 1, with *ppgcstack where to continue, if bt_data
+// filled up first.
+static int jl_wasm_stepn(jl_gcframe_t **ppgcstack, jl_bt_element_t *bt_data, size_t *bt_size,
+                         size_t maxsize) JL_NOTSAFEPOINT
+{
+    size_t n = 0;
+    jl_gcframe_t *s = *ppgcstack;
+    int more = 0;
+    for (; s != NULL; s = s->prev) {
+        if ((s->nroots & JL_GCFRAME_KIND_MASK) != JL_GCFRAME_INTERP)
+            continue;
+        if (n + JL_BT_MAX_ENTRY_SIZE + 1 > maxsize) {
+            more = 1;
+            break;
+        }
+        uintptr_t locator = ((uintptr_t*)s)[-1];
+        if (locator & 1) {
+            jl_code_instance_t *ci = (jl_code_instance_t*)((void**)s)[2];
+            bt_data[n++].uintptr = (uintptr_t)jl_wasm_codeloc(ci, locator >> 1);
+        }
+        else if (locator != 0) {
+            n += jl_capture_interp_frame(bt_data + n, (char*)s - sizeof(void*), maxsize - n);
+        }
+    }
+    *ppgcstack = s;
+    *bt_size = n;
+    return more;
+}
+
+// For jl_getFunctionInfo's callers: the frame of a compiled-frame record.
+static int jl_wasm_codeloc_info(jl_frame_t **frames_out, uintptr_t ip) JL_NOTSAFEPOINT
+{
+    jl_wasm_codeloc_t *r = jl_wasm_codeloc_at(ip);
+    if (r == NULL)
+        return 0;
+    jl_frame_t *frame = (jl_frame_t*)calloc(1, sizeof(jl_frame_t));
+    if (frame == NULL)
+        return 0;
+    *frames_out = frame;
+    frame->line = -1;
+    jl_code_instance_t *ci = r->ci;
+    if (ci == NULL) {
+        frame->fromC = 1;
+        return 1;
+    }
+    jl_value_t *def = ci->def;
+    if (jl_is_abioverride(def))
+        def = (jl_value_t*)((jl_abi_override_t*)def)->def;
+    frame->func_name = strdup(jl_debuginfo_name(def));
+    frame->ci = ci;
+    frame->pc = (int)r->pc;
+    jl_debuginfo_t *di = jl_atomic_load_relaxed(&ci->debuginfo);
+    if (di != NULL && jl_is_debuginfo(di)) {
+        const char *file = jl_cdi_file(di);
+        frame->file_name = file == NULL ? NULL : strdup(file);
+        frame->line = r->pc > 0 ? jl_cdi_firstxy(di, r->pc).first : -1;
+    }
+    return 1;
+}
+#endif
+
 // Record backtrace entries into bt_data by stepping cursor with jl_unw_step
 // until the outermost frame is encountered or the buffer bt_data is (close to)
 // full. Returned instruction pointers are adjusted to point to the address of
@@ -257,6 +415,13 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
 // `rec_backtrace` itself.
 NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
+#if defined(_CPU_WASM_)
+    (void)skip; // no frame of the runtime's own is recorded
+    jl_gcframe_t *pgcstack = jl_pgcstack;
+    size_t bt_size = 0;
+    jl_wasm_stepn(&pgcstack, bt_data, &bt_size, maxsize);
+    return bt_size;
+#else
     bt_context_t context;
     memset(&context, 0, sizeof(context));
     int r = jl_unw_get(&context);
@@ -269,6 +434,7 @@ NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip
     size_t bt_size = 0;
     jl_unw_stepn(&cursor, bt_data, &bt_size, NULL, maxsize, skip + 1, &pgcstack, 0);
     return bt_size;
+#endif
 }
 
 JL_DLLEXPORT NOINLINE int failed_to_sample_task_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
@@ -320,11 +486,28 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     sp = returnsp ? jl_alloc_array_1d(array_ptr_void_type, 0) : NULL;
     bt2 = jl_alloc_array_1d(jl_array_any_type, 0);
     const size_t maxincr = 1000;
+    jl_gcframe_t *pgcstack = jl_pgcstack;
+#if defined(_CPU_WASM_)
+    (void)skip;
+    {
+        size_t offset = 0;
+        int have_more_frames = 1;
+        while (have_more_frames) {
+            jl_array_grow_end(ip, maxincr);
+            if (returnsp) {
+                jl_array_grow_end(sp, maxincr);
+                memset(jl_array_data(sp, uintptr_t) + offset, 0, maxincr * sizeof(uintptr_t));
+            }
+            size_t size_incr = 0;
+            have_more_frames = jl_wasm_stepn(&pgcstack, jl_array_data(ip, jl_bt_element_t) + offset,
+                                             &size_incr, maxincr);
+            offset += size_incr;
+        }
+#else
     bt_context_t context;
     bt_cursor_t cursor;
     memset(&context, 0, sizeof(context));
     int r = jl_unw_get(&context);
-    jl_gcframe_t *pgcstack = jl_pgcstack;
     if (r == 0 && jl_unw_init(&cursor, &context, 0)) {
         // Skip frame for jl_backtrace_from_here itself
         skip += 1;
@@ -343,6 +526,7 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
             skip = 0;
             offset += size_incr;
         }
+#endif
         jl_array_del_end(ip, jl_array_nrows(ip) - offset);
         if (returnsp)
             jl_array_del_end(sp, jl_array_nrows(sp) - offset);
@@ -944,7 +1128,13 @@ JL_DLLEXPORT jl_value_t *jl_lookup_code_address(void *ip, int skipC) JL_CANSAFEP
     jl_task_t *ct = jl_current_task;
     jl_frame_t *frames = NULL;
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+#if defined(_CPU_WASM_)
+    int n = jl_wasm_codeloc_info(&frames, (uintptr_t)ip);
+    if (n == 0)
+        n = jl_getFunctionInfo(&frames, (uintptr_t)ip, skipC, 0);
+#else
     int n = jl_getFunctionInfo(&frames, (uintptr_t)ip, skipC, 0);
+#endif
     jl_gc_safe_leave(ct->ptls, gc_state);
     jl_value_t *rs = (jl_value_t*)jl_alloc_svec(n);
     JL_GC_PUSH1(&rs);
@@ -1003,7 +1193,13 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
     // it can be called from an unmanaged thread on OSX.
     // it means calling getFunctionInfo with noInline = 1
     jl_frame_t *frames = NULL;
+#if defined(_CPU_WASM_)
+    int n = jl_wasm_codeloc_info(&frames, ip);
+    if (n == 0)
+        n = jl_getFunctionInfo(&frames, ip, 0, 0);
+#else
     int n = jl_getFunctionInfo(&frames, ip, 0, 0);
+#endif
     int i;
 
     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost
@@ -1751,9 +1947,18 @@ static size_t rec_backtrace_task(jl_task_t *t, bt_context_t *c, int use_ctx,  jl
 #endif
     }
 #endif
+#if defined(_CPU_WASM_)
+    // one mutator: a task that is not current is suspended at a task switch
+    (void)c; (void)use_ctx; (void)all_tasks_profiler;
+    jl_gcframe_t *pgcstack = t->gcstack;
+    size_t bt_size = 0;
+    jl_wasm_stepn(&pgcstack, bt_data, &bt_size, max_bt_size);
+    return bt_size;
+#else
     if (use_ctx)
         return rec_backtrace_ctx(bt_data, max_bt_size, c, all_tasks_profiler ? NULL : t->gcstack);
     return 0;
+#endif
 }
 
 JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, jl_bt_element_t *bt_data, size_t max_bt_size, int all_tasks_profiler) JL_NOTSAFEPOINT
