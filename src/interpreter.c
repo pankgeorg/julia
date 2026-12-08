@@ -752,6 +752,8 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
     size_t ns = jl_array_nrows(stmts);
     jl_task_t *ct = jl_current_task;
 #if defined(JL_TASK_SWITCH_WASM)
+    // the frame is in the backtrace if the check throws: give it a statement
+    s->ip = ip;
     jl_check_stack_limit(ct->ptls);
 #endif
     // Top-level coverage is recorded in jl_toplevel_eval_flex.
