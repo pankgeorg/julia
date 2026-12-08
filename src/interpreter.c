@@ -55,9 +55,16 @@ extern void JL_GC_ENABLEFRAME(interpreter_state*) JL_NOTSAFEPOINT;
 #define JL_GC_ENCODE_PUSHFRAME(n)  ((((size_t)(n))<<2)|JL_GCFRAME_INTERP)
 
 #if defined(JL_TASK_SWITCH_WASM)
+// An interpreted call's frame takes, past the interpreter's state and roots,
+// the engine stack of the level beyond the linear frames of eval_body and
+// eval_value: the dispatch to the callee (jl_apply_generic, jl_invoke), the
+// entry (jl_fptr_interpret_call), eval_body, eval_value and do_call or
+// do_invoke, measured (the largest over the tiers of V8 and SpiderMonkey,
+// arm64) with an eighth added.
+#define JL_WASM_INTERP_ENGINE 512
 #define JL_CPPALLOCA_FRAME(frame, size)                                             \
-  jl_check_stack_limit_for(jl_current_task->ptls, size);                            \
-  JL_CPPALLOCA(frame, size)
+  jl_check_stack_limit_for(jl_current_task->ptls, (size) + JL_WASM_INTERP_ENGINE); \
+  JL_CPPALLOCA(frame, (size) + JL_WASM_INTERP_ENGINE)
 #else
 #define JL_CPPALLOCA_FRAME(frame, size) JL_CPPALLOCA(frame, size)
 #endif

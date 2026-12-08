@@ -1652,19 +1652,24 @@ JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *s
     jl_wasm_execution_loop(self);
 }
 
-// The share of each execution's engine stack, as the host gives it
-// (wasm-host.h), that a task's linear stack may use (julia_internal.h).
+// Each execution's engine stack, as the host gives it (wasm-host.h), less
+// what is kept for the frames entered since the last check and for raising
+// the error, is the linear stack a task may use (julia_internal.h); half of it
+// when the stack is small.
 #define JL_WASM_ENGINE_STACK_DEFAULT ((size_t)984 * 1024)
 #define JL_WASM_ENGINE_STACK_MIN ((size_t)64 * 1024)
 #define JL_WASM_ENGINE_STACK_MAX ((size_t)1 << 30)
-size_t jl_wasm_stack_span = JL_WASM_ENGINE_STACK_DEFAULT / 4 * 3;
+#define JL_WASM_ENGINE_RESERVE ((size_t)64 * 1024)
+#define JL_WASM_STACK_SPAN(bytes) \
+    ((bytes) >= 2 * JL_WASM_ENGINE_RESERVE ? (bytes) - JL_WASM_ENGINE_RESERVE : (bytes) / 2)
+size_t jl_wasm_stack_span = JL_WASM_STACK_SPAN(JL_WASM_ENGINE_STACK_DEFAULT);
 
 JL_DLLEXPORT char *jl_wasm_stack_limit;
 
 JL_WASM_HOST_EXPORT("engine_stack") void jl_wasm_set_engine_stack(size_t bytes)
 {
     if (bytes >= JL_WASM_ENGINE_STACK_MIN && bytes <= JL_WASM_ENGINE_STACK_MAX)
-        jl_wasm_stack_span = bytes / 4 * 3;
+        jl_wasm_stack_span = JL_WASM_STACK_SPAN(bytes);
 }
 
 // Compiled code calls jl_wasm_stack_check before it writes to its linear frame
