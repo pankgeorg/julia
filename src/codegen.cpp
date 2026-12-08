@@ -2235,6 +2235,10 @@ public:
 
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;
+    // wasm: this function's record in the task's frame chain (emit_wasm_frame_record)
+    AllocaInst *wasm_frame = NULL;
+    LoadInst *wasm_frame_prev = NULL;
+    StoreInst *wasm_frame_push = NULL;
     Value *world_age_at_entry = NULL;
 
     // `AllocaInst *` used as stack temporaries. This opts in to optimization via LLVM's StackColoring pass.
@@ -7637,6 +7641,105 @@ static Value *get_current_task(jl_codectx_t &ctx)
     return get_current_task_from_pgcstack(ctx.builder, ctx.pgcstack);
 }
 
+// On wasm the engine's stack can be neither walked nor guarded. Each function
+// compiled from a CodeInstance links a record into the task's chain of GC
+// frames for as long as it runs: a frame of kind JL_GCFRAME_INTERP holding
+// the CodeInstance as its one root, preceded by a word holding (pc << 1) | 1,
+// pc being the statement running (stackwalk.c). Its address is also checked
+// against the stack limit (julia_internal.h), which the record pads the
+// linear frame to meter (JL_WASM_FRAME_BYTES).
+#define JL_WASM_FRAME_BYTES 256
+
+static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
+{
+    Type *T_size = ctx.types().T_size;
+    unsigned ptrsz = ctx.types().sizeof_ptr;
+    Align align(ptrsz);
+    AllocaInst *rec = emit_static_alloca(ctx, ArrayType::get(T_size, JL_WASM_FRAME_BYTES / ptrsz), align, false);
+    setName(ctx.emission_context, rec, "wasm_frame");
+    ctx.wasm_frame = rec;
+    auto slot = [&](unsigned i) { return ctx.builder.CreateConstInBoundsGEP1_32(T_size, rec, i); };
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, 1), slot(0), align);
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 2) | JL_GCFRAME_INTERP), slot(1), align);
+    Type *T_ptr = ctx.builder.getPtrTy();
+    ctx.wasm_frame_prev = ctx.builder.CreateAlignedLoad(T_ptr, ctx.pgcstack, align, "wasm_frame_prev");
+    ctx.builder.CreateAlignedStore(ctx.wasm_frame_prev, slot(2), align);
+    ctx.builder.CreateAlignedStore(literal_pointer_val(ctx, (jl_value_t*)ci), slot(3), align);
+    ctx.wasm_frame_push = ctx.builder.CreateAlignedStore(slot(1), ctx.pgcstack, align);
+}
+
+static void emit_wasm_frame_pc(jl_codectx_t &ctx, size_t pc)
+{
+    if (!ctx.wasm_frame)
+        return;
+    Type *T_size = ctx.types().T_size;
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (pc << 1) | 1), ctx.wasm_frame, Align(ctx.types().sizeof_ptr));
+}
+
+// Pops the record at each return and checks the stack limit after it is
+// pushed; a throw restores the chain with the handler's state.
+static void finish_wasm_frame_record(jl_codectx_t &ctx)
+{
+    if (!ctx.wasm_frame)
+        return;
+    Align align(ctx.types().sizeof_ptr);
+    for (auto &BB : *ctx.f) {
+        if (auto *ret = dyn_cast_or_null<ReturnInst>(getTerminatorOrNull(&BB))) {
+            IRBuilder<> b(ret);
+            b.CreateAlignedStore(ctx.wasm_frame_prev, ctx.pgcstack, align);
+        }
+    }
+    Module *M = ctx.f->getParent();
+    LLVMContext &C = M->getContext();
+    Type *T_ptr = PointerType::getUnqual(C);
+    Type *T_size = ctx.types().T_size;
+    BasicBlock *entry = ctx.wasm_frame_push->getParent();
+    BasicBlock *rest = entry->splitBasicBlock(std::next(ctx.wasm_frame_push->getIterator()), "wasm_stack_ok");
+    BasicBlock *overflow = BasicBlock::Create(C, "wasm_stack_overflow", ctx.f);
+    entry->getTerminator()->eraseFromParent();
+    IRBuilder<> b(entry);
+    b.SetCurrentDebugLocation(ctx.wasm_frame_push->getDebugLoc());
+    auto *limit_gv = M->getOrInsertGlobal("jl_wasm_stack_limit", T_ptr);
+    Value *limit = b.CreateAlignedLoad(T_ptr, limit_gv, align, "wasm_stack_limit");
+    Value *low = b.CreateICmpULT(b.CreatePtrToInt(ctx.wasm_frame, T_size), b.CreatePtrToInt(limit, T_size));
+    MDBuilder MDB(C);
+    b.CreateCondBr(low, overflow, rest, MDB.createUnlikelyBranchWeights());
+    b.SetInsertPoint(overflow);
+    FunctionCallee thrower = M->getOrInsertFunction("jl_wasm_stack_overflow", FunctionType::get(b.getVoidTy(), false));
+    if (auto *F = dyn_cast<Function>(thrower.getCallee())) {
+        F->setDoesNotReturn();
+        F->addFnAttr(Attribute::Cold);
+    }
+    b.CreateCall(thrower)->setDoesNotReturn();
+    b.CreateUnreachable();
+}
+
+// Compiled loops count down a budget at each backward branch and poll the
+// runtime when it runs out, as the interpreter does at each backward jump:
+// the runtime takes interrupts there and lets the host run (signals-wasi.c).
+static void emit_wasm_loop_poll(jl_codectx_t &ctx)
+{
+    Module *M = ctx.f->getParent();
+    LLVMContext &C = M->getContext();
+    Type *T_int32 = ctx.builder.getInt32Ty();
+    auto *budget_gv = M->getOrInsertGlobal("jl_wasm_loop_budget", T_int32);
+    Value *left = ctx.builder.CreateAlignedLoad(T_int32, budget_gv, Align(4), "loop_budget");
+    left = ctx.builder.CreateSub(left, ConstantInt::get(T_int32, 1));
+    ctx.builder.CreateAlignedStore(left, budget_gv, Align(4));
+    Value *out = ctx.builder.CreateICmpSLT(left, ConstantInt::get(T_int32, 0));
+    BasicBlock *poll = BasicBlock::Create(C, "loop_poll", ctx.f);
+    BasicBlock *cont = BasicBlock::Create(C, "loop_cont", ctx.f);
+    MDBuilder MDB(C);
+    ctx.builder.CreateCondBr(out, poll, cont, MDB.createUnlikelyBranchWeights());
+    ctx.builder.SetInsertPoint(poll);
+    FunctionCallee poller = M->getOrInsertFunction("jl_wasm_loop_poll", FunctionType::get(ctx.builder.getVoidTy(), false));
+    if (auto *F = dyn_cast<Function>(poller.getCallee()))
+        F->addFnAttr(Attribute::Cold);
+    ctx.builder.CreateCall(poller);
+    ctx.builder.CreateBr(cont);
+    ctx.builder.SetInsertPoint(cont);
+}
+
 // Get PTLS through current task.
 static Value *get_current_ptls(jl_codectx_t &ctx)
 {
@@ -9705,6 +9808,8 @@ static jl_llvm_functions_t
 
     // step 6b. Setup the GC frame and entry safepoint before any loads
     allocate_gc_frame(ctx, b0);
+    if (ctx.emission_context.TargetTriple.isWasm() && codeinst != nullptr)
+        emit_wasm_frame_record(ctx, codeinst);
     if (out.safepoint_on_entry && JL_FEAT_TEST(ctx, safepoint_on_entry))
         emit_gc_safepoint(ctx.builder, ctx.types().T_size, get_current_ptls(ctx), ctx.tbaa().tbaa_const);
 
@@ -10375,6 +10480,7 @@ static jl_llvm_functions_t
                 ctx.builder.SetCurrentDebugLocation(new_lineinfo.back().loc);
             coverageVisitStmt();
         }
+        emit_wasm_frame_pc(ctx, cursor + 1);
         ctx.noalias().aliasscope.current = aliasscopes[cursor];
         jl_value_t *stmt = jl_array_ptr_ref(stmts, cursor);
         if (jl_is_returnnode(stmt)) {
@@ -10490,6 +10596,8 @@ static jl_llvm_functions_t
         }
         if (jl_is_gotonode(stmt)) {
             int lname = jl_gotonode_label(stmt);
+            if (lname <= current_label && ctx.emission_context.TargetTriple.isWasm())
+                emit_wasm_loop_poll(ctx);
             come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             auto br = ctx.builder.CreateBr(BB[lname]);
             // Check if backwards branch
@@ -10510,6 +10618,8 @@ static jl_llvm_functions_t
             int lname = jl_gotoifnot_label(stmt);
             Value *isfalse = emit_condition(ctx, cond, "if");
             mallocVisitStmt(nullptr, have_dbg_update);
+            if (lname <= current_label && ctx.emission_context.TargetTriple.isWasm())
+                emit_wasm_loop_poll(ctx);
             come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             BasicBlock *ifnot = BB[lname];
             BasicBlock *ifso = BB[cursor+2];
@@ -10847,6 +10957,8 @@ static jl_llvm_functions_t
         PN->replaceAllUsesWith(PoisonValue::get(PN->getType()));
         PN->eraseFromParent();
     }
+
+    finish_wasm_frame_record(ctx);
 
     // step 12. Perform any delayed instantiations
 

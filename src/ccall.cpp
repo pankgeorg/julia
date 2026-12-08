@@ -1938,12 +1938,17 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 not_deferred,
                 checkBB, contBB);
         ctx.builder.SetInsertPoint(checkBB);
-        auto signal_page_load = ctx.builder.CreateLoad(
-                ctx.types().T_size,
-                emit_ptrgep(ctx, get_current_signal_page_from_ptls(ctx.builder, get_current_ptls(ctx), ctx.tbaa().tbaa_const),
-                    -sizeof(size_t)),
-                true);
-        setName(ctx.emission_context, signal_page_load, "signal_page_load");
+        if (ctx.emission_context.TargetTriple.isOSWASI()) {
+            emit_wasi_safepoint(ctx.builder, get_current_ptls(ctx));
+        }
+        else {
+            auto signal_page_load = ctx.builder.CreateLoad(
+                    ctx.types().T_size,
+                    emit_ptrgep(ctx, get_current_signal_page_from_ptls(ctx.builder, get_current_ptls(ctx), ctx.tbaa().tbaa_const),
+                        -sizeof(size_t)),
+                    true);
+            setName(ctx.emission_context, signal_page_load, "signal_page_load");
+        }
         ctx.builder.CreateBr(contBB);
         contBB->insertInto(ctx.f);
         ctx.builder.SetInsertPoint(contBB);
