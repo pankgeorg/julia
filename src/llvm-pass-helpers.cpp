@@ -173,10 +173,8 @@ int JuliaRuntimeLayout::classifyPool(uint64_t payload, int &objectSize) const {
 }
 
 
-PreservedAnalyses CheckJuliaRuntimeLayoutPass::run(Module &M, ModuleAnalysisManager &)
+uint64_t getJuliaRuntimeLayoutFingerprint(const Module &M)
 {
-    if (!M.getTargetTriple().isOSWASI())
-        return PreservedAnalyses::all();
     auto layout = getJuliaRuntimeLayout(M);
     if (!layout.pools)
         report_fatal_error("Julia WASI code requires a runtime layout record");
@@ -194,6 +192,14 @@ PreservedAnalyses CheckJuliaRuntimeLayoutPass::run(Module &M, ModuleAnalysisMana
         for (unsigned i = 0; i < 3; ++i)
             append(layoutInt(pool, i));
     }
+    return hash;
+}
+
+PreservedAnalyses CheckJuliaRuntimeLayoutPass::run(Module &M, ModuleAnalysisManager &)
+{
+    if (!M.getTargetTriple().isOSWASI())
+        return PreservedAnalyses::all();
+    uint64_t hash = getJuliaRuntimeLayoutFingerprint(M);
 
     auto &C = M.getContext();
     auto *voidTy = Type::getVoidTy(C);

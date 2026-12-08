@@ -1,6 +1,6 @@
 // The Julia runtime's side of the host (src/wasm-host.h): the import
-// task_switch and the exports task_entry and interrupt. The libuv side (wait,
-// wake, io) is uv.mjs.
+// task_switch and the export task_entry. The libuv side (wait, wake, io) is
+// uv.mjs; run.mjs delivers interrupts through the export interrupt.
 //
 // A task runs on an *execution*, one call of the export task_entry, which the
 // runtime names by the address of its record. task_switch(self, next, start)
@@ -11,7 +11,7 @@
 
 const isNull = (x) => x === 0 || x === 0n;
 
-// Returns { imports, attach(instance) }: `imports` go into the host import
+// Returns { imports, attach(instance), stats() }: `imports` go into the host import
 // module, and `attach` is called with the instance before it runs. `fail` is
 // called with what an execution other than the entry threw (an ExitStatus
 // when the module exits from a task).
@@ -42,20 +42,10 @@ export function juliaHost({ fail }) {
     return new Promise((resolve) => suspended.set(self, resolve));
   }
 
-  const onSigint = () => instance.exports.interrupt();
-
   return {
     imports: { task_switch: new WebAssembly.Suspending(taskSwitch) },
-    attach(inst) {
-      instance = inst;
-      // Ctrl-C reaches the host as SIGINT only while the terminal is not raw;
-      // in raw mode it is input, which the module reads itself.
-      if (typeof instance.exports.interrupt === 'function') process.on('SIGINT', onSigint);
-    },
+    attach(inst) { instance = inst; },
     // task switches, executions started, executions suspended now
     stats: () => ({ switches, executions, suspended: suspended.size }),
-    detach() {
-      process.off('SIGINT', onSigint);
-    },
   };
 }

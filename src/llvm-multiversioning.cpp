@@ -258,7 +258,7 @@ struct TargetSpec {
     }
 };
 
-static std::optional<SmallVector<TargetSpec, 0>> get_target_specs(const Module &M) {
+static std::optional<SmallVector<TargetSpec, 0>> get_target_specs(const Module &M) JL_NOTSAFEPOINT {
     auto md = M.getModuleFlag("julia.mv.specs");
     if (M.getTargetTriple().isWasm()) {
         auto *targets = dyn_cast_or_null<MDTuple>(md);
@@ -296,7 +296,7 @@ static void set_target_specs(Module &M, ArrayRef<TargetSpec> specs) {
     M.addModuleFlag(Module::Error, "julia.mv.specs", MDTuple::get(M.getContext(), md));
 }
 
-static StringRef moduleTargetString(const Module &M, StringRef key)
+static StringRef moduleTargetString(const Module &M, StringRef key) JL_NOTSAFEPOINT
 {
     if (auto *flag = M.getModuleFlag(key)) {
         auto *value = dyn_cast<MDString>(flag);

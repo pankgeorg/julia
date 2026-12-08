@@ -132,12 +132,87 @@ export class Desc {
   release() {}
 }
 
-// Waiting for any change of state. Sources call notify(); waiters await
-// changed() or until() and look again.
+// The descriptor table, the preopened directories, and waiting for any
+// change of state: sources call notify(); waiters await changed() or
+// until() and look again.
+//
+// Suspensions: every suspending import is made with suspending(), so the
+// kernel knows when the module is suspended in the host (waiting > 0) and
+// how often it has resumed. onIdle(true) is called when the first
+// suspension starts and onIdle(false) when the last one ends.
+//
+// Interrupts: interrupt() hands one to the module (onInterrupt) only while
+// the module is suspended in the host; otherwise it is kept until the
+// module next enters a wait (safePoint()). `interrupts` counts those
+// delivered, so that a wait can end when one arrives.
 export class Kernel {
   constructor() {
     this.fds = [];
     this.waiters = new Set();
+    this.preopens = [];      // [{guest, desc}], longest guest name first
+    this.prestat = [];       // fd -> guest name, for preopened slots
+    this.waiting = 0;
+    this.resumes = 0;
+    this.onIdle = null;
+    this.closed = false;
+    this.interrupts = 0;
+    this.interruptPending = false;
+    this.onInterrupt = null;
+    this.reading = new Map(); // fd -> preview1 calls waiting to read it
+    this.yields = 0;          // waits with deadline 0 (the module yields)
+    this.onClose = null;      // called with a descriptor number closed
+  }
+  // Records a preopened directory under its name in the module (absolute).
+  // The name belongs to the descriptor slot: replacing or closing that
+  // descriptor removes it.
+  preopen(guest, desc) {
+    const fd = this.alloc(desc, 3);
+    this.prestat[fd] = guest;
+    this.preopens.push({ guest, desc, fd });
+    this.preopens.sort((a, b) => b.guest.length - a.guest.length);
+    return fd;
+  }
+  interrupt() {
+    if (this.closed || !this.onInterrupt) return;
+    if (this.waiting > 0) this.deliverInterrupt();
+    else this.interruptPending = true;
+  }
+  deliverInterrupt() {
+    this.interruptPending = false;
+    this.interrupts++;
+    this.onInterrupt();
+    this.notify();
+  }
+  safePoint() { if (this.interruptPending && !this.closed) this.deliverInterrupt(); }
+  // Counts preview1 calls waiting to read fd while `p` (a promise) runs.
+  readingWhile(fds, p) {
+    for (const fd of fds) this.reading.set(fd, (this.reading.get(fd) ?? 0) + 1);
+    const done = () => {
+      for (const fd of fds) {
+        const c = this.reading.get(fd) - 1;
+        if (c === 0) this.reading.delete(fd); else this.reading.set(fd, c);
+      }
+    };
+    p.then(done, done);
+    return p;
+  }
+  // A WebAssembly.Suspending import calling f, which returns a value (no
+  // suspension) or a promise of one (a suspension).
+  suspending(f) {
+    const g = (...args) => {
+      const r = f(...args);
+      if (!(r instanceof Promise)) return r;
+      if (this.waiting++ === 0 && this.onIdle) this.onIdle(true);
+      const resume = (settle) => {
+        if (this.closed) return new Promise(() => {});
+        this.resumes++;
+        if (--this.waiting === 0 && this.onIdle) this.onIdle(false);
+        return settle();
+      };
+      return r.then((v) => resume(() => v), (e) => resume(() => { throw e; }));
+    };
+    Object.defineProperty(g, 'name', { value: f.name });
+    return new WebAssembly.Suspending(g);
   }
   get(fd) { return fd >= 0 ? this.fds[fd] : undefined; }
   alloc(desc, from = 0) {
@@ -146,15 +221,20 @@ export class Kernel {
     return this.set(fd, desc);
   }
   set(fd, desc) {
+    desc.refs++;
     if (this.fds[fd] !== undefined) this.close(fd);
     this.fds[fd] = desc;
-    desc.refs++;
     return fd;
   }
   close(fd) {
     const desc = this.fds[fd];
     if (desc === undefined) return -E.BADF;
     this.fds[fd] = undefined;
+    if (this.onClose) this.onClose(fd);
+    if (this.prestat[fd] !== undefined) {
+      delete this.prestat[fd];
+      this.preopens = this.preopens.filter((p) => p.fd !== fd);
+    }
     this.unref(desc);
     return 0;
   }
@@ -165,6 +245,25 @@ export class Kernel {
       this.notify();
     }
   }
+  // dup2: `to` refers to the object of `from`; what it referred to before
+  // is closed.
+  dup2(from, to) {
+    const desc = this.fds[from];
+    if (desc === undefined || !(to >= 0 && to < 0x7fffffff)) return -E.BADF;
+    if (from === to) return to;
+    this.set(to, desc);
+    return to;
+  }
+  // Closes every descriptor and the kernel: what waits is dropped, and
+  // never resumes.
+  closeAll() {
+    this.closed = true;
+    for (const w of this.waiters) w.cancel?.();
+    this.waiters = new Set();
+    this.interruptPending = false;
+    for (let fd = 0; fd < this.fds.length; fd++) if (this.fds[fd] !== undefined) this.close(fd);
+    this.preopens = [];
+  }
   renumber(from, to) {
     const desc = this.fds[from];
     if (desc === undefined || this.fds[to] === undefined) return -E.BADF;
@@ -172,6 +271,12 @@ export class Kernel {
     this.close(to);
     this.fds[to] = desc;
     this.fds[from] = undefined;
+    if (this.onClose) this.onClose(from);
+    if (this.prestat[from] !== undefined) {
+      this.prestat[to] = this.prestat[from];
+      delete this.prestat[from];
+      for (const p of this.preopens) if (p.fd === from) p.fd = to;
+    }
     return 0;
   }
   notify() {
@@ -180,10 +285,16 @@ export class Kernel {
     this.waiters = new Set();
     for (const resolve of w) resolve();
   }
-  changed() { return new Promise((resolve) => this.waiters.add(resolve)); }
+  // Once the kernel is closed nothing that waits resumes: a module
+  // suspended in the host stays suspended.
+  changed() {
+    if (this.closed) return new Promise(() => {});
+    return new Promise((resolve) => this.waiters.add(resolve));
+  }
   // Resolves at the next notify() or after `ms` milliseconds (Infinity: no
   // limit), whichever comes first; neither outlives the promise.
   until(ms) {
+    if (this.closed) return new Promise(() => {});
     return new Promise((resolve) => {
       let timer = null;
       const done = () => {
@@ -191,6 +302,7 @@ export class Kernel {
         this.waiters.delete(done);
         resolve();
       };
+      done.cancel = () => { if (timer !== null) clearTimeout(timer); };
       this.waiters.add(done);
       if (ms !== Infinity) timer = setTimeout(done, ms);
     });

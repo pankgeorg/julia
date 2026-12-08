@@ -2598,7 +2598,8 @@ static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image)
     if (fvars.nptrs == 0)
         return;
 
-    memcpy(image->jl_small_typeof, &jl_small_typeof, sizeof(jl_small_typeof));
+    // A statically linked image can share the runtime's public table.
+    memmove(image->jl_small_typeof, &jl_small_typeof, sizeof(jl_small_typeof));
 
     int img_fvars_max = s->fptr_record->size / sizeof(void*);
     size_t i;

@@ -36,7 +36,7 @@ static_assert(GC_PERM_BITS == 15);
 #define JL_RUNTIME_LAYOUT_HASH_INIT UINT64_C(14695981039346656037)
 
 // FNV-1a over the little-endian encoding of the layout words.
-static inline uint64_t jl_hash_runtime_layout_word(uint64_t hash, uint32_t word)
+static inline uint64_t jl_hash_runtime_layout_word(uint64_t hash, uint32_t word) JL_NOTSAFEPOINT
 {
     for (unsigned i = 0; i < 4; ++i) {
         hash = (hash ^ (word & 0xff)) * UINT64_C(1099511628211);
