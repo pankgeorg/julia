@@ -222,11 +222,11 @@ end
 function validate_tags(tags::Dict)
     throw_invalid_key(k) = throw(ArgumentError("Key \"$(k)\" cannot have value \"$(tags[k])\""))
     # Validate `arch`
-    if tags["arch"] ∉ ("x86_64", "i686", "armv7l", "armv6l", "aarch64", "powerpc64le", "riscv64")
+    if tags["arch"] ∉ ("x86_64", "i686", "armv7l", "armv6l", "aarch64", "powerpc64le", "riscv64", "wasm32", "wasm64")
         throw_invalid_key("arch")
     end
     # Validate `os`
-    if tags["os"] ∉ ("linux", "macos", "freebsd", "openbsd", "windows")
+    if tags["os"] ∉ ("linux", "macos", "freebsd", "openbsd", "windows", "wasi")
         throw_invalid_key("os")
     end
     # Validate `os`/`arch` combination
@@ -235,6 +235,9 @@ function validate_tags(tags::Dict)
         throw_os_mismatch()
     end
     if tags["os"] == "macos" && tags["arch"] ∉ ("x86_64", "aarch64")
+        throw_os_mismatch()
+    end
+    if (tags["os"] == "wasi") != (tags["arch"] ∈ ("wasm32", "wasm64"))
         throw_os_mismatch()
     end
 
@@ -466,6 +469,7 @@ const platform_names = Dict(
     "windows" => "Windows",
     "freebsd" => "FreeBSD",
     "openbsd" => "OpenBSD",
+    "wasi" => "WASI",
     nothing => "Unknown",
 )
 
@@ -543,7 +547,7 @@ julia> wordsize(Platform("x86_64", "macos"))
 64
 ```
 """
-wordsize(p::AbstractPlatform) = (arch(p) ∈ ("i686", "armv6l", "armv7l")) ? 32 : 64
+wordsize(p::AbstractPlatform) = (arch(p) ∈ ("i686", "armv6l", "armv7l", "wasm32")) ? 32 : 64
 
 """
     triplet(p::AbstractPlatform)
@@ -623,6 +627,8 @@ function os_str(p::AbstractPlatform)
         end
     elseif os(p) == "openbsd"
         return "-unknown-openbsd"
+    elseif os(p) == "wasi"
+        return "-wasip1"
     else
         return "-unknown"
     end
@@ -654,7 +660,7 @@ Sys.iswindows(p::AbstractPlatform) = os(p) == "windows"
 Sys.isfreebsd(p::AbstractPlatform) = os(p) == "freebsd"
 Sys.isopenbsd(p::AbstractPlatform) = os(p) == "openbsd"
 Sys.isbsd(p::AbstractPlatform) = os(p) ∈ ("freebsd", "openbsd", "macos")
-Sys.isunix(p::AbstractPlatform) = Sys.isbsd(p) || Sys.islinux(p)
+Sys.isunix(p::AbstractPlatform) = Sys.isbsd(p) || Sys.islinux(p) || os(p) == "wasi"
 
 const arch_mapping = Dict(
     "x86_64" => "(x86_|amd)64",
@@ -664,6 +670,8 @@ const arch_mapping = Dict(
     "armv6l" => "armv6l",
     "powerpc64le" => "p(ower)?pc64le",
     "riscv64" => "(rv64|riscv64)",
+    "wasm32" => "wasm32",
+    "wasm64" => "wasm64",
 )
 # Keep this in sync with `CPUID.ISAs_by_family`
 # These are the CPUID side of the microarchitectures targeted by GCC flags in BinaryBuilder.jl
@@ -701,6 +709,7 @@ const os_mapping = Dict(
     "openbsd" => "-(.*-)?openbsd[\\d\\.]*",
     "windows" => "-w64",
     "linux" => "-(.*-)?linux",
+    "wasi" => "-(?:unknown-)?wasip1",
 )
 const libc_mapping = Dict(
     "libc_nothing" => "",
@@ -785,6 +794,9 @@ function Base.parse(::Type{Platform}, triplet::String; validate_strict::Bool = f
         tags = Dict{String,Any}()
         arch = get_field(m, arch_mapping)
         os = get_field(m, os_mapping)
+        if (os == "wasi") != (arch ∈ ("wasm32", "wasm64"))
+            throw(ArgumentError("Invalid os/arch combination: $os/$arch"))
+        end
         tags["libc"] = get_field(m, libc_mapping)
         tags["call_abi"] = get_field(m, call_abi_mapping)
         tags["libgfortran_version"] = get_field(m, libgfortran_version_mapping)
@@ -842,13 +854,15 @@ end
 
 Return the dynamic library extension for the given platform, defaulting to the
 currently running platform.  E.g. returns "so" for a Linux-based platform,
-"dll" for a Windows-based platform, etc...
+"dll" for a Windows-based platform, or `nothing` for WASI.
 """
 function platform_dlext(p::AbstractPlatform = HostPlatform())
     if os(p) == "windows"
         return "dll"
     elseif os(p) == "macos"
         return "dylib"
+    elseif os(p) == "wasi"
+        return nothing
     else
         return "so"
     end
@@ -1082,24 +1096,26 @@ are appended after the compiler ABI tags, as the triplet grammar requires.
 function host_triplet(build_triplet::String = Base.BUILD_TRIPLET, ext_tags::String = Base.BUILD_EXT_TAGS)
     str = build_triplet
 
-    if !occursin("-libgfortran", str)
-        libgfortran_version = detect_libgfortran_version()
-        if libgfortran_version !== nothing
-            str = string(str, "-libgfortran", libgfortran_version.major)
+    if !occursin(r"^wasm(?:32|64)-(?:unknown-)?wasip1(?:-|$)"a, str)
+        if !occursin("-libgfortran", str)
+            libgfortran_version = detect_libgfortran_version()
+            if libgfortran_version !== nothing
+                str = string(str, "-libgfortran", libgfortran_version.major)
+            end
         end
-    end
 
-    if !occursin("-cxx", str)
-        cxxstring_abi = detect_cxxstring_abi()
-        if cxxstring_abi !== nothing
-            str = string(str, "-", cxxstring_abi)
+        if !occursin("-cxx", str)
+            cxxstring_abi = detect_cxxstring_abi()
+            if cxxstring_abi !== nothing
+                str = string(str, "-", cxxstring_abi)
+            end
         end
-    end
 
-    if !occursin("-libstdcxx", str)
-        libstdcxx_version = detect_libstdcxx_version()
-        if libstdcxx_version !== nothing
-            str = string(str, "-libstdcxx", libstdcxx_version.patch)
+        if !occursin("-libstdcxx", str)
+            libstdcxx_version = detect_libstdcxx_version()
+            if libstdcxx_version !== nothing
+                str = string(str, "-libstdcxx", libstdcxx_version.patch)
+            end
         end
     end
 
