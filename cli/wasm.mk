@@ -39,10 +39,12 @@ $(error Specify WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS)
 endif
 wasi_image := $(wasi_work)/image.o
 wasi_image_tool := $(shell command -v "$(WASI_JULIA_IMAGE)" 2>/dev/null)
+wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
+wasi_image_dir := $(dir $(wasi_manifest))
 $(wasi_work)/runtime-layout.txt: $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh $(wasi_work)/config | $(wasi_work)
 	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< > $@.tmp
 	mv $@.tmp $@
-$(wasi_image): $(abspath $(WASI_IMAGE_MANIFEST)) $(wildcard $(dir $(WASI_IMAGE_MANIFEST))*.o) \
+$(wasi_image): $(wasi_manifest) $(wasi_image_dir) $(wildcard $(wasi_image_dir)*.o) \
 		$(wasi_work)/runtime-layout.txt $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
 	$(wasi_contrib)/link-wasm-image.sh "$(WASI_JULIA_IMAGE)" "$(LD)" $(ARCH) $(wasi_work)/runtime-layout.txt $< $@
 else ifeq ($(strip $(wasi_image)),)
