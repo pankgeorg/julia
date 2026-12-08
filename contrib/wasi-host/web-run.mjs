@@ -17,10 +17,12 @@
 // without waiting: only the embedder can stop such a module, by ending the
 // worker it runs in (a page has no such escape).
 //
-// The engine's stack size cannot be read on the web: the loader measures the
-// stack of an execution entered through WebAssembly.promising, as every
-// execution of the module is, and passes ENGINE_STACK_SHARE of it to the
-// export engine_stack (engine-stack.mjs, src/wasm-host.h).
+// The engine's stack size cannot be read on the web: unless the embedder
+// gives a bound, the loader measures the stack of an execution entered
+// through WebAssembly.promising, as every execution of the module is, and
+// passes ENGINE_STACK_SHARE of it to the export engine_stack
+// (engine-stack.mjs, src/wasm-host.h). It does not start a module it has no
+// usable value for.
 //
 // Status: the module's, 130 as above, or 1 when the host detects a failure
 // (a trap, or the engine's stack exhausted, after which the module is not
@@ -34,12 +36,40 @@ import { MemFS, addTar } from './memfs.mjs';
 import { webSystem } from './web.mjs';
 import { measureEngineStack } from './engine-stack.mjs';
 
-// The runtime bounds a task's engine stack use by its linear stack, allowing
-// a compiled frame 4/3 of its linear frame in engine stack. SpiderMonkey's
-// frames for that code take up to 1.47 times their linear frame, so the
-// loader declares 7/8 of the measured stack: enough for frames up to 1.52
-// times their linear frame.
+// The engine_stack values the runtime uses; it ignores others (src/wasm-host.h).
+export const ENGINE_STACK_MIN = 64 * 1024;
+export const ENGINE_STACK_MAX = 2 ** 30;
+
+// Interim, until the runtime's accounting of compiled frames covers every
+// engine (W3, stack overflow). The runtime keeps a task's engine stack use
+// under the declared size by bounding its linear stack, which holds only
+// while each compiled frame takes at most 4/3 of its linear frame in engine
+// stack. Measured in SpiderMonkey, guest-compiled frames take up to 1.47
+// times. Declaring this share of the measured stack holds for frames up to
+// 4/3 / (7/8), about 1.52 times their linear frame. Calibrated on Chromium
+// 153 and Firefox 161, arm64.
 export const ENGINE_STACK_SHARE = 7 / 8;
+
+// The value to pass to `module`'s engine_stack export, or null if it has
+// none: `given`, a bound the embedder supplies, as is; otherwise
+// ENGINE_STACK_SHARE of the measured stack of a JSPI execution. Returns
+// {bytes, measured, ms} (`measured`: null when given). Throws when neither
+// gives a value the runtime uses, rather than let it assume a size.
+export async function engineStackHint(module, given = null) {
+  if (!WebAssembly.Module.exports(module).some((e) => e.name === 'engine_stack')) return null;
+  const usable = (b) => Number.isInteger(b) && b >= ENGINE_STACK_MIN && b <= ENGINE_STACK_MAX;
+  if (given !== null) {
+    if (!usable(given)) throw new RangeError(`engineStack ${given}: the runtime uses ${ENGINE_STACK_MIN} to ${ENGINE_STACK_MAX} bytes`);
+    return { bytes: given, measured: null, ms: 0 };
+  }
+  const m = await measureEngineStack({ kinds: ['jspi'] });
+  if (m.jspi === undefined)
+    throw new Error(`cannot measure the engine's stack (${m.errors.jspi}): give engineStack, a bound in bytes of the stack of an execution entered through WebAssembly.promising`);
+  const bytes = Math.min(ENGINE_STACK_MAX, Math.floor(m.jspi * ENGINE_STACK_SHARE));
+  if (!usable(bytes))
+    throw new Error(`the measured engine stack, ${m.jspi} bytes, is below what the runtime uses: give engineStack`);
+  return { bytes, measured: m.jspi, ms: Math.round(m.ms) };
+}
 
 export { INTERRUPT_GRACE } from './instance.mjs';
 
@@ -73,11 +103,11 @@ export function compileModule(url) {
 
 // Instantiates `module` (a WebAssembly.Module whose memory is 64-bit if
 // `is64`) with the services `sys` (web.mjs) and starts its _start.
-// `preopens`: [{host, guest}], MemFS directories. `engineStack`: the bytes
-// of engine stack each execution has, measured here if not given. Returns
-// {instance, kernel, host, julia, done, stop(code), engineStack}; `done`
-// resolves to the exit status once the module has ended and its output was
-// handed on.
+// `preopens`: [{host, guest}], MemFS directories. `engineStack`: the value
+// for the module's engine_stack export, measured if not given
+// (engineStackHint). Returns {instance, kernel, host, julia, done,
+// stop(code), engineStack (engineStackHint's result)}; `done` resolves to the
+// exit status once the module has ended and its output was handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
   moduleName = null, processes = true, engineStack = null }) {
   let finished = false;
@@ -105,14 +135,12 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   let instance;
   try {
     linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, hostExtra: julia.imports });
-    if (engineStack === null && WebAssembly.Module.exports(module).some((e) => e.name === 'engine_stack'))
-      engineStack = Math.floor((await measureEngineStack()).jspi * ENGINE_STACK_SHARE);
+    engineStack = await engineStackHint(module, engineStack);
     instance = await WebAssembly.instantiate(module, linked.imports);
     linked.attach(instance);
     if (typeof instance.exports._start !== 'function') throw new Error('the module exports no _start function');
     julia.attach(instance, module, linked.moduleName);
-    if (engineStack !== null && typeof instance.exports.engine_stack === 'function')
-      instance.exports.engine_stack(is64 ? BigInt(engineStack) : engineStack);
+    if (engineStack !== null) instance.exports.engine_stack(is64 ? BigInt(engineStack.bytes) : engineStack.bytes);
   } catch (e) {
     julia.dispose();
     linked?.dispose();
@@ -130,10 +158,10 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // calls it. `config`: {module (URL), args, env, bundles: [{url, at}] (tar
 // archives added to the MemFS below `at`), dirs (directories to create),
 // files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
-// pid, engineStack (bytes; measured if absent)}. `out(fd, u8)` receives output (u8 is only valid during the call).
-// Returns {run, sys, fs, times, bundleBytes, engineStack} once the module
-// has started; times are milliseconds from the call (`instantiated`: when
-// _start was called).
+// pid, engineStack (bytes; measured if absent)}. `out(fd, u8)` receives
+// output (u8 is only valid during the call). Returns {run, sys, fs, times,
+// bundleBytes, engineStack} once the module has started; times are
+// milliseconds from the call (`instantiated`: when _start was called).
 export async function boot(config, out) {
   const t0 = performance.now();
   const times = {};

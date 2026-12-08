@@ -26,12 +26,13 @@ export async function stackProbe() {
     for (const k of [0, 16, 64, 256, 1024]) {
       const module = await WebAssembly.compile(recursionModule(k));
       for (const run of [0, 1]) {
-        const { depth, error } = await exhaust(module, kind);
-        runs[run].push({ k, depth, error });
+        const { depth, error, overflow } = await exhaust(module, kind);
+        runs[run].push({ k, depth, error, overflow });
       }
     }
     r[kind] = {
       error: runs[0][0].error,
+      allOverflowed: runs.every((pts) => pts.every((p) => p.overflow)),
       depths: runs.map((pts) => pts.map((p) => `${p.k}:${p.depth}`).join(' ')),
       fitFirst: fit(runs[0]), fitSecond: fit(runs[1]),
     };
