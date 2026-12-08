@@ -572,8 +572,7 @@ which(program_name::AbstractString) = which(String(program_name)::String)
 """
     Sys.username()::String
 
-Return the username for the current user.$(Sys.KERNEL === :WASI ?
-    " On WASI, the username is `wasi`." : "") If the username cannot be determined
+Return the username for the current user. If the username cannot be determined
 or is empty, this function throws an error.
 
 To retrieve a username that is overridable via an environment variable,

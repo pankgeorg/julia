@@ -611,9 +611,7 @@ end
 Get the path of the temporary directory. On Windows, `tempdir()` uses the first environment
 variable found in the ordered list `TMP`, `TEMP`, `USERPROFILE`. On all other operating
 systems, `tempdir()` uses the first environment variable found in the ordered list `TMPDIR`,
-`TMP`, `TEMP`, and `TEMPDIR`.$(Sys.KERNEL === :WASI ?
-    " If none are set, `tempdir()` tries `/tmp` and then the current working directory. It returns the first writable and searchable directory, or throws an error if neither is usable." :
-    " If none of these are found, the path `\"/tmp\"` is used.")
+`TMP`, `TEMP`, and `TEMPDIR`. If none of these are found, the path `"/tmp"` is used.
 """
 function tempdir()
     buf = Base.StringVector(AVG_PATH - 1) # space for null-terminator implied by StringVector

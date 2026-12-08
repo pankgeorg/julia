@@ -170,16 +170,14 @@ Return the current user's home directory.
 !!! note
     `homedir` determines the home directory via `libuv`'s `uv_os_homedir`. For details
     (for example on how to specify the home directory via environment variables), see the
-    [`uv_os_homedir` documentation](http://docs.libuv.org/en/v1.x/misc.html#c.uv_os_homedir).$(Sys.KERNEL === :WASI ?
-        "\n    On WASI, `homedir()` uses `HOME` and falls back to `/` when it is unset." : "")
+    [`uv_os_homedir` documentation](http://docs.libuv.org/en/v1.x/misc.html#c.uv_os_homedir).
 
     homedir(username::AbstractString)::Union{String,Nothing}
 
 Return the home directory for the given `username`, or `nothing` if the user does not exist.
 On Unix, this performs a lookup via `getpwnam_r`. On Windows, the user's SID is resolved and
 the profile path is read from the registry; if that fails, the profile directory is inferred
-from the current user's home directory.$(Sys.KERNEL === :WASI ?
-    " Only the synthetic user `wasi` has a home directory on WASI." : "")
+from the current user's home directory.
 
 See also [`Sys.username`](@ref).
 """
