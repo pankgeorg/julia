@@ -75,7 +75,8 @@ JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
 // host's own I/O are not held up. Called only where the running code may be
 // suspended (interpreted backward jumps and the scheduler's poll of the event
 // loop); it does not wait while signals are deferred, a runtime lock is held
-// (libuv's callbacks run under the event loop's lock), a finalizer runs, the
+// (libuv's callbacks run under the event loop's lock), finalizers are
+// inhibited (as while a Base.ReentrantLock is held), a finalizer runs, the
 // thread is not in the unsafe GC state, or the execution may not suspend.
 #define JL_WASM_HOST_YIELD_NS 20000000
 #define JL_WASM_POLLS_PER_CLOCK 256
@@ -84,7 +85,8 @@ static uint64_t jl_wasm_last_yield;
 
 static int jl_wasm_may_suspend(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
-    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->in_finalizer == 0 &&
+    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 &&
+           ptls->in_finalizer == 0 &&
            jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE &&
            jl_wasm_execution_may_suspend();
 }
@@ -97,6 +99,35 @@ void jl_wasm_yield_point(jl_ptls_t ptls)
             jl_wasm_last_yield = now;
             jl_wasm_yield_to_host();
         }
+    }
+    jl_wasm_safepoint_poll(ptls);
+}
+
+// Compiled loops count jl_wasm_loop_budget down at each backward branch and
+// call jl_wasm_loop_poll when it goes below zero (codegen.cpp). The budget
+// adapts so that polls come about every JL_WASM_LOOP_POLL_NS of looping,
+// which bounds how long a loop holds up an interrupt and the host.
+#define JL_WASM_LOOP_POLL_NS 1000000
+#define JL_WASM_LOOP_BUDGET_MIN (1 << 6)
+#define JL_WASM_LOOP_BUDGET_MAX (1 << 24)
+JL_DLLEXPORT int32_t jl_wasm_loop_budget = JL_WASM_LOOP_BUDGET_MIN;
+static int32_t jl_wasm_loop_quota = JL_WASM_LOOP_BUDGET_MIN;
+static uint64_t jl_wasm_loop_last;
+
+JL_DLLEXPORT void jl_wasm_loop_poll(void)
+{
+    uint64_t now = uv_hrtime();
+    uint64_t dt = now - jl_wasm_loop_last;
+    jl_wasm_loop_last = now;
+    if (dt < JL_WASM_LOOP_POLL_NS / 2 && jl_wasm_loop_quota < JL_WASM_LOOP_BUDGET_MAX)
+        jl_wasm_loop_quota *= 2;
+    else if (dt > JL_WASM_LOOP_POLL_NS * 2 && jl_wasm_loop_quota > JL_WASM_LOOP_BUDGET_MIN)
+        jl_wasm_loop_quota /= 2;
+    jl_wasm_loop_budget = jl_wasm_loop_quota;
+    jl_ptls_t ptls = jl_current_task->ptls;
+    if (now - jl_wasm_last_yield >= JL_WASM_HOST_YIELD_NS && jl_wasm_may_suspend(ptls)) {
+        jl_wasm_last_yield = now;
+        jl_wasm_yield_to_host();
     }
     jl_wasm_safepoint_poll(ptls);
 }
