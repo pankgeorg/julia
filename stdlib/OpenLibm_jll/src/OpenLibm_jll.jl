@@ -17,7 +17,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libopenlibm_path::String = ""
-const libopenlibm = LazyLibrary(
+const libopenlibm = Sys.KERNEL === :WASI ? LazyLibrary("libopenlibm") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libopenlibm.dll")
     elseif Sys.isapple()
@@ -38,13 +38,14 @@ function eager_mode()
         CompilerSupportLibraries_jll.eager_mode()
     end
 end
-is_available() = true
+is_available() = Sys.KERNEL !== :WASI
 
 # JLLWrappers path compatibility accessor
 get_libopenlibm_path() = libopenlibm_path
 
 function __init__()
     global libopenlibm_path = string(libopenlibm.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libopenlibm_path)
     push!(LIBPATH_list, LIBPATH[])

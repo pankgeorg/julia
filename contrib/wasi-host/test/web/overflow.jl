@@ -14,6 +14,7 @@ function attempt(where)
 end
 attempt(:root); attempt(:task); attempt(:root)
 deep(n) = n == 0 ? 0 : deep(n - 1) + 1
-println("deep 300 = ", deep(300), "; in a task: ", fetch(@async deep(300)))
+println("deep 300 = ", deep(300), "; in a task: ", fetch(@async deep(40)),
+        "; in a 1 MiB task: ", fetch(schedule(Task(() -> deep(300), 1 << 20))))
 st = try r(1) catch; stacktrace(catch_backtrace()) end
 println("trace frames: ", length(st), " first: ", st[1], " last: ", st[end])

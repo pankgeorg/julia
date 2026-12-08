@@ -45,7 +45,7 @@
    "timeout": 120
   },
   {
-   "expect": "deep 300 = 300; in a task: 300\n",
+   "expect": "deep 300 = 300; in a task: 40; in a 1 MiB task: 300\n",
    "timeout": 120
   },
   {

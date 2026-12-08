@@ -18,7 +18,9 @@ artifact_dir::String = ""
 
 libmpfr_path::String = ""
 const libmpfr = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libmpfr"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libmpfr-6.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libmpfr.6.dylib")
@@ -48,6 +50,7 @@ get_libmpfr_path() = libmpfr_path
 
 function __init__()
     global libmpfr_path = string(libmpfr.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libmpfr_path)
     push!(LIBPATH_list, LIBPATH[])

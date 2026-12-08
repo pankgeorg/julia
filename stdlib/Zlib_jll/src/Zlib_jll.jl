@@ -15,11 +15,13 @@ artifact_dir::String = ""
 
 libz_path::String = ""
 const libz = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libz"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libz.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libz.1.dylib")
-    elseif Sys.islinux() || Sys.isfreebsd() || Sys.KERNEL === :WASI
+    elseif Sys.islinux() || Sys.isfreebsd()
         BundledLazyLibraryPath("libz.so.1")
     else
         error("Zlib_jll: Library 'libz' is not available for $(Sys.KERNEL)")
@@ -36,6 +38,7 @@ get_libz_path() = libz_path
 
 function __init__()
     global libz_path = string(libz.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libz_path)
     push!(LIBPATH_list, LIBPATH[])

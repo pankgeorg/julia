@@ -455,6 +455,11 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
         // may need to allocate the stack
         if (t->ctx.stkbuf == NULL) {
             t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
+#if defined(JL_TASK_SWITCH_WASM)
+            // The new task first uses its stack after the old execution unwinds.
+            if (t->ctx.stkbuf == NULL && killed)
+                jl_wasm_transfer_task_stack(ptls, lastt, t);
+#endif
             if (t->ctx.stkbuf == NULL) {
 #ifdef COPY_STACKS
                 // fall back to stack copying if mmap fails
@@ -471,6 +476,16 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
     // a new task started by a suspending one runs on another execution
     if (!t->ctx.started && !killed && !jl_wasm_reserve_execution())
         jl_throw(jl_memory_exception);
+    // A new task's exception stack is reserved, as jl_wasm_reserve_excstack
+    // would, while a failure can still be raised in the task switching away;
+    // the new task has no thread of its own yet.
+    if (!t->ctx.started && t->excstack == NULL) {
+        size_t n = JL_WASM_OVERFLOW_EXCSTACK;
+        jl_excstack_t *s = (jl_excstack_t*)jl_gc_alloc_buf(ptls, sizeof(jl_excstack_t) + sizeof(uintptr_t) * n);
+        s->top = 0;
+        s->reserved_size = n;
+        jl_gc_write(t, t->excstack, jl_excstack_t, s);
+    }
 #endif
 
     union {
@@ -1448,8 +1463,6 @@ extern void *__attribute__((address_space(1))) __stack_pointer;
 
 // The linear stack of an execution's own frames, which outlive its tasks
 #define JL_WASM_EXECUTION_STACK 2048
-// Executions beyond this many idle ones end instead of waiting
-#define JL_WASM_IDLE_MAX 65536
 
 struct _jl_wasm_execution_t {
     jl_task_t *start;     // the new task to run when it next runs its loop
@@ -1466,37 +1479,23 @@ struct _jl_wasm_execution_t {
 
 static jl_wasm_execution_t jl_wasm_root_execution;
 static jl_wasm_execution_t *jl_wasm_current = &jl_wasm_root_execution;
+// The loop stack is the only linear stack owned by an idle execution.
+// Reuse bounds engine stack allocations by peak concurrency even if the
+// host retains stacks after execution entries return.
 static jl_wasm_execution_t *jl_wasm_idle;
-static size_t jl_wasm_nidle;
 // A record ctx_switch allocated before it committed to start a new task
 static jl_wasm_execution_t *jl_wasm_spare;
 // Executions suspended in tasks the GC found unreachable
 static jl_wasm_execution_t *jl_wasm_orphans;
-// An execution that has returned to the host; its record (holding the frames it
-// returned through) is freed once another execution runs.
-static jl_wasm_execution_t *jl_wasm_ended;
-
-static void jl_wasm_free_ended(void) JL_NOTSAFEPOINT
-{
-    if (jl_wasm_ended != NULL) {
-        free(jl_wasm_ended);
-        jl_wasm_ended = NULL;
-    }
-}
 
 // Suspends the running execution as `self` and continues `next`, starting it
-// if `start`. With `self` NULL the running execution ends instead: the call
-// returns at once, and the caller must return to the host. An execution
-// resumed to retire unwinds to its loop from here.
+// if `start`. An execution resumed to retire unwinds to its loop from here.
 static NOINLINE void jl_wasm_switch(jl_wasm_execution_t *self, jl_wasm_execution_t *next, int start) JL_NOTSAFEPOINT
 {
     void *sp = __stack_pointer;
     jl_wasm_host_task_switch(self, next, start);
-    if (self == NULL)
-        return;
     __stack_pointer = sp;
     jl_wasm_current = self;
-    jl_wasm_free_ended();
     if (self->retire_to != NULL)
         longjmp(self->entry, 1);
 }
@@ -1526,7 +1525,6 @@ static void jl_wasm_switch_to_new(jl_wasm_execution_t *self, jl_task_t *t) JL_NO
     }
     else {
         jl_wasm_idle = e->next_idle;
-        jl_wasm_nidle--;
     }
     e->start = t;
     jl_wasm_switch(self, e, start);
@@ -1549,9 +1547,9 @@ int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOIN
     return 1;
 }
 
-// Resumes each orphan so that it unwinds to its loop and joins the idle pool
-// (or ends), then frees the stack it held. Runs at a task switch, before it
-// commits, so the running task is coherent while the orphans run.
+// Resumes each orphan so that it unwinds to its loop and joins the idle pool,
+// then frees the stack it held. Runs at a task switch, before it commits, so
+// the running task is coherent while the orphans run.
 static void jl_wasm_retire_orphans(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
     while (jl_wasm_orphans != NULL) {
@@ -1600,14 +1598,8 @@ static NOINLINE void jl_wasm_execution_loop(jl_wasm_execution_t *self)
             }
             to = next->ctx.ctx->execution;
         }
-        if (jl_wasm_nidle >= JL_WASM_IDLE_MAX) {
-            jl_wasm_ended = self;
-            jl_wasm_switch(NULL, to, 0);
-            return;
-        }
         self->next_idle = jl_wasm_idle;
         jl_wasm_idle = self;
-        jl_wasm_nidle++;
         // resumed by jl_wasm_switch_to_new, with `start` set
         jl_wasm_switch(self, to, 0);
     }
@@ -1653,7 +1645,6 @@ JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *s
 {
     __stack_pointer = self->stack + sizeof(self->stack);
     jl_wasm_current = self;
-    jl_wasm_free_ended();
     jl_wasm_execution_loop(self);
 }
 
