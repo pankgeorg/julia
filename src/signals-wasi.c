@@ -105,7 +105,8 @@ void jl_wasm_yield_point(jl_ptls_t ptls)
 
 void jl_wasm_io_yield_point(jl_ptls_t ptls)
 {
-    if (jl_wasm_may_suspend(ptls) && uv_wasi_fs_event_turn()) {
+    if (jl_wasm_may_suspend(ptls)) {
+        jl_wasm_yield_to_host();
         jl_wasm_last_yield = uv_hrtime();
         jl_wasm_safepoint_poll(ptls);
     }

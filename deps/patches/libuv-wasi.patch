@@ -99,10 +99,10 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..45baadab
+index 00000000..365137ab
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,83 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -182,9 +182,8 @@ index 00000000..45baadab
 + * lease checks that fd still has that lease. */
 +UV_EXTERN int uv_wasi_fd_lease(int fd, uint64_t* lease);
 +
-+/* Give active file watchers one host turn before UV_RUN_NOWAIT.
-+ * The caller must be suspendable. Returns 1 if it yielded, 0 otherwise. */
-+UV_EXTERN int uv_wasi_fs_event_turn(void);
++/* Active filesystem event handles on this thread's loops. */
++extern UV_EXTERN size_t uv_wasi_fs_event_count;
 +
 +#endif /* UV_WASI_H */
 diff --git a/src/random.c b/src/random.c
@@ -1316,7 +1315,7 @@ index 00000000..009aafda
 +}
 diff --git a/src/unix/wasi-host.h b/src/unix/wasi-host.h
 new file mode 100644
-index 00000000..29ea51ca
+index 00000000..19b9daa8
 --- /dev/null
 +++ b/src/unix/wasi-host.h
 @@ -0,0 +1,642 @@
@@ -1388,7 +1387,7 @@ index 00000000..29ea51ca
 + * not let the host run for a millisecond, so that a loop that always has
 + * an event ready does not starve the host. A loop poll of UV_RUN_NOWAIT
 + * never suspends. A suspendable caller can give active file watchers one
-+ * host turn before such a poll with uv_wasi_fs_event_turn().
++ * host turn before such a poll when file watchers are active.
 + * Letting the host run while the module computes outside libuv is the
 + * business of the module's scheduler.
 + *
@@ -4209,10 +4208,10 @@ index 00000000..6afa8a36
 +}
 diff --git a/src/unix/wasi.c b/src/unix/wasi.c
 new file mode 100644
-index 00000000..3b284699
+index 00000000..1ec62494
 --- /dev/null
 +++ b/src/unix/wasi.c
-@@ -0,0 +1,1018 @@
+@@ -0,0 +1,1004 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5122,21 +5121,7 @@ index 00000000..3b284699
 +}
 +
 +
-+static size_t uv__wasi_fs_event_count;
-+
-+int uv_wasi_fs_event_turn(void) {
-+  extern void* __attribute__((address_space(1))) __stack_pointer;
-+  uv__wasi_event_t unused;
-+  void* sp;
-+
-+  if (uv__wasi_fs_event_count == 0)
-+    return 0;
-+  /* The following poll owns dispatch; this turn takes no events. */
-+  sp = __stack_pointer;
-+  uv__wasi_host_wait_import(0, &unused, 1, UINT64_MAX);
-+  __stack_pointer = sp;
-+  return 1;
-+}
++size_t uv_wasi_fs_event_count;
 +
 +
 +int uv_fs_event_start(uv_fs_event_t* handle,
@@ -5174,7 +5159,7 @@ index 00000000..3b284699
 +  }
 +
 +  handle->cb = cb;
-+  uv__wasi_fs_event_count++;
++  uv_wasi_fs_event_count++;
 +  uv__handle_start(handle);
 +  return 0;
 +}
@@ -5184,7 +5169,7 @@ index 00000000..3b284699
 +  if (!uv__is_active(handle))
 +    return 0;
 +
-+  uv__wasi_fs_event_count--;
++  uv_wasi_fs_event_count--;
 +  uv__wasi_forget(handle);
 +  uv__free(handle->path);
 +  handle->path = NULL;

@@ -85,7 +85,7 @@ for W in 32 64; do
     else
       failed+=("build file-mapping-$W")
     fi
-    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/fs-event-nowait.c" \
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "${HOSTINC[@]}" "$HERE/fs-event-nowait.c" \
         -o "$WORK/fs-event-nowait-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
       rm -f watch-before watch-after
       check "wasm$W file watch nowait" oks 2 timeout 30 "$NODE" "$HOST" "$WORK/fs-event-nowait-$W.wasm"

@@ -420,7 +420,10 @@ JL_DLLEXPORT int jl_process_events(void)
     jl_task_t *ct = jl_current_task;
     uv_loop_t *loop = jl_io_loop;
 #ifdef _OS_WASI_
-    jl_wasm_io_yield_point(ct->ptls);
+    if (uv_wasi_fs_event_count)
+        jl_wasm_io_yield_point(ct->ptls);
+    else
+        jl_wasm_yield_point(ct->ptls);
 #else
     jl_gc_safepoint_(ct->ptls);
 #endif
