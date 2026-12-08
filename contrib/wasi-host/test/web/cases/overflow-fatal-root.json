@@ -1,0 +1,48 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia",
+   "/home/web/overflow-fatal-root.jl"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "dirs": [
+   "/home/web",
+   "/tmp"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   },
+   {
+    "path": "/home/web/overflow-fatal-root.jl",
+    "url": "/h/test/web/overflow-fatal-root.jl"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "root next\n",
+   "timeout": 600
+  },
+  {
+   "expect": "host: the engine's stack was exhausted \\(.*\\), which the runtime cannot recover from; exiting\n",
+   "timeout": 120
+  },
+  {
+   "exit": 1,
+   "timeout": 60
+  }
+ ]
+}
