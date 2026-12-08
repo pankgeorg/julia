@@ -75,6 +75,7 @@ printf '%s\0' "${passes[@]}" |
 "$sdk/clang++" "${cpp[@]}" -c "$here/methods.cpp" -o "$obj/methods.o"
 "$sdk/clang" "${c[@]}" -DCHECK_RUNTIME_CODEGEN -c "$here/main.c" -o "$obj/compiler-main.o"
 
+link+=("-Wl,@$tree/contrib/wasi-link-flags.rsp")
 deps=(uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing)
 archives() {
     local prefix=$1
