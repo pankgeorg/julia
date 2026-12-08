@@ -61,17 +61,21 @@ export { hostModuleName, guestPath, deliverInterrupts, INTERRUPT_GRACE } from '.
 export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 
 // Instantiates `bytes` with the Node services and returns {instance,
-// module, kernel, sys, is64, moduleName, host, dispose}; the options are
-// instance.mjs link's, with `trace` a flag (lines go to standard error).
-// dispose() releases everything the instance holds at the host (see the
-// header for children); if instantiation fails, what it had opened is
-// released before it throws.
-export function instantiate(bytes, { trace = false, ...options }) {
+// module, kernel, sys, is64, moduleName, host, dispose}. `preopens`
+// ([{host, guest}]) are opened in order from descriptor 3. `processes`:
+// whether the module may start processes and signal those it did not
+// start. `hostExtra` adds functions to the host import module (for example
+// the runtime's task switch); `extra` adds other import modules. `trace`:
+// whether host calls are logged to standard error. dispose() releases
+// everything the instance holds at the host (see the header for children);
+// if instantiation fails, what it had opened is released before it throws.
+export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
+  preopens = [{ host: '/', guest: '/' }], processes = true }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const sys = nodeSystem();
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
-  const linked = link(module, { ...options, is64, sys, trace: log });
+  const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, is64, sys, trace: log });
   let instance;
   try {
     instance = new WebAssembly.Instance(module, linked.imports);
@@ -80,8 +84,8 @@ export function instantiate(bytes, { trace = false, ...options }) {
     throw e;
   }
   linked.attach(instance);
-  const { kernel, host, moduleName, dispose } = linked;
-  return { instance, module, kernel, sys, is64, moduleName, host, dispose };
+  const { kernel, host, dispose } = linked;
+  return { instance, module, kernel, sys, is64, moduleName: linked.moduleName, host, dispose };
 }
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
