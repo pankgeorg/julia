@@ -7570,8 +7570,16 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
                     jl_cgval_t fptr;
                     if (specF)
                         fptr = mark_julia_type(ctx, specF, false, jl_voidpointer_type);
+#if defined(_CPU_WASM_)
+                    // As jl_new_opaque_closure stores a jl_fptr_args entry point:
+                    // in both fields, which is how jl_f_opaque_closure_call tells
+                    // it from a jl_callptr_t, the type a call through it must have.
+                    else
+                        fptr = jlcall_ptr;
+#else
                     else
                         fptr = mark_julia_type(ctx, Constant::getNullValue(ctx.types().T_size), false, jl_voidpointer_type);
+#endif
 
                     // TODO: Inline the env at the end of the opaque closure and generate a descriptor for GC
                     jl_cgval_t env = emit_new_struct(ctx, env_t, ncapture_args, ArrayRef<jl_cgval_t>(argv).drop_front(nargs-ncapture_args));
