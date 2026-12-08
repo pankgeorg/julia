@@ -17,7 +17,7 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <uv.h>
-#ifdef JL_NO_LLVM
+#if defined(_OS_WASI_) && defined(JL_NO_LLVM)
 typedef struct LLVMOpaqueContext *LLVMContextRef;
 typedef struct LLVMOpaqueModule *LLVMModuleRef;
 typedef struct LLVMOpaqueValue *LLVMValueRef;
@@ -729,7 +729,7 @@ STATIC_INLINE uint8_t JL_CONST_FUNC jl_gc_szclass_align8(unsigned sz) JL_NOTSAFE
 #define GC_MAX_SZCLASS (2032-sizeof(void*))
 static_assert(ARRAY_CACHE_ALIGN_THRESHOLD > GC_MAX_SZCLASS, "");
 
-#ifndef WITH_THIRD_PARTY_HEAP
+#if defined(_OS_WASI_) && !defined(WITH_THIRD_PARTY_HEAP)
 STATIC_INLINE int jl_gc_classify_stock_pools(size_t sz, int *osize) JL_NOTSAFEPOINT
 {
     if (sz > GC_MAX_SZCLASS)
@@ -2581,15 +2581,13 @@ void jl_task_frame_noreturn(jl_task_t *ct) JL_CANSAFEPOINT;
 void scheduler_delete_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void surprise_wakeup(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
+#if defined(JL_TASK_SWITCH_WASM)
 // Frees the stack of a task the GC found unreachable. With wasm task switching
 // the execution suspended in such a task has frames on that stack until it
 // has retired, and the stack is freed then.
-#if defined(JL_TASK_SWITCH_WASM)
 int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 #define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) \
     do { if (!jl_wasm_orphan_task(t, stkbuf, bufsz)) _jl_free_stack(ptls, stkbuf, bufsz); } while (0)
-#else
-#define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) _jl_free_stack(ptls, stkbuf, bufsz)
 #endif
 JL_DLLEXPORT int jl_id_start_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 JL_DLLEXPORT int jl_id_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h

@@ -1016,7 +1016,16 @@ inline jl_value_t *jl_gc_alloc_(jl_ptls_t ptls, size_t sz, void *ty)
 
 int jl_gc_classify_pools(size_t sz, int *osize)
 {
+#ifdef _OS_WASI_
     return jl_gc_classify_stock_pools(sz, osize);
+#else
+    if (sz > GC_MAX_SZCLASS)
+        return -1;
+    size_t allocsz = sz + sizeof(jl_taggedvalue_t);
+    int klass = jl_gc_szclass(allocsz);
+    *osize = jl_gc_sizeclasses[klass];
+    return (int)(intptr_t)(&((jl_ptls_t)0)->gc_tls.heap.norm_pools[klass]);
+#endif
 }
 
 #ifdef _OS_WASI_
@@ -1273,7 +1282,11 @@ static void sweep_live_task_stacks(jl_ptls_t ptls2) JL_NOTSAFEPOINT
             size_t bufsz = t->ctx.bufsz;
             if (stkbuf) {
                 t->ctx.stkbuf = NULL;
+#ifdef JL_TASK_SWITCH_WASM
                 jl_free_unreachable_task_stack(ptls2, t, stkbuf, bufsz);
+#else
+                _jl_free_stack(ptls2, stkbuf, bufsz);
+#endif
             }
 #ifdef _COMPILER_TSAN_ENABLED_
             if (t->ctx.tsan_state) {
