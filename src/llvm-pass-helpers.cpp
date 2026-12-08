@@ -97,7 +97,11 @@ JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
             layout.memoryInlineOffset > layout.maxPoolPayload ||
             !isPowerOf2_32(layout.heapAlignment) || !isPowerOf2_32(layout.gcStateAlignment) ||
             layout.gcStateSafe > UINT8_MAX || layout.gcStateUnsafe > UINT8_MAX ||
-            (layout.oldMarked | layout.permNotRemset | layout.permOrMarked) != GC_PERM_BITS)
+            (layout.oldMarked | layout.permNotRemset | layout.permOrMarked) != GC_PERM_BITS ||
+            !isPowerOf2_32(layout.maxAlign) || layout.primitive16Align > layout.maxAlign ||
+            layout.primitive8Align > layout.primitive16Align ||
+            layout.probeFieldOffset != alignTo(8, layout.primitive16Align) ||
+            layout.probeSize != alignTo(layout.probeFieldOffset + 16, layout.primitive16Align))
         report_fatal_error("invalid Julia runtime layout");
 #ifdef WITH_THIRD_PARTY_HEAP
     report_fatal_error("Julia runtime layout requires the stock collector");
