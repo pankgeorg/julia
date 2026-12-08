@@ -227,7 +227,7 @@ mutable struct TmStruct
         t = floor(t)
         tm = TmStruct()
         # TODO: add support for UTC via gmtime_r()
-        ccall(:localtime_r, Ptr{TmStruct}, (Ref{Int}, Ref{TmStruct}), t, tm)
+        ccall(:localtime_r, Ptr{TmStruct}, (Ref{Ctime_t}, Ref{TmStruct}), t, tm)
         return tm
     end
 end
