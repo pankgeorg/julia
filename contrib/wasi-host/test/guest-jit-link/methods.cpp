@@ -1,0 +1,122 @@
+// This file is a part of Julia. License is MIT: https://julialang.org/license
+
+#include "jitlayers.h"
+#include "wasm-jit.h"
+#include <inttypes.h>
+
+using namespace jl_wasm_jit;
+
+#ifdef _P64
+#define FIXTURE_INT "Core.Int64"
+#else
+#define FIXTURE_INT "Core.Int32"
+#endif
+
+static void require(bool condition, const char *description)
+{
+    if (!condition) {
+        fprintf(stderr, "method fixture: %s\n", description);
+        if (auto *ex = jl_exception_occurred()) {
+            jl_static_show(JL_STDERR, ex);
+            fputc('\n', stderr);
+        }
+        abort();
+    }
+}
+
+static jl_method_instance_t *specialize(const char *name, size_t world)
+{
+    jl_value_t *fn = jl_get_global(jl_main_module, jl_symbol(name));
+    require(fn != nullptr, "missing runtime-defined method");
+    jl_value_t *types[] = {jl_typeof(fn), reinterpret_cast<jl_value_t *>(jl_long_type)};
+    jl_value_t *signature = reinterpret_cast<jl_value_t *>(jl_apply_tuple_type_v(types, 2));
+    JL_GC_PUSH1(&signature);
+    auto mi = jl_get_specialization1(reinterpret_cast<jl_tupletype_t *>(signature), world);
+    JL_GC_POP();
+    require(mi && jl_is_method_instance(mi), "no method specialization");
+    return reinterpret_cast<jl_method_instance_t *>(mi);
+}
+
+static Entry compile(const char *name, size_t world, Status expected = Status::Ok)
+{
+    jl_method_instance_t *mi = specialize(name, world);
+    JL_GC_PUSH1(&mi);
+    Entry entry;
+    CompileStats stats;
+    Status status = jl_wasm_compile_method(mi, world, &entry, &stats);
+    JL_GC_POP();
+    printf("%s %s %s\n", name, status_message(status), stats.link.symbol);
+    require(status == expected, "compilation status");
+    if (status != Status::Ok) {
+        require(!entry.ci && !entry.specptr && !entry.invoke, "failure published an entry");
+        require(stats.link.retired_slots == (expected == Status::Instantiate ? 2 : 0), "unexpected retired slots");
+        return entry;
+    }
+    printf("method=%s world=%zu slot=%" PRIuPTR " inference_ns=%" PRIu64 " ir_ns=%" PRIu64
+           " passes_ns=%" PRIu64 " emission_ns=%" PRIu64 " prepare_ns=%" PRIu64
+           " host_compile_ns=%" PRIu64 " instantiate_ns=%" PRIu64 " object=%zu module=%zu\n",
+           name, world, entry.specptr, stats.inference_ns, stats.ir_ns, stats.passes_ns,
+           stats.emission_ns, stats.link.prepare_ns, stats.link.host_compile_ns,
+           stats.link.host_instantiate_ns, stats.link.object_bytes, stats.link.module_bytes);
+    for (unsigned kind = 0; kind < std::size(stats.link.relocations); ++kind)
+        if (stats.link.relocations[kind])
+            printf("reloc %s %u\n", llvm::wasm::relocTypetoString(kind).data(), stats.link.relocations[kind]);
+    require(entry.ci && entry.specptr && entry.invoke && entry.api == JL_INVOKE_SPECSIG, "missing specialized ABI");
+    require(lookup(entry.ci, world) && lookup(entry.ci, world)->specptr == entry.specptr, "entry unavailable");
+    return entry;
+}
+
+static void check(const Entry &literal, const Entry &callee, const Entry &caller)
+{
+    using StringEntry = jl_value_t *(*)(intptr_t);
+    using IntEntry = intptr_t (*)(intptr_t);
+    auto text = reinterpret_cast<StringEntry>(literal.specptr);
+    auto leaf = reinterpret_cast<IntEntry>(callee.specptr);
+    auto parent = reinterpret_cast<IntEntry>(caller.specptr);
+    const uint64_t start = jl_hrtime();
+    require(strcmp(jl_string_ptr(text(0)), "runtime literal") == 0, "wrong literal");
+    require(strcmp(jl_string_ptr(text(1)), "second literal") == 0, "wrong second literal");
+    require(leaf(40) == 41 && parent(40) == 42 && parent(-4) == -2, "wrong direct call");
+    jl_value_t *argument = jl_box_long(1000);
+    JL_GC_PUSH1(&argument);
+    auto boxed_leaf = reinterpret_cast<jl_callptr_t>(callee.invoke);
+    auto result = boxed_leaf(jl_get_global(jl_main_module, jl_symbol("runtime_callee")), &argument, 1, callee.ci);
+    require(jl_unbox_long(result) == 1001, "wrong result through boxed runtime call");
+    JL_GC_POP();
+    printf("call_ns=%" PRIu64 "\n", jl_hrtime() - start);
+}
+
+extern "C" int check_runtime_methods(int argc, char **argv)
+{
+    require(jl_typeinf_func != nullptr, "inference was not initialized");
+    jl_set_type_infer_preserve_ir(1);
+    require(jl_eval_string(
+        "function runtime_literal(x::" FIXTURE_INT ")\n"
+        "    if x === 0\n"
+        "        return \"runtime literal\"\n"
+        "    end\n"
+        "    return \"second literal\"\n"
+        "end\n"
+        "function runtime_callee(x::" FIXTURE_INT ")\n"
+        "    Base.@noinline\n"
+        "    Core.Intrinsics.add_int(x, 1)\n"
+        "end\n"
+        "runtime_caller(x::" FIXTURE_INT ") = Core.Intrinsics.add_int(runtime_callee(x), 1)\n"
+        ) && !jl_exception_occurred(), "defining Julia methods failed");
+    size_t world = jl_get_world_counter();
+    if (argc > 0 && strcmp(argv[0], "legacy") == 0) {
+        compile("runtime_literal", world, Status::Unavailable);
+        return 0;
+    }
+    if (argc > 0 && strcmp(argv[0], "retry") == 0)
+        compile("runtime_literal", world, Status::Instantiate);
+    Entry literal = compile("runtime_literal", world);
+    Entry callee = compile("runtime_callee", world);
+    Entry caller = compile("runtime_caller", world);
+    check(literal, callee, caller);
+    jl_gc_collect(JL_GC_FULL);
+    check(literal, callee, caller);
+    require(compile("runtime_caller", world).specptr == caller.specptr, "retry reinstalled published code");
+    puts("guest runtime compilation passed before and after full GC");
+    return 0;
+}
