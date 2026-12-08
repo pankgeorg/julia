@@ -27,12 +27,15 @@ typedef union {
     } block;
 } reserve_header_t;
 
+// Only collector metadata can borrow storage, and a live buffer can span collections.
 static reserve_header_t reserve[RESERVE_BYTES / sizeof(reserve_header_t)];
 static int reserve_enabled;
 
-void jl_gc_wasi_reserve_enable(int enabled)
+int jl_gc_wasi_reserve_enable(int enabled)
 {
+    int previous = reserve_enabled;
     reserve_enabled = enabled;
+    return previous;
 }
 
 static int in_reserve(const void *ptr)

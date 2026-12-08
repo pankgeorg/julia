@@ -1768,6 +1768,10 @@ JL_DLLEXPORT void jl_gc_queue_root(const jl_value_t *ptr)
     // which is not idempotent. See comments in https://github.com/JuliaLang/julia/issues/50419
     uintptr_t header = jl_atomic_fetch_and_relaxed((_Atomic(uintptr_t) *)&o->header, ~GC_OLD);
     if (header & GC_OLD) { // write barrier has not been triggered in this object yet
+#ifdef _OS_WASI_
+        // The write has happened, so the remembered set must record the parent.
+        int reserve_enabled = jl_gc_wasi_reserve_enable(1);
+#endif
         arraylist_push(&ptls->gc_tls.heap.remset, (jl_value_t*)ptr);
         ptls->gc_tls.heap.remset_nptr++; // conservative
         // Image objects are analogous to a third "permanent" GC
@@ -1790,6 +1794,9 @@ JL_DLLEXPORT void jl_gc_queue_root(const jl_value_t *ptr)
                 errno = last_errno;
             }
         }
+#ifdef _OS_WASI_
+        jl_gc_wasi_reserve_enable(reserve_enabled);
+#endif
     }
 }
 
