@@ -36,25 +36,9 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 // An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
-// delivered only where a handler can catch it.
-// The host's event loop runs only while the module waits, so a computation
-// that does not wait lets it run every JL_WASM_HOST_YIELD_NS, so that an
-// interrupt and the host's own I/O are not held up. The clock is read every
-// JL_WASM_POLLS_PER_CLOCK polls.
-#define JL_WASM_HOST_YIELD_NS 20000000
-#define JL_WASM_POLLS_PER_CLOCK 256
-static uint32_t jl_wasm_polls;
-static uint64_t jl_wasm_last_yield;
-
+// delivered only where a handler can catch it. A poll never suspends.
 JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
 {
-    if (++jl_wasm_polls % JL_WASM_POLLS_PER_CLOCK == 0) {
-        uint64_t now = uv_hrtime();
-        if (now - jl_wasm_last_yield >= JL_WASM_HOST_YIELD_NS) {
-            jl_wasm_last_yield = now;
-            jl_wasm_yield_to_host();
-        }
-    }
     if (!jl_wasm_interrupt_requested && !jl_signal_pending)
         return;
     if (!jl_wasm_sigint_open || ptls->tid != 0)
@@ -83,6 +67,38 @@ JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
         jl_clear_force_sigint();
         jl_throw(jl_interrupt_exception);
     }
+}
+
+// The host's event loop runs only while the module waits, so a computation
+// that does not wait lets it run every JL_WASM_HOST_YIELD_NS (the clock is
+// read every JL_WASM_POLLS_PER_CLOCK calls), so that an interrupt and the
+// host's own I/O are not held up. Called only where the running code may be
+// suspended (interpreted backward jumps and the scheduler's poll of the event
+// loop); it does not wait while signals are deferred, a runtime lock is held
+// (libuv's callbacks run under the event loop's lock), a finalizer runs, the
+// thread is not in the unsafe GC state, or the execution may not suspend.
+#define JL_WASM_HOST_YIELD_NS 20000000
+#define JL_WASM_POLLS_PER_CLOCK 256
+static uint32_t jl_wasm_polls;
+static uint64_t jl_wasm_last_yield;
+
+static int jl_wasm_may_suspend(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->in_finalizer == 0 &&
+           jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE &&
+           jl_wasm_execution_may_suspend();
+}
+
+void jl_wasm_yield_point(jl_ptls_t ptls)
+{
+    if (++jl_wasm_polls % JL_WASM_POLLS_PER_CLOCK == 0) {
+        uint64_t now = uv_hrtime();
+        if (now - jl_wasm_last_yield >= JL_WASM_HOST_YIELD_NS && jl_wasm_may_suspend(ptls)) {
+            jl_wasm_last_yield = now;
+            jl_wasm_yield_to_host();
+        }
+    }
+    jl_wasm_safepoint_poll(ptls);
 }
 
 static int jl_signal_watch_install(int sig)

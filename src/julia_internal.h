@@ -289,6 +289,10 @@ void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT;
 #if defined(_CPU_WASM_)
 void jl_wasm_set_root_suspendable(int suspendable) JL_NOTSAFEPOINT;
 void jl_wasm_yield_to_host(void) JL_NOTSAFEPOINT;
+int jl_wasm_execution_may_suspend(void) JL_NOTSAFEPOINT;
+#endif
+#if defined(_OS_WASI_)
+void jl_wasm_yield_point(jl_ptls_t ptls);
 #endif
 
 //--------------------------------------------------
