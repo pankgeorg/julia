@@ -1107,10 +1107,10 @@ jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
 #if defined(_CPU_WASM_)
 // `ccall` and `@cfunction` in interpreted code, with evaluated operands
-#define JL_INTERP_CCALL_MAXARGS 8
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
-JL_NORETURN jl_value_t *jl_interpret_cfunction(jl_value_t *fobj, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT;
+jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_value_t *at,
+                                   jl_value_t *cc) JL_CANSAFEPOINT;
 #endif
 void jl_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 void jl_cache_type_if_absent(jl_datatype_t *type) JL_CANSAFEPOINT;
