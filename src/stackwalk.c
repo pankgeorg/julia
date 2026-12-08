@@ -64,7 +64,12 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 //
 // A compiled frame is recorded as a native entry whose address is a record of
 // its CodeInstance and pc. Records are interned for the life of the process, so
-// equal frames have equal entries, and they are only reached by this mutator.
+// equal frames have equal entries, and they are only reached by this mutator;
+// the table grows with the distinct (CodeInstance, pc) pairs ever recorded. A
+// record does not root its CodeInstance, which must outlive every trace holding
+// it: compiled code names its CodeInstance as a literal, so the CodeInstance
+// lives as long as the code, and code compiled for wasm is part of an image,
+// which is never unloaded.
 typedef struct {
     jl_code_instance_t *ci;
     size_t pc;
@@ -148,16 +153,47 @@ static jl_wasm_codeloc_t *jl_wasm_codeloc_at(uintptr_t ip) JL_NOTSAFEPOINT
     return NULL;
 }
 
+// The chain is trusted only as far as a walk cannot trap or loop on it: a
+// frame is followed if it is aligned and lies, with the words around it the
+// walk reads, inside linear memory (frames are on task stacks or, like the
+// finalizer list's, on the heap), a compiled frame's root must be a
+// CodeInstance, and a walk visits at most JL_WASM_WALK_MAX frames.
+#define JL_WASM_WALK_MAX ((size_t)1 << 20)
+#define JL_WASM_INTERP_STATE_WORDS 16 // at least sizeof(interpreter_state) / sizeof(void*)
+
+static int jl_wasm_in_memory(uintptr_t p, size_t before, size_t after) JL_NOTSAFEPOINT
+{
+    size_t mem = __builtin_wasm_memory_size(0) * (size_t)65536;
+    return p % sizeof(void*) == 0 && p >= before && p < mem && mem - p >= after;
+}
+
+static int jl_wasm_frame_ok(jl_gcframe_t *s) JL_NOTSAFEPOINT
+{
+    return jl_wasm_in_memory((uintptr_t)s, sizeof(void*), 3 * sizeof(void*));
+}
+
+static int jl_wasm_is_code_instance(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    return jl_wasm_in_memory((uintptr_t)v, sizeof(jl_taggedvalue_t), sizeof(void*)) &&
+           jl_typetagis(v, jl_code_instance_type);
+}
+
 // Records the frames of the chain from *ppgcstack outwards into bt_data, as
 // jl_unw_stepn does; returns 1, with *ppgcstack where to continue, if bt_data
-// filled up first.
+// filled up first. *visited counts the frames walked, across calls. The first
+// *skip compiled frames are left out: natively `skip` counts native frames,
+// which an interpreter frame never is.
 static int jl_wasm_stepn(jl_gcframe_t **ppgcstack, jl_bt_element_t *bt_data, size_t *bt_size,
-                         size_t maxsize) JL_NOTSAFEPOINT
+                         size_t maxsize, size_t *visited, int *skip) JL_NOTSAFEPOINT
 {
     size_t n = 0;
     jl_gcframe_t *s = *ppgcstack;
     int more = 0;
     for (; s != NULL; s = s->prev) {
+        if (++*visited > JL_WASM_WALK_MAX || !jl_wasm_frame_ok(s)) {
+            s = NULL;
+            break;
+        }
         if ((s->nroots & JL_GCFRAME_KIND_MASK) != JL_GCFRAME_INTERP)
             continue;
         if (n + JL_BT_MAX_ENTRY_SIZE + 1 > maxsize) {
@@ -167,10 +203,19 @@ static int jl_wasm_stepn(jl_gcframe_t **ppgcstack, jl_bt_element_t *bt_data, siz
         uintptr_t locator = ((uintptr_t*)s)[-1];
         if (locator & 1) {
             jl_code_instance_t *ci = (jl_code_instance_t*)((void**)s)[2];
+            if (!jl_wasm_is_code_instance((jl_value_t*)ci))
+                continue;
+            if (*skip > 0) {
+                --*skip;
+                continue;
+            }
             bt_data[n++].uintptr = (uintptr_t)jl_wasm_codeloc(ci, locator >> 1);
         }
         else if (locator != 0) {
-            n += jl_capture_interp_frame(bt_data + n, (char*)s - sizeof(void*), maxsize - n);
+            *skip = 0;
+            char *stateend = (char*)s - sizeof(void*);
+            if (jl_wasm_in_memory((uintptr_t)stateend, JL_WASM_INTERP_STATE_WORDS * sizeof(void*), 0))
+                n += jl_capture_interp_frame(bt_data + n, stateend, maxsize - n);
         }
     }
     *ppgcstack = s;
@@ -416,10 +461,11 @@ NOINLINE size_t rec_backtrace_ctx(jl_bt_element_t *bt_data, size_t maxsize,
 NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
 #if defined(_CPU_WASM_)
-    (void)skip; // no frame of the runtime's own is recorded
+    // no frame of the runtime's own is recorded: `skip` counts those
     jl_gcframe_t *pgcstack = jl_pgcstack;
-    size_t bt_size = 0;
-    jl_wasm_stepn(&pgcstack, bt_data, &bt_size, maxsize);
+    size_t bt_size = 0, visited = 0;
+    int noskip = 0;
+    jl_wasm_stepn(&pgcstack, bt_data, &bt_size, maxsize, &visited, &noskip);
     return bt_size;
 #else
     bt_context_t context;
@@ -487,10 +533,9 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     bt2 = jl_alloc_array_1d(jl_array_any_type, 0);
     const size_t maxincr = 1000;
 #if defined(_CPU_WASM_)
-    (void)skip;
     jl_gcframe_t *pgcstack = jl_pgcstack;
     {
-        size_t offset = 0;
+        size_t offset = 0, visited = 0;
         int have_more_frames = 1;
         while (have_more_frames) {
             jl_array_grow_end(ip, maxincr);
@@ -500,7 +545,7 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
             }
             size_t size_incr = 0;
             have_more_frames = jl_wasm_stepn(&pgcstack, jl_array_data(ip, jl_bt_element_t) + offset,
-                                             &size_incr, maxincr);
+                                             &size_incr, maxincr, &visited, &skip);
             offset += size_incr;
         }
 #else
@@ -1952,8 +1997,9 @@ static size_t rec_backtrace_task(jl_task_t *t, bt_context_t *c, int use_ctx,  jl
     // one mutator: a task that is not current is suspended at a task switch
     (void)c; (void)use_ctx; (void)all_tasks_profiler;
     jl_gcframe_t *pgcstack = t->gcstack;
-    size_t bt_size = 0;
-    jl_wasm_stepn(&pgcstack, bt_data, &bt_size, max_bt_size);
+    size_t bt_size = 0, visited = 0;
+    int noskip = 0;
+    jl_wasm_stepn(&pgcstack, bt_data, &bt_size, max_bt_size, &visited, &noskip);
     return bt_size;
 #else
     if (use_ctx)
