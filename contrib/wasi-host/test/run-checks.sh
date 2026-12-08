@@ -12,7 +12,8 @@
 #   LDFLAGS     link flags;  LIBS: libraries after libuv
 #   NODE        Node 24 or later (JSPI)
 #   LIBUV_SRC   libuv source with the WASI backend (for uv.h and its tests)
-#   LIBUV32, LIBUV64   libuv.a built for each width
+#   LIBUV32, LIBUV64       libuv.a built for each width
+#   RUNTIME32, RUNTIME64   runtime sys.static.o built for each width
 # WORKDIR receives the modules, a scratch directory and the libuv test results.
 
 set -u
@@ -69,10 +70,19 @@ for W in 32 64; do
     failed+=("build $t-$W")
   fi
   if [ "$SPAWN_FDS_ONLY" = 1 ]; then continue; fi
+  runtime=RUNTIME$W; runtime=${!runtime}
+  if $CC --target=wasm$W-wasip1 $CFLAGS "$HERE/process-limits.c" "$runtime" \
+      -o "$WORK/process-limits-$W.wasm" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+    check "wasm$W process-limits" oks 1 "$NODE" "$HOST" "$WORK/process-limits-$W.wasm"
+  else
+    failed+=("build process-limits-$W")
+  fi
   for t in t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-paths t11-teardown \
            t12-interrupt t13-exepath t14-suspend t15-sockets; do
+    table=()
+    if [ "$t" = t8-modes ]; then table=(-Wl,--export-table); fi
     $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "${HOSTINC[@]}" "$HERE/$t.c" \
-      -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS || failed+=("build $t-$W")
+      -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer "${table[@]}" $LIBS || failed+=("build $t-$W")
   done
   $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/t6-abi.c" -o "$WORK/t6-abi-$W.wasm" \
     "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS || failed+=("build t6-abi-$W")
@@ -104,7 +114,10 @@ for W in 32 64; do
     "! '$NODE' '$HOST' '$WORK/t7-two-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
   check "wasm$W t7-module: --module-name must match the module" bash -c \
     "! '$NODE' '$HOST' --module-name=$MODULE '$WORK/t7-module-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
-  check "wasm$W t8-modes" oks 8 "$NODE" "$HOST" "$WORK/t8-modes-$W.wasm"
+  check "wasm$W t8-modes with startup HOME" oks 9 "$NODE" "$HOST" \
+    --dir="$PWD" --env=HOME=/startup-homedir --env=TEST_UID --env=TEST_UMASK "$WORK/t8-modes-$W.wasm"
+  check "wasm$W t8-modes without startup HOME" oks 9 "$NODE" "$HOST" \
+    --dir="$PWD" --env=TEST_UID --env=TEST_UMASK "$WORK/t8-modes-$W.wasm"
   check "wasm$W t9-dup" oks 6 "$NODE" "$HOST" "$WORK/t9-dup-$W.wasm" < /dev/null
   rm -rf "$WORK/conf$W"; mkdir -p "$WORK/conf$W/box" "$WORK/conf$W/outside" "$WORK/conf$W/pbox"
   echo secret > "$WORK/conf$W/outside/secret"
