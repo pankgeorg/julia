@@ -103,13 +103,7 @@ CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cp
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 CODEGEN_SRCS_HASH += $(SRCDIR)/gc-mmtk/llvm-final-gc-lowering-mmtk.cpp
 endif
-ifeq ($(OS),WASI)
-# The components a code generator without a JIT links (archives in $(LLVM_TARGET_LIBDIR)).
-CG_LLVM_LIBS ?= Linker BitWriter Object IRReader AsmParser BitReader TransformUtils Analysis \
-	ProfileData Symbolize DebugInfoPDB DebugInfoMSF DebugInfoCodeView DebugInfoDWARF \
-	DebugInfoDWARFLowLevel DebugInfoGSYM DebugInfoBTF MCParser MC TextAPI FrontendHLSL \
-	Core Remarks BitstreamReader BinaryFormat TargetParser Demangle Support
-else
+ifneq ($(OS),WASI)
 FLAGS_COMMON += -I$(shell $(LLVM_CONFIG_HOST) --includedir)
 CG_LLVM_LIBS := all
 endif
@@ -167,13 +161,15 @@ PUBLIC_HEADERS += $(addprefix $(SRCDIR)/,julia_gcext.h)
 PUBLIC_HEADER_TARGETS := $(addprefix $(build_includedir)/julia/,$(notdir $(PUBLIC_HEADERS)) $(UV_HEADERS))
 
 ifeq ($(USE_LLVM)_$(OS),1_WASI)
-LLVM_LDFLAGS := -L$(LLVM_TARGET_LIBDIR)
-LLVM_CXXFLAGS := $(addprefix -isystem,$(LLVM_TARGET_INCLUDEDIRS)) -fno-exceptions -fno-rtti \
+# No llvm-config describes the target's LLVM: deps installs its headers and archives
+# under the build prefix.
+LLVM_LDFLAGS := -L$(build_libdir)
+LLVM_CXXFLAGS := -isystem $(build_includedir) -fno-exceptions -fno-rtti \
 	-D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
 ifneq ($(LLVM_ASSERTIONS),1)
 LLVM_CXXFLAGS += -DNDEBUG
 endif
-LLVM_CFLAGS := $(addprefix -isystem,$(LLVM_TARGET_INCLUDEDIRS))
+LLVM_CFLAGS := -isystem $(build_includedir)
 else ifeq ($(USE_LLVM),1)
 LLVM_LDFLAGS := $(shell $(LLVM_CONFIG_HOST) --ldflags)
 LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG_HOST) --cxxflags)
@@ -197,7 +193,7 @@ JCXXFLAGS_COMMON += -fno-exceptions
 endif
 
 ifeq ($(JULIACODEGEN)_$(OS),LLVM_WASI)
-CG_LLVMLINK += $(LLVM_LDFLAGS) $(addprefix -lLLVM,$(CG_LLVM_LIBS))
+CG_LLVMLINK += $(LLVM_LDFLAGS) $(addprefix -l,$(LLVM_WASI_LIBS))
 else ifeq ($(JULIACODEGEN),LLVM)
 ifneq ($(USE_SYSTEM_LLVM),0)
 # USE_SYSTEM_LLVM != 0
