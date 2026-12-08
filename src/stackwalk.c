@@ -486,9 +486,9 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     sp = returnsp ? jl_alloc_array_1d(array_ptr_void_type, 0) : NULL;
     bt2 = jl_alloc_array_1d(jl_array_any_type, 0);
     const size_t maxincr = 1000;
-    jl_gcframe_t *pgcstack = jl_pgcstack;
 #if defined(_CPU_WASM_)
     (void)skip;
+    jl_gcframe_t *pgcstack = jl_pgcstack;
     {
         size_t offset = 0;
         int have_more_frames = 1;
@@ -508,6 +508,7 @@ JL_DLLEXPORT jl_value_t *jl_backtrace_from_here(int returnsp, int skip)
     bt_cursor_t cursor;
     memset(&context, 0, sizeof(context));
     int r = jl_unw_get(&context);
+    jl_gcframe_t *pgcstack = jl_pgcstack;
     if (r == 0 && jl_unw_init(&cursor, &context, 0)) {
         // Skip frame for jl_backtrace_from_here itself
         skip += 1;
