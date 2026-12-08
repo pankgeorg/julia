@@ -195,8 +195,14 @@ void restore_signals(void)
 {
 }
 
+// As on Unix, a write to a pipe nobody reads fails with EPIPE instead of
+// ending the process, and SIGTRAP does nothing.
 void jl_install_default_signal_handlers(void)
 {
+    if (uv_wasi_signal_ignore(SIGPIPE, 1) != 0)
+        jl_error("fatal error: Couldn't set SIGPIPE");
+    if (uv_wasi_signal_ignore(SIGTRAP, 1) != 0)
+        jl_error("fatal error: Couldn't set SIGTRAP");
 }
 
 JL_DLLEXPORT void jl_install_sigint_handler(void)
