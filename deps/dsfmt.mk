@@ -5,7 +5,7 @@ ifneq ($(USE_BINARYBUILDER_DSFMT),1)
 
 ifeq ($(OS), WASI)
 # A static archive: the module is linked statically.
-DSFMT_CFLAGS := $(CFLAGS) -DNDEBUG -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES $(SANITIZE_OPTS)
+DSFMT_CFLAGS := $(CFLAGS) -DNDEBUG -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB $(SANITIZE_OPTS)
 DSFMT_CFLAGS += -O3 -finline-functions -fomit-frame-pointer -fno-strict-aliasing \
 		-Wall  -std=c99
 DSFMT_LIB := libdSFMT.a
@@ -49,6 +49,10 @@ $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled: $(BUILDDIR)/dsfmt-$(DSFMT_VER)/so
 	cd $(dir $<) && \
 	$(DSFMT_COMPILE)
 	echo 1 > $@
+
+ifeq ($(OS), WASI)
+$(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled: $(SRCDIR)/dsfmt.mk
+endif
 
 $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-checked: $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled
 ifeq ($(OS),$(BUILD_OS))

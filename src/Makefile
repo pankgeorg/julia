@@ -818,6 +818,14 @@ ifeq ($(JULIACODEGEN_JIT),0)
 $(CODEGEN_OBJS) $(CODEGEN_DOBJS) $(CODEGEN_STATIC_OBJS) $(CODEGEN_STATIC_DOBJS) $(BUILDDIR)/jl_codegen_hash.inc: FLAGS_COMMON += -DJL_NO_JIT
 endif
 $(STATIC_OBJS) $(STATIC_DOBJS): FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_LIBRARY_STATIC
+ifeq ($(OS),WASI)
+ifeq ($(JULIACODEGEN),none)
+$(BUILDDIR)/jloptions.static.o $(BUILDDIR)/jloptions.static.dbg.obj: FLAGS_COMMON += -DJL_NO_CODEGEN
+endif
+ifeq ($(JULIACODEGEN_JIT),0)
+$(BUILDDIR)/toplevel.static.o $(BUILDDIR)/toplevel.static.dbg.obj: FLAGS_COMMON += -DJL_NO_JIT
+endif
+endif
 # set the exports for the source files based on where they are getting linked
 $(addprefix clang-sa-,$(SRCS)) \
 $(addprefix clang-sagc-,$(SRCS)) \
