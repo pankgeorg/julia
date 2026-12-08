@@ -87,7 +87,7 @@ the WebAssembly backend in the host LLVM build.
 
 ```sh
 contrib/wasm-runtime-layout.sh llvm-ar wasm-ld node wasm32 libjulia-internal.a > runtime-layout.txt
-julia-image emit --runtime-layout runtime-layout.txt wasm32-wasip1 generic '+exception-handling,+tail-call' 2 1 input.a image object bitcode
+julia-image emit --runtime-layout runtime-layout.txt --heap input.ji wasm32-wasip1 generic '+exception-handling,+tail-call' 2 1 input.a image object bitcode
 julia-image verify image/manifest.json
 contrib/link-wasm-image.sh julia-image wasm-ld wasm32 runtime-layout.txt image/manifest.json image.o
 ```
@@ -111,29 +111,38 @@ Use the self-contained `--output-unopt-bc` archive from `jl_dump_native`. Its or
 `text_unopt#0.bc` through `text_unopt#N.bc`, then `metadata_unopt.bc` and `sysimg_unopt.bc`.
 The producer assigns fvar and gvar ordinals, preannotates multiversioning and partitions the
 text before writing the archive. Every WebAssembly member carries the target triple, Julia
-IR DataLayout, runtime-layout record and matching CPU/features. WASI requires an embedded,
-uncompressed heap in `sysimg`. It carries `jl_system_image_data`, a target-word-sized
-`jl_system_image_size`, a 32-bit `jl_system_image_checksum`, and `jl_image_unpack` pointing to
-`jl_image_unpack_uncomp`. For Julia's command line, use `--output-unopt-bc` with `--compress-sysimage=no` and omit
-`--output-ji`. The
-statically linked runtime passes a null handle to the unpacker, and the split unpackers depend
-on a native library path derived from that handle.
+IR DataLayout, runtime-layout record and matching CPU/features, and a `julia.image.checksum`
+flag equal to the checksum of the heap written with it. WASI requires the heap written
+separately, as raw bytes: use `--output-unopt-bc` together with `--output-ji` and
+`--compress-sysimage=no`, and pass the `.ji` file to `--heap`. `sysimg` then carries a 32-bit
+`jl_system_image_checksum`, `jl_image_unpack` pointing to `jl_image_unpack_split`, and
+declarations of `jl_system_image_data`, with the alignment the heap needs, and of a
+target-word-sized `jl_system_image_size`. A statically linked WASI runtime links the heap into
+the module as data, so its split unpacker takes the heap from those two symbols. The tool checks
+that the heap's header is one the target runtime reads (image format version, byte order, pointer
+size, operating system, architecture, Julia version, GC ABI, split flag, payload bounds and the
+payload start at the alignment the runtime requires), recomputes its checksum, which must equal
+every member's flag, and emits it as a last member, `heap.o`, that defines both symbols at the
+alignment `sysimg` declares, which must be at least that required alignment.
 
 The tool validates the full archive before generating outputs. It stages the results next to the
 destination and publishes the directory with one rename after emission and verification succeed.
-WASI object output includes `manifest.json`. Version 2 has a `header` with the normalized target
+WASI object output includes `manifest.json`. Version 3 has a `header` with the normalized target
 triple, pointer width in bits, a 16-digit hexadecimal runtime-layout fingerprint, codegen profile,
 tool version, LLVM version, and lowercase `producer_input_sha256`. That digest covers the bytes
 `julia-image-input-set-v1` followed by LF and, for each bitcode member in order, the member's
-basename and contents. Each of those two fields is prefixed by its byte count as a little-endian
+basename and contents, then the name `sysimg.ji` and the heap's contents. Each of those two fields is prefixed by its byte count as a little-endian
 unsigned 64-bit integer. The `members` array holds the object basenames and lowercase SHA-256
-digests in archive order. Each object carries a `julia.image.member` custom section containing
+digests in archive order, followed by `heap.o` with `kind` `raw` and the heap's size, SHA-256
+and alignment. Each object carries a `julia.image.member` custom section containing
 its zero-based index, total member count and the compact header JSON, joined by `:` and terminated
 by LF. This puts the same producer digest in each object and the manifest.
 
 The verifier checks the ordered filenames and hashes, the per-object header binding and the
-priority-zero constructor's fingerprint. It also checks the sysimg data symbols, length and
-unpacker relocation. On success it prints the verified basenames in linker order. The link
+priority-zero constructor's fingerprint. It also checks that `sysimg` defines the checksum and
+the unpacker relocation to the split unpacker and not the heap, and that `heap.o` defines the
+heap at exactly the manifest's alignment, which must be at least the runtime's, with the
+manifest's size and SHA-256. On success it prints the verified basenames in linker order. The link
 script also compares the manifest's architecture and fingerprint with the selected runtime.
 It passes the verified members in order to `wasm-ld -r` and publishes the relocatable result
 as an input to the final link with the runtime and imports.
@@ -142,8 +151,9 @@ Keep the image symbols and constructors reachable in the final link. Before rest
 Julia state, the loader must run WASI startup (or reactor initialization) so the constructors
 compare the recorded layout against the linked runtime. Carry the producer input digest into
 the trusted final-link record and associate it with the verified manifest and the digest of
-the final wasm module. If a later loader supports a heap sidecar, bind its digest to that same
-record and verify it before restoring state. Explicit-path split loading in a static runtime
-would require a path supplied at startup, header and payload validation against the linked
-image's checksum before restore, and a WASI file read and optional decompression path with
-owned storage kept alive through restore.
+the final wasm module. The heap object registers with the same startup check as the code
+objects, so a heap from another producer run is rejected before restore. Startup then checks the
+linked heap itself before restoring it: the header as `jl_read_verify_header` reads it, the split
+flag, a payload that ends exactly at the linked size and starts, like the linked data, at the
+alignment the serializer laid it out for, and the payload's CRC-32C recomputed over the linked
+bytes against the checksum the code was compiled with.
