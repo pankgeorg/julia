@@ -182,7 +182,11 @@ const USING_STOCK_GC = occursin("stock", GC.gc_active_impl())
 
 # These used to be in build_h.jl and are retained for backwards compatibility.
 # NOTE: keep in sync with `libblastrampoline_jll.libblastrampoline`.
-const libblas_name = "libblastrampoline" * (Sys.iswindows() ? "-5" : "")
+@static if Sys.KERNEL === :WASI && isdefined(BuildSettings, :FIXED_BLAS_PROVIDER)
+    const libblas_name = String(BuildSettings.FIXED_BLAS_PROVIDER)
+else
+    const libblas_name = "libblastrampoline" * (Sys.iswindows() ? "-5" : "")
+end
 const liblapack_name = libblas_name
 
 # Concurrency (part 2)

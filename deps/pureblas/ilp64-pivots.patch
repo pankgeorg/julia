@@ -1,0 +1,147 @@
+diff --git a/src/lapack/bunchkaufman.jl b/src/lapack/bunchkaufman.jl
+index 841f1c6dd..b3926ef47 100644
+--- a/src/lapack/bunchkaufman.jl
++++ b/src/lapack/bunchkaufman.jl
+@@ -1315,6 +1315,12 @@ end
+ # Solve  A·X = B  from the factors (dsytrs / zhetrs / zsytrs)
+ # ---------------------------------------------------------------------------------------------------
+ 
++@inline function _bk_pivot(p::Integer, lo::I, hi::I) where {I <: Signed}
++    lo <= p <= hi && return I(p)
++    -hi <= p <= -lo && return -I(p)
++    throw(ArgumentError("Bunch-Kaufman pivot out of range"))
++end
++
+ @inline _bk_swap_rows!(B, r1::Int, r2::Int) = @inbounds for j in axes(B, 2)
+     t = B[r1, j]; B[r1, j] = B[r2, j]; B[r2, j] = t
+ end
+@@ -1326,7 +1332,7 @@ function _sytrs_lower!(A, ipiv, B, herm::Bool)
+         k = 1
+         while k <= n
+             if ipiv[k] > 0                               # 1×1
+-                kp = ipiv[k]
++                kp = _bk_pivot(ipiv[k], k, n)
+                 kp != k && _bk_swap_rows!(B, k, kp)
+                 # `bkj` is HOISTED out of the i-loop deliberately. Written as `B[i,j] -= A[i,k]*B[k,j]`
+                 # the compiler must re-load B[k,j] on every iteration: it cannot prove the store to
+@@ -1345,7 +1351,7 @@ function _sytrs_lower!(A, ipiv, B, herm::Bool)
+                 end
+                 k += 1
+             else                                         # 2×2, rows (k,k+1)
+-                kp = -ipiv[k]
++                kp = _bk_pivot(ipiv[k], k + 1, n)
+                 kp != k + 1 && _bk_swap_rows!(B, k + 1, kp)
+                 for j in 1:nrhs                          # same store-to-load hoist as the 1×1 case
+                     bkj = B[k, j]; bk1j = B[k + 1, j]
+@@ -1386,7 +1392,7 @@ function _sytrs_lower!(A, ipiv, B, herm::Bool)
+                     end
+                     B[k, j] -= s
+                 end
+-                kp = ipiv[k]
++                kp = _bk_pivot(ipiv[k], k, n)
+                 kp != k && _bk_swap_rows!(B, k, kp)
+                 k -= 1
+             else                                         # 2×2, rows (k-1,k)
+@@ -1405,7 +1411,7 @@ function _sytrs_lower!(A, ipiv, B, herm::Bool)
+                     end
+                     B[k, j] -= s1; B[k - 1, j] -= s2
+                 end
+-                kp = -ipiv[k]
++                kp = _bk_pivot(ipiv[k], k, n)
+                 kp != k && _bk_swap_rows!(B, k, kp)
+                 k -= 2
+             end
+@@ -1421,7 +1427,7 @@ function _sytrs_upper!(A, ipiv, B, herm::Bool)
+         k = n
+         while k >= 1
+             if ipiv[k] > 0                               # 1×1
+-                kp = ipiv[k]
++                kp = _bk_pivot(ipiv[k], 1, k)
+                 kp != k && _bk_swap_rows!(B, k, kp)
+                 for j in 1:nrhs                        # bkj hoisted: see the lower path's note
+                     bkj = B[k, j]
+@@ -1435,7 +1441,7 @@ function _sytrs_upper!(A, ipiv, B, herm::Bool)
+                 end
+                 k -= 1
+             else                                         # 2×2, rows (k-1,k)
+-                kp = -ipiv[k]
++                kp = _bk_pivot(ipiv[k], 1, k - 1)
+                 kp != k - 1 && _bk_swap_rows!(B, k - 1, kp)
+                 for j in 1:nrhs
+                     bkj = B[k, j]; bkm1j = B[k - 1, j]
+@@ -1473,7 +1479,7 @@ function _sytrs_upper!(A, ipiv, B, herm::Bool)
+                     end
+                     B[k, j] -= s
+                 end
+-                kp = ipiv[k]
++                kp = _bk_pivot(ipiv[k], 1, k)
+                 kp != k && _bk_swap_rows!(B, k, kp)
+                 k += 1
+             else                                         # 2×2, rows (k,k+1)
+@@ -1492,7 +1498,7 @@ function _sytrs_upper!(A, ipiv, B, herm::Bool)
+                     end
+                     B[k, j] -= s1; B[k + 1, j] -= s2
+                 end
+-                kp = -ipiv[k]
++                kp = _bk_pivot(ipiv[k], 1, k)
+                 kp != k && _bk_swap_rows!(B, k, kp)
+                 k += 2
+             end
+diff --git a/src/lapack/sysv.jl b/src/lapack/sysv.jl
+index bed52a34c..91247cfe8 100644
+--- a/src/lapack/sysv.jl
++++ b/src/lapack/sysv.jl
+@@ -162,7 +162,9 @@ function _sytri_lower!(
+     @inbounds begin
+         k = n
+         while k >= 1
+-            if ipiv[k] > 0                                   # 1×1 diagonal block
++            pivot = ipiv[k]
++            kp = _bk_pivot(pivot, k, n)
++            if pivot > 0                                   # 1×1 diagonal block
+                 A[k, k] = herm ? (one(Tr) / real(A[k, k])) : (one(T) / A[k, k])
+                 if k < n                                     # compute column k of the inverse
+                     d = _sytri_col!(A, k, k + 1, n, work, herm, false)
+@@ -170,6 +172,7 @@ function _sytri_lower!(
+                 end
+                 kstep = 1
+             else                                             # 2×2 diagonal block (columns k-1, k)
++                k > 1 || throw(ArgumentError("Incomplete Bunch-Kaufman pivot pair"))
+                 t = herm ? Tr(abs(A[k, k - 1])) : A[k, k - 1]
+                 ak = herm ? (real(A[k - 1, k - 1]) / t) : (A[k - 1, k - 1] / t)
+                 akp1 = herm ? (real(A[k, k]) / t) : (A[k, k] / t)
+@@ -188,7 +191,6 @@ function _sytri_lower!(
+                 kstep = 2
+             end
+             # interchange rows/cols k ↔ kp in the trailing block
+-            kp = abs(ipiv[k])
+             if kp != k
+                 if kp < n
+                     for i in (kp + 1):n
+@@ -219,7 +221,9 @@ function _sytri_upper!(
+     @inbounds begin
+         k = 1
+         while k <= n
+-            if ipiv[k] > 0                                   # 1×1 diagonal block
++            pivot = ipiv[k]
++            kp = _bk_pivot(pivot, 1, k)
++            if pivot > 0                                   # 1×1 diagonal block
+                 A[k, k] = herm ? (one(Tr) / real(A[k, k])) : (one(T) / A[k, k])
+                 if k > 1                                     # compute column k of the inverse
+                     d = _sytri_col!(A, k, 1, k - 1, work, herm, true)
+@@ -227,6 +231,7 @@ function _sytri_upper!(
+                 end
+                 kstep = 1
+             else                                             # 2×2 diagonal block (columns k, k+1)
++                k < n || throw(ArgumentError("Incomplete Bunch-Kaufman pivot pair"))
+                 t = herm ? Tr(abs(A[k, k + 1])) : A[k, k + 1]
+                 ak = herm ? (real(A[k, k]) / t) : (A[k, k] / t)
+                 akp1 = herm ? (real(A[k + 1, k + 1]) / t) : (A[k + 1, k + 1] / t)
+@@ -245,7 +250,6 @@ function _sytri_upper!(
+                 kstep = 2
+             end
+             # interchange rows/cols k ↔ kp in the leading block
+-            kp = abs(ipiv[k])
+             if kp != k
+                 for i in 1:(kp - 1)
+                     tmp = A[i, k]; A[i, k] = A[i, kp]; A[i, kp] = tmp

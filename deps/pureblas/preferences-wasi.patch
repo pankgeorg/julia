@@ -1,0 +1,23 @@
+diff --git a/src/impl.jl b/src/impl.jl
+index 40fc261..fb5cd49 100644
+--- a/src/impl.jl
++++ b/src/impl.jl
+@@ -25,8 +25,18 @@ and is useful for preferences that are only needed at runtime (e.g. paths or use
+ Most users should use the `@load_preference` convenience macro which auto-determines the
+ calling `Module`.
+ """
++const _FIXED_NUMERICAL_PREFERENCES = (
++    UUID("cc9e14db-574f-4602-bf53-1167cc4b26d2"),
++    UUID("0e98b4f4-d0e6-42ac-af0a-707c24852f32"),
++    UUID("aea7be01-6a6a-4083-8856-8a6e6704d82a"),
++)
++
+ function load_preference end
+ function load_preference(uuid::UUID, key::String, default = nothing; force_compiletime_default::Bool = false)
++    if uuid in _FIXED_NUMERICAL_PREFERENCES
++        key in ("checks_enabled", "banner", "precompile_workloads") && return false
++        return default
++    end
+     if force_compiletime_default && currently_compiling()
+         return default
+     end

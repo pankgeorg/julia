@@ -1,0 +1,2255 @@
+diff --git a/src/PureBLAS.jl b/src/PureBLAS.jl
+index de4595b3c..a5ea55550 100644
+--- a/src/PureBLAS.jl
++++ b/src/PureBLAS.jl
+@@ -89,6 +89,12 @@ include("cabi/cabi_lapack2.jl")  # Mode 1: LAPACK batch 2 (gesv/posv/lacpy/larfg
+ # sytrd·hetrd/orgtr·ungtr/ormtr·unmtr/orgqr·ungqr/ormqr·unmqr/ormhr·unmhr/
+ # gebrd/bdsqr/bdsdc) — OpenBLAS-removal ratchet follow-up
+ include("cabi/cabi_lapack3.jl")  # Mode 1: LAPACK batch 3 (syconv/trrfs; tgsen/ggsvd-complex to follow)
++include("cabi/cabi_extra.jl")
++include("lapack/geqrt3.jl")
++include("cabi/cabi_wy.jl")
++include("lapack/rook.jl")
++include("cabi/cabi_rook.jl")
++include("cabi/cabi_trevc3.jl")
+ include("cabi/cabi_forward.jl")  # in-process LBT forward registry (@cfunction pointers to the above)
+ include("lbt.jl")           # activate/deactivate via BLAS.lbt_set_forward
+ include("tune.jl")          # per-machine tuning status + tune!() (spawns bench/calibrate.jl; NO benchmark here)
+diff --git a/src/blas1/level1.jl b/src/blas1/level1.jl
+index 8595b9243..85d671a14 100644
+--- a/src/blas1/level1.jl
++++ b/src/blas1/level1.jl
+@@ -169,6 +169,22 @@ end
+     return y
+ end
+ 
++@inline function _axpby!(n::Int, a::Number, x, incx::Int, b::Number, y, incy::Int)
++    if iszero(a)
++        _scale_y!(n, b, y, incy)
++        return y
++    end
++    isone(b) && return _axpy!(n, a, x, incx, y, incy)
++    ix = _start(n, incx); iy = _start(n, incy)
++    bz = iszero(b)
++    @inbounds for _ in 1:n
++        v = a * _ld(x, ix)
++        _st!(y, iy, bz ? v : v + b * _ld(y, iy))
++        ix += incx; iy += incy
++    end
++    return y
++end
++
+ # Σ (conjx ? conj(xᵢ) : xᵢ) · yᵢ
+ @inline function _dot_generic(n::Integer, x, incx::Integer, y, incy::Integer, conjx::Bool)
+     s = zero(_et(x)) * zero(_et(y))
+diff --git a/src/cabi/cabi_extra.jl b/src/cabi/cabi_extra.jl
+new file mode 100644
+index 000000000..4dcdaded0
+--- /dev/null
++++ b/src/cabi/cabi_extra.jl
+@@ -0,0 +1,181 @@
++@inline function _cabi_vector_fits(n::Int64, inc::Int64)
++    typemin(Int) <= inc <= typemax(Int) || return false
++    n <= 1 && return true
++    n <= typemax(Int) || return false
++    limit = (typemax(Int) - 1) ÷ (n - 1)
++    return -limit <= inc <= limit
++end
++
++@inline function _cabi_matrix_fits(m::Int64, n::Int64, ld::Int64)
++    0 <= m <= typemax(Int) && 0 <= n <= typemax(Int) || return false
++    max(1, m) <= ld <= typemax(Int) || return false
++    return n <= 1 || ld <= (typemax(Int) - m) ÷ (n - 1)
++end
++
++@inline function _cabi_matrix_fits(m::Int64, n::Int64, ld::Int64, ::Type{T}) where {T}
++    _cabi_matrix_fits(m, n, ld) || return false
++    (m == 0 || n == 0) && return true
++    limit = typemax(Int) ÷ sizeof(T)
++    return m <= limit && (n == 1 || ld <= (limit - m) ÷ (n - 1))
++end
++
++@inline function _cabi_workspace(::Type{T}, n::Integer) where {T}
++    value = real(T)(n)
++    return T(value < n ? nextfloat(value) : value)
++end
++
++for (p, T) in (("s", Float32), ("d", Float64))
++    @eval Base.@ccallable function $(Symbol("cblas_", p, "dot64_"))(
++            n::Int64, x::Ptr{$T}, incx::Int64, y::Ptr{$T}, incy::Int64
++        )::$T
++        n <= 0 && return zero($T)
++        _cabi_vector_fits(n, incx) && _cabi_vector_fits(n, incy) || return zero($T)
++        return _dotu(Int(n), x, Int(incx), y, Int(incy))
++    end
++end
++
++for (p, T) in (("c", ComplexF32), ("z", ComplexF64)), (name, kernel) in (("dotc", :_dotc), ("dotu", :_dotu))
++    @eval Base.@ccallable function $(Symbol("cblas_", p, name, "_sub64_"))(
++            n::Int64, x::Ptr{$T}, incx::Int64, y::Ptr{$T}, incy::Int64, result::Ptr{$T}
++        )::Cvoid
++        v = if n > 0 && _cabi_vector_fits(n, incx) && _cabi_vector_fits(n, incy)
++            $kernel(Int(n), x, Int(incx), y, Int(incy))
++        else
++            zero($T)
++        end
++        unsafe_store!(result, v)
++        return
++    end
++end
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    @eval Base.@ccallable function $(Symbol(p, "axpby_64_"))(
++            n::Ptr{Int64}, alpha::Ptr{$T}, x::Ptr{$T}, incx::Ptr{Int64},
++            beta::Ptr{$T}, y::Ptr{$T}, incy::Ptr{Int64}
++        )::Cvoid
++        nn = unsafe_load(n)
++        nn <= 0 && return
++        ix = unsafe_load(incx); iy = unsafe_load(incy)
++        _cabi_vector_fits(nn, ix) && _cabi_vector_fits(nn, iy) || return
++        a = unsafe_load(alpha); b = unsafe_load(beta)
++        _axpby!(Int(nn), a, x, Int(ix), b, y, Int(iy))
++        return
++    end
++end
++
++for (name, T, R, S) in (
++        ("srot", Float32, Float32, Float32), ("drot", Float64, Float64, Float64),
++        ("crot", ComplexF32, Float32, ComplexF32), ("zrot", ComplexF64, Float64, ComplexF64),
++        ("csrot", ComplexF32, Float32, Float32), ("zdrot", ComplexF64, Float64, Float64),
++    )
++    @eval Base.@ccallable function $(Symbol(name, "_64_"))(
++            n::Ptr{Int64}, x::Ptr{$T}, incx::Ptr{Int64}, y::Ptr{$T}, incy::Ptr{Int64},
++            c::Ptr{$R}, s::Ptr{$S}
++        )::Cvoid
++        nn = unsafe_load(n)
++        nn <= 0 && return
++        ix = unsafe_load(incx); iy = unsafe_load(incy)
++        _cabi_vector_fits(nn, ix) && _cabi_vector_fits(nn, iy) || return
++        N = Int(nn)
++        xr = range(_start(N, Int(ix)); step = Int(ix), length = N)
++        yr = range(_start(N, Int(iy)); step = Int(iy), length = N)
++        xv = view(PtrVector(x, max(first(xr), last(xr))), xr)
++        yv = view(PtrVector(y, max(first(yr), last(yr))), yr)
++        _ggs_rot!(xv, yv, unsafe_load(c), unsafe_load(s))
++        return
++    end
++end
++
++for (p, T, S, name, herm) in (
++        ("s", Float32, Float32, "syr", false), ("d", Float64, Float64, "syr", false),
++        ("c", ComplexF32, ComplexF32, "syr", false), ("z", ComplexF64, ComplexF64, "syr", false),
++        ("c", ComplexF32, Float32, "her", true), ("z", ComplexF64, Float64, "her", true),
++    )
++    lengths = herm ? [:(len_uplo::Clong)] : Expr[]
++    @eval Base.@ccallable function $(Symbol(p, name, "_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, alpha::Ptr{$S}, x::Ptr{$T},
++            incx::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, $(lengths...)
++        )::Cvoid
++        nn = unsafe_load(n); ix = unsafe_load(incx); ld = unsafe_load(lda)
++        u = _cabi_char(uplo)
++        (u == 'U' || u == 'L') && nn > 0 && ix != 0 || return
++        _cabi_matrix_fits(nn, nn, ld) && _cabi_vector_fits(nn, ix) || return
++        a = unsafe_load(alpha)
++        iszero(a) && return
++        N = Int(nn)
++        Am = PtrMatrix(A, N, N, Int(ld))
++        if ix == 1
++            _syrk_blocked!(u == 'U', false, $herm, a, PtrMatrix(x, N, 1, N), Am, 1)
++        else
++            tmp = Vector{$T}(undef, N)
++            GC.@preserve tmp begin
++                ptmp = pointer(tmp)
++                _copy!(N, x, Int(ix), ptmp, 1)
++                _syrk_blocked!(u == 'U', false, $herm, a, PtrMatrix(ptmp, N, 1, N), Am, 1)
++            end
++        end
++        return
++    end
++end
++
++@inline function _cabi_gemmt!(up, ta, tb, a::BlasReal, A, B, C, k)
++    return _trgemm_packed!(Val(_tri_mr(typeof(a))), Val(_NR), up, a, A, ta != 'N', B, tb != 'N', C, k)
++end
++
++@inline function _cabi_gemmt!(up, ta, tb, a::BlasComplex, A, B, C, k)
++    return _trgemm_cmplx_packed!(
++        Val(ta == 'C' ? -1 : 1), Val(tb == 'C' ? -1 : 1), Val(_CNR), Val(isone(a)), up,
++        real(a), imag(a), A, ta != 'N', B, tb != 'N', C, k
++    )
++end
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    @eval Base.@ccallable function $(Symbol(p, "gemmt_64_"))(
++            uplo::Ptr{UInt8}, transa::Ptr{UInt8}, transb::Ptr{UInt8}, n::Ptr{Int64}, k::Ptr{Int64},
++            alpha::Ptr{$T}, A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64},
++            beta::Ptr{$T}, C::Ptr{$T}, ldc::Ptr{Int64}, len_u::Clong, len_a::Clong, len_b::Clong
++        )::Cvoid
++        N = unsafe_load(n); K = unsafe_load(k)
++        la = unsafe_load(lda); lb = unsafe_load(ldb); lc = unsafe_load(ldc)
++        u = _cabi_char(uplo); ta = _cabi_char(transa); tb = _cabi_char(transb)
++        (u == 'U' || u == 'L') && ta in ('N', 'T', 'C') && tb in ('N', 'T', 'C') || return
++        ma, na = ta == 'N' ? (N, K) : (K, N)
++        mb, nb = tb == 'N' ? (K, N) : (N, K)
++        _cabi_matrix_fits(ma, na, la) && _cabi_matrix_fits(mb, nb, lb) &&
++            _cabi_matrix_fits(N, N, lc) && N > 0 || return
++        a = unsafe_load(alpha); b = unsafe_load(beta)
++        Cm = PtrMatrix(C, Int(N), Int(N), Int(lc))
++        _syrk_scaleC!(Cm, u == 'U', b)
++        (iszero(a) || K == 0) && return
++        Am = PtrMatrix(A, Int(ma), Int(na), Int(la))
++        Bm = PtrMatrix(B, Int(mb), Int(nb), Int(lb))
++        _cabi_gemmt!(u == 'U', ta, tb, a, Am, Bm, Cm, Int(K))
++        return
++    end
++end
++
++Base.@ccallable function ilaver_64_(major::Ptr{Int64}, minor::Ptr{Int64}, patch::Ptr{Int64})::Cvoid
++    # LAPACK compatibility level for selecting the generalized factorization drivers.
++    unsafe_store!(major, Int64(3))
++    unsafe_store!(minor, Int64(6))
++    unsafe_store!(patch, Int64(0))
++    return
++end
++
++for (p, T, R) in (("s", Float32, Float32), ("d", Float64, Float64),
++        ("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
++    @eval Base.@ccallable function $(Symbol(p, "laic1_64_"))(
++            job::Ptr{Int64}, j::Ptr{Int64}, x::Ptr{$T}, sest::Ptr{$R},
++            w::Ptr{$T}, gamma::Ptr{$T}, sestpr::Ptr{$R}, s::Ptr{$T}, c::Ptr{$T}
++        )::Cvoid
++        n = unsafe_load(j); mode = unsafe_load(job)
++        0 <= n <= typemax(Int) && (mode == 1 || mode == 2) || return
++        estimate, sine, cosine = _laic1(
++            Int(mode), PtrVector(x, Int(n)), unsafe_load(sest), PtrVector(w, Int(n)), unsafe_load(gamma)
++        )
++        unsafe_store!(sestpr, estimate)
++        unsafe_store!(s, sine)
++        unsafe_store!(c, cosine)
++        return
++    end
++end
+diff --git a/src/cabi/cabi_forward.jl b/src/cabi/cabi_forward.jl
+index 8f6474a13..e9a3f263a 100644
+--- a/src/cabi/cabi_forward.jl
++++ b/src/cabi/cabi_forward.jl
+@@ -104,7 +104,8 @@ for (nm, T) in (
+         )
+     )
+ end
+-for (nm, T) in (("ssymv", Float32), ("dsymv", Float64), ("chemv", ComplexF32), ("zhemv", ComplexF64))
++for (nm, T) in (("ssymv", Float32), ("dsymv", Float64), ("csymv", ComplexF32), ("zsymv", ComplexF64),
++        ("chemv", ComplexF32), ("zhemv", ComplexF64))
+     @eval _reg!(
+         $(nm * "_"), () -> @cfunction(
+             $(Symbol(nm, "_64_")), Cvoid,
+@@ -1329,7 +1330,6 @@ for (p, T) in (("s", Float32), ("d", Float64))
+             $(Symbol(p, "hseqr_64_")), Cvoid,
+             (
+                 _CU, _CU, _CI, _CI, _CI, Ptr{$T}, _CI, Ptr{$T}, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI,
+-                Clong, Clong,
+             )
+         )
+     )
+@@ -1338,7 +1338,7 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
+     @eval _reg!(
+         $(p * "hseqr_"), () -> @cfunction(
+             $(Symbol(p, "hseqr_64_")), Cvoid,
+-            (_CU, _CU, _CI, _CI, _CI, Ptr{$T}, _CI, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI, Clong, Clong)
++            (_CU, _CU, _CI, _CI, _CI, Ptr{$T}, _CI, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI)
+         )
+     )
+ end
+@@ -1521,3 +1521,95 @@ for (p, T) in (("s", Float32), ("d", Float64))
+         )
+     )
+ end
++
++for (p, T) in (("s", Float32), ("d", Float64))
++    @eval _reg!($("cblas_" * p * "dot"), () -> @cfunction(
++        $(Symbol("cblas_", p, "dot64_")), $T, (Int64, Ptr{$T}, Int64, Ptr{$T}, Int64)
++    ))
++end
++for (p, T) in (("c", ComplexF32), ("z", ComplexF64)), name in ("dotc", "dotu")
++    @eval _reg!($("cblas_" * p * name * "_sub"), () -> @cfunction(
++        $(Symbol("cblas_", p, name, "_sub64_")), Cvoid, (Int64, Ptr{$T}, Int64, Ptr{$T}, Int64, Ptr{$T})
++    ))
++end
++for (p, T, R) in (("s", Float32, Float32), ("d", Float64, Float64),
++        ("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
++    @eval begin
++        _reg!($(p * "axpby_"), () -> @cfunction(
++            $(Symbol(p, "axpby_64_")), Cvoid, (_CI, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, Ptr{$T}, _CI)
++        ))
++        _reg!($(p * "syr_"), () -> @cfunction(
++            $(Symbol(p, "syr_64_")), Cvoid, (_CU, _CI, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, _CI)
++        ))
++        _reg!($(p * "gemmt_"), () -> @cfunction(
++            $(Symbol(p, "gemmt_64_")), Cvoid,
++            (_CU, _CU, _CU, _CI, _CI, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, _CI, Ptr{$T}, Ptr{$T}, _CI, Clong, Clong, Clong)
++        ))
++        _reg!($(p * "laic1_"), () -> @cfunction(
++            $(Symbol(p, "laic1_64_")), Cvoid,
++            (_CI, _CI, Ptr{$T}, Ptr{$R}, Ptr{$T}, Ptr{$T}, Ptr{$R}, Ptr{$T}, Ptr{$T})
++        ))
++    end
++end
++for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
++    @eval _reg!($(p * "her_"), () -> @cfunction(
++        $(Symbol(p, "her_64_")), Cvoid, (_CU, _CI, Ptr{$R}, Ptr{$T}, _CI, Ptr{$T}, _CI, Clong)
++    ))
++end
++_reg!("ilaver_", () -> @cfunction(ilaver_64_, Cvoid, (_CI, _CI, _CI)))
++for (name, T, R, S) in (
++        ("srot", Float32, Float32, Float32), ("drot", Float64, Float64, Float64),
++        ("crot", ComplexF32, Float32, ComplexF32), ("zrot", ComplexF64, Float64, ComplexF64),
++        ("csrot", ComplexF32, Float32, Float32), ("zdrot", ComplexF64, Float64, Float64),
++    )
++    @eval _reg!($(name * "_"), () -> @cfunction(
++        $(Symbol(name, "_64_")), Cvoid, (_CI, Ptr{$T}, _CI, Ptr{$T}, _CI, Ptr{$R}, Ptr{$S})
++    ))
++end
++
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    @eval _reg!($(p * "geqrt3_"), () -> @cfunction(
++        $(Symbol(p, "geqrt3_64_")), Cvoid, (_CI, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI)
++    ))
++end
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    extras = T <: Complex ? (Ptr{real(T)}, _CI) : ()
++    @eval _reg!($(p * "trevc3_"), () -> @cfunction(
++        $(Symbol(p, "trevc3_64_")), Cvoid,
++        (_CU, _CU, _CI, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI, _CI, Ptr{$T}, _CI,
++            $(extras...), _CI, Clong, Clong)
++    ))
++end
++
++for (p, T, stem) in (
++        ("s", Float32, "sy"), ("d", Float64, "sy"), ("c", ComplexF32, "sy"),
++        ("z", ComplexF64, "sy"), ("c", ComplexF32, "he"), ("z", ComplexF64, "he"),
++    )
++    @eval begin
++        _reg!($(p * stem * "trf_rook_"), () -> @cfunction(
++            $(Symbol(p, stem, "trf_rook_64_")), Cvoid,
++            (_CU, _CI, Ptr{$T}, _CI, _CI, Ptr{$T}, _CI, _CI, Clong)
++        ))
++        _reg!($(p * stem * "trs_rook_"), () -> @cfunction(
++            $(Symbol(p, stem, "trs_rook_64_")), Cvoid,
++            (_CU, _CI, _CI, Ptr{$T}, _CI, _CI, Ptr{$T}, _CI, _CI, Clong)
++        ))
++        _reg!($(p * stem * "tri_rook_"), () -> @cfunction(
++            $(Symbol(p, stem, "tri_rook_64_")), Cvoid,
++            (_CU, _CI, Ptr{$T}, _CI, _CI, Ptr{$T}, _CI, Clong)
++        ))
++        _reg!($(p * stem * "sv_rook_"), () -> @cfunction(
++            $(Symbol(p, stem, "sv_rook_64_")), Cvoid,
++            (_CU, _CI, _CI, Ptr{$T}, _CI, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI, Clong)
++        ))
++    end
++end
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    @eval _reg!($(p * "syconvf_rook_"), () -> @cfunction(
++        $(Symbol(p, "syconvf_rook_64_")), Cvoid,
++        (_CU, _CU, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI, Clong, Clong)
++    ))
++end
+diff --git a/src/cabi/cabi_l2.jl b/src/cabi/cabi_l2.jl
+index 031298e62..06dce1970 100644
+--- a/src/cabi/cabi_l2.jl
++++ b/src/cabi/cabi_l2.jl
+@@ -69,6 +69,7 @@ end
+ # ── symv (s,d) / hemv (c,z): y := α·A·x + β·y  (1 char: uplo) ─────────────────────────────────────
+ for (sym, T, kern) in (
+         (:ssymv_64_, Float32, :_symv!), (:dsymv_64_, Float64, :_symv!),
++        (:csymv_64_, ComplexF32, :_symv!), (:zsymv_64_, ComplexF64, :_symv!),
+         (:chemv_64_, ComplexF32, :_hemv!), (:zhemv_64_, ComplexF64, :_hemv!),
+     )
+     @eval Base.@ccallable function $sym(
+diff --git a/src/cabi/cabi_lapack.jl b/src/cabi/cabi_lapack.jl
+index 92eec6ee6..71906fd1e 100644
+--- a/src/cabi/cabi_lapack.jl
++++ b/src/cabi/cabi_lapack.jl
+@@ -2259,24 +2259,46 @@ for (p, T) in (("s", Float32), ("d", Float64))
+             m::Ptr{Int64}, w::Ptr{$T}, iblock::Ptr{Int64}, isplit::Ptr{Int64}, z::Ptr{$T}, ldz::Ptr{Int64},
+             work::Ptr{$T}, iwork::Ptr{Int64}, ifail::Ptr{Int64}, info::Ptr{Int64}
+         )::Cvoid
+-        N = Int(unsafe_load(n)); M = Int(unsafe_load(m))
+-        dv_ = PtrVector(dv, N); ev_ = PtrVector(ev, max(N - 1, 0))
+-        wv = Vector{$T}(undef, M); @inbounds for i in 1:M
+-            wv[i] = unsafe_load(w, i)
++        n64, m64, ld = unsafe_load(n), unsafe_load(m), unsafe_load(ldz)
++        status = if !(0 <= n64 <= typemax(Int) ÷ sizeof($T))
++            -1
++        elseif !(0 <= m64 <= n64)
++            -4
++        elseif !_cabi_matrix_fits(n64, m64, ld, $T)
++            -9
++        else
++            0
+         end
+-        ibp = PtrVector(iblock, M); ibv = Vector{Int}(undef, M)
++        unsafe_store!(info, Int64(status))
++        (status != 0 || m64 == 0) && return
++        N, M = Int(n64), Int(m64)
++        ibv, wv = PtrVector(iblock, M), PtrVector(w, M)
++        blocks = Int64(0)
+         @inbounds for i in 1:M
+-            ibv[i] = Int(ibp[i])
+-        end
+-        isp = PtrVector(isplit, N); isv = Vector{Int}(undef, N)
+-        @inbounds for i in 1:N
+-            isv[i] = Int(isp[i])
+-        end
+-        Z = stein!(dv_, ev_, wv, ibv, isv)
+-        Zm = PtrMatrix(z, N, M, Int(unsafe_load(ldz)))
+-        @inbounds for j in 1:M, i in 1:N
+-            Zm[i, j] = Z[i, j]
++            block = ibv[i]
++            if !(max(1, blocks) <= block <= N)
++                unsafe_store!(info, Int64(-6))
++                return
++            end
++            if i > 1 && block == blocks && wv[i] < wv[i - 1]
++                unsafe_store!(info, Int64(-5))
++                return
++            end
++            blocks = block
++        end
++        isv = PtrVector(isplit, Int(blocks))
++        last = Int64(0)
++        @inbounds for i in 1:Int(blocks)
++            split = isv[i]
++            if !(last < split <= N)
++                unsafe_store!(info, Int64(-7))
++                return
++            end
++            last = split
+         end
++        dv_, ev_ = PtrVector(dv, N), PtrVector(ev, N - 1)
++        Zm = PtrMatrix(z, N, M, Int(ld))
++        stein!(dv_, ev_, wv, ibv, isv, Zm)
+         ifp = PtrVector(ifail, max(M, 1)); @inbounds for i in 1:M
+             ifp[i] = Int64(0)
+         end
+@@ -2495,10 +2517,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
+         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); Rh = Int(unsafe_load(nrhs)); mn = min(M, N)
+         Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
+         Bm = PtrMatrix(B, max(M, N), Rh, Int(unsafe_load(ldb)))
+-        _, rk, sv = gelsd!(Am, Bm, unsafe_load(rcond))
+-        Sm = PtrVector(S, mn); @inbounds for i in 1:mn
+-            Sm[i] = sv[i]
+-        end
++        _, rk, _ = gelsd!(Am, Bm, unsafe_load(rcond), PtrVector(S, mn))
+         unsafe_store!(rank, Int64(rk)); unsafe_store!(info, Int64(0)); return
+     end
+ end
+@@ -2518,10 +2537,7 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
+         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); Rh = Int(unsafe_load(nrhs)); mn = min(M, N)
+         Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
+         Bm = PtrMatrix(B, max(M, N), Rh, Int(unsafe_load(ldb)))
+-        _, rk, sv = gelsd!(Am, Bm, unsafe_load(rcond))
+-        Sm = PtrVector(S, mn); @inbounds for i in 1:mn
+-            Sm[i] = sv[i]
+-        end
++        _, rk, _ = gelsd!(Am, Bm, unsafe_load(rcond), PtrVector(S, mn))
+         unsafe_store!(rank, Int64(rk)); unsafe_store!(info, Int64(0)); return
+     end
+ end
+@@ -2687,7 +2703,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
+         @inbounds for i in 1:N
+             wrp[i] = real(w[i]); wip[i] = imag(w[i])
+         end
+-        unsafe_store!(s, $T(sv)); unsafe_store!(sep, $T(sepv))
++        jb in ('E', 'B') && unsafe_store!(s, $T(sv))
++        jb in ('V', 'B') && unsafe_store!(sep, $T(sepv))
+         unsafe_store!(m, Int64(count(!iszero, sel))); unsafe_store!(info, Int64(inf)); return
+     end
+ end
+@@ -2712,7 +2729,8 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
+         wp = PtrVector(w, N); @inbounds for i in 1:N
+             wp[i] = wv[i]
+         end
+-        unsafe_store!(s, $R(sv)); unsafe_store!(sep, $R(sepv))
++        jb in ('E', 'B') && unsafe_store!(s, $R(sv))
++        jb in ('V', 'B') && unsafe_store!(sep, $R(sepv))
+         unsafe_store!(m, Int64(count(!iszero, sel))); unsafe_store!(info, Int64(inf)); return
+     end
+ end
+diff --git a/src/cabi/cabi_lapack2.jl b/src/cabi/cabi_lapack2.jl
+index 0e68540e3..d3234f6b1 100644
+--- a/src/cabi/cabi_lapack2.jl
++++ b/src/cabi/cabi_lapack2.jl
+@@ -1,15 +1,5 @@
+-# Mode 1 C/Fortran-ABI boundary, batch 2 — OpenBLAS-removal ratchet follow-up. Same ABI conventions as
+-# cabi_lapack.jl (char args `Ptr{UInt8}` first + `_cabi_char`, then by-ref `Ptr` scalars/arrays, then
+-# TRAILING hidden Fortran string-length `Clong`s — one per char arg; `info::Ptr{Int64}` OUTPUT before the
+-# hidden lengths; `lwork==-1` workspace queries honored by reporting size 1 and returning). All new shims
+-# here are careful ABI wiring over kernels that ALREADY EXIST elsewhere in the package — no new numerics.
+-#
+-# Scope notes (each documented again at its shim): trevc/ormtr/unmtr/hseqr/gebrd/bdsqr etc. forward only
+-# the parameter subset their underlying PureBLAS kernel supports (mirrors the existing codebase's own
+-# precedent — e.g. cabi_lapack.jl's geev jobvl='V' rejection, trevc side='R'-only) — an unsupported
+-# combination returns a LAPACK-style negative `info` (illegal argument) rather than a silently-wrong
+-# result. `uplo='U'` for sytrd/hetrd/orgtr/ungtr/ormtr/unmtr is a genuinely different reflector layout
+-# (not a transpose of 'L') and is NOT implemented — only 'L' (matches `_sytd2_lower!`/`_hetrd!`).
++# C/Fortran LAPACK entries use by-reference ILP64 integers and Clong string lengths.
++# HSEQR follows the LinearAlgebra ABI, which omits the string lengths.
+ 
+ # ── gesv: A·X=B via getrf!+getrs (composes exactly as getrf_64_/getrs_64_ do in cabi_lapack.jl) ────────
+ # `{d,c,z}gesv_64_(n, nrhs, A, lda, ipiv, B, ldb, info)` — 0 chars. `s` is mixed-precision (promote→F64
+@@ -205,24 +195,53 @@ end
+ # `hseqr!` (hseqr.jl), already the engine behind geev/gees in cabi_lapack.jl. REAL ABI has separate wr/wi
+ # outputs (PureBLAS's real `hseqr!` wants one Complex-valued `w`, so we round-trip through a small owned
+ # buffer); COMPLEX ABI has one `w` output directly (`hseqr!`'s complex method writes into it in place).
++function _cabi_hseqr_status(jb, cz, n, lo, hi, ldh, ldz, lw, ::Type{T}) where {T}
++    jb in ('E', 'S') || return -1
++    cz in ('N', 'I', 'V') || return -2
++    0 <= n <= typemax(Int) ÷ sizeof(T) || return -3
++    1 <= lo <= max(1, n) || return -4
++    min(lo, n) <= hi <= n || return -5
++    _cabi_matrix_fits(n, n, ldh, T) || return -7
++    zdim = cz == 'N' ? Int64(0) : n
++    _cabi_matrix_fits(zdim, zdim, ldz, T) || return T <: Real ? -11 : -10
++    (lw == -1 || lw >= max(1, n)) || return T <: Real ? -13 : -12
++    return 0
++end
++
++function _cabi_hseqr_clean!(H, first)
++    n = size(H, 1)
++    @inbounds for j in 1:n, i in (j + first):n
++        H[i, j] = zero(eltype(H))
++    end
++    return
++end
++
+ for (p, T) in (("s", Float32), ("d", Float64))
+     @eval Base.@ccallable function $(Symbol(p, "hseqr_64_"))(
+             job::Ptr{UInt8}, compz::Ptr{UInt8},
+             n::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, H::Ptr{$T}, ldh::Ptr{Int64}, wr::Ptr{$T},
+             wi::Ptr{$T}, Z::Ptr{$T}, ldz::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64},
+-            info::Ptr{Int64}, lj::Clong, lc::Clong
++            info::Ptr{Int64}
+         )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        N = Int(unsafe_load(n))
+-        Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
+-        Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
++        jb, cz = _cabi_char(job), _cabi_char(compz)
++        nn, lo, hi = unsafe_load(n), unsafe_load(ilo), unsafe_load(ihi)
++        lh, lz, lw = unsafe_load(ldh), unsafe_load(ldz), unsafe_load(lwork)
++        status = _cabi_hseqr_status(jb, cz, nn, lo, hi, lh, lz, lw, $T)
++        unsafe_store!(info, Int64(status))
++        status != 0 && return
++        unsafe_store!(work, _cabi_workspace($T, max(1, nn)))
++        (lw == -1 || nn == 0) && return
++        N = Int(nn)
++        zdim = cz == 'N' ? 0 : N
++        Hm = PtrMatrix(H, N, N, Int(lh))
++        Zm = PtrMatrix(Z, zdim, zdim, Int(lz))
++        jb == 'S' && _cabi_hseqr_clean!(Hm, 2)
+         wtmp = Vector{Complex{$T}}(undef, N)
+         inf = hseqr!(
+-            _cabi_char(job), _cabi_char(compz), Hm, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)),
++            jb, cz, Hm, Int(lo), Int(hi),
+             wtmp, Zm
+         )
++        jb == 'S' && _cabi_hseqr_clean!(Hm, 2)
+         wrp = PtrVector(wr, N); wip = PtrVector(wi, N)
+         @inbounds for i in 1:N
+             wrp[i] = real(wtmp[i]); wip[i] = imag(wtmp[i])
+@@ -234,20 +253,27 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
+     @eval Base.@ccallable function $(Symbol(p, "hseqr_64_"))(
+             job::Ptr{UInt8}, compz::Ptr{UInt8},
+             n::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, H::Ptr{$T}, ldh::Ptr{Int64}, w::Ptr{$T},
+-            Z::Ptr{$T}, ldz::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
+-            lj::Clong, lc::Clong
++            Z::Ptr{$T}, ldz::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64}
+         )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        N = Int(unsafe_load(n))
+-        Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
+-        Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
++        jb, cz = _cabi_char(job), _cabi_char(compz)
++        nn, lo, hi = unsafe_load(n), unsafe_load(ilo), unsafe_load(ihi)
++        lh, lz, lw = unsafe_load(ldh), unsafe_load(ldz), unsafe_load(lwork)
++        status = _cabi_hseqr_status(jb, cz, nn, lo, hi, lh, lz, lw, $T)
++        unsafe_store!(info, Int64(status))
++        status != 0 && return
++        unsafe_store!(work, _cabi_workspace($T, max(1, nn)))
++        (lw == -1 || nn == 0) && return
++        N = Int(nn)
++        zdim = cz == 'N' ? 0 : N
++        Hm = PtrMatrix(H, N, N, Int(lh))
++        Zm = PtrMatrix(Z, zdim, zdim, Int(lz))
++        jb == 'S' && _cabi_hseqr_clean!(Hm, 2)
+         wm = PtrVector(w, N)
+         inf = hseqr!(
+-            _cabi_char(job), _cabi_char(compz), Hm, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)),
++            jb, cz, Hm, Int(lo), Int(hi),
+             wm, Zm
+         )
++        jb == 'S' && _cabi_hseqr_clean!(Hm, iszero(inf) ? 1 : 2)
+         unsafe_store!(info, Int64(inf)); return
+     end
+ end
+@@ -297,144 +323,131 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
+     end
+ end
+ 
+-# ── sytrd / hetrd: reduce symmetric/Hermitian A to real tridiagonal form (LAPACK dsytrd/zhetrd) — direct
+-# wrap of `_sytd2_lower!`/`_hetrd!` (eigen.jl), the SAME kernels the dsyevr_/zheevr_ shims already route
+-# through internally. Only uplo='L' is implemented (see module header); uplo='U' → info=-1.
+-# `{s,d}sytrd_64_(uplo, n, A, lda, d, e, tau, work, lwork, info, len_uplo)` — 1 char.
+-for (p, T) in (("s", Float32), ("d", Float64))
+-    @eval Base.@ccallable function $(Symbol(p, "sytrd_64_"))(
+-            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
+-            lda::Ptr{Int64}, d::Ptr{$T}, e::Ptr{$T}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64},
+-            info::Ptr{Int64}, lu::Clong
+-        )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        if _cabi_char(uplo) != 'L'
+-            unsafe_store!(info, Int64(-1)); return
+-        end
+-        N = Int(unsafe_load(n))
+-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
+-        dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0)); tm = PtrVector(tau, max(N - 1, 0))
+-        _sytrd_lower!(Am, dm, em, tm)   # blocked (dlatrd + syr2k)
+-        unsafe_store!(info, Int64(0)); return
+-    end
+-end
+-# `{c,z}hetrd_64_(uplo, n, A, lda, d, e, tau, work, lwork, info, len_uplo)` — d/e are REAL ($R).
+-for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
+-    @eval Base.@ccallable function $(Symbol(p, "hetrd_64_"))(
+-            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
+-            lda::Ptr{Int64}, d::Ptr{$R}, e::Ptr{$R}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64},
+-            info::Ptr{Int64}, lu::Clong
+-        )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        if _cabi_char(uplo) != 'L'
+-            unsafe_store!(info, Int64(-1)); return
+-        end
+-        N = Int(unsafe_load(n))
+-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
+-        dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0)); tm = PtrVector(tau, max(N - 1, 0))
+-        _hetrd!(Am, dm, em, tm)
+-        unsafe_store!(info, Int64(0)); return
+-    end
++function _cabi_trd_status(u, n, ld, ::Type{T}) where {T}
++    u in ('U', 'L') || return -1
++    0 <= n <= typemax(Int) || return -2
++    _cabi_matrix_fits(n, n, ld, T) || return -4
++    return 0
+ end
+ 
+-# ── orgtr / ungtr: form Q from sytrd/hetrd reflectors (LAPACK dorgtr/zungtr) — direct wrap of `orgtr!`/
+-# `ungtr!` (eigen.jl). Only uplo='L'; uplo='U' → info=-1. Overwrites A with Q (LAPACK contract; the
+-# kernel returns a fresh Q, copied back here). `{s,d}orgtr_64_(uplo, n, A, lda, tau, work, lwork, info,
+-# len_uplo)` — 1 char.
+-for (p, T) in (("s", Float32), ("d", Float64))
+-    @eval Base.@ccallable function $(Symbol(p, "orgtr_64_"))(
+-            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
+-            lda::Ptr{Int64}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
+-            lu::Clong
+-        )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        if _cabi_char(uplo) != 'L'
+-            unsafe_store!(info, Int64(-1)); return
+-        end
+-        N = Int(unsafe_load(n))
+-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
+-        tm = PtrVector(tau, max(N - 1, 0))
+-        Q = orgtr!('L', Am, tm)
+-        @inbounds for j in 1:N, i in 1:N
+-            Am[i, j] = Q[i, j]
+-        end
+-        unsafe_store!(info, Int64(0)); return
+-    end
+-end
+-for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
+-    @eval Base.@ccallable function $(Symbol(p, "ungtr_64_"))(
+-            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
+-            lda::Ptr{Int64}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
+-            lu::Clong
++for (p, T, R, trd, gtr, mtr, reduce, form, apply) in (
++        ("s", Float32, Float32, "sytrd", "orgtr", "ormtr", :_sytrd_lower!, :orgtr!, :_ormtr!),
++        ("d", Float64, Float64, "sytrd", "orgtr", "ormtr", :_sytrd_lower!, :orgtr!, :_ormtr!),
++        ("c", ComplexF32, Float32, "hetrd", "ungtr", "unmtr", :_hetrd!, :ungtr!, :_unmtr!),
++        ("z", ComplexF64, Float64, "hetrd", "ungtr", "unmtr", :_hetrd!, :ungtr!, :_unmtr!),
++    )
++    adj = T <: Real ? 'T' : 'C'
++
++    @eval Base.@ccallable function $(Symbol(p, trd, "_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, d::Ptr{$R},
++            e::Ptr{$R}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64}, lu::Clong
+         )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
++        u, N, ld, lw = _cabi_char(uplo), unsafe_load(n), unsafe_load(lda), unsafe_load(lwork)
++        status = _cabi_trd_status(u, N, ld, $T)
++        if status == 0 && lw != -1 && lw < 1
++            status = -9
++        end
++        unsafe_store!(info, Int64(status))
++        status != 0 && return
++        unsafe_store!(work, one($T))
++        (lw == -1 || N == 0) && return
++        nn = Int(N)
++        Am = PtrMatrix(A, nn, nn, Int(ld))
++        dm, em, tm = PtrVector(d, nn), PtrVector(e, nn - 1), PtrVector(tau, nn - 1)
++        if u == 'U'
++            # Reversing both axes maps the stored upper triangle to the lower reflector layout.
++            r = nn:-1:1
++            s = (nn - 1):-1:1
++            $reduce(view(Am, r, r), view(dm, r), view(em, s), view(tm, s))
++        else
++            $reduce(Am, dm, em, tm)
+         end
+-        if _cabi_char(uplo) != 'L'
+-            unsafe_store!(info, Int64(-1)); return
++        @inbounds for i in 1:nn
++            Am[i, i] = dm[i]
+         end
+-        N = Int(unsafe_load(n))
+-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
+-        tm = PtrVector(tau, max(N - 1, 0))
+-        Q = ungtr!('L', Am, tm)
+-        @inbounds for j in 1:N, i in 1:N
+-            Am[i, j] = Q[i, j]
++        @inbounds for i in 1:(nn - 1)
++            if u == 'U'
++                Am[i, i + 1] = em[i]
++            else
++                Am[i + 1, i] = em[i]
++            end
+         end
+-        unsafe_store!(info, Int64(0)); return
++        return
+     end
+-end
+ 
+-# ── ormtr / unmtr: apply Q from sytrd/hetrd reflectors (LAPACK dormtr/zunmtr) — direct wrap of `_ormtr!`/
+-# `_unmtr!` (eigen.jl). Only side='L' (matches those kernels' own restriction) and uplo='L'; anything else
+-# → info=-1. `{s,d}ormtr_64_(side, uplo, trans, mC, nC, A, lda, tau, C, ldc, work, lwork, info, +3 lens)`.
+-for (p, T) in (("s", Float32), ("d", Float64))
+-    @eval Base.@ccallable function $(Symbol(p, "ormtr_64_"))(
+-            side::Ptr{UInt8}, uplo::Ptr{UInt8},
+-            trans::Ptr{UInt8}, mC::Ptr{Int64}, nC::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
+-            C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
+-            ls::Clong, lu::Clong, lt::Clong
++    @eval Base.@ccallable function $(Symbol(p, gtr, "_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
++            work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64}, lu::Clong
+         )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        sd = _cabi_char(side); ul = _cabi_char(uplo); tr = _cabi_char(trans)
+-        if sd != 'L' || ul != 'L'
+-            unsafe_store!(info, Int64(-1)); return
++        u, N, ld, lw = _cabi_char(uplo), unsafe_load(n), unsafe_load(lda), unsafe_load(lwork)
++        status = _cabi_trd_status(u, N, ld, $T)
++        if status == 0 && lw != -1 && lw < max(1, N - 1)
++            status = -7
++        end
++        unsafe_store!(info, Int64(status))
++        status != 0 && return
++        unsafe_store!(work, _cabi_workspace($T, max(1, N - 1)))
++        (lw == -1 || N == 0) && return
++        nn = Int(N)
++        Am = PtrMatrix(A, nn, nn, Int(ld))
++        tm = PtrVector(tau, nn - 1)
++        if u == 'U'
++            order = nn:-1:1
++            Av = view(Am, order, order)
++            Q = $form('L', Av, view(tm, (nn - 1):-1:1))
++            copyto!(Av, Q)
++        else
++            copyto!(Am, $form('L', Am, tm))
+         end
+-        M = Int(unsafe_load(mC)); Ncol = Int(unsafe_load(nC))
+-        Am = PtrMatrix(A, M, M, Int(unsafe_load(lda)))
+-        tm = PtrVector(tau, max(M - 1, 0))
+-        Cm = PtrMatrix(C, M, Ncol, Int(unsafe_load(ldc)))
+-        _ormtr!(Am, tm, Cm; side = 'L', trans = tr)
+-        unsafe_store!(info, Int64(0)); return
++        return
+     end
+-end
+-for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
+-    @eval Base.@ccallable function $(Symbol(p, "unmtr_64_"))(
+-            side::Ptr{UInt8}, uplo::Ptr{UInt8},
+-            trans::Ptr{UInt8}, mC::Ptr{Int64}, nC::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
+-            C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
+-            ls::Clong, lu::Clong, lt::Clong
++
++    @eval Base.@ccallable function $(Symbol(p, mtr, "_64_"))(
++            side::Ptr{UInt8}, uplo::Ptr{UInt8}, trans::Ptr{UInt8}, mC::Ptr{Int64}, nC::Ptr{Int64},
++            A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T}, C::Ptr{$T}, ldc::Ptr{Int64},
++            work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64}, ls::Clong, lu::Clong, lt::Clong
+         )::Cvoid
+-        if unsafe_load(lwork) == Int64(-1)
+-            unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
+-        end
+-        sd = _cabi_char(side); ul = _cabi_char(uplo); tr = _cabi_char(trans)
+-        if sd != 'L' || ul != 'L'
+-            unsafe_store!(info, Int64(-1)); return
++        sd, ul, tr = _cabi_char(side), _cabi_char(uplo), _cabi_char(trans)
++        M, N, la, lc, lw = unsafe_load(mC), unsafe_load(nC), unsafe_load(lda), unsafe_load(ldc), unsafe_load(lwork)
++        nq, nw = sd == 'L' ? (M, N) : (N, M)
++        status = if !(sd in ('L', 'R'))
++            -1
++        elseif !(ul in ('U', 'L'))
++            -2
++        elseif !(tr in ('N', $adj))
++            -3
++        elseif !(0 <= M <= typemax(Int))
++            -4
++        elseif !(0 <= N <= typemax(Int))
++            -5
++        elseif !_cabi_matrix_fits(nq, nq, la, $T)
++            -7
++        elseif !_cabi_matrix_fits(M, N, lc, $T)
++            -10
++        elseif lw != -1 && lw < max(1, nw)
++            -12
++        else
++            0
++        end
++        unsafe_store!(info, Int64(status))
++        status != 0 && return
++        unsafe_store!(work, _cabi_workspace($T, max(1, nw)))
++        (lw == -1 || M == 0 || N == 0) && return
++        nn = Int(nq)
++        Am = PtrMatrix(A, nn, nn, Int(la))
++        tm = PtrVector(tau, nn - 1)
++        Cm = PtrMatrix(C, Int(M), Int(N), Int(lc))
++        if sd == 'R'
++            tr = tr == 'N' ? $adj : 'N'
++        end
++        Cv = sd == 'R' ? adjoint(Cm) : Cm
++        if ul == 'U'
++            order = nn:-1:1
++            $apply(view(Am, order, order), view(tm, (nn - 1):-1:1), view(Cv, order, :); trans = tr)
++        else
++            $apply(Am, tm, Cv; trans = tr)
+         end
+-        M = Int(unsafe_load(mC)); Ncol = Int(unsafe_load(nC))
+-        Am = PtrMatrix(A, M, M, Int(unsafe_load(lda)))
+-        tm = PtrVector(tau, max(M - 1, 0))
+-        Cm = PtrMatrix(C, M, Ncol, Int(unsafe_load(ldc)))
+-        _unmtr!(Am, tm, Cm; side = 'L', trans = tr)
+-        unsafe_store!(info, Int64(0)); return
++        return
+     end
+ end
+ 
+@@ -643,19 +656,6 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
+     end
+ end
+ 
+-# ── bdsqr: implicit-shift QR SVD of a bidiagonal matrix (LAPACK dbdsqr/sbdsqr) — REAL ONLY (complex
+-# cbdsqr_/zbdsqr_ need a complex-accumulator Givens apply that doesn't exist yet; left as a documented
+-# gap, see lbt_forward_tests.jl / task notes). Built on `bdsqr!` (svd.jl, Float64, ALWAYS treats `e` as
+-# the SUPERdiagonal). `ncc` (the extra `C` operand, `C:=Qᴴ·C`) is NOT supported — ncc≠0 → info=-1
+-# (callers needing it should use the direct bdsqr!(d,e,U,Vt) 3-matrix form with ncc=0, which is what
+-# Julia's own SVD path and this shim both exercise).
+-#
+-# `uplo='L'` (e = SUBdiagonal): B's SVD comes from Bᵀ's (same d,e, e now Bᵀ's superdiagonal) —
+-# B=U·Σ·Vᵀ ⟺ Bᵀ=V·Σ·Uᵀ, so B's LEFT vectors accumulate where Bᵀ's RIGHT-vector slot would and vice
+-# versa — SWAP which scratch (direct-U vs transposed-Vt) feeds which argument position of the
+-# (always-"upper") `bdsqr!` core call. `Vt` (ABI, n×ncvt, rows=n) holds VT := Pᵀ·VT (a ROW-rotation);
+-# `bdsqr!`'s own accumulator is COLUMN-rotate, so `Vt` is transposed in/out of a scratch. `U` (ABI,
+-# nru×n) needs no transpose (`U:=U·Q` is already a natural column-rotation, matching `bdsqr!` directly).
+ @inline function _bdsqr_wrap!(uplo::Char, d::AbstractVector{Float64}, e::AbstractVector{Float64}, Uacc, Vtacc)
+     n = length(d)
+     Vscr = isnothing(Vtacc) ? nothing : Matrix{Float64}(undef, size(Vtacc, 2), n)
+@@ -678,56 +678,50 @@ end
+ end
+ for (p, T) in (("s", Float32), ("d", Float64))
+     @eval Base.@ccallable function $(Symbol(p, "bdsqr_64_"))(
+-            uplo::Ptr{UInt8}, n::Ptr{Int64},
+-            ncvt::Ptr{Int64}, nru::Ptr{Int64}, ncc::Ptr{Int64}, d::Ptr{$T}, e::Ptr{$T}, Vt::Ptr{$T},
+-            ldvt::Ptr{Int64}, U::Ptr{$T}, ldu::Ptr{Int64}, C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T},
+-            info::Ptr{Int64}, lu::Clong
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, ncvt::Ptr{Int64}, nru::Ptr{Int64}, ncc::Ptr{Int64},
++            d::Ptr{$T}, e::Ptr{$T}, Vt::Ptr{$T}, ldvt::Ptr{Int64}, U::Ptr{$T}, ldu::Ptr{Int64},
++            C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, info::Ptr{Int64}, lu::Clong
+         )::Cvoid
+-        if Int(unsafe_load(ncc)) != 0
+-            unsafe_store!(info, Int64(-5)); return
+-        end
+-        ul = _cabi_char(uplo)
+-        N = Int(unsafe_load(n)); NCVT = Int(unsafe_load(ncvt)); NRU = Int(unsafe_load(nru))
+-        dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
+-        df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))
+-        @inbounds for i in 1:N
+-            df[i] = Float64(dm[i])
+-        end
+-        @inbounds for i in 1:max(N - 1, 0)
+-            ef[i] = Float64(em[i])
+-        end
+-        Uacc = NRU > 0 ? Matrix{Float64}(undef, NRU, N) : nothing
+-        Vtf = NCVT > 0 ? Matrix{Float64}(undef, N, NCVT) : nothing
+-        Um0 = NRU > 0 ? PtrMatrix(U, NRU, N, Int(unsafe_load(ldu))) : nothing
+-        Vtm0 = NCVT > 0 ? PtrMatrix(Vt, N, NCVT, Int(unsafe_load(ldvt))) : nothing
+-        NRU > 0 && (
+-            @inbounds for j in 1:N, i in 1:NRU
+-                Uacc[i, j] = Float64(Um0[i, j])
+-            end
+-        )
+-        NCVT > 0 && (
+-            @inbounds for j in 1:NCVT, i in 1:N
+-                Vtf[i, j] = Float64(Vtm0[i, j])
+-            end
+-        )
+-        _bdsqr_wrap!(ul, df, ef, Uacc, Vtf)
+-        NRU > 0 && (
+-            @inbounds for j in 1:N, i in 1:NRU
+-                Um0[i, j] = $T(Uacc[i, j])
+-            end
+-        )
+-        NCVT > 0 && (
+-            @inbounds for j in 1:NCVT, i in 1:N
+-                Vtm0[i, j] = $T(Vtf[i, j])
+-            end
+-        )
+-        @inbounds for i in 1:N
+-            dm[i] = $T(df[i])
+-        end
+-        unsafe_store!(info, Int64(0)); return
++        _cabi_bdsqr!(uplo, n, ncvt, nru, ncc, d, e, Vt, ldvt, U, ldu, C, ldc, info)
++        return
+     end
+ end
+ 
++function _cabi_bdsqr!(uplo, n, ncvt, nru, ncc, d::Ptr{R}, e::Ptr{R},
++        Vt::Ptr{T}, ldvt, U::Ptr{T}, ldu, C::Ptr{T}, ldc, info) where {T,R}
++    ul = _cabi_char(uplo)
++    N, NV, NU, NC = unsafe_load(n), unsafe_load(ncvt), unsafe_load(nru), unsafe_load(ncc)
++    lv, lu, lc = unsafe_load(ldvt), unsafe_load(ldu), unsafe_load(ldc)
++    status = if !(ul in ('U', 'L'))
++        -1
++    elseif !(0 <= N <= typemax(Int) ÷ sizeof(R))
++        -2
++    elseif !(0 <= NV <= typemax(Int))
++        -3
++    elseif !(0 <= NU <= typemax(Int))
++        -4
++    elseif !(0 <= NC <= typemax(Int))
++        -5
++    elseif !_cabi_matrix_fits(NV == 0 ? Int64(0) : N, NV, lv, T)
++        -9
++    elseif !_cabi_matrix_fits(NU, N, lu, T)
++        -11
++    elseif !_cabi_matrix_fits(NC == 0 ? Int64(0) : N, NC, lc, T)
++        -13
++    else
++        0
++    end
++    unsafe_store!(info, Int64(status))
++    (status != 0 || N == 0) && return
++    nn = Int(N)
++    dv, ev = PtrVector(d, nn), PtrVector(e, nn - 1)
++    vv = PtrMatrix(Vt, nn, Int(NV), Int(lv))
++    uv = PtrMatrix(U, Int(NU), nn, Int(lu))
++    cv = PtrMatrix(C, nn, Int(NC), Int(lc))
++    bdsqr!(ul, dv, ev, vv, uv, cv)
++    return
++end
++
+ # ── bdsdc: divide-and-conquer bidiagonal SVD (LAPACK dbdsdc/sbdsdc, REAL only — no complex variant in
+ # reference LAPACK). Only compq∈{'N' values-only,'I' full vectors} — compq='P' (compact packed form) is
+ # barely-supported even in Base's OWN wrapper (`@warn "COMPQ='P' is not tested"`); unsupported → info=-2.
+diff --git a/src/cabi/cabi_lapack3.jl b/src/cabi/cabi_lapack3.jl
+index e5e5c241c..8b60f4945 100644
+--- a/src/cabi/cabi_lapack3.jl
++++ b/src/cabi/cabi_lapack3.jl
+@@ -255,14 +255,8 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
+             ldvt::Ptr{Int64}, U::Ptr{$T}, ldu::Ptr{Int64}, C::Ptr{$T}, ldc::Ptr{Int64},
+             rwork::Ptr{$Tr}, info::Ptr{Int64}, lu::Clong
+         )::Cvoid
+-        N = Int(unsafe_load(n))
+-        NCVT = Int(unsafe_load(ncvt)); NRU = Int(unsafe_load(nru)); NCC = Int(unsafe_load(ncc))
+-        dv = PtrVector(d, N); ev = PtrVector(e, max(N - 1, 0))
+-        Vtm = PtrMatrix(Vt, N, NCVT, Int(unsafe_load(ldvt)))
+-        Um = PtrMatrix(U, NRU, N, Int(unsafe_load(ldu)))
+-        Cm = PtrMatrix(C, N, NCC, Int(unsafe_load(ldc)))
+-        bdsqr!(_cabi_char(uplo), dv, ev, Vtm, Um, Cm)
+-        unsafe_store!(info, Int64(0)); return
++        _cabi_bdsqr!(uplo, n, ncvt, nru, ncc, d, e, Vt, ldvt, U, ldu, C, ldc, info)
++        return
+     end
+ end
+ 
+diff --git a/src/cabi/cabi_rook.jl b/src/cabi/cabi_rook.jl
+new file mode 100644
+index 000000000..18205e594
+--- /dev/null
++++ b/src/cabi/cabi_rook.jl
+@@ -0,0 +1,134 @@
++@inline function _cabi_rook_views(A::Ptr{T}, piv, n, lda, upper) where {T}
++    N = Int(n)
++    order = upper ? (N:-1:1) : (1:N)
++    return view(PtrMatrix(A, N, N, Int(lda)), order, order), view(PtrVector(piv, N), order), order
++end
++
++@inline function _cabi_rook_validate(::Type{T}, u, n, ld, ni, ldi) where {T}
++    u in ('U', 'L') || return -1
++    0 <= n <= typemax(Int) ÷ sizeof(Int64) || return -ni
++    _cabi_matrix_fits(n, n, ld, T) || return -ldi
++    return 0
++end
++
++for (p, T, stem, herm) in (
++        ("s", Float32, "sy", false), ("d", Float64, "sy", false),
++        ("c", ComplexF32, "sy", false), ("z", ComplexF64, "sy", false),
++        ("c", ComplexF32, "he", true), ("z", ComplexF64, "he", true),
++    )
++    @eval Base.@ccallable function $(Symbol(p, stem, "trf_rook_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, piv::Ptr{Int64},
++            work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64}, len::Clong
++        )::Cvoid
++        u, N, ld, lw = _cabi_char(uplo), unsafe_load(n), unsafe_load(lda), unsafe_load(lwork)
++        status = _cabi_rook_validate($T, u, N, ld, 2, 4)
++        if status == 0
++            if lw < 1 && lw != -1
++                status = -7
++            else
++                unsafe_store!(work, one($T))
++                if lw != -1 && N > 0
++                    Av, pv, _ = _cabi_rook_views(A, piv, N, ld, u == 'U')
++                    status = _rook_factor!(Av, pv, u == 'U', $herm)
++                end
++            end
++        end
++        unsafe_store!(info, Int64(status))
++        return
++    end
++
++    @eval Base.@ccallable function $(Symbol(p, stem, "trs_rook_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, nrhs::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
++            piv::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, info::Ptr{Int64}, len::Clong
++        )::Cvoid
++        u, N, rhs = _cabi_char(uplo), unsafe_load(n), unsafe_load(nrhs)
++        la, lb = unsafe_load(lda), unsafe_load(ldb)
++        status = _cabi_rook_validate($T, u, N, la, 2, 5)
++        if (status == 0 || status == -5) && !(0 <= rhs <= typemax(Int))
++            status = -3
++        elseif status == 0 && !_cabi_matrix_fits(N, rhs, lb, $T)
++            status = -8
++        end
++        if status == 0 && N > 0 && rhs > 0
++            Av, pv, order = _cabi_rook_views(A, piv, N, la, u == 'U')
++            if _rook_valid_pivots(pv, Int(N), u == 'U')
++                Bv = view(PtrMatrix(B, Int(N), Int(rhs), Int(lb)), order, :)
++                _rook_solve!(Av, pv, Bv, u == 'U', $herm)
++            else
++                status = -6
++            end
++        end
++        unsafe_store!(info, Int64(status))
++        return
++    end
++
++    @eval Base.@ccallable function $(Symbol(p, stem, "tri_rook_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, piv::Ptr{Int64},
++            work::Ptr{$T}, info::Ptr{Int64}, len::Clong
++        )::Cvoid
++        u, N, ld = _cabi_char(uplo), unsafe_load(n), unsafe_load(lda)
++        status = _cabi_rook_validate($T, u, N, ld, 2, 4)
++        if status == 0 && N > 0
++            Av, pv, _ = _cabi_rook_views(A, piv, N, ld, u == 'U')
++            status = if _rook_valid_pivots(pv, Int(N), u == 'U')
++                _rook_inverse!(Av, pv, PtrVector(work, Int(N)), u == 'U', $herm)
++            else
++                -5
++            end
++        end
++        unsafe_store!(info, Int64(status))
++        return
++    end
++
++    @eval Base.@ccallable function $(Symbol(p, stem, "sv_rook_64_"))(
++            uplo::Ptr{UInt8}, n::Ptr{Int64}, nrhs::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
++            piv::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64},
++            info::Ptr{Int64}, len::Clong
++        )::Cvoid
++        u, N, rhs = _cabi_char(uplo), unsafe_load(n), unsafe_load(nrhs)
++        la, lb, lw = unsafe_load(lda), unsafe_load(ldb), unsafe_load(lwork)
++        status = _cabi_rook_validate($T, u, N, la, 2, 5)
++        if (status == 0 || status == -5) && !(0 <= rhs <= typemax(Int))
++            status = -3
++        elseif status == 0 && !_cabi_matrix_fits(N, rhs, lb, $T)
++            status = -8
++        elseif status == 0 && lw < 1 && lw != -1
++            status = -10
++        end
++        if status == 0
++            unsafe_store!(work, one($T))
++            if lw != -1 && N > 0
++                Av, pv, order = _cabi_rook_views(A, piv, N, la, u == 'U')
++                status = _rook_factor!(Av, pv, u == 'U', $herm)
++                if status == 0 && rhs > 0
++                    Bv = view(PtrMatrix(B, Int(N), Int(rhs), Int(lb)), order, :)
++                    _rook_solve!(Av, pv, Bv, u == 'U', $herm)
++                end
++            end
++        end
++        unsafe_store!(info, Int64(status))
++        return
++    end
++end
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    @eval Base.@ccallable function $(Symbol(p, "syconvf_rook_64_"))(
++            uplo::Ptr{UInt8}, way::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
++            E::Ptr{$T}, piv::Ptr{Int64}, info::Ptr{Int64}, lu::Clong, lw::Clong
++        )::Cvoid
++        u, w, N, ld = _cabi_char(uplo), _cabi_char(way), unsafe_load(n), unsafe_load(lda)
++        status = _cabi_rook_validate($T, u, N, ld, 3, 5)
++        if status != -1 && !(w in ('C', 'R'))
++            status = -2
++        elseif status == 0 && N > 0
++            Av, pv, order = _cabi_rook_views(A, piv, N, ld, u == 'U')
++            if _rook_valid_pivots(pv, Int(N), u == 'U')
++                _rook_convert!(Av, pv, view(PtrVector(E, Int(N)), order), u == 'U', w == 'C')
++            else
++                status = -7
++            end
++        end
++        unsafe_store!(info, Int64(status))
++        return
++    end
++end
+diff --git a/src/cabi/cabi_trevc3.jl b/src/cabi/cabi_trevc3.jl
+new file mode 100644
+index 000000000..4f8aeaf66
+--- /dev/null
++++ b/src/cabi/cabi_trevc3.jl
+@@ -0,0 +1,68 @@
++function _cabi_trevc3!(
++        side, how, select, n, tp::Ptr{S}, ldt, vl::Ptr{S}, ldvl, vr::Ptr{S}, ldvr, mm, m,
++        work::Ptr{S}, lwork, rwork::Ptr{R}, lrwork,
++    ) where {S,R}
++    left = side in ('L', 'B')
++    right = side in ('R', 'B')
++    complex_input = S <: Complex
++    query = lwork == -1 || (complex_input && lrwork == -1)
++    lanes = complex_input ? 2 : 3
++    status = if !(left || right)
++        -1
++    elseif !(how in ('A', 'B', 'S'))
++        -2
++    elseif !(0 <= n <= typemax(Int) ÷ (lanes * sizeof(S)))
++        -4
++    elseif !_cabi_matrix_fits(n, n, ldt, S)
++        -6
++    elseif !_cabi_matrix_fits(left ? n : Int64(0), Int64(0), ldvl, S)
++        -8
++    elseif !_cabi_matrix_fits(right ? n : Int64(0), Int64(0), ldvr, S)
++        -10
++    else
++        0
++    end
++    status != 0 && return status
++    required = max(1, lanes * n)
++    unsafe_store!(work, _cabi_workspace(S, required))
++    complex_input && unsafe_store!(rwork, _cabi_workspace(R, max(1, n)))
++    !complex_input && !query && lwork < required && return -14
++
++    N = Int(n)
++    T = PtrMatrix(tp, N, N, Int(ldt))
++    selected = how == 'S' ? PtrVector(select, N) : nothing
++    columns = selected === nothing ? N : _trevc3_count!(T, selected)
++    unsafe_store!(m, Int64(columns))
++    mm >= columns || return -11
++    !query && lwork < required && return -14
++    complex_input && !query && lrwork < max(1, n) && return -16
++    query && return 0
++    columns == 0 && return 0
++
++    left && !_cabi_matrix_fits(n, Int64(columns), ldvl, S) && return -8
++    right && !_cabi_matrix_fits(n, Int64(columns), ldvr, S) && return -10
++    over = how == 'B'
++    left && _trevc3_side!(over, true, T, PtrMatrix(vl, N, columns, Int(ldvl)), selected, columns)
++    right && _trevc3_side!(over, false, T, PtrMatrix(vr, N, columns, Int(ldvr)), selected, columns)
++    return 0
++end
++
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    R = real(T)
++    extras = T <: Complex ? [:(rwork::Ptr{$R}), :(lrwork::Ptr{Int64})] : Expr[]
++    rargs = T <: Complex ? [:rwork, :(unsafe_load(lrwork))] : [:(Ptr{$R}(C_NULL)), :0]
++    @eval Base.@ccallable function $(Symbol(p, "trevc3_64_"))(
++            side::Ptr{UInt8}, how::Ptr{UInt8}, select::Ptr{Int64}, n::Ptr{Int64},
++            Tm::Ptr{$T}, ldt::Ptr{Int64}, vl::Ptr{$T}, ldvl::Ptr{Int64},
++            vr::Ptr{$T}, ldvr::Ptr{Int64}, mm::Ptr{Int64}, m::Ptr{Int64}, work::Ptr{$T},
++            lwork::Ptr{Int64}, $(extras...), info::Ptr{Int64}, ls::Clong, lh::Clong
++        )::Cvoid
++        status = _cabi_trevc3!(
++            _cabi_char(side), _cabi_char(how), select, unsafe_load(n), Tm, unsafe_load(ldt),
++            vl, unsafe_load(ldvl), vr, unsafe_load(ldvr), unsafe_load(mm), m,
++            work, unsafe_load(lwork), $(rargs...)
++        )
++        unsafe_store!(info, Int64(status))
++        return
++    end
++end
+diff --git a/src/cabi/cabi_wy.jl b/src/cabi/cabi_wy.jl
+new file mode 100644
+index 000000000..aba329de4
+--- /dev/null
++++ b/src/cabi/cabi_wy.jl
+@@ -0,0 +1,23 @@
++for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++    @eval Base.@ccallable function $(Symbol(p, "geqrt3_64_"))(
++            m::Ptr{Int64}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
++            Tm::Ptr{$T}, ldt::Ptr{Int64}, info::Ptr{Int64}
++        )::Cvoid
++        M, N, la, lt = unsafe_load(m), unsafe_load(n), unsafe_load(lda), unsafe_load(ldt)
++        status = if N < 0
++            -2
++        elseif !(N <= M <= typemax(Int))
++            -1
++        elseif !_cabi_matrix_fits(M, N, la, $T)
++            -4
++        elseif !_cabi_matrix_fits(N, N, lt, $T)
++            -6
++        else
++            0
++        end
++        unsafe_store!(info, Int64(status))
++        (status != 0 || N == 0) && return
++        _geqrt3!(PtrMatrix(A, Int(M), Int(N), Int(la)), PtrMatrix(Tm, Int(N), Int(N), Int(lt)))
++        return
++    end
++end
+diff --git a/src/lapack/geqrt3.jl b/src/lapack/geqrt3.jl
+new file mode 100644
+index 000000000..1b8a89e01
+--- /dev/null
++++ b/src/lapack/geqrt3.jl
+@@ -0,0 +1,68 @@
++function _geqrt3!(A::AbstractMatrix{S}, T::AbstractMatrix{S}) where {S}
++    m, n = size(A)
++    if n == 1
++        beta, tau = _larfg!(view(A, :, 1))
++        A[1, 1] = beta
++        T[1, 1] = tau
++        return
++    end
++    n == 0 && return
++
++    p = n ÷ 2
++    left = 1:p
++    right = (p + 1):n
++    _geqrt3!(view(A, :, left), view(T, left, left))
++
++    # T₁₂ temporarily holds T₁ᴴ V₁ᴴ A₂.
++    @inbounds for j in right
++        for i in left
++            x = A[i, j]
++            for k in (i + 1):m
++                x += conj(A[k, i]) * A[k, j]
++            end
++            T[i, j] = x
++        end
++        for i in p:-1:1
++            x = zero(S)
++            for k in 1:i
++                x += conj(T[k, i]) * T[k, j]
++            end
++            T[i, j] = x
++        end
++        for k in left
++            x = T[k, j]
++            A[k, j] -= x
++            for i in (k + 1):m
++                A[i, j] -= A[i, k] * x
++            end
++        end
++    end
++
++    _geqrt3!(view(A, (p + 1):m, right), view(T, right, right))
++
++    # T₁₂ = −T₁ (V₁ᴴ V₂) T₂.
++    @inbounds for j in right
++        for i in left
++            x = conj(A[j, i])
++            for k in (j + 1):m
++                x += conj(A[k, i]) * A[k, j]
++            end
++            T[i, j] = x
++        end
++        for i in left
++            x = zero(S)
++            for k in i:p
++                x += T[i, k] * T[k, j]
++            end
++            T[i, j] = -x
++        end
++    end
++    @inbounds for j in n:-1:(p + 1), i in left
++        x = zero(S)
++        for k in (p + 1):j
++            x += T[i, k] * T[k, j]
++        end
++        T[i, j] = x
++    end
++    return
++end
+diff --git a/src/lapack/rook.jl b/src/lapack/rook.jl
+new file mode 100644
+index 000000000..a5ece8318
+--- /dev/null
++++ b/src/lapack/rook.jl
+@@ -0,0 +1,265 @@
++@inline _rook_index(i, n, upper) = upper ? n - i + 1 : i
++@inline _rook_conj(x, herm) = herm ? conj(x) : x
++@inline _rook_diag(x, herm) = herm ? oftype(x, real(x)) : x
++
++@inline function _rook_entry(A, i, j, herm)
++    return i >= j ? A[i, j] : _rook_conj(A[j, i], herm)
++end
++
++function _rook_swap!(A, a, b, first, herm)
++    a == b && return
++    lo, hi = minmax(a, b)
++    @inbounds begin
++        for j in first:(lo - 1)
++            A[lo, j], A[hi, j] = A[hi, j], A[lo, j]
++        end
++        for j in (lo + 1):(hi - 1)
++            A[j, lo], A[hi, j] = _rook_conj(A[hi, j], herm), _rook_conj(A[j, lo], herm)
++        end
++        for j in (hi + 1):size(A, 1)
++            A[j, lo], A[j, hi] = A[j, hi], A[j, lo]
++        end
++        A[hi, lo] = _rook_conj(A[hi, lo], herm)
++        A[lo, lo], A[hi, hi] = A[hi, hi], A[lo, lo]
++    end
++    return
++end
++
++function _rook_pivot(A, k, upper, herm)
++    n = size(A, 1)
++    alpha = real(eltype(A))(_BK_ALPHA)
++    p = k
++    q = k
++    colmax = zero(alpha)
++    @inbounds for i in (upper ? (n:-1:(k + 1)) : ((k + 1):n))
++        x = _bk_cabs1(A[i, k])
++        if x > colmax
++            colmax, q = x, i
++        end
++    end
++    @inbounds diagonal = _bk_cabs1(_rook_diag(A[k, k], herm))
++    iszero(max(diagonal, colmax)) && return k, k, 0
++    !(diagonal < alpha * colmax) && return k, k, 1
++
++    @inbounds while true
++        jmax, rowmax = p, zero(alpha)
++        before = upper ? ((q - 1):-1:k) : (k:(q - 1))
++        after = upper ? (n:-1:(q + 1)) : ((q + 1):n)
++        for indices in (before, after)
++            for j in indices
++                x = _bk_cabs1(_rook_entry(A, j, q, herm))
++                if x > rowmax
++                    jmax, rowmax = j, x
++                end
++            end
++        end
++        diagonal = _bk_cabs1(_rook_diag(A[q, q], herm))
++        !(diagonal < alpha * rowmax) && return k, q, 1
++        (jmax == p || rowmax <= colmax) && return p, q, 2
++        p, q, colmax = q, jmax, rowmax
++    end
++end
++
++@inline function _rook_block(a, b, d, herm)
++    scale = abs(b)
++    aa, bb, dd = a / scale, b / scale, d / scale
++    cc = _rook_conj(bb, herm)
++    return aa, bb, cc, dd, aa * dd - bb * cc, scale
++end
++
++@inline function _rook_solve2(block, x, y)
++    a, b, c, d, det, scale = block
++    xx, yy = x / scale, y / scale
++    return (d * xx - c * yy) / det, (a * yy - b * xx) / det
++end
++
++function _rook_factor!(A, piv, upper, herm)
++    n = size(A, 1)
++    info = 0
++    k = 1
++    @inbounds while k <= n
++        p, q, width = _rook_pivot(A, k, upper, herm)
++        if width == 0
++            iszero(info) && (info = _rook_index(k, n, upper))
++            A[k, k] = _rook_diag(A[k, k], herm)
++            piv[k] = _rook_index(k, n, upper)
++            k += 1
++            continue
++        end
++        if width == 1
++            _rook_swap!(A, k, q, k, herm)
++            d = A[k, k] = _rook_diag(A[k, k], herm)
++            for j in (k + 1):n
++                x = A[j, k] / d
++                for i in j:n
++                    A[i, j] -= A[i, k] * _rook_conj(x, herm)
++                end
++                A[j, k] = x
++            end
++            piv[k] = _rook_index(q, n, upper)
++        else
++            _rook_swap!(A, k, p, k, herm)
++            _rook_swap!(A, k + 1, q, k, herm)
++            a = A[k, k] = _rook_diag(A[k, k], herm)
++            d = A[k + 1, k + 1] = _rook_diag(A[k + 1, k + 1], herm)
++            block = _rook_block(a, _rook_conj(A[k + 1, k], herm), d, herm)
++            for j in (k + 2):n
++                x, y = _rook_solve2(block, A[j, k], A[j, k + 1])
++                for i in j:n
++                    A[i, j] -= A[i, k] * _rook_conj(x, herm) + A[i, k + 1] * _rook_conj(y, herm)
++                end
++                A[j, k], A[j, k + 1] = x, y
++            end
++            piv[k] = -_rook_index(p, n, upper)
++            piv[k + 1] = -_rook_index(q, n, upper)
++        end
++        k += width
++    end
++    return info
++end
++
++function _rook_valid_pivots(piv, n, upper)
++    k = 1
++    @inbounds while k <= n
++        p = piv[k]
++        -n <= p <= n && p != 0 || return false
++        _rook_index(abs(Int(p)), n, upper) >= k || return false
++        if p < 0
++            k < n || return false
++            q = piv[k + 1]
++            -n <= q < 0 || return false
++            _rook_index(-Int(q), n, upper) > k || return false
++            k += 1
++        end
++        k += 1
++    end
++    return true
++end
++
++@inline _rook_target(piv, k, n, upper) = _rook_index(abs(Int(piv[k])), n, upper)
++
++@inline function _rook_rowswap!(A, a, b, cols)
++    a == b && return
++    @inbounds for j in cols
++        A[a, j], A[b, j] = A[b, j], A[a, j]
++    end
++    return
++end
++
++function _rook_solve!(A, piv, B, upper, herm)
++    n, nrhs = size(B)
++    cols = 1:nrhs
++    k = 1
++    @inbounds while k <= n
++        pair = piv[k] < 0
++        last = pair ? k + 1 : k
++        for j in k:last
++            _rook_rowswap!(B, j, _rook_target(piv, j, n, upper), cols)
++        end
++        for j in cols, c in k:last, i in (last + 1):n
++            B[i, j] -= A[i, c] * B[c, j]
++        end
++        if pair
++            block = _rook_block(A[k, k], A[last, k], A[last, last], herm)
++            for j in cols
++                B[k, j], B[last, j] = _rook_solve2(block, B[k, j], B[last, j])
++            end
++        else
++            for j in cols
++                B[k, j] /= A[k, k]
++            end
++        end
++        k = last + 1
++    end
++    k = n
++    @inbounds while k >= 1
++        first = piv[k] < 0 ? k - 1 : k
++        for j in cols, c in first:k, i in (k + 1):n
++            B[c, j] -= _rook_conj(A[i, c], herm) * B[i, j]
++        end
++        for j in k:-1:first
++            _rook_rowswap!(B, j, _rook_target(piv, j, n, upper), cols)
++        end
++        k = first - 1
++    end
++    return
++end
++
++function _rook_invcol!(A, work, k, first, herm)
++    n = size(A, 1)
++    @inbounds for i in first:n
++        work[i] = A[i, k]
++    end
++    dot = zero(eltype(A))
++    @inbounds for i in first:n
++        x = zero(eltype(A))
++        for j in first:n
++            x -= _rook_entry(A, i, j, herm) * work[j]
++        end
++        A[i, k] = x
++        dot += _rook_conj(work[i], herm) * x
++    end
++    return dot
++end
++
++function _rook_inverse!(A, piv, work, upper, herm)
++    n = size(A, 1)
++    @inbounds for i in n:-1:1
++        piv[i] > 0 && iszero(A[i, i]) && return _rook_index(i, n, upper)
++    end
++    k = n
++    @inbounds while k >= 1
++        if piv[k] > 0
++            d = inv(A[k, k]) - _rook_invcol!(A, work, k, k + 1, herm)
++            A[k, k] = _rook_diag(d, herm)
++            _rook_swap!(A, k, _rook_target(piv, k, n, upper), k, herm)
++            k -= 1
++        else
++            j = k - 1
++            a, b, _, d, det, scale = _rook_block(A[j, j], A[k, j], A[k, k], herm)
++            A[k, k] = _rook_diag((a / det) / scale - _rook_invcol!(A, work, k, k + 1, herm), herm)
++            cross = (-b / det) / scale
++            for i in (k + 1):n
++                cross -= _rook_conj(A[i, k], herm) * A[i, j]
++            end
++            A[k, j] = cross
++            A[j, j] = _rook_diag((d / det) / scale - _rook_invcol!(A, work, j, k + 1, herm), herm)
++            _rook_swap!(A, k, _rook_target(piv, k, n, upper), j, herm)
++            _rook_swap!(A, j, _rook_target(piv, j, n, upper), j, herm)
++            k -= 2
++        end
++    end
++    return 0
++end
++
++function _rook_convert!(A, piv, E, upper, convert)
++    n = size(A, 1)
++    if convert
++        fill!(E, zero(eltype(E)))
++        k = 1
++        @inbounds while k <= n
++            pair = piv[k] < 0
++            last = pair ? k + 1 : k
++            if pair
++                E[k] = A[last, k]
++                A[last, k] = zero(eltype(A))
++            end
++            for j in k:last
++                _rook_rowswap!(A, j, _rook_target(piv, j, n, upper), 1:(k - 1))
++            end
++            k = last + 1
++        end
++    else
++        k = n
++        @inbounds while k >= 1
++            pair = piv[k] < 0
++            first = pair ? k - 1 : k
++            for j in k:-1:first
++                _rook_rowswap!(A, j, _rook_target(piv, j, n, upper), 1:(first - 1))
++            end
++            pair && (A[k, first] = E[first])
++            k = first - 1
++        end
++    end
++    return
++end
+diff --git a/src/lapack/svd.jl b/src/lapack/svd.jl
+index 4e242e0b7..aa3df36f8 100644
+--- a/src/lapack/svd.jl
++++ b/src/lapack/svd.jl
+@@ -1200,14 +1200,13 @@ end
+     return M
+ end
+ 
+-# bdsqr!(uplo, d, e, Vt, U, C) — the {c,z}bdsqr_64_ entry. d,e REAL; Vt (n×ncvt), U (nru×n), C (n×ncc)
+-# COMPLEX, any may be empty (rotations no-op). On exit d holds σ (≥0, DESCENDING), e destroyed; with
++# The bidiagonal is real. Vt, U and C may be real or complex, and empty accumulators are permitted. On exit d holds σ (≥0, DESCENDING), e destroyed; with
+ # Vt=U=C=I on entry, B₀ = U·Diagonal(d)·Vt. Returns (d, Vt, U, C).
+ function bdsqr!(
+         uplo::AbstractChar, d::AbstractVector{R}, e::AbstractVector{R},
+-        Vt::AbstractMatrix{Complex{R}}, U::AbstractMatrix{Complex{R}},
+-        C::AbstractMatrix{Complex{R}}
+-    ) where {R <: AbstractFloat}
++        Vt::AbstractMatrix{T}, U::AbstractMatrix{T},
++        C::AbstractMatrix{T}
++    ) where {R <: AbstractFloat, T <: Union{R,Complex{R}}}
+     Base.require_one_based_indexing(d, e, Vt, U, C)
+     n = length(d)
+     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("bdsqr!: uplo must be 'U' or 'L'"))
+@@ -1253,13 +1252,14 @@ function bdsqr!(
+     end
+     sminoa /= sqrt(R(n))
+     maxitr = 6
+-    thresh = max(tol * sminoa, R(maxitr * n) * (R(n) * unfl))
+-    maxit = maxitr * n * n
++    thresh = max(tol * sminoa, (R(maxitr) * R(n)) * (R(n) * unfl))
+     iter = 0
++    sweeps = 0
++    cycles = 0
+     oldll = -1; oldm = -1; idir = 0
+     m = n
+     while m > 1
+-        iter > maxit && error("bdsqr!: the QR iteration failed to converge")
++        cycles >= maxitr && error("bdsqr!: the QR iteration failed to converge")
+         smax_b = abs(@inbounds d[m]); ll = 0; split = false
+         @inbounds for lll in 1:(m - 1)
+             llc = m - lll; abse = abs(e[llc])
+@@ -1326,6 +1326,14 @@ function bdsqr!(
+             sll > zero(R) && (shift / sll)^2 < epsv && (shift = zero(R))
+         end
+         iter += m - ll
++        if iter >= n
++            sweeps += 1
++            iter -= n
++            if sweeps == n
++                cycles += 1
++                sweeps = 0
++            end
++        end
+         if shift == zero(R)
+             if idir == 1
+                 cs = one(R); oldcs = one(R); sn = zero(R); oldsn = zero(R)
+@@ -1919,12 +1927,16 @@ function gesvd!(
+     m, n = size(A)
+     ws = _svdws(T)
+     if m < n
+-        At = Matrix{T}(undef, n, m); _svd_ctranspose!(At, A)     # At = Aᴴ (tall, n>m)
+-        nU = (full_v && n > m) ? n : m
+-        Usc = Matrix{T}(undef, n, nU); Vtsc = Matrix{T}(undef, m, m)
+-        _zgesvd_core!(At, Usc, S, Vtsc, ws; full_u = full_v)
+-        _svd_ctranspose!(U, Vtsc)                                # U(A) = V̄ = (V̄ᴴ)ᴴ  (m×m)
+-        _svd_ctranspose!(Vt, Usc)                                # Vt(A) = Ūᴴ  (nU×n)
++        nU = full_v ? n : m
++        @scope arn begin
++            At = borrow!(arn, T, n, m)
++            Usc = borrow!(arn, T, n, nU)
++            Vtsc = borrow!(arn, T, m, m)
++            _svd_ctranspose!(At, A)
++            _zgesvd_core!(At, Usc, S, Vtsc, ws; full_u = full_v)
++            _svd_ctranspose!(U, Vtsc)
++            _svd_ctranspose!(Vt, Usc)
++        end
+         return U, S, Vt
+     end
+     _zgesvd_core!(A, U, S, Vt, ws; full_u = full_u)
+diff --git a/src/lapack/trevc.jl b/src/lapack/trevc.jl
+index 6be3d321c..0f58556b6 100644
+--- a/src/lapack/trevc.jl
++++ b/src/lapack/trevc.jl
+@@ -263,7 +263,8 @@ end
+ end
+ 
+ # ── DTREVC right eigenvectors (Reference-LAPACK verbatim), REAL quasi-triangular T ────────────────────
+-function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R}) where {R <: Real}
++function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R},
++        selected = nothing, count = size(T, 1), left = false) where {R <: Real}
+     ZERO = zero(R); ONE = one(R)
+     n = size(T, 1)
+     n == 0 && return VR
+@@ -293,7 +294,7 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
+             cnorm[j] += abs(T[i, j])
+         end
+         ip = 0
+-        is = n
++        is = count
+         ki = n
+         @inbounds while ki >= 1
+             skip = false
+@@ -304,6 +305,10 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
+                     ip = -1
+                 end
+             end
++            if !skip && selected !== nothing
++                column = left ? n - ki + 1 : (ip == -1 ? ki - 1 : ki)
++                skip = iszero(selected[column])
++            end
+             if !skip
+                 wr = T[ki, ki]; wi = ZERO
+                 ip != 0 && (wi = sqrt(abs(T[ki, ki - 1])) * sqrt(abs(T[ki - 1, ki])))
+@@ -548,7 +553,8 @@ end
+ # ── ZTREVC right eigenvectors, COMPLEX triangular T ───────────────────────────────────────────────────
+ # Guarded back-substitution of (T(1:ki-1,1:ki-1) − T(ki,ki))·x = −T(1:ki-1,ki), with the diagonal
+ # perturbed to SMIN when a difference underflows (the ztrevc correctness guard for clustered spectra).
+-function _ztrevc_right!(over::Bool, T::AbstractMatrix{C}, VR::AbstractMatrix{C}) where {C <: Complex}
++function _ztrevc_right!(over::Bool, T::AbstractMatrix{C}, VR::AbstractMatrix{C},
++        selected = nothing, count = size(T, 1), left = false) where {C <: Complex}
+     R = real(C)
+     n = size(T, 1)
+     n == 0 && return VR
+@@ -575,8 +581,11 @@ function _ztrevc_right!(over::Bool, T::AbstractMatrix{C}, VR::AbstractMatrix{C})
+             end
+             cnorm[j] = s
+         end
+-        is = n
++        is = count
+         @inbounds for ki in n:-1:1
++            if selected !== nothing && iszero(selected[left ? n - ki + 1 : ki])
++                continue
++            end
+             smin = max(ulp * cabs1(T[ki, ki]), smlnum)
+             for k in 1:(ki - 1)
+                 x[k] = -T[k, ki]
+@@ -680,3 +689,61 @@ _trevc_dispatch!(over::Bool, T::AbstractMatrix{<:Real}, VR::AbstractMatrix{<:Rea
+     _dtrevc_right!(over, T, VR)
+ _trevc_dispatch!(over::Bool, T::AbstractMatrix{<:Complex}, VR::AbstractMatrix{<:Complex}) =
+     _ztrevc_right!(over, T, VR)
++
++function _trevc3_count!(T::AbstractMatrix{R}, selected) where {R <: Real}
++    count = 0
++    j, n = 1, size(T, 1)
++    @inbounds while j <= n
++        if j < n && !iszero(T[j + 1, j])
++            take = !iszero(selected[j]) || !iszero(selected[j + 1])
++            selected[j] = Int64(take)
++            selected[j + 1] = 0
++            count += 2 * take
++            j += 2
++        else
++            count += !iszero(selected[j])
++            j += 1
++        end
++    end
++    return count
++end
++
++function _trevc3_count!(::AbstractMatrix{<:Complex}, selected)
++    count = 0
++    @inbounds for i in eachindex(selected)
++        count += !iszero(selected[i])
++    end
++    return count
++end
++
++function _trevc3_side!(over, left, T::AbstractMatrix{S}, V, selected, columns) where {S}
++    n = size(T, 1)
++    kernel = S <: Real ? _dtrevc_right! : _ztrevc_right!
++    if !left
++        kernel(over, T, V, selected, columns)
++        return
++    end
++    reverse_rows = n:-1:1
++    reverse_cols = columns:-1:1
++    Tl = adjoint(view(T, reverse_rows, reverse_rows))
++    Vl = view(V, over ? (1:n) : reverse_rows, reverse_cols)
++    kernel(over, Tl, Vl, selected, columns, true)
++    if S <: Real
++        # The reversed transpose puts each real/imaginary pair in reversed column order.
++        # Left vectors satisfy Tᴴv = conj(λ)v.
++        j = k = 1
++        @inbounds while j <= n
++            pair = j < n && !iszero(T[j + 1, j])
++            if selected === nothing || !iszero(selected[j])
++                if pair
++                    for i in 1:n
++                        V[i, k], V[i, k + 1] = V[i, k + 1], -V[i, k]
++                    end
++                end
++                k += pair ? 2 : 1
++            end
++            j += pair ? 2 : 1
++        end
++    end
++    return
++end
+diff --git a/test/cabi_gap_tests.jl b/test/cabi_gap_tests.jl
+new file mode 100644
+index 000000000..a606020c9
+--- /dev/null
++++ b/test/cabi_gap_tests.jl
+@@ -0,0 +1,176 @@
++using LinearAlgebra, Libdl, PureBLAS, Test
++
++const CI = Ref{Int64}
++const CH = Ref{UInt8}
++const REFERENCE = dlopen(BLAS.libblastrampoline)
++const PROVIDER = Dict(PureBLAS._LBT_REGISTRARS)
++
++function entry(name, pure)
++    pure && return PROVIDER[name]()
++    return dlsym(REFERENCE, name * "64_")
++end
++
++for T in (Float32, Float64)
++    @eval real_dot(p, x::Vector{$T}, y, n, ix, iy) =
++        ccall(p, $T, (Int64, Ptr{$T}, Int64, Ptr{$T}, Int64), n, x, ix, y, iy)
++end
++
++function complex_dot(p, x::Vector{T}, y, n, ix, iy) where {T}
++    result = Ref{T}()
++    ccall(p, Cvoid, (Int64, Ptr{T}, Int64, Ptr{T}, Int64, Ref{T}), n, x, ix, y, iy, result)
++    return result[]
++end
++
++function abi_axpby(p, a::T, x, ix, b, y, iy) where {T}
++    n = 3
++    ccall(p, Cvoid, (CI, Ref{T}, Ptr{T}, CI, Ref{T}, Ptr{T}, CI), n, a, x, ix, b, y, iy)
++    return y
++end
++
++function abi_rot(p, x::Vector{T}, ix, y, iy, c::R, s::S) where {T,R,S}
++    ccall(p, Cvoid, (CI, Ptr{T}, CI, Ptr{T}, CI, Ref{R}, Ref{S}), 3, x, ix, y, iy, c, s)
++    return x, y
++end
++
++function abi_rank1(p, uplo, a::S, x::Vector{T}, ix, A, has_length) where {S,T}
++    n = size(A, 2)
++    if has_length
++        ccall(p, Cvoid, (CH, CI, Ref{S}, Ptr{T}, CI, Ptr{T}, CI, Clong),
++            uplo, n, a, x, ix, A, stride(A, 2), 1)
++    else
++        ccall(p, Cvoid, (CH, CI, Ref{S}, Ptr{T}, CI, Ptr{T}, CI), uplo, n, a, x, ix, A, stride(A, 2))
++    end
++    return A
++end
++
++function abi_symv(p, uplo, a::T, A, x, ix, b, y, iy) where {T}
++    n = size(A, 2)
++    ccall(p, Cvoid, (CH, CI, Ref{T}, Ptr{T}, CI, Ptr{T}, CI, Ref{T}, Ptr{T}, CI, Clong),
++        uplo, n, a, A, stride(A, 2), x, ix, b, y, iy, 1)
++    return y
++end
++
++function abi_gemmt(p, u, ta, tb, n, k, a::T, A, B, b, C) where {T}
++    ccall(p, Cvoid, (CH, CH, CH, CI, CI, Ref{T}, Ptr{T}, CI, Ptr{T}, CI, Ref{T}, Ptr{T}, CI, Clong, Clong, Clong),
++        u, ta, tb, n, k, a, A, stride(A, 2), B, stride(B, 2), b, C, stride(C, 2), 1, 1, 1)
++    return C
++end
++
++function abi_laic1(p, job, x::Vector{T}, sest::R, w, gamma) where {T,R}
++    sestpr, s, c = Ref{R}(), Ref{T}(), Ref{T}()
++    ccall(p, Cvoid, (CI, CI, Ptr{T}, Ref{R}, Ptr{T}, Ref{T}, Ref{R}, Ref{T}, Ref{T}),
++        job, length(x), x, sest, w, gamma, sestpr, s, c)
++    return sestpr[], T[s[], c[]]
++end
++
++function abi_ilaver(p)
++    major, minor, patch = (Ref{Int64}(-1) for _ in 1:3)
++    ccall(p, Cvoid, (CI, CI, CI), major, minor, patch)
++    return VersionNumber(major[], minor[], patch[])
++end
++
++number(::Type{T}, r, i) where {T<:Real} = T(r)
++number(::Type{T}, r, i) where {T<:Complex} = T(complex(r, i))
++signal(T, n) = [number(T, i - 2, i % 3 - 1) for i in 1:n]
++
++@testset "ILP64 entry points against stock BLAS/LAPACK" begin
++    @testset "ilaver" begin
++        @test abi_ilaver(entry("ilaver_", false)) == LAPACK.version()
++        @test abi_ilaver(entry("ilaver_", true)) == v"3.6.0"
++        @test LAPACK.version() >= v"3.6.0"
++    end
++    for (prefix, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
++        x = signal(T, 5); y = reverse(signal(T, 5)) .+ one(T)
++        a = number(T, 2, -1); b = number(T, -3, 1)
++        tol = 32 * eps(real(T))
++
++        dotnames = T <: Real ? ("dot",) : ("dotc_sub", "dotu_sub")
++        for stem in dotnames
++            name = "cblas_" * prefix * stem
++            @testset "$name" begin
++                dotfun = T <: Real ? real_dot : complex_dot
++                for (n, ix, iy) in ((0, 1, 1), (-1, 1, 1), (3, 1, 1), (3, -2, 1), (3, 2, -2))
++                    @test dotfun(entry(name, true), x, y, n, ix, iy) ≈
++                        dotfun(entry(name, false), x, y, n, ix, iy)
++                end
++            end
++        end
++        if T <: Complex
++            @test complex_dot(entry("cblas_" * prefix * "dotc_sub", true), x, y, 3, 1, 1) !=
++                complex_dot(entry("cblas_" * prefix * "dotu_sub", true), x, y, 3, 1, 1)
++        end
++
++        @testset "$(prefix)axpby" begin
++            name = prefix * "axpby_"
++            for (ix, iy) in ((1, 1), (-2, 1), (2, -2)), (aa, bb) in ((a, b), (a, zero(T)), (zero(T), b))
++                stock = abi_axpby(entry(name, false), aa, x, ix, bb, copy(y), iy)
++                @test abi_axpby(entry(name, true), aa, x, ix, bb, copy(y), iy) ≈ stock
++            end
++        end
++
++        rotnames = T <: Real ? (prefix * "rot_",) :
++            (prefix * "rot_", (prefix == "c" ? "csrot_" : "zdrot_"))
++        for name in rotnames
++            @testset "$name" begin
++                c = real(T)(0.6)
++                sinval = name == prefix * "rot_" ? number(T, 0.48, 0.64) : real(T)(0.8)
++                for (ix, iy) in ((1, 1), (-2, 1), (2, -2))
++                    expected_x, expected_y = abi_rot(entry(name, false), copy(x), ix, copy(y), iy, c, sinval)
++                    actual_x, actual_y = abi_rot(entry(name, true), copy(x), ix, copy(y), iy, c, sinval)
++                    @test actual_x ≈ expected_x
++                    @test actual_y ≈ expected_y
++                end
++            end
++        end
++
++        A = reshape(signal(T, 12), 4, 3)
++        for stem in (T <: Real ? ("syr",) : ("syr", "her"))
++            @testset "$(prefix)$stem" begin
++                name = prefix * stem * "_"
++                aa = stem == "her" ? real(a) : a
++                for ix in (1, -2), u in ('U', 'L')
++                    stock = abi_rank1(entry(name, false), u, aa, x, ix, copy(A), true)
++                    @test abi_rank1(entry(name, true), u, aa, x, ix, copy(A), stem == "her") ≈ stock
++                end
++            end
++        end
++
++        if T <: Complex
++            @testset "$(prefix)symv" begin
++                name = prefix * "symv_"
++                for (ix, iy) in ((1, 1), (-2, 1), (2, -2)), u in ('U', 'L')
++                    stock = abi_symv(entry(name, false), u, a, A, x, ix, b, copy(y), iy)
++                    @test abi_symv(entry(name, true), u, a, A, x, ix, b, copy(y), iy) ≈ stock
++                end
++            end
++        end
++
++        @testset "$(prefix)gemmt" begin
++            name = prefix * "gemmt_"
++            C = copy(A)
++            k = 2
++            for u in ('U', 'L'), ta in ('N', 'T', 'C'), tb in ('N', 'T', 'C'), beta in (b, zero(T))
++                X = reshape(signal(T, 3k), ta == 'N' ? (3, k) : (k, 3))
++                Y = reshape(reverse(signal(T, 3k)), tb == 'N' ? (k, 3) : (3, k))
++                stock = abi_gemmt(entry(name, false), u, ta, tb, 3, k, a, X, Y, beta, copy(C))
++                @test abi_gemmt(entry(name, true), u, ta, tb, 3, k, a, X, Y, beta, copy(C)) ≈ stock
++            end
++            for (aa, kk) in ((zero(T), 2), (a, 0))
++                stock = abi_gemmt(entry(name, false), 'U', 'N', 'N', 3, kk, aa, A, A, b, copy(C))
++                @test abi_gemmt(entry(name, true), 'U', 'N', 'N', 3, kk, aa, A, A, b, copy(C)) ≈ stock
++            end
++        end
++
++        @testset "$(prefix)laic1" begin
++            name = prefix * "laic1_"
++            unitvec = T[one(T), zero(T)]
++            w = T[number(T, 2, 3), one(T)]
++            for job in (1, 2), sest in real(T)[0, 0.1, 2], gamma in (zero(T), number(T, 1, 2))
++                expected, v = abi_laic1(entry(name, false), job, unitvec, sest, w, gamma)
++                estimate, result = abi_laic1(entry(name, true), job, unitvec, sest, w, gamma)
++                @test isapprox(estimate, expected; atol=tol)
++                @test isapprox(result * result', v * v'; atol=tol)
++            end
++        end
++    end
++end
+diff --git a/test/cabi_kernel_tests.jl b/test/cabi_kernel_tests.jl
+new file mode 100644
+index 000000000..e7a0f6f61
+--- /dev/null
++++ b/test/cabi_kernel_tests.jl
+@@ -0,0 +1,285 @@
++using LinearAlgebra, PureBLAS, Random, Test
++
++const CI = Ref{Int64}
++const CH = Ref{UInt8}
++const ILP64 = BLAS.LBT_INTERFACE_ILP64
++const registrars = Dict(PureBLAS._LBT_REGISTRARS)
++entry(name, pure) = pure ? registrars[name]() : BLAS.lbt_get_forward(name, ILP64)
++const rng = MersenneTwister(1569)
++tolerance(T) = 256eps(real(T))
++
++function abi_geqrt3(p, A::Matrix{T}, R, m, n; lda = stride(A, 2), ldt = stride(R, 2)) where {T}
++    info = Ref{Int64}(-99)
++    ccall(p, Cvoid, (CI, CI, Ptr{T}, CI, Ptr{T}, CI, CI), m, n, A, lda, R, ldt, info)
++    return info[]
++end
++
++function check_geqrt3(name, ::Type{T}) where {T}
++    for (m, n, kind) in ((0, 0, :empty), (4, 0, :empty), (1, 1, :scalar),
++            (9, 7, :random), (7, 7, :random), (9, 7, :rankdef), (9, 7, :illcond))
++        A = randn(rng, T, m, n)
++        kind == :rankdef && (A[:, end] = A[:, 1])
++        kind == :illcond && (A[:, end] *= sqrt(eps(real(T))))
++        # The stock recursive entry has no N=0 base case.
++        providers = n == 0 ? (true,) : (false, true)
++        factors = map(providers) do pure
++            a = vcat(A, fill(T(77), 2, n))
++            t = fill(T(88), n + 2, n)
++            @test abi_geqrt3(entry(name, pure), a, t, m, n) == 0
++            @test all(==(T(77)), a[(m + 1):end, :])
++            @test all(==(T(88)), t[(n + 1):end, :])
++            a = a[1:m, :]
++            v = tril(a, -1) + Matrix{T}(I, m, n)
++            q = Matrix{T}(I, m, m) - v * triu(t[1:n, :]) * v'
++            @test q'q ≈ Matrix{T}(I, m, m) rtol=tolerance(T)
++            @test q * triu(a) ≈ A rtol=tolerance(T)
++            return q, triu(a)
++        end
++        if n > 0 && kind != :rankdef
++            @test factors[1][1] ≈ factors[2][1] rtol=tolerance(T)
++            @test factors[1][2] ≈ factors[2][2] rtol=tolerance(T)
++        end
++    end
++    p = entry(name, true)
++    a = zeros(T, 2, 2)
++    @test abi_geqrt3(p, a, copy(a), -1, 0) == -1
++    @test abi_geqrt3(p, a, copy(a), 1, 2) == -1
++    @test abi_geqrt3(p, a, copy(a), 1, -1) == -2
++    @test abi_geqrt3(p, a, copy(a), 2, 2; lda = 1) == -4
++    @test abi_geqrt3(p, a, copy(a), 2, 2; ldt = 1) == -6
++end
++
++function abi_trevc3(p, side, how, sel, A::Matrix{T}, vl, vr, work, rw::Vector{R};
++        mm = size(vl, 2), lwork = length(work), lrwork = length(rw)) where {T,R}
++    m, info = Ref{Int64}(-99), Ref{Int64}(-99)
++    n = length(sel)
++    if T <: Real
++        ccall(p, Cvoid, (CH, CH, Ptr{Int64}, CI, Ptr{T}, CI, Ptr{T}, CI, Ptr{T}, CI,
++                CI, CI, Ptr{T}, CI, CI, Clong, Clong), side, how, sel, n, A, stride(A, 2),
++            vl, stride(vl, 2), vr, stride(vr, 2), mm, m, work, lwork, info, 1, 1)
++    else
++        ccall(p, Cvoid, (CH, CH, Ptr{Int64}, CI, Ptr{T}, CI, Ptr{T}, CI, Ptr{T}, CI,
++                CI, CI, Ptr{T}, CI, Ptr{R}, CI, CI, Clong, Clong), side, how, sel, n, A, stride(A, 2),
++            vl, stride(vl, 2), vr, stride(vr, 2), mm, m, work, lwork, rw, lrwork, info, 1, 1)
++    end
++    return info[], m[]
++end
++
++function check_trevc3(name, ::Type{T}) where {T}
++    for (n, kind) in ((0, :empty), (1, :scalar), (6, :random), (6, :rankdef), (6, :illcond))
++        A = triu(randn(rng, T, n, n), 1)
++        for j in 1:n
++            A[j, j] = j
++        end
++        pair = T <: Real && n > 2
++        if pair
++            A[2, 2] = A[1, 1]
++            A[1, 2], A[2, 1] = -3, 2
++        end
++        kind == :rankdef && (A[n - 1, n - 1] = A[n, n] = 0)
++        kind == :illcond && (A[n - 1, n - 1] = A[n, n] + sqrt(eps(real(T))))
++        Q = Matrix(qr(randn(rng, T, n, n)).Q)
++        for side in ('L', 'R', 'B'), how in ('A', 'S', 'B')
++            sel0 = Int64[iseven(i) || i == n for i in 1:n]
++            outcomes = map((false, true)) do pure
++                sel = copy(sel0)
++                av = vcat(A, fill(T(55), 2, n))
++                base = how == 'B' ? Q : fill(T(44), n, n)
++                vl, vr = (vcat(base, fill(T(77), 2, n)) for _ in 1:2)
++                work, rw = zeros(T, 1), zeros(real(T), 1)
++                p = entry(name, pure)
++                status, cols = abi_trevc3(p, side, how, sel, av, vl, vr, work, rw; lwork = -1)
++                @test status == 0
++                @test real(work[1]) >= max(1, (T <: Real ? 3 : 2) * n)
++                T <: Complex && @test rw[1] >= max(1, n)
++                @test vl[1:n, :] == vr[1:n, :] == base
++                work = zeros(T, max(1, (T <: Real ? 3 : 2) * n))
++                rw = zeros(real(T), max(1, n))
++                @test abi_trevc3(p, side, how, sel, av, vl, vr, work, rw; mm = cols) == (0, cols)
++                @test av[1:n, :] == A
++                @test all(==(T(77)), vl[(n + 1):end, :]) && all(==(T(77)), vr[(n + 1):end, :])
++                operator = how == 'B' ? Q * A * Q' : A
++                checked = Vector{Complex{real(T)}}[]
++                for (active, left, out) in ((side != 'R', true, vl), (side != 'L', false, vr))
++                    @test out[1:n, (cols + 1):end] == base[:, (cols + 1):end]
++                    if !active
++                        @test out[1:n, :] == base
++                        continue
++                    end
++                    j = c = 1
++                    while j <= n
++                        two = pair && j == 1
++                        if how != 'S' || !iszero(sel[j])
++                            λ = two ? complex(A[j, j], sqrt(real(T)(6))) : A[j, j]
++                            v = complex.(out[1:n, c])
++                            two && (v .+= im .* out[1:n, c + 1])
++                            @test maximum(abs.(real.(v)) + abs.(imag.(v))) ≈ 1 rtol=tolerance(T)
++                            residual = left ? operator' * v - conj(λ) * v : operator * v - λ * v
++                            @test norm(residual) <= tolerance(T) * max(1, norm(operator)) * norm(v)
++                            push!(checked, v)
++                            c += two ? 2 : 1
++                        end
++                        j += two ? 2 : 1
++                    end
++                    @test c == cols + 1
++                end
++                return sel, checked
++            end
++            @test outcomes[1][1] == outcomes[2][1]
++            if kind ∉ (:rankdef, :illcond)
++                for (v, w) in zip(outcomes[1][2], outcomes[2][2])
++                    @test abs(dot(v, w)) ≈ norm(v) * norm(w) rtol=tolerance(T)
++                end
++            end
++        end
++    end
++    a = zeros(T, 2, 1)
++    p = entry(name, true)
++    sel = Int64[1]
++    work, rw = zeros(T, 3), zeros(real(T), 1)
++    @test first(abi_trevc3(p, 'X', 'A', sel, a, copy(a), copy(a), work, rw)) == -1
++    @test first(abi_trevc3(p, 'B', 'X', sel, a, copy(a), copy(a), work, rw)) == -2
++    @test first(abi_trevc3(p, 'B', 'A', sel, a, copy(a), copy(a), work, rw; mm=0)) == -11
++    @test first(abi_trevc3(p, 'B', 'A', sel, a, copy(a), copy(a), work, rw; lwork=1)) == -14
++    if T <: Complex
++        @test first(abi_trevc3(p, 'B', 'A', sel, a, copy(a), copy(a), work, rw; lrwork=0)) == -16
++        @test first(abi_trevc3(p, 'B', 'A', sel, a, copy(a), copy(a), work, rw; lrwork=-1)) == 0
++    end
++end
++
++function abi_rook(p, op, u, A::Matrix{T}, piv, B, work; lw = length(work), way = 'C') where {T}
++    info = Ref{Int64}(-99)
++    n, nrhs = length(piv), size(B, 2)
++    la, lb = stride(A, 2), stride(B, 2)
++    if op == "trf"
++        ccall(p, Cvoid, (CH, CI, Ptr{T}, CI, Ptr{Int64}, Ptr{T}, CI, CI, Clong),
++            u, n, A, la, piv, work, lw, info, 1)
++    elseif op == "trs"
++        ccall(p, Cvoid, (CH, CI, CI, Ptr{T}, CI, Ptr{Int64}, Ptr{T}, CI, CI, Clong),
++            u, n, nrhs, A, la, piv, B, lb, info, 1)
++    elseif op == "tri"
++        ccall(p, Cvoid, (CH, CI, Ptr{T}, CI, Ptr{Int64}, Ptr{T}, CI, Clong),
++            u, n, A, la, piv, work, info, 1)
++    elseif op == "sv"
++        ccall(p, Cvoid, (CH, CI, CI, Ptr{T}, CI, Ptr{Int64}, Ptr{T}, CI, Ptr{T}, CI, CI, Clong),
++            u, n, nrhs, A, la, piv, B, lb, work, lw, info, 1)
++    else
++        ccall(p, Cvoid, (CH, CH, CI, Ptr{T}, CI, Ptr{T}, Ptr{Int64}, CI, Clong, Clong),
++            u, way, n, A, la, work, piv, info, 1, 1)
++    end
++    return info[]
++end
++
++function check_rook(prefix, ::Type{T}, herm) where {T}
++    stem = herm ? "he" : "sy"
++    for u in ('U', 'L'), (n, kind) in ((0, :empty), (1, :scalar), (8, :random),
++            (7, :rankdef), (7, :illcond), (4, :twoswaps))
++        symmetry(X) = herm ? Hermitian(X, Symbol(u)) : Symmetric(X, Symbol(u))
++        A = Matrix(symmetry(randn(rng, T, n, n)))
++        if kind == :rankdef
++            A[3, :] .= A[:, 3] .= 0
++        elseif kind == :illcond
++            A[:, end] .= A[end, :] .= 0
++            A[end, end] = sqrt(eps(real(T)))
++        elseif kind == :twoswaps
++            A = T[0 0 1 0; 0 0 0 1; 1 0 0 4; 0 1 4 0]
++            if T <: Complex
++                A[3, 4] += im
++                A[4, 3] = herm ? conj(A[3, 4]) : A[3, 4]
++            end
++            u == 'U' && (A = A[end:-1:1, end:-1:1])
++        end
++        B = randn(rng, T, n, 3)
++        pa = vcat(A, fill(T(77), 2, n))
++        pb = vcat(B, fill(T(88), 2, 3))
++        call(pure, op, a, piv, b, work; kw...) = abi_rook(
++            entry(prefix * (op == "conv" ? "syconvf" : stem * op) * "_rook_", pure),
++            op, u, a, piv, b, work; kw...)
++        factors = map((false, true)) do pure
++            a, piv, b, work = copy(pa), zeros(Int64, n), copy(pb), zeros(T, max(1, n))
++            for op in ("trf", "sv")
++                @test call(pure, op, a, piv, b, work; lw = -1) == 0
++                @test real(work[1]) >= 1
++                @test a == pa && all(iszero, piv) && b == pb
++            end
++            status = call(pure, "trf", a, piv, b, work; lw=1)
++            if kind == :rankdef
++                @test 1 <= status <= n && iszero(a[status, status]) && piv[status] > 0
++            else
++                @test status == 0
++            end
++            @test all(==(T(77)), a[(n + 1):end, :])
++            if kind == :twoswaps
++                @test (u == 'L' ? piv[1:2] : piv[4:-1:3]) == (u == 'L' ? [-3, -4] : [-2, -1])
++            end
++            aa = copy(pa)
++            @test call(pure, "sv", aa, similar(piv), b, work; lw=1) == status
++            @test all(==(T(88)), b[(n + 1):end, :])
++            if status == 0
++                @test A * b[1:n, :] ≈ B rtol=tolerance(T)
++            else
++                @test b == pb
++            end
++            return a, piv, b, status
++        end
++        if kind != :rankdef
++            @test factors[1][3] ≈ factors[2][3] rtol=tolerance(T)
++        end
++        for (f, piv, from_driver, status) in factors, pure in (false, true)
++            work = zeros(T, max(1, n))
++            if kind != :rankdef
++                b = copy(pb)
++                @test call(pure, "trs", f, piv, b, work) == 0
++                @test b ≈ from_driver rtol=tolerance(T)
++                a = copy(f)
++                @test call(pure, "tri", a, piv, b, work) == 0
++                @test Matrix(symmetry(a[1:n, :])) * A ≈ Matrix{T}(I, n, n) rtol=tolerance(T)
++                @test all(==(T(77)), a[(n + 1):end, :])
++            else
++                # TRS assumes nonsingular factors. Its output is unspecified on the zero pivot.
++                @test call(pure, "trs", f, piv, copy(pb), work) == 0
++                @test call(pure, "tri", copy(f), piv, copy(pb), work) == status
++            end
++        end
++        if !herm
++            for (f, piv, _, _) in factors
++                a, b = copy(f), copy(f)
++                ea, eb = zeros(T, n), zeros(T, n)
++                @test call(true, "conv", a, piv, pb, ea) == call(false, "conv", b, piv, pb, eb) == 0
++                @test a == b && ea == eb
++                @test call(false, "conv", a, piv, pb, ea; way = 'R') == 0 && a == f
++                @test call(true, "conv", b, piv, pb, eb; way = 'R') == 0 && b == f
++            end
++        end
++    end
++    for op in ("trf", "trs", "tri", "sv", (herm ? () : ("conv",))...)
++        name = prefix * (op == "conv" ? "syconvf" : stem * op) * "_rook_"
++        p = entry(name, true)
++        a, b, w, piv = ones(T, 1, 1), ones(T, 1, 1), ones(T, 1), Int64[1]
++        @test abi_rook(p, op, 'X', a, piv, b, w) == -1
++        if op in ("trf", "sv")
++            @test abi_rook(p, op, 'L', a, piv, b, w; lw=0) == (op == "trf" ? -7 : -10)
++        elseif op == "conv"
++            @test abi_rook(p, op, 'L', a, piv, b, w; way = 'X') == -2
++        end
++    end
++end
++
++@testset "New ILP64 LAPACK kernels against stock" begin
++    for (prefix, T) in zip(("s", "d", "c", "z"), (Float32, Float64, ComplexF32, ComplexF64))
++        @testset "$(prefix)geqrt3" begin
++            check_geqrt3(prefix * "geqrt3_", T)
++        end
++        @testset "$(prefix)trevc3" begin
++            check_trevc3(prefix * "trevc3_", T)
++        end
++        @testset "$(prefix)sy rook" begin
++            check_rook(prefix, T, false)
++        end
++        if T <: Complex
++            @testset "$(prefix)he rook" begin
++                check_rook(prefix, T, true)
++            end
++        end
++    end
++end
