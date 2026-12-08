@@ -6,17 +6,19 @@
 #  include <sys/resource.h>
 #endif
 
-#ifdef _P64
-# ifdef _OS_WINDOWS_
-#  define MAX_STACK_MAPPINGS 500
+#ifndef _OS_WASI_
+# ifdef _P64
+#  ifdef _OS_WINDOWS_
+#   define MAX_STACK_MAPPINGS 500
+#  else
+#   define MAX_STACK_MAPPINGS 30000
+#  endif
 # else
-#  define MAX_STACK_MAPPINGS 30000
-# endif
-#else
-# ifdef _OS_WINDOWS_
-#  define MAX_STACK_MAPPINGS 250
-# else
-#  define MAX_STACK_MAPPINGS 500
+#  ifdef _OS_WINDOWS_
+#   define MAX_STACK_MAPPINGS 250
+#  else
+#   define MAX_STACK_MAPPINGS 500
+#  endif
 # endif
 #endif
 
@@ -161,9 +163,13 @@ static void push_free_stack(jl_ptls_t ptls, unsigned pool_id, void *stkbuf) JL_N
     void *oldest = pool->items[0];
     memmove(pool->items, pool->items + 1, (pool->len - 1) * sizeof(void*));
     pool->items[pool->len - 1] = stkbuf;
+#ifdef _OS_WASI_
+    free_stack(oldest, pool_sizes[pool_id]);
+#else
     uv_mutex_lock(&shared_free_stacks_lock);
     small_arraylist_push(&shared_free_stacks[pool_id], oldest);
     uv_mutex_unlock(&shared_free_stacks_lock);
+#endif
 }
 
 // Move the `n` oldest stacks of a thread's pool to the shared pool
@@ -277,14 +283,22 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
         }
     }
     else {
+#ifdef _OS_WASI_
+        if (ssize > SIZE_MAX - (jl_page_size - 1)) {
+            errno = ENOMEM;
+            return NULL;
+        }
+#endif
         ssize = LLT_ALIGN(ssize, jl_page_size);
     }
     if (stk == NULL) {
+#ifndef _OS_WASI_
         if (jl_atomic_load_relaxed(&num_stack_mappings) >= MAX_STACK_MAPPINGS) {
             // we accept that this can go over by as much as nthreads since it's not a CAS
             errno = ENOMEM;
             return NULL;
         }
+#endif
         // TODO: allocate blocks of stacks? but need to mprotect individually anyways
         stk = malloc_stack(ssize);
         if (stk == MAP_FAILED)
@@ -297,6 +311,34 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
     }
     return stk;
 }
+
+#if defined(JL_TASK_SWITCH_WASM)
+// Gives the unstarted task `t` the stack of the finished task `lastt` together
+// with `lastt`'s entry in this thread's live tasks, and `lastt`'s exception
+// stack when that holds no exception, allocating nothing.
+void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t) JL_NOTSAFEPOINT
+{
+    if (lastt == ptls->root_task || lastt->ctx.copy_stack || lastt->ctx.stkbuf == NULL ||
+        lastt->ctx.bufsz < t->ctx.bufsz)
+        return;
+    small_arraylist_t *live_tasks = &ptls->gc_tls_common.heap.live_tasks;
+    size_t n = mtarraylist_length(live_tasks);
+    for (size_t i = n; i-- > 0;) {
+        if (mtarraylist_get(live_tasks, i) == (void*)lastt) {
+            t->ctx.stkbuf = lastt->ctx.stkbuf;
+            t->ctx.bufsz = lastt->ctx.bufsz;
+            lastt->ctx.stkbuf = NULL;
+            mtarraylist_add(live_tasks, t, i);
+            jl_excstack_t *s = lastt->excstack;
+            if (t->excstack == NULL && s != NULL && s->top == 0) {
+                lastt->excstack = NULL;
+                jl_gc_write(t, t->excstack, jl_excstack_t, s);
+            }
+            return;
+        }
+    }
+}
+#endif
 
 // Builds a list of the live tasks. Racy: `live_tasks` can expand at any time.
 arraylist_t *jl_get_all_tasks_arraylist(void) JL_NOTSAFEPOINT

@@ -11,6 +11,7 @@ import sys
 
 C_TYPES = {'v': 'void', 'i': 'int32_t', 'j': 'int64_t', 'f': 'float', 'd': 'double'}
 WASM_TYPES = {0x7f: 'i', 0x7e: 'j', 0x7d: 'f', 0x7c: 'd'}
+VARIADIC_SECTION = b'julia.ccall.variadic'
 
 
 class Section:
@@ -72,6 +73,8 @@ def wasm_sections(path):
                 name = module.read(stream_leb(module))
                 if name == b'linking':
                     yield 0, Section(module.read(end - module.tell()))
+                elif name == VARIADIC_SECTION:
+                    yield name, Section(module.read(end - module.tell()))
             elif kind[0] in (1, 2, 3, 5):
                 yield kind[0], Section(module.read(size))
             module.seek(end)
@@ -104,6 +107,7 @@ def linked_symbols(section):
 
 def linked_functions(path):
     types, functions, definitions = [], [], {}
+    variadic_calls = set()
     memory64 = False
     for kind, section in wasm_sections(path):
         if kind == 1:
@@ -138,9 +142,15 @@ def linked_functions(path):
             memory64 = bool(section.leb() & 4)
         elif kind == 0:
             definitions.update(linked_symbols(section))
+        elif kind == VARIADIC_SECTION:
+            fields = section.data.split(b'\0')
+            if fields[-1] or len(fields) % 2 != 1 or any(not name for name in fields[1::2]):
+                sys.exit(f'{path}: malformed {VARIADIC_SECTION.decode()} section')
+            variadic_calls.update(zip(fields[:-1:2], fields[1::2]))
     if not definitions:
         raise ValueError('the link probe must retain its WebAssembly symbol table')
-    return {name: types[functions[index]] for name, index in definitions.items()}, 'j' if memory64 else 'i'
+    return ({name: types[functions[index]] for name, index in definitions.items()},
+            'j' if memory64 else 'i', variadic_calls)
 
 
 def write_symbols(args):
@@ -170,6 +180,7 @@ def write_referenced_data(args):
              for path in Path(args.sources).read_text().splitlines()
              for match in reference.findall(Path(path).read_text(encoding='utf-8'))
              for name in match if name}
+    names.update(args.public_data)
     # llvm-nm reports weak wasm data and function symbols alike as W.
     result = subprocess.run([args.readobj, '--symbols', *args.archives],
                             stdout=subprocess.PIPE, text=True, check=True)
@@ -222,8 +233,25 @@ def write_link_flags(args):
         print(f'--undefined={name}')
 
 
+def check_variadic_calls(module, calls, libraries, signatures):
+    libraries = [(aliases.split(','), symbols) for aliases, symbols in libraries]
+    for lib, name in sorted(calls):
+        symbol = name.decode(errors='surrogateescape')
+        sig = signatures.get(symbol)
+        if not sig or sig.endswith('.'):
+            continue
+        if lib:
+            basename = lib.decode(errors='surrogateescape').rsplit('/', 1)[-1]
+            symbols = next((symbols for aliases, symbols in libraries if any(
+                basename == alias or basename == alias + '.so' or basename.startswith(alias + '.so.')
+                for alias in aliases)), ())
+            if symbol not in symbols:
+                continue
+        sys.exit(f'{module}: ccall: {symbol} is declared variadic, but its linked definition is non-variadic')
+
+
 def write_descriptor(args):
-    functions_by_name, intptr = linked_functions(args.module)
+    functions_by_name, intptr, variadic_calls = linked_functions(args.module)
     roots = {line.split('=', 1)[1] for line in lines(args.roots)}
     data = {aliases: set(lines(path)) for aliases, path in args.library_data}
     declarations = {}
@@ -248,6 +276,7 @@ def write_descriptor(args):
             signatures[name] = actual
         elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
             signatures[name] = actual[:-1] + '.'
+    check_variadic_calls(args.module, variadic_calls, libraries, signatures)
     missing = roots - signatures.keys()
     if missing:
         print('WASM FFI: rooted ccall functions without usable types:', file=sys.stderr)
@@ -305,6 +334,7 @@ def main():
     data.add_argument('readobj')
     data.add_argument('archives', nargs='+')
     data.add_argument('--sources', required=True)
+    data.add_argument('--public-data', action='append', default=[])
     data.set_defaults(run=write_referenced_data)
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
