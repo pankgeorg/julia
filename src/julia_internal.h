@@ -1612,18 +1612,40 @@ STATIC_INLINE int jl_is_known_closed(jl_value_t *t) JL_NOTSAFEPOINT
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
 void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOTSAFEPOINT;
 #if defined(JL_TASK_SWITCH_WASM)
-// Linear stacks have no guard page, so the stack is bounded by explicit checks
-// against a limit that leaves room for raising the overflow error.
+// A task runs on two stacks (task.c): its linear stack, which has no guard
+// page, and the engine's stack of its execution, which wasm cannot see and
+// whose exhaustion unwinds every frame without running a handler. The linear
+// stack meters both: an interpreter frame takes at least as much linear stack
+// as engine stack, and a compiled frame pads its linear frame to cover its
+// engine frame (codegen.cpp), so a limit `jl_wasm_stack_span` bytes below the
+// top of the task's linear stack, a fraction of the engine's stack, is reached
+// before either is exhausted. The limit also leaves room for raising the error.
 #define JL_STACK_LIMIT_RESERVE (64*1024)
+extern size_t jl_wasm_stack_span;
+// ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)
+extern JL_DLLEXPORT char *jl_wasm_stack_limit;
 STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
 {
     char *lo = (char*)t->ctx.stkbuf;
-    ptls->stack_limit = lo == NULL ? NULL : lo + JL_STACK_LIMIT_RESERVE;
+    char *limit = NULL;
+    if (lo != NULL) {
+        size_t size = t->ctx.bufsz;
+        limit = lo + JL_STACK_LIMIT_RESERVE;
+        if (size > JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span)
+            limit = lo + size - jl_wasm_stack_span;
+    }
+    ptls->stack_limit = limit;
+    jl_wasm_stack_limit = limit;
 }
 extern void *__attribute__((address_space(1))) __stack_pointer;
-// At the recursive C entry points (interpreter, flisp, inference): a linear
-// stack has no guard page. Interim until W3, which covers stack overflow in
-// compiled frames and checks interpreter frames before they are written.
+// At the recursive C entry points (interpreter, flisp, inference, subtyping), before a
+// frame of `size` more bytes is written; compiled code checks in its prologue.
+STATIC_INLINE void jl_check_stack_limit_for(jl_ptls_t ptls, size_t size)
+{
+    uintptr_t sp = (uintptr_t)__stack_pointer, limit = (uintptr_t)ptls->stack_limit;
+    if (sp < limit || sp - limit < size)
+        jl_throw(jl_stackovf_exception);
+}
 STATIC_INLINE void jl_check_stack_limit(jl_ptls_t ptls)
 {
     if ((char*)__stack_pointer < ptls->stack_limit)

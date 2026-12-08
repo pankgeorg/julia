@@ -1266,7 +1266,7 @@ struct _jl_gcframe_t {
 // The low two bits of nroots give the frame kind, the rest the number of roots.
 #define JL_GCFRAME_DIRECT    0 // slots hold object pointers (JL_GC_PUSHARGS, codegen)
 #define JL_GCFRAME_INDIRECT  1 // slots hold addresses of local variables (JL_GC_PUSH1..8)
-#define JL_GCFRAME_INTERP    2 // interpreter frame (JL_GC_PUSHFRAME)
+#define JL_GCFRAME_INTERP    2 // preceded by a word locating its code: an interpreter frame (JL_GC_PUSHFRAME), or a compiled frame on wasm (stackwalk.c)
 #define JL_GCFRAME_FINLIST   3 // finalizer list being run; entries may carry GC_FIN_* tags
 #define JL_GCFRAME_KIND_MASK ((size_t)3)
 

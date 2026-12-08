@@ -54,8 +54,16 @@ extern void JL_GC_ENABLEFRAME(interpreter_state*) JL_NOTSAFEPOINT;
 
 #define JL_GC_ENCODE_PUSHFRAME(n)  ((((size_t)(n))<<2)|JL_GCFRAME_INTERP)
 
+#if defined(JL_TASK_SWITCH_WASM)
+#define JL_CPPALLOCA_FRAME(frame, size)                                             \
+  jl_check_stack_limit_for(jl_current_task->ptls, size);                            \
+  JL_CPPALLOCA(frame, size)
+#else
+#define JL_CPPALLOCA_FRAME(frame, size) JL_CPPALLOCA(frame, size)
+#endif
+
 #define JL_GC_PUSHFRAME(frame,locals,n)                                             \
-  JL_CPPALLOCA(frame, sizeof(*frame)+(((n)+3)*sizeof(jl_value_t*)));                \
+  JL_CPPALLOCA_FRAME(frame, sizeof(*frame)+(((n)+3)*sizeof(jl_value_t*)));          \
   ((void**)&frame[1])[0] = NULL;                                                    \
   ((void**)&frame[1])[1] = (void*)JL_GC_ENCODE_PUSHFRAME(n);                        \
   ((void**)&frame[1])[2] = jl_pgcstack;                                             \

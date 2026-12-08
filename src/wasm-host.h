@@ -54,6 +54,22 @@ int32_t jl_wasm_host_wait(uint64_t deadline, void *events, uint32_t capacity, ui
 // skipped where suspending is not known to be allowed: in the root execution
 // unless the command entered it, and in the states jl_wasm_yield_point names.
 
+// Stack: the export "engine_stack" (size_t bytes) tells the runtime how much
+// engine stack each execution has, the root's and every one the host starts
+// for task_switch; give the smallest if they differ. The value is a hint: the
+// runtime keeps each task's use of its linear stack under a share of it, which
+// bounds its engine stack use in the common case (julia_internal.h), and throws
+// StackOverflowError there. Call it plainly, before "_start" or "_initialize";
+// a later call takes effect at the next task switch. Values below 64 KiB or
+// above 1 GiB are ignored; without a call 984 KiB is assumed. A host that
+// cannot read its engine's size (a browser) passes a value it knows to be no
+// larger, such as one measured by recursing to the limit in an execution of
+// the same kind; too small a value only lowers the depth reached.
+// If an execution exhausts its engine stack anyway, the engine unwinds all of
+// its frames without running a handler, leaving the runtime's state as it was
+// mid-call: the host must not call into the module again. It reports the
+// overflow, lets output already written drain, and exits with a nonzero status.
+
 #endif
 
 #ifdef __cplusplus
