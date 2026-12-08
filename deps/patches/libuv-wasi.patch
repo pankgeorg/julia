@@ -91,7 +91,7 @@ new file mode 100644
 index 00000000..4f7d2857
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,77 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -123,6 +123,8 @@ index 00000000..4f7d2857
 +#define UV_WASI_H
 +
 +#include <sys/socket.h>
++
++#define UV_WASI_SYNTHETIC_ID 65534
 +
 +#if defined(__has_include)
 +# if __has_include(<netdb.h>)
@@ -437,19 +439,62 @@ index cfd4c7a2..71666891 100644
    rusage->ru_maxrss = usage.ru_maxrss;
    rusage->ru_ixrss = usage.ru_ixrss;
    rusage->ru_idrss = usage.ru_idrss;
-@@ -1182,6 +1188,11 @@ return_buffer:
+@@ -1157,6 +1163,18 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
+   /* No temp environment variables defined */
+   #if defined(__ANDROID__)
+     buf = "/data/local/tmp";
++  #elif defined(__wasi__)
++    {
++      struct stat st;
++      buf = "/tmp";
++      if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode) ||
++          access(buf, W_OK | X_OK) != 0) {
++        if (stat(".", &st) != 0 || !S_ISDIR(st.st_mode) ||
++            access(".", W_OK | X_OK) != 0)
++          return UV_EACCES;
++        return uv_cwd(buffer, size);
++      }
++    }
+   #else
+     buf = "/tmp";
+   #endif
+@@ -1182,6 +1200,35 @@ return_buffer:
  }
  
  
 +#if defined(__wasi__)
 +static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
-+  return UV_ENOSYS;
++  const char username[] = "wasi";
++  const char* home;
++  size_t home_size;
++  char* entry;
++
++  if (pwd == NULL)
++    return UV_EINVAL;
++  if (uid != UV_WASI_SYNTHETIC_ID)
++    return UV_ENOENT;
++
++  home = getenv("HOME");
++  if (home == NULL)
++    home = "/";
++  home_size = strlen(home) + 1;
++  entry = uv__malloc(sizeof(username) + home_size);
++  if (entry == NULL)
++    return UV_ENOMEM;
++
++  pwd->username = memcpy(entry, username, sizeof(username));
++  pwd->homedir = memcpy(entry + sizeof(username), home, home_size);
++  pwd->uid = uid;
++  pwd->gid = UV_WASI_SYNTHETIC_ID;
++  pwd->shell = NULL;
++  pwd->gecos = NULL;
++  return 0;
 +}
 +#else
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1288,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1324,11 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
  
    return 0;
  }
@@ -462,7 +507,7 @@ index cfd4c7a2..71666891 100644
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1543,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1579,36 @@ int uv_cpumask_size(void) {
  #endif
  }
  
@@ -499,7 +544,7 @@ index cfd4c7a2..71666891 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
  
-@@ -1682,6 +1724,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1760,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
  
    return 0;
  }
@@ -3879,10 +3924,10 @@ index 00000000..55102aef
 +#define gethostname uv__wasi_gethostname
 +#define getpid uv__wasi_getpid
 +#define getppid uv__wasi_getppid
-+#define getuid() ((uid_t) 0)
-+#define geteuid() ((uid_t) 0)
-+#define getgid() ((gid_t) 0)
-+#define getegid() ((gid_t) 0)
++#define getuid() ((uid_t) UV_WASI_SYNTHETIC_ID)
++#define geteuid() ((uid_t) UV_WASI_SYNTHETIC_ID)
++#define getgid() ((gid_t) UV_WASI_SYNTHETIC_ID)
++#define getegid() ((gid_t) UV_WASI_SYNTHETIC_ID)
 +#define accept4 uv__wasi_accept4
 +#define accept(fd, addr, len) uv__wasi_accept4((fd), (addr), (len), 0)
 +

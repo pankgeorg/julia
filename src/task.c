@@ -1248,7 +1248,11 @@ CFI_NORETURN
     JL_PROBE_RT_START_TASK(ct);
     jl_timing_block_task_enter(ct, ptls, NULL);
     if (jl_atomic_load_relaxed(&ct->_isexception)) {
+#if defined(_CPU_WASM_)
+        jl_wasm_record_task_entry(ptls);
+#else
         record_backtrace(ptls, 0);
+#endif
         jl_push_excstack(ct, &ct->excstack, ct->result,
                          ptls->bt_data, ptls->bt_size);
         res = ct->result;
