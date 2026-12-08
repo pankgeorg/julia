@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+C_TYPES = {'v': 'void', 'i': 'int32_t', 'j': 'int64_t', 'f': 'float', 'd': 'double'}
+WASM_TYPES = {0x7f: 'i', 0x7e: 'j', 0x7d: 'f', 0x7c: 'd'}
+
+
+class Section:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def byte(self):
+        value = self.data[self.pos]
+        self.pos += 1
+        return value
+
+    def leb(self):
+        value = shift = 0
+        while True:
+            byte = self.byte()
+            value |= (byte & 0x7f) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    def name(self):
+        size = self.leb()
+        start = self.pos
+        self.pos += size
+        return self.data[start:self.pos].decode()
+
+    def skip_limits(self):
+        flags = self.leb()
+        self.leb()
+        if flags & 1:
+            self.leb()
+
+    def subsection(self):
+        size = self.leb()
+        start = self.pos
+        self.pos += size
+        return Section(self.data[start:self.pos])
+
+
+def stream_leb(module):
+    value = shift = 0
+    while True:
+        byte = module.read(1)[0]
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value
+        shift += 7
+
+
+def wasm_sections(path):
+    with open(path, 'rb') as module:
+        if module.read(8) != b'\0asm\1\0\0\0':
+            raise ValueError(f'{path}: expected a WebAssembly module')
+        while kind := module.read(1):
+            size = stream_leb(module)
+            end = module.tell() + size
+            if kind[0] == 0:
+                name = module.read(stream_leb(module))
+                if name == b'linking':
+                    yield 0, Section(module.read(end - module.tell()))
+            elif kind[0] in (1, 2, 3, 5):
+                yield kind[0], Section(module.read(size))
+            module.seek(end)
+
+
+def linked_symbols(section):
+    if section.leb() != 2:
+        raise ValueError('unsupported WebAssembly linking metadata version')
+    while section.pos < len(section.data):
+        kind, symbols = section.byte(), section.subsection()
+        if kind != 8:
+            continue
+        for _ in range(symbols.leb()):
+            kind, flags = symbols.byte(), symbols.leb()
+            defined = not (flags & 0x10)
+            if kind == 1:  # data
+                symbols.name()
+                if defined:
+                    symbols.leb()
+                    symbols.leb()
+                    symbols.leb()
+            elif kind == 3:  # section
+                symbols.leb()
+            else:
+                index = symbols.leb()
+                name = symbols.name() if defined or flags & 0x40 else None
+                if kind == 0 and defined and not (flags & 0x02):
+                    yield name, index
+
+
+def linked_functions(path):
+    types, functions, definitions = [], [], {}
+    memory64 = False
+    for kind, section in wasm_sections(path):
+        if kind == 1:
+            for _ in range(section.leb()):
+                if section.byte() != 0x60:
+                    raise ValueError('unsupported WebAssembly type form')
+                params = ''.join(WASM_TYPES.get(section.byte(), '?') for _ in range(section.leb()))
+                results = ''.join(WASM_TYPES.get(section.byte(), '?') for _ in range(section.leb()))
+                types.append((results or 'v') + params if len(results) < 2 else '?')
+        elif kind == 2:
+            for _ in range(section.leb()):
+                section.name()
+                section.name()
+                import_kind = section.byte()
+                if import_kind == 0:
+                    functions.append(section.leb())
+                elif import_kind == 1:
+                    section.byte()
+                    section.skip_limits()
+                elif import_kind == 2:
+                    section.skip_limits()
+                elif import_kind in (3, 4):
+                    section.byte()
+                    section.leb()
+                else:
+                    raise ValueError(f'unsupported WebAssembly import kind {import_kind}')
+        elif kind == 3:
+            functions.extend(section.leb() for _ in range(section.leb()))
+        elif kind == 5:
+            if section.leb() != 1:
+                raise ValueError('expected one linear memory in the command module')
+            memory64 = bool(section.leb() & 4)
+        elif kind == 0:
+            definitions.update(linked_symbols(section))
+    if not definitions:
+        raise ValueError('the link probe must retain its WebAssembly symbol table')
+    return {name: types[functions[index]] for name, index in definitions.items()}, 'j' if memory64 else 'i'
+
+
+def write_symbols(args):
+    kinds = set('DBR' if args.data else 'TW')
+    result = subprocess.run([args.nm, '-g', '--defined-only', '-P', *args.archives],
+                            capture_output=True, text=True)
+    for line in result.stderr.splitlines():
+        if not line.endswith(': no symbols'):
+            print(line, file=sys.stderr)
+    result.check_returncode()
+    symbols = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] in kinds:
+            name = fields[0]
+            if not name.startswith('_Z') and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) and (
+                    not args.data or name.startswith(('jl_', 'ijl_'))):
+                symbols.add(name)
+    print(*sorted(symbols), sep='\n')
+
+
+def lines(path):
+    return Path(path).read_text().split()
+
+
+def write_link_flags(args):
+    symbols = {name for path in args.symbols for name in lines(path)}
+    call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
+                      r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
+    names = {bare or macro for path in Path(args.sources).read_text().splitlines()
+             for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
+    for name in sorted(names & symbols):
+        print(f'--undefined={name}')
+
+
+def write_descriptor(args):
+    functions_by_name, intptr = linked_functions(args.module)
+    roots = {line.split('=', 1)[1] for line in lines(args.roots)}
+    data = set(lines(args.data))
+    declarations = {}
+    for path in args.declarations:
+        for line in Path(path).read_text().splitlines():
+            if line:
+                name, signature = line.split()
+                declarations.setdefault(name, set()).add(signature)
+
+    libraries = [(aliases, set(lines(path)) & functions_by_name.keys()) for aliases, path in args.library]
+    linked = set().union(*(functions for _, functions in libraries))
+    unsupported = {name for name in linked if '?' in functions_by_name[name]}
+    print(f'WASM FFI: dropped {len(unsupported)} functions with unsupported WebAssembly types',
+          file=sys.stderr)
+    if unsupported:
+        print('  ' + ', '.join(sorted(unsupported)), file=sys.stderr)
+
+    signatures = {}
+    for name in linked - unsupported:
+        actual = functions_by_name[name]
+        if declarations.get(name) == {actual}:
+            signatures[name] = actual
+        elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
+            signatures[name] = actual[:-1] + '.'
+    missing = roots - signatures.keys()
+    if missing:
+        print('WASM FFI: rooted ccall functions without usable types:', file=sys.stderr)
+        for name in sorted(missing):
+            actual = functions_by_name.get(name, 'not linked')
+            declared = ', '.join(sorted(declarations.get(name, ()))) or 'none'
+            print(f'  {name}: linked type {actual}, declarations {declared}', file=sys.stderr)
+        sys.exit(1)
+
+    print('''#include <stddef.h>
+#include <stdint.h>
+typedef struct { const char *name; void *address; const char *signature; } jl_linked_symbol_t;
+typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
+typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
+    counts = []
+    for index, (aliases, functions) in enumerate(libraries):
+        functions = functions - unsupported
+        symbols = sorted(functions | (data if index == 0 else set()))
+        counts.append(len(symbols))
+        for number, name in enumerate(symbols):
+            label = f'ffi_{index}_{number}'
+            asm_name = f'__asm__("{name}")'
+            if name in functions:
+                result, *params = functions_by_name[name]
+                params = ', '.join(C_TYPES[param] for param in params) or 'void'
+                print(f'extern {C_TYPES[result]} {label}({params}) {asm_name};')
+            else:
+                print(f'extern char {label} {asm_name};')
+        names = ', '.join(json.dumps(alias) for alias in aliases.split(','))
+        print(f'static const char *const names{index}[] = {{ {names}, NULL }};')
+        print(f'static const jl_linked_symbol_t symbols{index}[] = {{')
+        for number, name in enumerate(symbols):
+            signature = 'NULL'
+            if name in functions:
+                signature = json.dumps(signatures.get(name, functions_by_name[name] + '?'))
+            print(f'    {{ "{name}", (void *)&ffi_{index}_{number}, {signature} }},')
+        print('};')
+    print('static const jl_linked_library_t libraries[] = {')
+    for index, count in enumerate(counts):
+        print(f'    {{ names{index}, symbols{index}, {count} }},')
+    print('};')
+    print(f'const jl_linked_libraries_t jl_linked_libraries = {{ libraries, {len(counts)} }};')
+    print(f'WASM FFI: {sum(counts)} linked symbols', file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Generate WASI static library descriptors')
+    commands = parser.add_subparsers(required=True)
+    symbols = commands.add_parser('symbols')
+    symbols.add_argument('--data', action='store_true')
+    symbols.add_argument('nm')
+    symbols.add_argument('archives', nargs='+')
+    symbols.set_defaults(run=write_symbols)
+    flags = commands.add_parser('link-flags')
+    flags.add_argument('symbols', nargs='+')
+    flags.add_argument('--sources', required=True)
+    flags.set_defaults(run=write_link_flags)
+    descriptor = commands.add_parser('descriptor')
+    descriptor.add_argument('--library', nargs=2, action='append', required=True)
+    descriptor.add_argument('--declarations', nargs='+', required=True)
+    descriptor.add_argument('--roots', required=True)
+    descriptor.add_argument('module')
+    descriptor.add_argument('data')
+    descriptor.set_defaults(run=write_descriptor)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == '__main__':
+    main()
