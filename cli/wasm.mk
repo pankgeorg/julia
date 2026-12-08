@@ -8,6 +8,7 @@ wasi_contrib := $(JULIAHOME)/contrib
 wasi_ffi := $(wasi_contrib)/wasm-ffi-libraries.py
 wasi_declare := $(wasi_contrib)/wasm-ffi-declarations.mjs
 wasi_nm := $(WASI_TOOLCHAIN_PREFIX)llvm-nm
+wasi_readobj := $(WASI_TOOLCHAIN_PREFIX)llvm-readobj
 
 # Embedders may supply an entry object defining main and a static Julia runtime.
 WASI_COMMAND_OBJECT ?= $(if $(wasi_debug_suffix),$(EXE_DOBJS),$(EXE_OBJS))
@@ -32,6 +33,7 @@ wasi_libraries := julia libc $(wasi_c_packages)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
 wasi_lib_aliases = $(or $(wasi_aliases_$1),lib$1)
 wasi_aliases_julia := libjulia-internal,libjulia
+wasi_aliases_libc := libc,liblibc
 wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
 $(error $(wasi_image_error))
@@ -77,7 +79,7 @@ $(wasi_work):
 
 # Keep the link current when a command-line option or the ordered input list changes.
 $(wasi_work)/config: wasi_config_vars := CXX wasi_flags wasi_inputs
-$(wasi_work)/ffi-config: wasi_config_vars := CC CXX wasi_nm WASI_NODE WASI_PYTHON wasi_runtime wasi_sdk wasi_generator_flags
+$(wasi_work)/ffi-config: wasi_config_vars := CC CXX wasi_nm wasi_readobj WASI_NODE WASI_PYTHON wasi_runtime wasi_sdk wasi_generator_flags
 $(wasi_work)/image-config: wasi_config_vars := AR LD WASI_NODE WASI_JULIA_IMAGE wasi_image_tool wasi_manifest
 $(wasi_work)/config $(wasi_work)/ffi-config $(wasi_work)/image-config: wasm-link-config-force | $(wasi_work)
 	@printf '%s\n' $(foreach v,$(wasi_config_vars),$(call shell_escape,$($v))) > $@.tmp
@@ -99,6 +101,8 @@ wasi_julia_sources := $(sort $(shell find $(JULIAHOME)/base $(JULIAHOME)/Compile
 $(wasi_work)/roots.sources: wasm-link-config-force | $(wasi_work)
 	@printf '%s\n' $(wasi_julia_sources) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+$(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources > $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
@@ -181,8 +185,10 @@ $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
 		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
-$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
-	$(WASI_PYTHON) $(wasi_ffi) descriptor $< $(wasi_work)/julia.data --roots $(wasi_work)/roots.rsp \
+$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_work)/libc.data $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
+	$(WASI_PYTHON) $(wasi_ffi) descriptor $< --roots $(wasi_work)/roots.rsp \
+		--library-data $(call wasi_lib_aliases,julia) $(wasi_work)/julia.data \
+		--library-data $(call wasi_lib_aliases,libc) $(wasi_work)/libc.data \
 		$(foreach l,$(wasi_libraries),--library $(call wasi_lib_aliases,$l) $(wasi_work)/$l.functions) \
 		--declarations $(wasi_wanted) > $@
 
