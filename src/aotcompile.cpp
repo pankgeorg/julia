@@ -1736,6 +1736,23 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
         timers.optimize.stopTimer();
     }
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    // Grows the frame records to meter the engine frames (wasm-frames.cpp) and
+    // keeps the object compiled last, which is the module's.
+    if (M.getTargetTriple().isWasm()) {
+        timers.obj.startTimer();
+        SmallVector<char, 0> sized_obj;
+        if (auto error = size_wasm_frames(M, sized_obj, [&](Module &C, SmallVectorImpl<char> &buf) {
+                return emit_native(C, *TM, buf, false, standalone);
+            }))
+            return std::move(error);
+        if (obj)
+            out.obj = std::move(sized_obj);
+        obj = false;
+        timers.obj.stopTimer();
+    }
+#endif
+
     if (opt) {
         timers.opt.startTimer();
         emit_bitcode(M, out.opt);
