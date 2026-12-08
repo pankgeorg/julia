@@ -651,6 +651,9 @@ static void buildCleanupPipeline(ModulePassManager &MPM, PassBuilder *PB, Optimi
 }
 
 static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
+#ifdef _OS_WASI_
+    if (!options.runtime_emission)
+#endif
     if (TM && TM->getTargetTriple().isOSWASI() && options.lower_intrinsics)
         MPM.addPass(CheckJuliaRuntimeLayoutPass());
     MPM.addPass(BeforeOptimizationMarkerPass());
