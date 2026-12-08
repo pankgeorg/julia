@@ -3,6 +3,7 @@
 #ifdef __wasi__
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,13 +130,43 @@ static void churn(jl_value_t *body, size_t n)
     JL_GC_POP();
 }
 
+// Takes the address space through sbrk until it fails. The break must stay
+// representable: never the wrapped NULL, and at wasm32 short of the final page.
+static void final_page(void)
+{
+    const size_t page = 65536, max_pages = SIZE_MAX / page;
+    size_t chunk = 16384;
+    mark("brk-start", (uintptr_t)sbrk(0) / page);
+    while (chunk > 0) {
+        errno = 0;
+        void *got = sbrk((intptr_t)(chunk * page));
+        if (got == (void*)-1) {
+            assert(errno == ENOMEM);
+            chunk /= 2;
+        }
+    }
+    uintptr_t top = (uintptr_t)sbrk(0);
+    mark("brk-full", top / page);
+    assert(top != 0 && top != (uintptr_t)-1 && top % page == 0);
+    if (sizeof(void*) == 4)
+        assert(top / page == max_pages);
+    errno = 0;
+    void *refused = sbrk((intptr_t)page);
+    assert(refused == (void*)-1 && errno == ENOMEM);
+    assert((uintptr_t)sbrk(0) == top);
+    void *big = malloc(64 * page);
+    mark(big ? "brk-malloc-fit" : "brk-malloc-refused", top / page);
+    free(big);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 && argc != 4)
         return 2;
     int repeats = !strcmp(argv[1], "repeat") ? 4 : 1;
     int is_churn = !strcmp(argv[1], "churn");
-    if (repeats == 1 && !is_churn && strcmp(argv[1], "cohort"))
+    int is_brk = !strcmp(argv[1], "brk");
+    if (repeats == 1 && !is_churn && !is_brk && strcmp(argv[1], "cohort"))
         return 2;
     const char *path = getenv("PWD");
     if (path && chdir(path))
@@ -169,7 +200,10 @@ int main(int argc, char **argv)
     jl_switchto(&warmup);
     jl_gc_collect(JL_GC_FULL);
     mark("warm", 0);
-    if (is_churn) {
+    if (is_brk) {
+        final_page();
+    }
+    else if (is_churn) {
         churn(jl_get_global(jl_main_module, jl_symbol("probe_noop")), n);
     }
     else {

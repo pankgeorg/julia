@@ -10,6 +10,10 @@
 
 #define WASM_PAGE_SIZE 65536
 #define GROW_PAGES 256
+// The break, and so every address sbrk returns, stays at most this many pages
+// so that it is representable and never (void*)-1. On wasm32 this withholds
+// the final page of the 4 GiB address space.
+#define MAX_BREAK_PAGES (SIZE_MAX / WASM_PAGE_SIZE)
 
 void *sbrk(intptr_t increment)
 {
@@ -24,6 +28,10 @@ void *sbrk(intptr_t increment)
         unused_pages = 0;
     size_t start = end - unused_pages;
     size_t pages = (size_t)increment / WASM_PAGE_SIZE;
+    if (start > MAX_BREAK_PAGES || pages > MAX_BREAK_PAGES - start) {
+        errno = ENOMEM;
+        return (void*)-1;
+    }
     if (pages > unused_pages) {
         size_t needed = pages - unused_pages;
         size_t grow = needed;
