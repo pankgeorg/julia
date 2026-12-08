@@ -309,8 +309,10 @@ JL_DLLEXPORT double jl_stat_ctime(char *statbuf)
 
 JL_DLLEXPORT unsigned long jl_getuid(void)
 {
-#if defined(_OS_WINDOWS_) || defined(_OS_WASI_)
+#if defined(_OS_WINDOWS_)
     return -1;
+#elif defined(_OS_WASI_)
+    return UV_WASI_SYNTHETIC_ID;
 #else
     return getuid();
 #endif
@@ -318,8 +320,10 @@ JL_DLLEXPORT unsigned long jl_getuid(void)
 
 JL_DLLEXPORT unsigned long jl_geteuid(void)
 {
-#if defined(_OS_WINDOWS_) || defined(_OS_WASI_)
+#if defined(_OS_WINDOWS_)
     return -1;
+#elif defined(_OS_WASI_)
+    return UV_WASI_SYNTHETIC_ID;
 #else
     return geteuid();
 #endif
@@ -1244,15 +1248,22 @@ void jl_init_rand(void)
 // POSIX functions that Base and the runtime call by name and that the WASI C
 // library does not define. Weak, so that a C library defining them prevails.
 
-// WASI has no user database: the module runs as user 0.
+extern int uv__wasi_mkstemp(char *path);
+
+JL_DLLEXPORT __attribute__((weak)) int mkstemp(char *path)
+{
+    return uv__wasi_mkstemp(path);
+}
+
+// The synthetic WASI identity conveys no filesystem privileges.
 JL_DLLEXPORT __attribute__((weak)) uid_t getuid(void)
 {
-    return 0;
+    return UV_WASI_SYNTHETIC_ID;
 }
 
 JL_DLLEXPORT __attribute__((weak)) uid_t geteuid(void)
 {
-    return 0;
+    return UV_WASI_SYNTHETIC_ID;
 }
 
 JL_DLLEXPORT __attribute__((weak)) int gethostname(char *name, size_t len)
