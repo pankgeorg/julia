@@ -8,6 +8,7 @@ import { ExitStatus } from '../../kernel.mjs';
 import { CODE_INSTALL_IO, codeInstaller } from '../../code-install.mjs';
 
 const [path, mode, action] = process.argv.slice(2);
+const BUSY = 16;
 const julia = juliaHost({ fail(error) { throw error; } });
 const bytes = readFileSync(path);
 const start = performance.now();
@@ -18,6 +19,7 @@ let bindingsToPrevious = 0;
 let installs = 0;
 let install;
 let currentCount = 0;
+const reentrant = [];
 const hostExtra = { ...julia.imports };
 if (action === 'retry') {
   hostExtra.io = (...args) => {
@@ -29,6 +31,8 @@ if (action === 'retry') {
       instantiate(module, imports) {
         const table = session.instance.exports.__indirect_function_table;
         const before = table.length;
+        const reenter = session.instance.exports.runtime_reentrant_compile;
+        if (reenter) reentrant.push(reenter());
         new WebAssembly.Instance(module, imports);
         ++installs;
         for (const fn of Object.values(imports.jit)) {
@@ -78,10 +82,14 @@ try {
     assert.ok(retired.every(fn => typeof fn === 'function'));
     for (let i = initialSlots; i < initialSlots + retired.length; ++i)
       assert.equal(table.get(session.is64 ? BigInt(i) : i), null);
-    if (mode === 'methods') assert.ok(bindingsToPrevious >= 1, 'no direct import of an installed method');
+    if (mode === 'methods') {
+      assert.ok(bindingsToPrevious >= 1, 'no direct import of an installed method');
+      assert.ok(reentrant.length >= 2 && reentrant.every(status => status === BUSY),
+        `re-entrant compilation during installation was not refused: ${reentrant}`);
+    }
   }
   if (action === 'exhausted') assert.equal(Number(table.length), initialSlots);
-  console.log(JSON.stringify({mode, action, failed, installs, bindingsToPrevious,
+  console.log(JSON.stringify({mode, action, failed, installs, bindingsToPrevious, reentrant,
     retired: retired.length, elapsed_ms: performance.now() - start}));
 } finally {
   julia.dispose();

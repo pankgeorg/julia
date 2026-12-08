@@ -42,6 +42,13 @@ struct Job {
 Installed *installed;
 bool compiling = false;
 
+// Held from the capability probe until the entry is published or rolled back, so a host
+// callback made during installation cannot start a second compilation.
+struct Active {
+    Active() JL_NOTSAFEPOINT { compiling = true; }
+    ~Active() JL_NOTSAFEPOINT { compiling = false; }
+};
+
 bool valid_world(jl_code_instance_t *ci, size_t world) JL_NOTSAFEPOINT
 {
     return jl_atomic_load_relaxed(&ci->min_world) <= world &&
@@ -246,6 +253,7 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
         return Status::World;
     if (compiling)
         return Status::Busy;
+    Active active;
     Status status = host_available();
     if (status != Status::Ok)
         return status;
@@ -255,14 +263,12 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
     auto job = std::make_unique<Job>();
     auto code = std::make_unique<Installed>();
     JL_GC_PUSH1(&job->installed.roots);
-    compiling = true;
     JL_TRY {
         status = infer_and_emit(*job, mi, world, *stats, *entry);
     }
     JL_CATCH {
         status = Status::Unsupported;
     }
-    compiling = false;
     if (status != Status::Ok || entry->ci) {
         JL_GC_POP();
         return status;
@@ -270,7 +276,7 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
     const StringRef names[] = {SpecName, InvokeName};
     auto &pending = job->installed;
     status = link(job->object, job->symbols, ArrayRef(names).take_front(job->invoke ? 2 : 1),
-                  pending.code, stats->link);
+                  pending.code, stats->link, [&] { return valid_world(pending.entry.ci, world); });
     JL_GC_POP();
     if (status != Status::Ok)
         return status;

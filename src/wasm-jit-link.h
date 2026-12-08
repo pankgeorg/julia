@@ -5,6 +5,7 @@
 #define JL_WASM_JIT_LINK_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/BinaryFormat/Wasm.h"
 #include <cstdlib>
@@ -51,8 +52,10 @@ struct LinkedCode {
 };
 
 Status host_available();
+// After the host installs the module, `publishable` decides whether the code is kept; when it
+// returns false the installed slots are cleared and retired and the result is Status::World.
 Status link(llvm::ArrayRef<char> object, const Symbols &symbols, llvm::ArrayRef<llvm::StringRef> exports,
-            LinkedCode &code, LinkStats &stats);
+            LinkedCode &code, LinkStats &stats, llvm::function_ref<bool()> publishable = nullptr);
 const char *status_message(Status);
 
 }

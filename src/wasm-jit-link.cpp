@@ -686,7 +686,7 @@ Status host_available()
 }
 
 Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> entries,
-            LinkedCode &code, LinkStats &stats)
+            LinkedCode &code, LinkStats &stats, function_ref<bool()> publishable)
 {
     uint64_t start = jl_hrtime();
     stats = {};
@@ -722,6 +722,8 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
                        reservation.first, reinterpret_cast<uintptr_t>(module.data()), module.size()}, reply, bindings);
     stats.host_compile_ns = reply.compile_ns;
     stats.host_instantiate_ns = reply.instantiate_ns;
+    if (status == Status::Ok && publishable && !publishable())
+        status = Status::World;
     if (status == Status::Ok) {
         reservation.pending = false;
         code = std::move(prepared);

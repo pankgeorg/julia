@@ -66,6 +66,21 @@ static Entry compile(const char *name, size_t world, Status expected = Status::O
     return entry;
 }
 
+static jl_method_instance_t *reentrant_mi;
+static size_t reentrant_world;
+
+// The host calls this while it is installing a module, as a re-entrant callback would.
+extern "C" __attribute__((export_name("runtime_reentrant_compile"))) int32_t runtime_reentrant_compile()
+{
+    if (!reentrant_mi)
+        return -1;
+    Entry entry;
+    CompileStats stats;
+    Status status = jl_wasm_compile_method(reentrant_mi, reentrant_world, &entry, &stats);
+    require(status != Status::Busy || (!entry.ci && !entry.specptr), "busy request published an entry");
+    return int32_t(status);
+}
+
 static void check(const Entry &literal, const Entry &callee, const Entry &caller)
 {
     using StringEntry = jl_value_t *(*)(intptr_t);
@@ -108,6 +123,8 @@ extern "C" int check_runtime_methods(int argc, char **argv)
         compile("runtime_literal", world, Status::Unavailable);
         return 0;
     }
+    reentrant_mi = specialize("runtime_callee", world);
+    reentrant_world = world;
     if (argc > 0 && strcmp(argv[0], "retry") == 0)
         compile("runtime_literal", world, Status::Instantiate);
     Entry literal = compile("runtime_literal", world);

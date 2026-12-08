@@ -115,6 +115,15 @@ int main(int argc, char **argv)
     rejected(bytes(valid), wrong_type, Status::Signature);
     if (argc > 1 && strcmp(argv[1], "retry") == 0)
         rejected(bytes(valid), symbols, Status::Instantiate);
+    {
+        LinkedCode code;
+        LinkStats stats;
+        auto before = jl_wasm_jit_table_size();
+        auto status = link(bytes(valid), symbols, {"fixture_entry"}, code, stats, [] { return false; });
+        printf("stale publication %d %s retired=%u\n", int(status), status_message(status), stats.retired_slots);
+        require(status == Status::World && code.entries.empty() && code.data == nullptr, "stale code was published");
+        require(stats.retired_slots == 2 && jl_wasm_jit_table_size() == before + 2, "stale slots were not retired");
+    }
 
     LinkedCode code;
     LinkStats stats;
