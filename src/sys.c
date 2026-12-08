@@ -1255,12 +1255,54 @@ JL_DLLEXPORT __attribute__((weak)) int mkstemp(char *path)
     return uv__wasi_mkstemp(path);
 }
 
+static int wasi_unavailable(void)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
 JL_DLLEXPORT __attribute__((weak)) int mkfifo(const char *path, mode_t mode)
 {
     (void)path;
     (void)mode;
-    errno = ENOSYS;
-    return -1;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int flock(int fd, int operation)
+{
+    (void)fd;
+    (void)operation;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int shm_open(const char *name, int oflag, mode_t mode)
+{
+    (void)name;
+    (void)oflag;
+    (void)mode;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int shm_unlink(const char *name)
+{
+    (void)name;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int msync(void *addr, size_t length, int flags)
+{
+    (void)addr;
+    (void)length;
+    (void)flags;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int madvise(void *addr, size_t length, int advice)
+{
+    (void)addr;
+    (void)length;
+    (void)advice;
+    return wasi_unavailable();
 }
 
 // The synthetic WASI identity conveys no filesystem privileges.
