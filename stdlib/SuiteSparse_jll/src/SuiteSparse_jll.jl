@@ -3,9 +3,11 @@
 ## dummy stub for https://github.com/JuliaBinaryWrappers/SuiteSparse_jll.jl
 baremodule SuiteSparse_jll
 using Base, Libdl
-using libblastrampoline_jll
-if !(Sys.isfreebsd() || Sys.isapple())
-    using CompilerSupportLibraries_jll
+if Sys.KERNEL !== :WASI
+    using libblastrampoline_jll
+    if !(Sys.isfreebsd() || Sys.isapple())
+        using CompilerSupportLibraries_jll
+    end
 end
 
 export libamd, libbtf, libcamd, libccolamd, libcholmod, libcolamd, libklu, libldl, librbio, libspqr, libsuitesparseconfig, libumfpack
@@ -19,7 +21,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libsuitesparseconfig_path::String = ""
-const libsuitesparseconfig = LazyLibrary(
+const libsuitesparseconfig = Sys.KERNEL === :WASI ? LazyLibrary("libsuitesparseconfig") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libsuitesparseconfig.dll")
     elseif Sys.isapple()
@@ -32,7 +34,7 @@ const libsuitesparseconfig = LazyLibrary(
 )
 
 libldl_path::String = ""
-const libldl = LazyLibrary(
+const libldl = Sys.KERNEL === :WASI ? LazyLibrary("libldl") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libldl.dll")
     elseif Sys.isapple()
@@ -45,7 +47,7 @@ const libldl = LazyLibrary(
 )
 
 libbtf_path::String = ""
-const libbtf = LazyLibrary(
+const libbtf = Sys.KERNEL === :WASI ? LazyLibrary("libbtf") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libbtf.dll")
     elseif Sys.isapple()
@@ -58,7 +60,7 @@ const libbtf = LazyLibrary(
 )
 
 libcolamd_path::String = ""
-const libcolamd = LazyLibrary(
+const libcolamd = Sys.KERNEL === :WASI ? LazyLibrary("libcolamd") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libcolamd.dll")
     elseif Sys.isapple()
@@ -76,7 +78,7 @@ const libcolamd = LazyLibrary(
 )
 
 libamd_path::String = ""
-const libamd = LazyLibrary(
+const libamd = Sys.KERNEL === :WASI ? LazyLibrary("libamd") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libamd.dll")
     elseif Sys.isapple()
@@ -94,7 +96,7 @@ const libamd = LazyLibrary(
 )
 
 libcamd_path::String = ""
-const libcamd = LazyLibrary(
+const libcamd = Sys.KERNEL === :WASI ? LazyLibrary("libcamd") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libcamd.dll")
     elseif Sys.isapple()
@@ -112,7 +114,7 @@ const libcamd = LazyLibrary(
 )
 
 libccolamd_path::String = ""
-const libccolamd = LazyLibrary(
+const libccolamd = Sys.KERNEL === :WASI ? LazyLibrary("libccolamd") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libccolamd.dll")
     elseif Sys.isapple()
@@ -130,7 +132,7 @@ const libccolamd = LazyLibrary(
 )
 
 librbio_path::String = ""
-const librbio = LazyLibrary(
+const librbio = Sys.KERNEL === :WASI ? LazyLibrary("librbio") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("librbio.dll")
     elseif Sys.isapple()
@@ -148,7 +150,7 @@ const librbio = LazyLibrary(
 )
 
 libcholmod_path::String = ""
-const libcholmod = LazyLibrary(
+const libcholmod = Sys.KERNEL === :WASI ? LazyLibrary("libcholmod") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libcholmod.dll")
     elseif Sys.isapple()
@@ -170,7 +172,7 @@ const libcholmod = LazyLibrary(
 )
 
 libklu_path::String = ""
-const libklu = LazyLibrary(
+const libklu = Sys.KERNEL === :WASI ? LazyLibrary("libklu") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libklu.dll")
     elseif Sys.isapple()
@@ -188,7 +190,7 @@ const libklu = LazyLibrary(
 )
 
 libspqr_path::String = ""
-const libspqr = LazyLibrary(
+const libspqr = Sys.KERNEL === :WASI ? LazyLibrary("libspqr") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libspqr.dll")
     elseif Sys.isapple()
@@ -208,7 +210,7 @@ const libspqr = LazyLibrary(
 )
 
 libumfpack_path::String = ""
-const libumfpack = LazyLibrary(
+const libumfpack = Sys.KERNEL === :WASI ? LazyLibrary("libumfpack") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libumfpack.dll")
     elseif Sys.isapple()
@@ -226,6 +228,7 @@ const libumfpack = LazyLibrary(
 )
 
 function eager_mode()
+    Sys.KERNEL === :WASI && return dlopen(libsuitesparseconfig)
     @static if @isdefined CompilerSupportLibraries_jll
         CompilerSupportLibraries_jll.eager_mode()
     end
@@ -244,7 +247,7 @@ function eager_mode()
     dlopen(libsuitesparseconfig)
     dlopen(libumfpack)
 end
-is_available() = true
+is_available() = Sys.KERNEL !== :WASI
 
 # JLLWrappers path compatibility accessors
 get_libamd_path() = libamd_path
@@ -280,6 +283,7 @@ function __init__()
         global libspqr_path = string(libspqr.path)
         global libumfpack_path = string(libumfpack.path)
     end
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
 end
 

@@ -95,6 +95,7 @@ function Base.open(::Type{SharedMemory}, name::AbstractString, size::Integer;
     validate_sharedmemory_args(name, size, readonly, create)
     io = SharedMemory(name, readonly, create, size)
     if !isempty(name)
+        Sys.KERNEL === :WASI && throw(IOError("named shared memory is unavailable on WASI", Base.UV_ENOSYS))
         oflag = (readonly ? JL_O_RDONLY : JL_O_RDWR)
         if create
             oflag |= JL_O_CREAT | JL_O_EXCL
@@ -175,8 +176,14 @@ function settings(s::RawFD, shared::Bool)
     else
         mode = ccall(:fcntl, Cint, (RawFD, Cint, Cint...), s, F_GETFL)
         systemerror("fcntl F_GETFL", mode == -1)
-        mode = mode & 3
-        prot = (mode == 0) ? PROT_READ : ((mode == 1) ? PROT_WRITE : (PROT_READ | PROT_WRITE))
+        @static if Sys.KERNEL === :WASI
+            mode &= JL_O_RDWR
+            prot = (mode & JL_O_RDONLY != 0 ? PROT_READ : Cint(0)) |
+                   (mode & Base.Filesystem.JL_O_WRONLY != 0 ? PROT_WRITE : Cint(0))
+        else
+            mode = mode & 3
+            prot = (mode == 0) ? PROT_READ : ((mode == 1) ? PROT_WRITE : (PROT_READ | PROT_WRITE))
+        end
         if prot & PROT_READ == 0
             throw(ArgumentError("mmap requires read permissions on the file (open with \"r+\" mode to override)"))
         end
