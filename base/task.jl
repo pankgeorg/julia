@@ -1358,6 +1358,8 @@ end
 
 if Sys.iswindows()
     pause() = ccall(:Sleep, stdcall, Cvoid, (UInt32,), 0xffffffff)
+elseif Sys.KERNEL === :WASI
+    pause() = uv_error("pause", UV_ENOSYS)
 else
     pause() = ccall(:pause, Cvoid, ())
 end
