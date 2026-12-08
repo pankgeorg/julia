@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WASI port <nobody@localhost>
+Date: Mon, 7 Dec 2026 23:21:45 +0000
+Subject: [PATCH 6/7] [Support] WASI has no jobserver pipes and no advisory
+ file locks
+
+
+diff --git a/llvm/lib/Support/Jobserver.cpp b/llvm/lib/Support/Jobserver.cpp
+index 522ab914..9e3d23b8 100644
+--- a/llvm/lib/Support/Jobserver.cpp
++++ b/llvm/lib/Support/Jobserver.cpp
+@@ -155,7 +155,7 @@ public:
+   bool isValid() const { return IsInitialized; }
+
+ private:
+-#if defined(LLVM_ON_UNIX)
++#if defined(LLVM_ON_UNIX) && !defined(__wasi__)
+   int ReadFD = -1;
+   int WriteFD = -1;
+   std::string FifoPath;
+@@ -165,8 +165,9 @@ private:
+ };
+ } // namespace llvm
+
+-// Include the platform-specific parts of the class.
+-#if defined(LLVM_ON_UNIX)
++// Include the platform-specific parts of the class. WASI has neither pipes
++// inherited from a parent process nor dup(), so it takes the dummy client.
++#if defined(LLVM_ON_UNIX) && !defined(__wasi__)
+ #include "Unix/Jobserver.inc"
+ #elif defined(_WIN32)
+ #include "Windows/Jobserver.inc"
+@@ -222,7 +223,7 @@ JobserverClient *JobserverClient::getInstance() {
+     }
+
+     if (Config.TheMode == JobserverConfig::PosixPipe) {
+-#if defined(LLVM_ON_UNIX)
++#if defined(LLVM_ON_UNIX) && !defined(__wasi__)
+       if (!areFdsValid(Config.PipeFDs.Read, Config.PipeFDs.Write)) {
+         errs() << "Warning: failed to create jobserver client due to invalid "
+                   "Pipe FDs in MAKEFLAGS environment variable\n";
+diff --git a/llvm/lib/Support/Unix/Path.inc b/llvm/lib/Support/Unix/Path.inc
+index 834be04d..c509c95a 100644
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -1332,6 +1332,21 @@ Expected<size_t> readNativeFileSlice(file_t FD, MutableArrayRef<char> Buf,
+   return NumRead;
+ }
+
++#if defined(__wasi__)
++// WASI has no advisory file locks.
++std::error_code tryLockFile(int FD, std::chrono::milliseconds Timeout,
++                            LockKind Kind) {
++  return make_error_code(errc::function_not_supported);
++}
++
++std::error_code lockFile(int FD, LockKind Kind) {
++  return make_error_code(errc::function_not_supported);
++}
++
++std::error_code unlockFile(int FD) {
++  return make_error_code(errc::function_not_supported);
++}
++#else
+ std::error_code tryLockFile(int FD, std::chrono::milliseconds Timeout,
+                             LockKind Kind) {
+   auto Start = std::chrono::steady_clock::now();
+@@ -1391,6 +1406,7 @@ std::error_code unlockFile(int FD) {
+     return std::error_code();
+   return errnoAsErrorCode();
+ }
++#endif
+
+ std::error_code closeFile(file_t &F) {
+   sandbox::violationIfEnabled();
