@@ -118,6 +118,7 @@ for W in 32 64; do
     --dir="$PWD" --env=HOME=/startup-homedir --env=TEST_UID --env=TEST_UMASK "$WORK/t8-modes-$W.wasm"
   check "wasm$W t8-modes without startup HOME" oks 9 "$NODE" "$HOST" \
     --dir="$PWD" --env=TEST_UID --env=TEST_UMASK "$WORK/t8-modes-$W.wasm"
+  check "wasm$W ownership round trip" oks 2 timeout 30 "$NODE" "$HERE/ownership-check.mjs" "$W"
   check "wasm$W t9-dup" oks 6 "$NODE" "$HOST" "$WORK/t9-dup-$W.wasm" < /dev/null
   rm -rf "$WORK/conf$W"; mkdir -p "$WORK/conf$W/box" "$WORK/conf$W/outside" "$WORK/conf$W/pbox"
   echo secret > "$WORK/conf$W/outside/secret"

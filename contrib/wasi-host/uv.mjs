@@ -49,6 +49,13 @@ const AF_WIRE = { inet: 1, inet6: 2, local: 3 };
 const NO_ID = 0xffffffff;
 const SYNTHETIC_ID = 65534;
 
+// Swapping the two IDs preserves the stat-to-chown round trip for every owner.
+function swapOwnerId(id, host) {
+  if (id === host) return SYNTHETIC_ID;
+  if (id === SYNTHETIC_ID) return host;
+  return id;
+}
+
 function ipv4Bytes(s) { return s.split('.').map(Number); }
 
 function ipv6Bytes(s) {
@@ -186,8 +193,8 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     mem.setU64(p + 40, b(st.blksize));
     mem.setU64(p + 48, b(st.blocks));
     mem.setU32(p + 56, Number(st.mode));
-    mem.setU32(p + 60, Number(st.uid) === hostUid ? SYNTHETIC_ID : Number(st.uid));
-    mem.setU32(p + 64, Number(st.gid) === hostGid ? SYNTHETIC_ID : Number(st.gid));
+    mem.setU32(p + 60, swapOwnerId(Number(st.uid), hostUid));
+    mem.setU32(p + 64, swapOwnerId(Number(st.gid), hostGid));
     mem.setU32(p + 68, 0);
     mem.setU64(p + 72, b(st.atimeNs));
     mem.setU64(p + 80, b(st.mtimeNs));
@@ -642,7 +649,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     [OP.CHOWN](req) {
       const t = pathTarget(req);
       if (typeof t === 'number') return t;
-      const id = (v, host) => v === NO_ID ? -1 : v === SYNTHETIC_ID ? host : v;
+      const id = (v, host) => v === NO_ID ? -1 : swapOwnerId(v, host);
       const uid = id(mem.u32(req + PATH_HDR), hostUid);
       const gid = id(mem.u32(req + PATH_HDR + 4), hostGid);
       return guard(() => {
