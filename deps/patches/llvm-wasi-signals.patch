@@ -12,7 +12,7 @@ index 493ba951..01c8a514 100644
 @@ -335,7 +335,17 @@ static void uninstallExceptionOrSignalHandlers() {
    }
  }
- 
+
 -#else // !_WIN32
 +#elif defined(__wasi__)
 +
@@ -25,7 +25,7 @@ index 493ba951..01c8a514 100644
 +static void uninstallExceptionOrSignalHandlers() {}
 +
 +#else // !_WIN32 && !__wasi__
- 
+
  // Generic POSIX implementation.
  //
 @@ -481,7 +491,9 @@ bool CrashRecoveryContext::isCrash(int RetCode) {
@@ -45,7 +45,7 @@ index 8b839c78..4e3782e2 100644
 +++ b/llvm/lib/Support/Signals.cpp
 @@ -357,9 +357,10 @@ static bool printMarkupStackTrace(StringRef Argv0, void **StackTrace, int Depth,
  }
- 
+
  // Include the platform-specific parts of this class.
 -#ifdef LLVM_ON_UNIX
 +#if defined(__wasi__)

@@ -574,12 +574,11 @@ ifeq ($(OS), WASI)
 JULIACODEGEN ?= none
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
-LLVM_WASI_LIBS := LLVMSupport LLVMDemangle LLVMTargetParser LLVMBinaryFormat LLVMRemarks \
-	LLVMBitstreamReader LLVMCore LLVMBitWriter LLVMBitReader LLVMAsmParser LLVMLinker \
-	LLVMIRReader LLVMTransformUtils LLVMAnalysis LLVMMC LLVMMCParser LLVMObject \
-	LLVMProfileData LLVMTextAPI LLVMSymbolize LLVMDebugInfoDWARF LLVMDebugInfoDWARFLowLevel \
-	LLVMDebugInfoPDB LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMDebugInfoBTF LLVMDebugInfoGSYM \
-	LLVMFrontendHLSL
+LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMProfileData \
+	LLVMFrontendHLSL LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoBTF LLVMDebugInfoGSYM \
+	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
+	LLVMMCParser LLVMTextAPI LLVMBitReader LLVMAsmParser LLVMMC LLVMCore LLVMDebugInfoDWARFLowLevel \
+	LLVMBinaryFormat LLVMRemarks LLVMTargetParser LLVMBitstreamReader LLVMSupport LLVMDemangle
 override USE_CROSS_FLISP := 1
 # Host tools use their own configuration and share the target build's jobserver.
 host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \

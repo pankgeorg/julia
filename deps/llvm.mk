@@ -6,7 +6,12 @@ include $(SRCDIR)/llvm-options.mk
 ifneq ($(USE_BINARYBUILDER_LLVM), 1)
 LLVM_GIT_URL:=https://github.com/JuliaLang/llvm-project.git
 LLVM_TAR_URL=https://api.github.com/repos/JuliaLang/llvm-project/tarball/$1
+ifeq ($(OS),WASI)
+$(eval $(call dir_target,$(SRCCACHE)/llvm-wasi))
+$(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE),llvm-wasi/))
+else
 $(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE)))
+endif
 # LLVM's tarball contains symlinks to non-existent targets. This breaks the
 # the default msys strategy `deepcopy` symlink strategy. To workaround this,
 # switch to `native` which tries native windows symlinks (possible if the
@@ -24,6 +29,11 @@ LLVM_HOST_TABLEGEN ?= $(or $(wildcard $(BUILDROOT)/usr/host/tools/llvm-tblgen$(B
 	$(wildcard $(WASI_TOOLCHAIN_PREFIX)llvm-tblgen$(BUILD_EXE)),llvm-tblgen$(BUILD_EXE))
 LLVM_WASI_JOBS ?= 4
 LLVM_WASI_BUILD := $(LLVM_SRC_DIR)/build_$(XC_HOST)
+LLVM_WASI_INSTALLED_TARGET := $(patsubst build_%,%,$(filter build_wasm%-wasip1,\
+	$(notdir $(firstword $(file <$(build_prefix)/manifest/llvm)))))
+ifneq ($(filter-out $(XC_HOST),$(LLVM_WASI_INSTALLED_TARGET)),)
+$(error LLVM in $(build_prefix) was installed for $(LLVM_WASI_INSTALLED_TARGET). Requested $(XC_HOST). Use a separate build prefix)
+endif
 LLVM_WASI_SOURCE := $(LLVM_BUILDDIR)/wasi-source
 LLVM_WASI_TOOLCHAIN := $(SRCDIR)/tools/wasi-toolchain.cmake
 LLVM_WASI_PATCHES := $(addprefix $(SRCDIR)/patches/llvm-wasi-, \
@@ -68,8 +78,13 @@ $(LLVM_WASI_SOURCE)/source-patched: $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted
 $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured: $(LLVM_WASI_SOURCE)/source-patched \
 		$(JULIAHOME)/Make.inc $(SRCDIR)/llvm.version $(SRCDIR)/tools/common.mk \
 		$(LLVM_WASI_TOOLCHAIN) $(SRCDIR)/tools/Platform/WASI.cmake
-	@tblgen=$$(command -v "$(LLVM_HOST_TABLEGEN)") && "$$tblgen" --version >/dev/null || \
-		{ echo "Set LLVM_HOST_TABLEGEN to a runnable host llvm-tblgen from LLVM $(LLVM_VER)." >&2; exit 1; }; \
+	@tblgen=$$(command -v "$(LLVM_HOST_TABLEGEN)") && version_output=$$("$$tblgen" --version 2>&1) || \
+		{ echo "Cannot run host llvm-tblgen '$(LLVM_HOST_TABLEGEN)'. Set LLVM_HOST_TABLEGEN to LLVM $(LLVM_VER)." >&2; exit 1; }; \
+	version=$$(printf '%s\n' "$$version_output" | awk '/^[[:space:]]*LLVM version / { print $$3; exit }'); \
+	case "$$version" in \
+		$(LLVM_VER)|$(LLVM_VER)jl) ;; \
+		*) echo "Host llvm-tblgen '$$tblgen' reports LLVM version \"$${version:-unknown}\". Expected $(LLVM_VER)." >&2; exit 1 ;; \
+	esac; \
 	$(CMAKE) -S "$(LLVM_WASI_SOURCE)/llvm" -B "$(dir $@)" $(CMAKE_GENERATOR_COMMAND) \
 		$(CMAKE_COMMON) $(LLVM_WASI_CMAKE) -DLLVM_TABLEGEN="$$tblgen"
 	echo 1 > $@
@@ -93,6 +108,7 @@ $(eval $(call staged-install,llvm,$(LLVM_WASI_BUILD),LLVM_WASI_INSTALL,,,))
 
 clean-llvm:
 	rm -rf $(BUILDDIR)/$(LLVM_WASI_BUILD) $(build_staging)/$(LLVM_WASI_BUILD).tar
+distclean-llvm: clean-llvm
 
 get-llvm: $(LLVM_SRC_FILE)
 extract-llvm: $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted

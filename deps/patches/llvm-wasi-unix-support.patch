@@ -12,7 +12,7 @@ index 564cfc5b..b1195088 100644
 @@ -96,7 +96,7 @@ static std::error_code getHostID(SmallVectorImpl<char> &HostID) {
    StringRef UUIDRef(UUIDStr);
    HostID.append(UUIDRef.begin(), UUIDRef.end());
- 
+
 -#elif LLVM_ON_UNIX
 +#elif LLVM_ON_UNIX && !defined(__wasi__)
    char HostName[256];
@@ -20,7 +20,7 @@ index 564cfc5b..b1195088 100644
    HostName[0] = 0;
 @@ -113,7 +113,7 @@ static std::error_code getHostID(SmallVectorImpl<char> &HostID) {
  }
- 
+
  bool LockFileManager::processStillExecuting(StringRef HostID, int PID) {
 -#if LLVM_ON_UNIX && !defined(__ANDROID__)
 +#if LLVM_ON_UNIX && !defined(__ANDROID__) && !defined(__wasi__)
@@ -33,7 +33,7 @@ index 1f234ab5..59b0e426 100644
 +++ b/llvm/lib/Support/ProgramStack.cpp
 @@ -42,7 +42,7 @@ uintptr_t llvm::getStackPointer() {
  }
- 
+
  unsigned llvm::getDefaultStackSize() {
 -#ifdef LLVM_ON_UNIX
 +#if defined(LLVM_ON_UNIX) && !defined(__wasi__)
@@ -45,7 +45,7 @@ index bac208a7..2fa9db84 100644
 --- a/llvm/lib/Support/Unix/Memory.inc
 +++ b/llvm/lib/Support/Unix/Memory.inc
 @@ -163,6 +163,11 @@ std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
- 
+
  std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
                                              unsigned Flags) {
 +#if defined(__wasi__)
@@ -62,12 +62,12 @@ index d0196733..834be04d 100644
 +++ b/llvm/lib/Support/Unix/Path.inc
 @@ -31,7 +31,9 @@
  #endif
- 
+
  #include <dirent.h>
 +#if !defined(__wasi__)
  #include <pwd.h>
 +#endif
- 
+
  #ifdef __APPLE__
  #include <copyfile.h>
 @@ -128,6 +130,7 @@ const file_t kInvalidFile = -1;
@@ -100,7 +100,7 @@ index d0196733..834be04d 100644
 @@ -702,6 +708,11 @@ static void expandTildeExpr(SmallVectorImpl<char> &Path) {
      return;
    }
- 
+
 +#if defined(__wasi__)
 +  // No access to password database, return back the original path.
 +  (void)Remainder;
@@ -115,11 +115,11 @@ index d0196733..834be04d 100644
    llvm::sys::path::append(Path, Storage);
 +#endif
  }
- 
+
  void expand_tilde(const Twine &path, SmallVectorImpl<char> &dest) {
 @@ -803,11 +815,15 @@ std::error_code status(int FD, file_status &Result) {
  }
- 
+
  unsigned getUmask() {
 +#if defined(__wasi__)
 +  return 0022;
@@ -131,7 +131,7 @@ index d0196733..834be04d 100644
    return Mask;
 +#endif
  }
- 
+
  std::error_code setPermissions(const Twine &Path, perms Permissions) {
 @@ -922,7 +938,7 @@ void mapped_file_region::dontNeedImpl() {
    assert(Mode == mapped_file_region::readonly);
@@ -162,7 +162,7 @@ index d0196733..834be04d 100644
    ::posix_madvise(Mapping, Size, POSIX_MADV_RANDOM);
 @@ -1479,11 +1495,15 @@ std::error_code readlink(const Twine &path, SmallVectorImpl<char> &dest) {
  }
- 
+
  std::error_code changeFileOwnership(int FD, uint32_t Owner, uint32_t Group) {
 +#if defined(__wasi__)
 +  return std::error_code(ENOTSUP, std::generic_category());
@@ -174,7 +174,7 @@ index d0196733..834be04d 100644
    return std::error_code();
 +#endif
  }
- 
+
  } // end namespace fs
 @@ -1493,6 +1513,7 @@ namespace path {
  bool home_directory(SmallVectorImpl<char> &result) {
@@ -191,7 +191,7 @@ index d0196733..834be04d 100644
 +#endif
    if (!RequestedDir)
      return false;
- 
+
 diff --git a/llvm/lib/Support/Unix/Process.inc b/llvm/lib/Support/Unix/Process.inc
 index 1c0a2978..3426264a 100644
 --- a/llvm/lib/Support/Unix/Process.inc
@@ -216,7 +216,7 @@ index 1c0a2978..3426264a 100644
    return Pid(::getpid());
 +#endif
  }
- 
+
  // On Cygwin, getpagesize() returns 64k(AllocationGranularity) and
 @@ -136,6 +141,7 @@ void Process::GetTimeUsage(TimePoint<> &elapsed,
  // their operation. To prevent the disk from filling up, this function does
@@ -231,11 +231,11 @@ index 1c0a2978..3426264a 100644
  #endif
    setrlimit(RLIMIT_CORE, &rlim);
 +#endif
- 
+
  #if defined(HAVE_MACH_MACH_H) && !defined(__GNU__)
    // Disable crash reporting on Mac OS X 10.0-10.4
 @@ -245,13 +252,21 @@ std::error_code Process::FixupStandardFileDescriptors() {
- 
+
      if (NullFD == StandardFD)
        FDC.keepOpen();
 +#if defined(__wasi__)
@@ -247,7 +247,7 @@ index 1c0a2978..3426264a 100644
    }
    return std::error_code();
  }
- 
+
  std::error_code Process::SafelyCloseFileDescriptor(int FD) {
 +#if defined(__wasi__)
 +  ::close(FD);
@@ -262,12 +262,12 @@ index 1c0a2978..3426264a 100644
    return std::error_code(EC, std::generic_category());
 +#endif
  }
- 
+
  bool Process::StandardInIsUserInput() {
 @@ -320,7 +336,7 @@ static unsigned getColumns(int FileID) {
    // instead if it isn't available.
    unsigned Columns = 0;
- 
+
 -#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__)
 +#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__) && !defined(__wasi__)
    struct winsize ws;
@@ -285,7 +285,7 @@ index f24d5249..d83d8edb 100644
 +#if !defined(__wasi__)
  #include <sys/wait.h>
 +#endif
- 
+
  #ifdef HAVE_UNISTD_H
  #include <unistd.h>
 diff --git a/llvm/lib/Support/Unix/Watchdog.inc b/llvm/lib/Support/Unix/Watchdog.inc
@@ -301,7 +301,7 @@ index b33e52d8..415a23ee 100644
    alarm(seconds);
  #endif
  }
- 
+
  Watchdog::~Watchdog() {
 -#ifdef HAVE_UNISTD_H
 +#if HAVE_UNISTD_H && !defined(__wasi__)
@@ -313,9 +313,9 @@ index 50fc680a..9d87bced 100644
 --- a/llvm/lib/Support/raw_socket_stream.cpp
 +++ b/llvm/lib/Support/raw_socket_stream.cpp
 @@ -41,6 +41,8 @@
- 
+
  using namespace llvm;
- 
+
 +#ifndef __wasi__
 +
  #ifdef _WIN32

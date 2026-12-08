@@ -11,7 +11,7 @@ index 522ab914..9e3d23b8 100644
 +++ b/llvm/lib/Support/Jobserver.cpp
 @@ -155,7 +155,7 @@ public:
    bool isValid() const { return IsInitialized; }
- 
+
  private:
 -#if defined(LLVM_ON_UNIX)
 +#if defined(LLVM_ON_UNIX) && !defined(__wasi__)
@@ -21,7 +21,7 @@ index 522ab914..9e3d23b8 100644
 @@ -165,8 +165,9 @@ private:
  };
  } // namespace llvm
- 
+
 -// Include the platform-specific parts of the class.
 -#if defined(LLVM_ON_UNIX)
 +// Include the platform-specific parts of the class. WASI has neither pipes
@@ -32,7 +32,7 @@ index 522ab914..9e3d23b8 100644
  #include "Windows/Jobserver.inc"
 @@ -222,7 +223,7 @@ JobserverClient *JobserverClient::getInstance() {
      }
- 
+
      if (Config.TheMode == JobserverConfig::PosixPipe) {
 -#if defined(LLVM_ON_UNIX)
 +#if defined(LLVM_ON_UNIX) && !defined(__wasi__)
@@ -46,7 +46,7 @@ index 834be04d..c509c95a 100644
 @@ -1332,6 +1332,21 @@ Expected<size_t> readNativeFileSlice(file_t FD, MutableArrayRef<char> Buf,
    return NumRead;
  }
- 
+
 +#if defined(__wasi__)
 +// WASI has no advisory file locks.
 +std::error_code tryLockFile(int FD, std::chrono::milliseconds Timeout,
@@ -70,6 +70,6 @@ index 834be04d..c509c95a 100644
    return errnoAsErrorCode();
  }
 +#endif
- 
+
  std::error_code closeFile(file_t &F) {
    sandbox::violationIfEnabled();
