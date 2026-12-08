@@ -1941,7 +1941,8 @@ template<typename CB>
 static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 {
 #ifdef _OS_WASI_
-    // Without threads, the work runs on the calling thread.
+    // Without threads, the work runs on the calling thread, which keeps its own
+    // time trace profiler.
     (void)worker;
     cb();
 #else
@@ -2069,9 +2070,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, Stri
         auto spawn_worker = [&]() {
             unsigned t = spawned++;
             schedule_uv_thread(&worker_threads[t], [&, t]() {
+#ifndef _OS_WASI_
                 // Initialize time trace profiler for this thread if enabled
                 if (jl_is_timing_trace)
                     timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
+#endif
 #ifdef USE_TRACY
                 std::string tracy_thread_name = "AOT thread " + std::to_string(t);
                 TracyCSetThreadName(tracy_thread_name.c_str());
@@ -2111,9 +2114,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, Stri
 
                     outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
                 }
+#ifndef _OS_WASI_
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)
                     timeTraceProfilerFinishThread();
+#endif
                 if (jobserver) {
                     // Out of work: return the surplus token so siblings can scale
                     // into it. The baseline token covers one thread, so keep
