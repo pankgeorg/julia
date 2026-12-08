@@ -81,7 +81,9 @@ static const jl_static_symbol_t jl_static_exported_data_symbols[] = {
 // `signature` is a function's wasm type, NULL for data: the result, then each
 // parameter, with 'v' none, 'i' i32, 'j' i64, 'f' f32, 'd' f64; a variadic
 // function ends in '.' in place of the parameter its variable arguments are
-// passed through. The descriptor is absent from a module linked without it.
+// passed through, and one whose C declaration the link step did not find ends
+// in '?', since whether it is variadic is not known. The descriptor is absent
+// from a module linked without it.
 typedef struct {
     const char *name;
     void *address;
