@@ -290,36 +290,67 @@ std::string describeFunction(const wasm::WasmFunction &function)
     return described;
 }
 
-// Every function a member defines must be within the per-function limits that
-// WebAssembly engines share; a module holding one that is not fails to compile.
-// Each violation is reported as found; the image is refused once every member is checked.
+// Every function type of a member, and every function it defines, must be
+// within the limits that WebAssembly engines share; a module that is not fails
+// to compile. A type over the limits is reported for each function it declares
+// or imports, or once if none uses it (it may still type a block or an indirect
+// call). Each violation is reported as found; the image is refused once every
+// member is checked.
 unsigned engineLimitViolations = 0;
 
 void verifyEngineLimits(const object::WasmObjectFile &object, StringRef name)
 {
-    auto violation = [&](const wasm::WasmFunction &function, const Twine &what) {
-        errs() << "julia-image: " << name << ": " << describeFunction(function) << ": " << what << '\n';
+    auto violation = [&](const Twine &what, const Twine &problem) {
+        errs() << "julia-image: " << name << ": " << what << ": " << problem << '\n';
         ++engineLimitViolations;
     };
+    ArrayRef<wasm::WasmSignature> types = object.types();
+    auto typeProblem = [&](uint32_t index) -> std::string {
+        const wasm::WasmSignature &signature = types[index];
+        if (signature.Params.size() > JL_WASM_MAX_FUNCTION_PARAMS)
+            return (Twine(signature.Params.size()) + " parameters, more than the " +
+                    Twine(JL_WASM_MAX_FUNCTION_PARAMS) + " WebAssembly engines accept").str();
+        if (signature.Returns.size() > JL_WASM_MAX_FUNCTION_RESULTS)
+            return (Twine(signature.Returns.size()) + " results, more than the " +
+                    Twine(JL_WASM_MAX_FUNCTION_RESULTS) + " WebAssembly engines accept").str();
+        return "";
+    };
+    SmallVector<bool, 0> typeUsed(types.size(), false);
+    for (const wasm::WasmImport &import : object.imports()) {
+        if (import.Kind != wasm::WASM_EXTERNAL_FUNCTION && import.Kind != wasm::WASM_EXTERNAL_TAG)
+            continue;
+        require(import.SigIndex < types.size(), name + ": invalid import type index");
+        typeUsed[import.SigIndex] = true;
+        std::string problem = typeProblem(import.SigIndex);
+        if (!problem.empty())
+            violation("import " + import.Module + "." + import.Field, problem);
+    }
     for (const wasm::WasmFunction &function : object.functions()) {
-        require(function.SigIndex < object.types().size(), name + ": invalid function type index");
-        const wasm::WasmSignature &signature = object.types()[function.SigIndex];
-        uint64_t params = signature.Params.size(), results = signature.Returns.size();
-        uint64_t locals = params;
+        require(function.SigIndex < types.size(), name + ": invalid function type index");
+        typeUsed[function.SigIndex] = true;
+        std::string problem = typeProblem(function.SigIndex);
+        if (!problem.empty())
+            violation(describeFunction(function), problem);
+        uint64_t locals = types[function.SigIndex].Params.size();
         for (const wasm::WasmLocalDecl &decl : function.Locals)
             locals += decl.Count;
-        if (params > JL_WASM_MAX_FUNCTION_PARAMS)
-            violation(function, Twine(params) + " parameters, more than the " + Twine(JL_WASM_MAX_FUNCTION_PARAMS) +
-                      " WebAssembly engines accept");
-        if (results > JL_WASM_MAX_FUNCTION_RESULTS)
-            violation(function, Twine(results) + " results, more than the " + Twine(JL_WASM_MAX_FUNCTION_RESULTS) +
-                      " WebAssembly engines accept");
         if (locals > JL_WASM_MAX_FUNCTION_LOCALS)
-            violation(function, Twine(locals) + " locals (parameters included), more than the " +
+            violation(describeFunction(function), Twine(locals) + " locals (parameters included), more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_LOCALS) + " WebAssembly engines accept");
-        if (function.Size > JL_WASM_MAX_FUNCTION_SIZE)
-            violation(function, "a body of " + Twine(function.Size) + " bytes, more than the " +
+        // Size counts the body's encoded length too, which CodeOffset is.
+        uint64_t body = function.Size - function.CodeOffset;
+        if (body > JL_WASM_MAX_FUNCTION_SIZE)
+            violation(describeFunction(function), "a body of " + Twine(body) + " bytes, more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_SIZE) + " WebAssembly engines accept");
+    }
+    for (const wasm::WasmTag &tag : object.tags()) {
+        require(tag.SigIndex < types.size(), name + ": invalid tag type index");
+        typeUsed[tag.SigIndex] = true;
+    }
+    for (uint32_t index = 0; index < types.size(); ++index) {
+        std::string problem = typeProblem(index);
+        if (!typeUsed[index] && !problem.empty())
+            violation("type #" + Twine(index), problem);
     }
 }
 
@@ -845,6 +876,16 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
         verifyManifest(argv[2], argc == 5 ? argv[3] : "", argc == 5 ? argv[4] : "");
         return 0;
     }
+    if (argc >= 3 && StringRef(argv[1]) == "limits") {
+        for (int i = 2; i < argc; ++i) {
+            auto file = check(errorOrToExpected(MemoryBuffer::getFile(argv[i], /*IsText=*/false,
+                                                                     /*RequiresNullTerminator=*/false)));
+            auto object = check(object::ObjectFile::createWasmObjectFile(file->getMemBufferRef()));
+            verifyEngineLimits(*object, argv[i]);
+        }
+        requireWithinEngineLimits();
+        return 0;
+    }
     if (argc >= 10 && StringRef(argv[1]) == "emit") {
         StringRef layoutFile, heapFile;
         for (;;) {
@@ -880,6 +921,7 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
     }
     errs() << "usage: julia-image emit [--runtime-layout FILE --heap FILE] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
               "{object|bitcode|assembly}...\n"
-              "       julia-image verify OUTPUT-DIR/manifest.json [ARCH RUNTIME-LAYOUT]\n";
+              "       julia-image verify OUTPUT-DIR/manifest.json [ARCH RUNTIME-LAYOUT]\n"
+              "       julia-image limits WASM-FILE...\n";
     return 2;
 }
