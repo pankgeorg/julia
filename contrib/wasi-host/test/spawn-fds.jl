@@ -88,15 +88,62 @@ end
                 close(f)
                 """
             @test read(Base.CmdRedirect(`$julia -e $code`, io, 3, false), String) == "7"
+            # The child's position starts at the parent's; each moves its own.
             @test position(io) == 7
         end
         @test read(path, String) == "header\nchild\n"
         open(path, "a") do io
             code = "f = Base.Filesystem.File(RawFD(3)); write(f, \"appended\\n\"); close(f)"
             run(Base.CmdRedirect(`$julia -e $code`, io, 3, false))
+            seekend(io)
             write(io, "parent\n")
         end
         @test read(path, String) == "header\nchild\nappended\nparent\n"
+    end
+end
+
+@testset "A descriptor a child does not pass on" begin
+    leafcode = """
+        io = Base.PipeEndpoint(RawFD(3))
+        println(io, isdir("/proc/self/fd") ? readlink("/proc/self/fd/5") : "/dev/null")
+        close(io)
+        read(stdin, UInt8)
+        """
+    leaf = `$julia -e $leafcode`
+    middlecode = """
+        three = Base.PipeEndpoint(RawFD(3))
+        five = Base.PipeEndpoint(RawFD(5))
+        leaf = run(Base.CmdRedirect(Cmd($(repr(leaf.exec))), three, 3, false), stdin, stdout, stderr; wait=false)
+        write(five, "M")
+        close(five)
+        wait(leaf)
+        exit(leaf.exitcode == 0 ? 28 : 1)
+        """
+    three, five, input = Pipe(), Pipe(), Pipe()
+    for p in (three, five, input)
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    end
+    cmd = Base.CmdRedirect(Base.CmdRedirect(`$julia -e $middlecode`, three, 3, false), five, 5, false)
+    proc = run(cmd, input, stdout, stderr; wait=false)
+    close(three.in)
+    close(five.in)
+    close(input.out)
+    try
+        @test readline(three) == "/dev/null"
+        rest = @async read(five, String)
+        @test timedwait(() -> istaskdone(rest), 30) === :ok
+        @test fetch(rest) == "M"
+        @test process_running(proc)
+        write(input, 0x01)
+        close(input.in)
+        wait(proc)
+        @test proc.exitcode == 28
+    finally
+        process_running(proc) && kill(proc, Base.SIGKILL)
+        wait(proc)
+        close(three)
+        close(five)
+        close(input)
     end
 end
 

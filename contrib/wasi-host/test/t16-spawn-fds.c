@@ -263,6 +263,102 @@ static void check_files(void) {
   OK("inherited regular files keep pread, pwrite, fsync and a later O_APPEND; positions are per process");
 }
 
+/* Given only descriptor 3 by its parent, which was itself given 3 and 5. */
+static int child_leaf(void) {
+  char link[64];
+  char byte;
+  ssize_t n;
+  errno = 0;
+  CHECK_EQ(write(5, "x", 1), -1);
+  CHECK_EQ(errno, EBADF);
+  n = readlink("/proc/self/fd/5", link, sizeof(link) - 1);
+  if (n >= 0) {
+    link[n] = 0;
+    CHECK(strcmp(link, "/dev/null") == 0);
+  }
+  CHECK_EQ(write(3, "L", 1), 1);
+  CHECK_EQ(read(3, &byte, 1), 1);
+  CHECK_EQ(byte, 'G');
+  return 27;
+}
+
+/* Gives a grandchild descriptor 3 only, then writes to 5 and closes it
+   while the grandchild runs. */
+static int child_middle(void) {
+  uv_stdio_container_t stdio[4] = {{UV_IGNORE}, {UV_INHERIT_FD, {.file = 1}}, {UV_INHERIT_FD, {.file = 2}},
+                                   {UV_INHERIT_FD, {.file = 3}}};
+  uv_process_t process;
+  loop = uv_default_loop();
+  CHECK_EQ(start("leaf", stdio, 4, NULL, &process), 0);
+  CHECK_EQ(write(5, "M", 1), 1);
+  CHECK_EQ(close(5), 0);
+  finish();
+  CHECK_EQ(status, 27);
+  return 28;
+}
+
+static int from_leaf, middle_wrote, middle_closed;
+
+static void on_three(uv_stream_t* stream, ssize_t count, const uv_buf_t* buf) {
+  if (count == 0) return;
+  CHECK_EQ(count, 1);
+  CHECK_EQ(buf->base[0], 'L');
+  CHECK_EQ(uv_read_stop(stream), 0);
+  from_leaf = 1;
+}
+
+static void on_five(uv_stream_t* stream, ssize_t count, const uv_buf_t* buf) {
+  if (count == 0) return;
+  if (count == UV_EOF) {
+    middle_closed = 1;
+    uv_close((uv_handle_t*) stream, NULL);
+    return;
+  }
+  CHECK_EQ(count, 1);
+  CHECK_EQ(buf->base[0], 'M');
+  middle_wrote = 1;
+}
+
+static void on_late(uv_timer_t* timer) {
+  (void) timer;
+  CHECK(!"descriptor 5 reached EOF while the grandchild ran");
+}
+
+/* A child given 3 and 5 gives only 3 to a grandchild: 5 is not open in
+   the grandchild, and the child's close of 5 is EOF for the parent while
+   the grandchild still runs. */
+static void check_grandchild(void) {
+  uv_pipe_t three, five;
+  uv_timer_t timer;
+  uv_write_t req;
+  uv_process_t process;
+  uv_buf_t go = uv_buf_init("G", 1);
+  char in3, in5;
+  uv_stdio_container_t stdio[6] = {{UV_IGNORE}, {UV_INHERIT_FD, {.file = 1}}, {UV_INHERIT_FD, {.file = 2}}};
+  CHECK_EQ(uv_pipe_init(loop, &three, 0), 0);
+  CHECK_EQ(uv_pipe_init(loop, &five, 0), 0);
+  stdio[3].flags = UV_CREATE_PIPE | UV_READABLE_PIPE | UV_WRITABLE_PIPE;
+  stdio[3].data.stream = (uv_stream_t*) &three;
+  stdio[5].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+  stdio[5].data.stream = (uv_stream_t*) &five;
+  CHECK_EQ(start("middle", stdio, 6, NULL, &process), 0);
+  three.data = &in3;
+  five.data = &in5;
+  CHECK_EQ(uv_read_start((uv_stream_t*) &three, alloc_read, on_three), 0);
+  CHECK_EQ(uv_read_start((uv_stream_t*) &five, alloc_read, on_five), 0);
+  CHECK_EQ(uv_timer_init(loop, &timer), 0);
+  CHECK_EQ(uv_timer_start(&timer, on_late, 20000, 0), 0);
+  while (!from_leaf || !middle_closed) uv_run(loop, UV_RUN_ONCE);
+  CHECK(middle_wrote);
+  uv_close((uv_handle_t*) &timer, NULL);
+  CHECK_EQ(uv_write(&req, (uv_stream_t*) &three, &go, 1, on_written), 0);
+  finish();
+  CHECK_EQ(status, 28);
+  uv_close((uv_handle_t*) &three, NULL);
+  uv_run(loop, UV_RUN_DEFAULT);
+  OK("a descriptor a child does not give its own child is not open there");
+}
+
 static int child(void) {
   char byte;
   errno = 0;
@@ -315,6 +411,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && strcmp(argv[1], "env") == 0) return child_env();
   if (argc > 1 && strcmp(argv[1], "rest") == 0) return child_rest();
   if (argc > 1 && strcmp(argv[1], "files") == 0) return child_files();
+  if (argc > 1 && strcmp(argv[1], "middle") == 0) return child_middle();
+  if (argc > 1 && strcmp(argv[1], "leaf") == 0) return child_leaf();
   if (argc > 1) return child();
   check_preopen(3);
   loop = uv_default_loop();
@@ -375,6 +473,7 @@ int main(int argc, char** argv) {
   check_env();
   check_read_ahead();
   check_files();
+  check_grandchild();
 #ifndef SPAWN_FDS_JULIA_CORE
   CHECK_EQ(uv_loop_close(loop), 0);
 #endif

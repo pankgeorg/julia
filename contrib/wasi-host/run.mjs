@@ -34,9 +34,11 @@
 // same module under this host, with the same options. Its native process
 // starts with the host's own environment, never the module's: the module's
 // environment and the map of the descriptors it is given (slot, kind,
-// direction, file position) travel on a private stream the child reads
-// and closes before it instantiates. Its descriptors 0 and up are the
-// slots given; preopens follow them.
+// direction, a file's position and append flags, bytes the parent's host
+// had read ahead) travel on a private stream the child reads and closes
+// before it instantiates. Its descriptors 0 and up are the slots given;
+// preopens follow them. A descriptor an instance was started with and
+// does not give its own child is not open in that child.
 //
 // Interrupts: SIGINT, or the terminal's interrupt character in raw mode
 // when the module is not reading standard input (the character is then

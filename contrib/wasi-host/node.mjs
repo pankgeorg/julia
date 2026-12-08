@@ -756,6 +756,9 @@ export function nodeSystem({ self = null } = {}) {
   const signalListeners = new Map();
   const stdios = [];
   const inherited = [];
+  // Host descriptors above 2 this process was started with: they are not
+  // close-on-exec, so every process it starts would inherit them.
+  const adopted = new Set();
   const children = new Set();
   const pipeReaders = new WeakMap();
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -795,6 +798,7 @@ export function nodeSystem({ self = null } = {}) {
       return d;
     },
     inherit: (kernel, nfd, info) => {
+      if (nfd > 2) adopted.add(nfd);
       let d;
       if (info.kind === KIND.PIPE || info.kind === KIND.TCP || info.kind === KIND.LOCAL) {
         const socket = new net.Socket({
@@ -886,6 +890,21 @@ export function nodeSystem({ self = null } = {}) {
           file, append: !!d.append, nativeAppend: !!d.nativeAppend,
         });
       }
+      // A descriptor this process was started with and the module does not
+      // give the child is replaced by /dev/null at the same number in the
+      // child, so the child does not hold it open.
+      let blank = null;
+      for (const nfd of adopted) {
+        while (stdio.length <= nfd) {
+          stdio.push('ignore');
+          mapping.push(null);
+        }
+        if (stdio[nfd] !== 'ignore') continue;
+        if (blank === null) {
+          try { blank = fs.openSync('/dev/null', 'r'); } catch (e) { return fail(-errnoOf(e)); }
+        }
+        stdio[nfd] = blank;
+      }
       // Another instance starts natively with the host's own environment;
       // the module's environment reaches it through the control stream.
       const control = own ? stdio.length : -1;
@@ -906,6 +925,8 @@ export function nodeSystem({ self = null } = {}) {
         child = child_process.spawn(own ? process.execPath : req.file, argv, options);
       } catch (e) {
         return fail(-errnoOf(e));
+      } finally {
+        if (blank !== null) fs.closeSync(blank);
       }
       if (own && child.pid !== undefined && child.stdio[control]) {
         readAhead.forEach((d, fd) => {
