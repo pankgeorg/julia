@@ -163,7 +163,7 @@ static jl_wasm_codeloc_t *jl_wasm_codeloc_at(uintptr_t ip) JL_NOTSAFEPOINT
 
 static int jl_wasm_in_memory(uintptr_t p, size_t before, size_t after) JL_NOTSAFEPOINT
 {
-    size_t mem = __builtin_wasm_memory_size(0) * (size_t)65536;
+    uint64_t mem = (uint64_t)__builtin_wasm_memory_size(0) * 65536;
     return p % sizeof(void*) == 0 && p >= before && p < mem && mem - p >= after;
 }
 

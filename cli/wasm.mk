@@ -46,7 +46,7 @@ wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
 wasi_image_dir := $(dir $(wasi_manifest))
 $(wasi_work)/runtime-layout.txt: $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh \
 		$(wasi_work)/image-config $(wasi_image_tools)
-	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< > $@.tmp
+	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< $(WASI_MODE) > $@.tmp
 	mv $@.tmp $@
 $(wasi_image): $(wasi_manifest) $(wasi_image_dir) $(wildcard $(wasi_image_dir)*.o) \
 		$(wasi_work)/runtime-layout.txt $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
@@ -114,7 +114,7 @@ wasi_headers_z := zlib.h
 wasi_headers_zstd := zstd.h zdict.h zstd_errors.h
 wasi_flags_utf8proc := -DUTF8PROC_STATIC
 wasi_flags_pcre2-8 := -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
-wasi_flags_dSFMT := -DDSFMT_MEXP=19937
+wasi_flags_dSFMT := -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB
 wasi_flags_zstd := -DZSTD_STATIC_LINKING_ONLY
 wasi_declarations = $(WASI_NODE) $(wasi_declare) --cc $(firstword $(CC)) --names $<
 wasi_cc_args := $(wordlist 2,$(words $(CC)),$(CC))

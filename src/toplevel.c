@@ -763,12 +763,17 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
     jl_method_instance_t *mfunc = NULL;
     jl_value_t *result;
     JL_GC_PUSH1(&mfunc);
+#if defined(_OS_WASI_) && defined(JL_NO_JIT)
+    // Interpreted top-level thunks need their own world-age handling.
+    if (has_ccall) {
+#else
     if (has_ccall ||
             ((forced_compile || (!has_defs && fast && has_loops)) &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN &&
             jl_get_module_compile(m) != JL_OPTIONS_COMPILE_OFF &&
             jl_get_module_compile(m) != JL_OPTIONS_COMPILE_MIN)) {
+#endif
         // use codegen
         mfunc = jl_method_instance_for_thunk(thk, m);
         jl_resolve_definition_effects_in_ir((jl_array_t *)thk->code, m, NULL, NULL, 0);
