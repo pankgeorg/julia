@@ -36,19 +36,6 @@ STATISTIC(LoweredWithFMA, "Number of have_fma's that were lowered to true");
 STATISTIC(LoweredWithoutFMA, "Number of have_fma's that were lowered to false");
 STATISTIC(LoweredCPUSupports, "Number of cpu_supports calls lowered to a constant");
 
-// True iff the triple guarantees FMA without needing multiversioning;
-// used by MultiVersioning to skip clone emission for have_fma callers.
-std::optional<bool> always_have_fma(Function &intr, const Triple &TT) JL_NOTSAFEPOINT
-{
-    if (TT.isAArch64()) {
-        StringRef typ = intr.getName().substr(strlen("julia.cpu.have_fma."));
-        if (typ == "f32" || typ == "f64")
-            return true;
-        // Half-precision FMA depends on the fullfp16 extension
-    }
-    return std::nullopt;
-}
-
 static bool have_fma(StringRef typ, const MCSubtargetInfo &STI, const Triple &TT) JL_NOTSAFEPOINT
 {
     if (TT.isAArch64()) {

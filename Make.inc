@@ -571,7 +571,10 @@ endif # OS Linux
 
 ifeq ($(OS), WASI)
 # No code generator in the module: Julia code runs from the image or in the interpreter.
+# JULIACODEGEN=LLVM builds the code generator without a JIT, as a static archive
+# (libjulia-codegen.a) that emits unoptimized bitcode for another process to compile.
 JULIACODEGEN ?= none
+JULIACODEGEN_JIT ?= 0
 USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
 LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMProfileData \
@@ -596,6 +599,7 @@ else
 JULIACODEGEN := LLVM
 USE_LLVM ?= 1
 endif
+JULIACODEGEN_JIT ?= 1
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
