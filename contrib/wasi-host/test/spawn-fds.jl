@@ -50,6 +50,31 @@ julia = `$(Base.julia_cmd()) --startup-file=no --color=no`
     end
 end
 
+@testset "A connection the parent has read from" begin
+    mktempdir() do dir
+        path = joinpath(dir, "rest.sock")
+        server = listen(path)
+        client = Sockets.connect(path)
+        accepted = accept(server)
+        try
+            write(client, "A")
+            @test read(accepted, 1) == b"A"
+            write(client, "BC")
+            sleep(0.3)
+            rest = `$julia -e 'print(read(Base.PipeEndpoint(RawFD(3)), String))'`
+            proc = open(Base.CmdRedirect(rest, accepted, 3, true))
+            write(client, "D")
+            close(client)
+            @test read(proc, String) == "BCD"
+            @test success(proc)
+        finally
+            close(client)
+            close(accepted)
+            close(server)
+        end
+    end
+end
+
 @testset "Child environment and native start-up" begin
     code = """
         native = isfile("/proc/self/environ") ? read("/proc/self/environ", String) : ""

@@ -121,6 +121,94 @@ static void check_env(void) {
   OK("a child's environment reaches its module and not its native start-up");
 }
 
+/* Reads descriptor 3 to its end: the rest of a stream its parent had
+   started to read. */
+static int child_rest(void) {
+  char buf[16];
+  size_t length = 0;
+  ssize_t n;
+  while ((n = read(3, buf + length, sizeof(buf) - length)) > 0) length += n;
+  CHECK_EQ(n, 0);
+  CHECK_EQ(length, 5);
+  CHECK(memcmp(buf, "BCDEF", 5) == 0);
+  return 25;
+}
+
+static uv_tcp_t peer;
+static int first;
+
+static void on_first(uv_stream_t* stream, ssize_t count, const uv_buf_t* buf) {
+  if (count == 0) return;
+  CHECK_EQ(count, 1);
+  CHECK_EQ(buf->base[0], 'A');
+  CHECK_EQ(uv_read_stop(stream), 0);
+  first = 1;
+}
+
+static int written;
+static void on_written(uv_write_t* req, int error) {
+  (void) req;
+  CHECK_EQ(error, 0);
+  written++;
+}
+
+static void send_text(const char* text) {
+  uv_write_t req;
+  uv_buf_t buf = uv_buf_init((char*) text, strlen(text));
+  int before = written;
+  CHECK_EQ(uv_write(&req, (uv_stream_t*) &peer, &buf, 1, on_written), 0);
+  while (written == before) uv_run(loop, UV_RUN_ONCE);
+}
+
+static void on_timer(uv_timer_t* timer) { uv_close((uv_handle_t*) timer, NULL); }
+static void on_shutdown(uv_shutdown_t* req, int error) { (void) req; CHECK_EQ(error, 0); }
+
+/* The parent reads part of a connected stream, the bytes after that
+   arrive at its host, and it gives the connection to a child while keeping
+   it open: the child reads everything the parent had not, in order. */
+static void check_read_ahead(void) {
+  uv_tcp_t server;
+  uv_connect_t conn;
+  uv_timer_t timer;
+  uv_shutdown_t shutdown;
+  uv_process_t process;
+  struct sockaddr_in addr;
+  int addrlen = sizeof(addr);
+  char byte;
+  uv_stdio_container_t stdio[4] = {{UV_IGNORE}, {UV_INHERIT_FD, {.file = 1}}, {UV_INHERIT_FD, {.file = 2}},
+                                   {UV_INHERIT_STREAM, {.stream = (uv_stream_t*) &accepted}}};
+  connected = listening = 0;
+  CHECK_EQ(uv_tcp_init(loop, &server), 0);
+  CHECK_EQ(uv_tcp_init(loop, &peer), 0);
+  CHECK_EQ(uv_tcp_init(loop, &accepted), 0);
+  CHECK_EQ(uv_ip4_addr("127.0.0.1", 0, &addr), 0);
+  CHECK_EQ(uv_tcp_bind(&server, (const struct sockaddr*) &addr, 0), 0);
+  CHECK_EQ(uv_listen((uv_stream_t*) &server, 1, on_connection), 0);
+  CHECK_EQ(uv_tcp_getsockname(&server, (struct sockaddr*) &addr, &addrlen), 0);
+  CHECK_EQ(uv_tcp_connect(&conn, &peer, (const struct sockaddr*) &addr, on_connect), 0);
+  while (!connected || !listening) uv_run(loop, UV_RUN_ONCE);
+  uv_close((uv_handle_t*) &server, NULL);
+
+  send_text("AB");
+  accepted.data = &byte;
+  CHECK_EQ(uv_read_start((uv_stream_t*) &accepted, alloc_read, on_first), 0);
+  while (!first) uv_run(loop, UV_RUN_ONCE);
+  send_text("CD");
+  CHECK_EQ(uv_timer_init(loop, &timer), 0);
+  CHECK_EQ(uv_timer_start(&timer, on_timer, 200, 0), 0);
+  while (!uv_is_closing((uv_handle_t*) &timer)) uv_run(loop, UV_RUN_ONCE);
+
+  CHECK_EQ(start("rest", stdio, 4, NULL, &process), 0);
+  send_text("EF");
+  CHECK_EQ(uv_shutdown(&shutdown, (uv_stream_t*) &peer, on_shutdown), 0);
+  finish();
+  CHECK_EQ(status, 25);
+  uv_close((uv_handle_t*) &accepted, NULL);
+  uv_close((uv_handle_t*) &peer, NULL);
+  uv_run(loop, UV_RUN_DEFAULT);
+  OK("a connection the parent had read from reaches the child with the bytes the parent had not read");
+}
+
 static int child(void) {
   char byte;
   errno = 0;
@@ -171,6 +259,7 @@ int main(int argc, char** argv) {
 #endif
   self = argv[0];
   if (argc > 1 && strcmp(argv[1], "env") == 0) return child_env();
+  if (argc > 1 && strcmp(argv[1], "rest") == 0) return child_rest();
   if (argc > 1) return child();
   check_preopen(3);
   loop = uv_default_loop();
@@ -229,6 +318,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(received[1], 'T');
   OK("sparse inherited files, connected sockets, created pipes and relocated preopens");
   check_env();
+  check_read_ahead();
 #ifndef SPAWN_FDS_JULIA_CORE
   CHECK_EQ(uv_loop_close(loop), 0);
 #endif

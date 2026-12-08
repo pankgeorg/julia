@@ -47,6 +47,13 @@ const anyAddress = (family) => (family === 'inet6' ? '::' : '0.0.0.0');
 class Inbox {
   constructor() { this.chunks = []; this.size = 0; }
   push(chunk) { this.chunks.push(chunk); this.size += chunk.length; }
+  // Removes and returns everything queued.
+  takeAll() {
+    const all = Buffer.concat(this.chunks);
+    this.chunks = [];
+    this.size = 0;
+    return all;
+  }
   take(u8) {
     let n = 0;
     while (n < u8.length && this.chunks.length > 0) {
@@ -60,6 +67,24 @@ class Inbox {
     this.size -= n;
     return n;
   }
+}
+
+// Stops the stream `sock` reading at the host: what it had buffered is
+// emitted to its 'data' listeners, and nothing more is read until it is
+// resumed. Returns false if the host cannot stop it (bytes it then read
+// would not reach another process the descriptor is given to). Node stops
+// a stream it is given as a child's stdio itself; a standard stream is
+// given by its descriptor number, and this stops it.
+function quiesce(sock) {
+  sock.pause();
+  while (sock.read() !== null);
+  const h = sock._handle;
+  if (!h || typeof h.readStop !== 'function') return false;
+  if (h.reading) {
+    h.reading = false;
+    if (h.readStop() !== 0) return false;
+  }
+  return true;
 }
 
 // Descriptors 0, 1 and 2: the host's own. Terminals, pipes and sockets are
@@ -146,6 +171,7 @@ export class Stdio extends Desc {
     }
     if (this.err) return -this.err;
     if (this.eof) return 0;
+    if (this.stream.isPaused()) this.stream.resume();
     return -E.AGAIN;
   }
   write(u8, all = false) {
@@ -234,6 +260,7 @@ export class Stdio extends Desc {
       else {
         this.startStream();
         if (this.inbox.size > 0 || this.eof || this.err) bits |= POLL.IN;
+        else if (this.stream.isPaused()) this.stream.resume();
         if (this.eof && this.inbox.size === 0) bits |= POLL.HUP;
       }
     }
@@ -772,6 +799,7 @@ export function nodeSystem({ self = null } = {}) {
       } else {
         d = new Stdio(kernel, nfd, info);
       }
+      if (typeof info.ahead === 'string') d.inbox.push(u8of(Buffer.from(info.ahead, 'base64')));
       inherited.push(d);
       return d;
     },
@@ -803,6 +831,12 @@ export function nodeSystem({ self = null } = {}) {
       const stdio = [];
       const mapping = [];
       const sockets = new Set();
+      // A descriptor the child reads that the host reads through a stream:
+      // the stream is stopped. What the host had read ahead and the module
+      // had not read yet goes first to a child instance; a native child
+      // cannot be given it, so a socket with such bytes is refused (EBUSY)
+      // and a standard stream's stay with this module.
+      const readAhead = [];
       for (const [fd, d] of req.stdio.entries()) {
         if (d === null) {
           stdio.push('ignore');
@@ -810,17 +844,23 @@ export function nodeSystem({ self = null } = {}) {
           continue;
         }
         let target;
+        const stream = d instanceof StreamSocket ? d.socket : d instanceof Stdio ? d.stream : null;
         if (d instanceof PipeEnd) target = 'pipe';
         else if (typeof d.nfd === 'number') target = d.nfd;
         else if (d instanceof StreamSocket && d.state === 'connected' && !d.socket.destroyed) {
-          if (d.inbox.size > 0) return fail(-E.BUSY);
           target = d.socket;
           sockets.add(d);
         } else return fail(-E.NOTSUP);
+        const read = d.canRead && (fd === 0 || fd > 2);
+        if (read && stream !== null) {
+          if (!quiesce(stream)) return fail(-E.BUSY);
+          if (!own && d instanceof StreamSocket && d.inbox.size > 0) return fail(-E.BUSY);
+          readAhead[fd] = d;
+        }
         stdio.push(target);
         mapping.push({
           kind: d.kind, filetype: d.filetype, family: d.family, localPath: d.localPath, peerPath: d.peerPath,
-          read: d.canRead && (fd === 0 || fd > 2), write: d.canWrite && fd !== 0,
+          read, write: d.canWrite && fd !== 0,
           pos: fd > 2 && !d.append ? d.pos : undefined,
         });
       }
@@ -845,7 +885,10 @@ export function nodeSystem({ self = null } = {}) {
       } catch (e) {
         return fail(-errnoOf(e));
       }
-      if (own && child.stdio[control]) {
+      if (own && child.pid !== undefined && child.stdio[control]) {
+        readAhead.forEach((d, fd) => {
+          if (d.inbox.size > 0) mapping[fd].ahead = d.inbox.takeAll().toString('base64');
+        });
         const c = child.stdio[control];
         c.on('error', () => {});
         c.end(JSON.stringify({ fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`) }));
