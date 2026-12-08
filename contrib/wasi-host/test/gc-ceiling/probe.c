@@ -56,28 +56,59 @@ static void free_libc(void **first)
     }
 }
 
-static jl_array_t *new_block(void)
+static jl_array_t *new_block(size_t size)
 {
-    return jl_alloc_array_1d(jl_array_uint8_type, BLOCK_BYTES);
+    return jl_alloc_array_1d(jl_array_uint8_type, size);
 }
 
-static void expect_oom(jl_array_t **drop)
+static void expect_oom(void)
 {
+    jl_excstack_t *stack = jl_current_task->excstack;
     JL_TRY {
-        new_block();
+        new_block(BLOCK_BYTES);
         assert(!"allocation succeeded at the ceiling");
     }
     JL_CATCH {
         assert(jl_current_exception(jl_current_task) == jl_memory_exception);
-        if (drop != NULL)
-            *drop = NULL;
+        assert(jl_current_task->excstack == stack);
     }
+}
+
+static void catch_in_julia(jl_value_t *drop, jl_array_t *holder, jl_value_t *bytes)
+{
+    jl_value_t *result = jl_call2(drop, (jl_value_t*)holder, bytes);
+    if (result == NULL) {
+        jl_static_show(JL_STDERR, jl_exception_occurred());
+        fputc('\n', stderr);
+        exit(1);
+    }
+    assert(result == jl_true);
+    assert(jl_array_ptr_ref(holder, 0) == jl_nothing);
 }
 
 static void pressure(void)
 {
-    jl_array_t *weakrefs = NULL, *objects = NULL, *block = NULL;
-    JL_GC_PUSH3(&weakrefs, &objects, &block);
+    jl_array_t *weakrefs = NULL, *objects = NULL, *holder = NULL, *block = NULL;
+    jl_value_t *bytes = NULL;
+    JL_GC_PUSH5(&weakrefs, &objects, &holder, &block, &bytes);
+    holder = jl_alloc_vec_any(1);
+    jl_set_const(jl_main_module, jl_symbol("ceiling_oom"), jl_memory_exception);
+    jl_value_t *drop = jl_eval_string(
+        "function ceiling_drop(holder, bytes)\n"
+        "    try\n"
+        "        ccall(:jl_gc_managed_malloc, Core.Ptr{Core.Cvoid}, (Core.UInt,), bytes)\n"
+        "        return false\n"
+        "    catch err\n"
+        "        err === ceiling_oom || Core.throw(err)\n"
+        "        r = Core.getfield(holder, :ref)\n"
+        "        Core.memoryrefset!(r, Core.nothing, :not_atomic, true)\n"
+        "        return true\n"
+        "    end\n"
+        "end\n"
+        "ceiling_drop");
+    assert(drop != NULL);
+    bytes = jl_box_ulong(BLOCK_BYTES);
+    catch_in_julia(drop, holder, jl_box_ulong(SIZE_MAX));
     size_t full_pages = 0;
     for (unsigned round = 1; round <= ROUNDS; round++) {
         weakrefs = jl_alloc_vec_any(ROOTS);
@@ -89,7 +120,7 @@ static void pressure(void)
             jl_array_ptr_set(objects, i, obj);
             jl_gc_add_ptr_finalizer(jl_get_ptls_states(), obj, (void*)count_finalizer);
         }
-        block = new_block();
+        jl_array_ptr_set(holder, 0, (jl_value_t*)new_block(2 * BLOCK_BYTES));
         for (int i = 0; i < 4; i++)
             jl_gc_collect(JL_GC_INCREMENTAL);
         jl_value_t *young = (jl_value_t*)jl_alloc_vec_any(1);
@@ -110,13 +141,12 @@ static void pressure(void)
         jl_gc_collect(JL_GC_FULL);
         assert(sbrk(0) == brk);
         assert(((jl_weakref_t*)jl_array_ptr_ref(weakrefs, 0))->value == jl_nothing);
-        expect_oom(NULL);
+        expect_oom();
+        catch_in_julia(drop, holder, bytes);
         printf("ceiling caught %u\n", round);
-        expect_oom(&block);
         objects = NULL;
-        jl_gc_collect(JL_GC_FULL);
+        block = new_block(BLOCK_BYTES);
         assert(finalized == round * ROOTS);
-        block = new_block();
         jl_array_data(block, unsigned char)[0] = 0x5a;
         assert(sbrk(0) == brk);
         assert(__builtin_wasm_memory_size(0) == full_pages);

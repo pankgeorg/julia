@@ -25,45 +25,60 @@ end
 
 program_break() = ccall(:sbrk, Ptr{Cvoid}, (Int,), 0)
 
+function allocate!(holder, bytes)
+    holder[1] = Vector{UInt8}(undef, bytes)
+    return nothing
+end
+
+function register_finalizers!(holder, count, finish)
+    holder[] = [finalizer(finish, Ref(i)) for i in 1:count]
+    return nothing
+end
+
+function set_weak_target!(weak)
+    target = Ref(41)
+    for ref in weak
+        ref.value = target
+    end
+    return nothing
+end
+
 function pressure(rounds)
     bytes = 4 * 1024 * 1024
     n = 4096
     hold = Vector{Union{Nothing,Vector{UInt8}}}(nothing, 1)
     finalizations = Ref(0)
+    with_finalizers = Ref{Any}(nothing)
     finalize_one(_) = (finalizations[] += 1; nothing)
     for round in 1:rounds
-        hold[1] = Vector{UInt8}(undef, bytes)
+        allocate!(hold, 2 * bytes)
         weak = [WeakRef(nothing) for _ in 1:n]
-        with_finalizers = [finalizer(finalize_one, Ref(i)) for i in 1:n]
-        @assert length(with_finalizers) == n
+        register_finalizers!(with_finalizers, n, finalize_one)
         for _ in 1:4
             GC.gc(false)
         end
-        let target = Ref(41)
-            for ref in weak
-                ref.value = target
-            end
-        end
+        set_weak_target!(weak)
 
         filled = fill_libc()
         brk = program_break()
+        @assert ccall(:sbrk, Ptr{Cvoid}, (Int,), 65536) == Ptr{Cvoid}(typemax(UInt))
         println("ceiling full ", round)
         flush(stdout)
         GC.gc()
         @assert program_break() == brk
         @assert first(weak).value === nothing
         try
-            hold[1] = Vector{UInt8}(undef, bytes)
+            allocate!(hold, bytes)
             error("allocation succeeded at the ceiling")
         catch err
             err isa OutOfMemoryError || rethrow()
             hold[1] = nothing
         end
-        with_finalizers = nothing
+        with_finalizers[] = nothing
         println("ceiling caught ", round)
         GC.gc()
         @assert finalizations[] == round * n
-        hold[1] = Vector{UInt8}(undef, bytes)
+        allocate!(hold, bytes)
         hold[1][1] = 0x5a
         @assert program_break() == brk
         println("ceiling recovered ", round, " finalized=", finalizations[])
