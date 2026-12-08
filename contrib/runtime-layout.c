@@ -29,6 +29,11 @@ int main(void)
     PRINT(old_marked, GC_OLD_MARKED);
     PRINT(perm_not_remset, GC_PERM_NOT_REMSET);
     PRINT(perm_or_marked, GC_PERM | GC_MARKED);
+    PRINT(max_align, MAX_ALIGN);
+    PRINT(primitive8_align, JL_PRIMITIVE_ALIGN(8));
+    PRINT(primitive16_align, JL_PRIMITIVE_ALIGN(16));
+    PRINT(probe_field_offset, JL_LAYOUT_PROBE_OFFSET);
+    PRINT(probe_size, LLT_ALIGN(JL_LAYOUT_PROBE_OFFSET + 16, JL_PRIMITIVE_ALIGN(16)));
     PRINT(frame_size, sizeof(jl_gcframe_t));
     PRINT(frame_nroots, offsetof(jl_gcframe_t, nroots));
     PRINT(frame_prev, offsetof(jl_gcframe_t, prev));
