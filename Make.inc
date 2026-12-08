@@ -621,9 +621,7 @@ host_make = env $(addprefix -u ,$(host_make_unset)) \
 	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
 else
 JULIACODEGEN := LLVM
-USE_LLVM ?= 1
 endif
-JULIACODEGEN_JIT ?= 1
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
