@@ -3368,10 +3368,11 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
 // JL_WASM_MAX_FUNCTION_PARAMS parameters, so such a specialization takes the
 // generic convention (an argument array) instead. uses_specsig asks this, so
 // every definition, call site, invoke wrapper, cfunction adapter and opaque
-// closure agrees on the convention. The function argument is counted as one
-// value, as for an opaque closure: an opaque closure's call sites and its
-// definition see different first parameter types, and must decide alike.
-// Vectors are counted as without SIMD, which never gives fewer values.
+// closure agrees on the convention. An opaque closure's call sites see its type
+// as the first parameter, and its definition the tuple type of its captures; for
+// either the first parameter is counted as the closure object it is passed as, so
+// both decide alike (a callable tuple is counted so too, which never gives fewer
+// values). Vectors are counted as without SIMD, which never gives fewer values.
 static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) JL_CANSAFEPOINT
 {
     jl_codegen_output_t *out = jl_wasm_current_output;
@@ -3379,9 +3380,11 @@ static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) J
     if (!out->TargetTriple.isWasm())
         return false;
     JL_GC_PUSH2(&sig, &rettype);
+    jl_value_t *first = jl_tparam0(sig);
+    bool is_opaque_closure = jl_is_opaque_closure_type(first) || jl_is_tuple_type(first);
     Module *M = &out->get_module();
     Value *proto = ConstantPointerNull::get(PointerType::get(M->getContext(), 0));
-    jl_returninfo_t returninfo = get_specsig_function(*out, M, proto, "", sig, rettype, /*is_opaque_closure*/true);
+    jl_returninfo_t returninfo = get_specsig_function(*out, M, proto, "", sig, rettype, is_opaque_closure);
     bool gcstack_arg = out->params->gcstack_arg;
     uint64_t nparams = jl_wasm_lowered_params(returninfo.decl.getFunctionType(),
                                               gcstack_arg && out->use_swiftcc, gcstack_arg, /*simd128*/false);
