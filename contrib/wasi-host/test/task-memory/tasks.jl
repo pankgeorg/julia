@@ -30,15 +30,19 @@ end
 function cohort(n)
     gate = Base.Event()
     work = () -> park(gate)
+    stack = parse(Int, get(ENV, "TASK_STACK", "0"))
     wait(schedule(Task(noop)))
     GC.gc()
     mark("warm", 0)
-    tasks = [Task(work) for _ in 1:n]
+    # A task given a stack size reserves its stack when it is created.
+    tasks = stack == 0 ? [Task(work) for _ in 1:n] : sizehint!(Task[], n)
     GC.gc()
-    mark("created", n)
+    mark("created", length(tasks))
     started = 0
     try
-        for t in tasks
+        for i in 1:n
+            stack == 0 || push!(tasks, Task(work, stack))
+            t = tasks[i]
             yield(t)
             started += 1
             if ispow2(started) && started >= 1024

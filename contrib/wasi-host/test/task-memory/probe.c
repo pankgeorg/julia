@@ -62,17 +62,42 @@ static int start(jl_task_t *task)
     return started;
 }
 
+// A task given a stack size reserves its stack when it is created.
+static jl_task_t *create(jl_value_t *body, size_t ssize)
+{
+    jl_task_t *task = NULL;
+    JL_TRY {
+        task = jl_new_task(body, jl_nothing, ssize);
+    }
+    JL_CATCH {
+        if (jl_current_exception(root) != jl_memory_exception)
+            jl_rethrow();
+        task = NULL;
+    }
+    return task;
+}
+
 static void cohort(jl_value_t *body, size_t n, int check_transfer)
 {
+    const char *stack = getenv("TASK_STACK");
+    size_t ssize = stack ? strtoul(stack, NULL, 10) : 0;
     jl_array_t *tasks = jl_alloc_vec_any(n);
     JL_GC_PUSH1(&tasks);
-    for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; ssize == 0 && i < n; i++)
         jl_array_ptr_set(tasks, i, jl_new_task(body, jl_nothing, 0));
     jl_gc_collect(JL_GC_FULL);
-    mark("created", n);
+    mark("created", ssize == 0 ? n : 0);
 
     size_t i = 0;
     for (; i < n; i++) {
+        if (ssize != 0) {
+            jl_task_t *task = create(body, ssize);
+            if (task == NULL) {
+                mark("oom", i);
+                break;
+            }
+            jl_array_ptr_set(tasks, i, task);
+        }
         if (!start((jl_task_t*)jl_array_ptr_ref(tasks, i))) {
             mark("oom", i);
             break;
@@ -83,7 +108,7 @@ static void cohort(jl_value_t *body, size_t n, int check_transfer)
     jl_gc_collect(JL_GC_FULL);
     mark("suspended", i);
     size_t first = 0;
-    if (check_transfer && i > 0 && i < n) {
+    if (check_transfer && ssize == 0 && i > 0 && i < n) {
         jl_task_t *old = (jl_task_t*)jl_array_ptr_ref(tasks, 0);
         jl_task_t *next = (jl_task_t*)jl_array_ptr_ref(tasks, i);
         void *stack = old->ctx.stkbuf;
