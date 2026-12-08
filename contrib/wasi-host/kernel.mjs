@@ -132,12 +132,48 @@ export class Desc {
   release() {}
 }
 
-// Waiting for any change of state. Sources call notify(); waiters await
-// changed() or until() and look again.
+// The descriptor table, the preopened directories, and waiting for any
+// change of state: sources call notify(); waiters await changed() or
+// until() and look again.
+//
+// Suspensions: every suspending import is made with suspending(), so the
+// kernel knows when the module is suspended in the host (waiting > 0) and
+// how often it has resumed. onIdle(true) is called when the first
+// suspension starts and onIdle(false) when the last one ends.
 export class Kernel {
   constructor() {
     this.fds = [];
     this.waiters = new Set();
+    this.preopens = [];      // [{guest, desc}], longest guest name first
+    this.waiting = 0;
+    this.resumes = 0;
+    this.onIdle = null;
+    this.closed = false;
+  }
+  // Records a preopened directory under its name in the module (absolute).
+  preopen(guest, desc) {
+    desc.preopen = guest;
+    this.preopens.push({ guest, desc });
+    this.preopens.sort((a, b) => b.guest.length - a.guest.length);
+    return this.alloc(desc, 3);
+  }
+  // A WebAssembly.Suspending import calling f, which returns a value (no
+  // suspension) or a promise of one (a suspension).
+  suspending(f) {
+    const g = (...args) => {
+      const r = f(...args);
+      if (!(r instanceof Promise)) return r;
+      if (this.waiting++ === 0 && this.onIdle) this.onIdle(true);
+      const resume = (settle) => {
+        if (this.closed) return new Promise(() => {});
+        this.resumes++;
+        if (--this.waiting === 0 && this.onIdle) this.onIdle(false);
+        return settle();
+      };
+      return r.then((v) => resume(() => v), (e) => resume(() => { throw e; }));
+    };
+    Object.defineProperty(g, 'name', { value: f.name });
+    return new WebAssembly.Suspending(g);
   }
   get(fd) { return fd >= 0 ? this.fds[fd] : undefined; }
   alloc(desc, from = 0) {
@@ -146,9 +182,9 @@ export class Kernel {
     return this.set(fd, desc);
   }
   set(fd, desc) {
+    desc.refs++;
     if (this.fds[fd] !== undefined) this.close(fd);
     this.fds[fd] = desc;
-    desc.refs++;
     return fd;
   }
   close(fd) {
@@ -165,6 +201,24 @@ export class Kernel {
       this.notify();
     }
   }
+  // dup2: `to` refers to the object of `from`; what it referred to before
+  // is closed.
+  dup2(from, to) {
+    const desc = this.fds[from];
+    if (desc === undefined || !(to >= 0 && to < 0x7fffffff)) return -E.BADF;
+    if (from === to) return to;
+    this.set(to, desc);
+    return to;
+  }
+  // Closes every descriptor and the kernel: what waits is dropped, and
+  // never resumes.
+  closeAll() {
+    this.closed = true;
+    for (const w of this.waiters) w.cancel?.();
+    this.waiters = new Set();
+    for (let fd = 0; fd < this.fds.length; fd++) if (this.fds[fd] !== undefined) this.close(fd);
+    this.preopens = [];
+  }
   renumber(from, to) {
     const desc = this.fds[from];
     if (desc === undefined || this.fds[to] === undefined) return -E.BADF;
@@ -180,10 +234,16 @@ export class Kernel {
     this.waiters = new Set();
     for (const resolve of w) resolve();
   }
-  changed() { return new Promise((resolve) => this.waiters.add(resolve)); }
+  // Once the kernel is closed nothing that waits resumes: a module
+  // suspended in the host stays suspended.
+  changed() {
+    if (this.closed) return new Promise(() => {});
+    return new Promise((resolve) => this.waiters.add(resolve));
+  }
   // Resolves at the next notify() or after `ms` milliseconds (Infinity: no
   // limit), whichever comes first; neither outlives the promise.
   until(ms) {
+    if (this.closed) return new Promise(() => {});
     return new Promise((resolve) => {
       let timer = null;
       const done = () => {
@@ -191,6 +251,7 @@ export class Kernel {
         this.waiters.delete(done);
         resolve();
       };
+      done.cancel = () => { if (timer !== null) clearTimeout(timer); };
       this.waiters.add(done);
       if (ms !== Infinity) timer = setTimeout(done, ms);
     });

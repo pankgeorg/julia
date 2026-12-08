@@ -6,11 +6,22 @@
 // to every import name; arguments that are 64-bit in both widths
 // (timestamps, offsets, rights) are BigInt in both.
 //
-// fd_read, sock_recv and poll_oneoff are suspending imports (JSPI): they wait
-// for a blocking read of a pipe, socket or terminal with no data, or a sleep,
-// and under JSPI every call of a suspending import needs a suspendable entry.
-// fd_write never waits (a write in blocking mode is taken whole), so it is a
-// plain import.
+// Paths. A directory descriptor has a root, the host directory of the
+// preopen it came from. A path relative to it is resolved component by
+// component without leaving that root: `..` stops at it and symbolic links
+// are followed only to targets inside it (resolveIn). A root of "/" contains
+// everything, so its paths go to the host as they are. The lookup and the
+// operation that uses its result are separate host calls: a component
+// replaced by a symbolic link in between is not caught.
+//
+// Waiting. fd_read, sock_recv and poll_oneoff wait only when they must: each
+// is a small WebAssembly function (trampoline) that first calls a plain
+// import, which completes the call if it need not wait, and only otherwise
+// calls a suspending import (JSPI), which needs a suspendable entry. A
+// poll_oneoff that must wait for clocks only, called where the module cannot
+// be suspended, sleeps synchronously instead (sys.sleepSync) if the host has
+// that; any other wait there fails as JSPI makes it (SuspendError). fd_write
+// never waits (a write in blocking mode is taken whole).
 
 import { E, FT, POLL, Desc, ExitStatus, errnoOf, unsigned } from './kernel.mjs';
 
@@ -48,11 +59,12 @@ function filetypeOf(st) {
 
 // A file or directory opened by path_open (or a preopened directory).
 export class FileDesc extends Desc {
-  constructor(sys, nfd, path, filetype) {
+  constructor(sys, nfd, path, filetype, root = '/') {
     super(1 /* KIND.FILE */, filetype);
     this.sys = sys;
     this.nfd = nfd;
     this.path = path;
+    this.root = root;
     this.pos = 0;
     this.entries = null;
   }
@@ -103,6 +115,173 @@ export class FileDesc extends Desc {
   }
 }
 
+const MAX_LINKS = 40;
+const parts = (p) => p.split('/').filter((c) => c !== '' && c !== '.');
+const joinRoot = (root, cur) => {
+  if (cur.length === 0) return root;
+  return (root === '/' ? '/' : `${root}/`) + cur.join('/');
+};
+const inside = (root, p) => root === '/' || p === root || p.startsWith(`${root}/`);
+
+// The host path of `rel` below the host directory `base`, which is `root`
+// or inside it, or -errno. Every component is looked up; a symbolic link is
+// followed (the last component's only with `follow`, or when `rel` ends with
+// "/"), to a relative target from its directory and to an absolute target
+// only inside `root`; `..` never goes above `root`. Escaping gives
+// -E.PERM. A missing last component is allowed (it may be created).
+export function resolveIn(fs, root, base, rel, follow) {
+  const slash = rel.endsWith('/') && parts(rel).length > 0;
+  if (slash) follow = true;
+  if (root === '/') {
+    if (rel.startsWith('/')) return -E.PERM;
+    if (rel === '' || rel === '.') return base;
+    return (base.endsWith('/') ? base : `${base}/`) + rel;
+  }
+  if (!inside(root, base)) return -E.PERM;
+  if (rel.startsWith('/')) return -E.PERM;
+  let cur = parts(base.slice(root.length));
+  let queue = parts(rel);
+  let links = 0;
+  while (queue.length > 0) {
+    const c = queue.shift();
+    if (c === '..') {
+      if (cur.length === 0) return -E.PERM;
+      cur.pop();
+      continue;
+    }
+    const last = queue.length === 0;
+    if (last && !follow) { cur.push(c); break; }
+    const p = joinRoot(root, [...cur, c]);
+    let st;
+    try { st = fs.lstatSync(p); } catch (e) {
+      if (last && e.code === 'ENOENT') { cur.push(c); break; }
+      return -errnoOf(e);
+    }
+    if (st.isSymbolicLink()) {
+      if (++links > MAX_LINKS) return -E.LOOP;
+      let target;
+      try { target = fs.readlinkSync(p); } catch (e) { return -errnoOf(e); }
+      if (target.startsWith('/')) {
+        if (!inside(root, target)) return -E.PERM;
+        cur = [];
+        queue = parts(target.slice(root === '/' ? 0 : root.length)).concat(queue);
+      } else {
+        queue = parts(target).concat(queue);
+      }
+      continue;
+    }
+    if (!last && !st.isDirectory()) return -E.NOTDIR;
+    cur.push(c);
+  }
+  return joinRoot(root, cur) + (slash ? '/' : '');
+}
+
+// The host path of `rel` relative to directory descriptor `d`, or -errno.
+export function resolveAt(sys, d, rel, follow) {
+  if (!(d instanceof FileDesc)) return -E.BADF;
+  if (d.filetype !== FT.DIR) return -E.NOTDIR;
+  return resolveIn(sys.fs, d.root, d.path, rel, follow);
+}
+
+// The host path of the absolute path `guest` of the module's file name
+// space (through the preopened directory with the longest matching name),
+// or -errno.
+export function resolveGuest(kernel, sys, guest, follow) {
+  if (!guest.startsWith('/')) return -E.INVAL;
+  for (const { guest: name, desc } of kernel.preopens) {
+    const prefix = name.endsWith('/') ? name : `${name}/`;
+    if (guest !== name && !guest.startsWith(prefix)) continue;
+    return resolveAt(sys, desc, guest.slice(prefix.length) || '.', follow);
+  }
+  return -E.NOENT;
+}
+
+// Opens `rel` relative to directory descriptor `d`. o: {read, write, creat,
+// excl, trunc, directory, append, nonblock, sync, dsync, follow}. Returns
+// the new FileDesc or -errno; `mode` applies to a file it creates.
+export function openAt(sys, d, rel, o, mode) {
+  const path = resolveAt(sys, d, rel, o.follow);
+  if (typeof path === 'number') return path;
+  const C = sys.fs.constants;
+  let flags = o.write ? (o.read ? C.O_RDWR : C.O_WRONLY) : C.O_RDONLY;
+  if (o.creat) flags |= C.O_CREAT;
+  if (o.excl) flags |= C.O_EXCL;
+  if (o.trunc) flags |= C.O_TRUNC;
+  if (o.directory) flags |= C.O_DIRECTORY;
+  if (o.append) flags |= C.O_APPEND;
+  if (o.sync) flags |= C.O_SYNC;
+  if (o.dsync) flags |= C.O_DSYNC;
+  if (!o.follow) flags |= C.O_NOFOLLOW;
+  let nfd;
+  try { nfd = sys.fs.openSync(path, flags, mode); } catch (e) { return -errnoOf(e); }
+  let st;
+  try { st = sys.fs.fstatSync(nfd); } catch (e) {
+    try { sys.fs.closeSync(nfd); } catch {}
+    return -errnoOf(e);
+  }
+  const f = new FileDesc(sys, nfd, path.endsWith('/') && path !== '/' ? path.slice(0, -1) : path, filetypeOf(st), d.root);
+  f.canRead = o.read || !o.write;
+  f.canWrite = o.write;
+  f.append = o.append;
+  f.nonblock = o.nonblock;
+  return f;
+}
+
+// Seconds as a double from nanoseconds (BigInt), keeping what a double can
+// hold of the fraction.
+const seconds = (ns) => Number(ns / 1000000000n) + Number(ns % 1000000000n) / 1e9;
+
+// Signatures of the imports that may wait, by width (I32 0x7f, I64 0x7e).
+const WAITING = {
+  fd_read: [[0x7f, 0x7f, 0x7f, 0x7f], [0x7f, 0x7e, 0x7e, 0x7e]],
+  sock_recv: [[0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f], [0x7f, 0x7e, 0x7e, 0x7f, 0x7e, 0x7e]],
+  poll_oneoff: [[0x7f, 0x7f, 0x7f, 0x7f], [0x7e, 0x7e, 0x7e, 0x7e]],
+};
+// What a plain import returns when the call must wait.
+const MUST_WAIT = -1;
+
+const leb = (n) => { const o = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; o.push(b); } while (n); return o; };
+const name = (s) => [...leb(s.length), ...new TextEncoder().encode(s)];
+const section = (id, body) => [id, ...leb(body.length), ...body];
+const vec = (items) => [...leb(items.length), ...items.flat()];
+
+// A module exporting f(params) -> i32: r = now(params); if r is not
+// MUST_WAIT, returns it; otherwise returns wait(params). With `sync`, an
+// exception thrown by the call of wait (a SuspendError where the caller
+// cannot be suspended) is caught and sync(params) is called; if that also
+// returns MUST_WAIT the exception is thrown again.
+function trampoline(params, sync) {
+  const I32 = 0x7f, EXNREF = 0x69;
+  const type = [0x60, ...vec(params.map((t) => [t])), 1, I32];
+  const imports = ['now', 'wait', ...(sync ? ['sync'] : [])].map((n) => [...name('t'), ...name(n), 0x00, 0]);
+  const args = params.flatMap((_, i) => [0x20, ...leb(i)]);
+  const R = params.length, X = params.length + 1;
+  const isNow = [...args, 0x10, 0, 0x22, ...leb(R), 0x41, 0x7f, 0x47];
+  let wait = [...args, 0x10, 1];
+  if (sync) {
+    wait = [
+      0x02, I32,
+      0x02, EXNREF,
+      0x1f, I32, 1, 0x03, 0, ...args, 0x10, 1, 0x0b,
+      0x0c, 1,
+      0x0b,
+      0x21, ...leb(X),
+      ...args, 0x10, 2, 0x22, ...leb(R), 0x41, 0x7f, 0x47,
+      0x04, 0x40, 0x20, ...leb(R), 0x0f, 0x0b,
+      0x20, ...leb(X), 0x0a,
+      0x0b,
+    ];
+  }
+  const code = [...vec([[1, I32], ...(sync ? [[1, EXNREF]] : [])]),
+    ...isNow, 0x04, I32, 0x20, ...leb(R), 0x05, ...wait, 0x0b, 0x0b];
+  return new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...section(1, vec([type])),
+    ...section(2, vec(imports)),
+    ...section(3, vec([[0]])),
+    ...section(7, vec([[...name('f'), 0x00, imports.length]])),
+    ...section(10, vec([[...leb(code.length), ...code]]))]));
+}
+
 export function wasi({ mem, kernel, sys, args, env }) {
   const k = kernel;
   const n = unsigned;
@@ -126,15 +305,18 @@ export function wasi({ mem, kernel, sys, args, env }) {
 
   const desc = (fd) => k.get(n(fd));
   const fileDesc = (fd) => { const d = desc(fd); return d instanceof FileDesc ? d : null; };
-  const pathOf = (fd, p, len) => {
-    const d = fileDesc(fd);
-    if (d === null || d.filetype !== FT.DIR) return null;
-    const rel = mem.str(p, len);
-    if (rel.startsWith('/')) return null;
-    if (rel === '' || rel === '.') return d.path;
-    return d.path.endsWith('/') ? d.path + rel : `${d.path}/${rel}`;
+  // The host path of a path argument, or -errno.
+  const pathOf = (fd, p, len, follow) => {
+    const d = desc(fd);
+    if (!d) return -E.BADF;
+    return resolveAt(sys, d, mem.str(p, len), follow);
   };
   const guard = (f) => { try { return f(); } catch (err) { return errnoOf(err); } };
+  // Runs f(path) for a resolved path argument.
+  const onPath = (fd, p, len, follow, f) => {
+    const path = pathOf(fd, p, len, follow);
+    return typeof path === 'number' ? -path : guard(() => f(path));
+  };
 
   const writeFilestat = (out, st, filetype) => {
     const p = n(out);
@@ -150,10 +332,9 @@ export function wasi({ mem, kernel, sys, args, env }) {
 
   const times = (atim, mtim, flags, current) => {
     const now = BigInt(Date.now()) * 1000000n;
-    const sec = (ns) => Number(ns) / 1e9;
     const at = flags & 2 ? now : flags & 1 ? atim : current?.atimeNs;
     const mt = flags & 8 ? now : flags & 4 ? mtim : current?.mtimeNs;
-    return [sec(at), sec(mt)];
+    return [seconds(BigInt(at)), seconds(BigInt(mt))];
   };
 
   // Gathers or scatters through an iovec array, one call per buffer, stopping
@@ -170,28 +351,26 @@ export function wasi({ mem, kernel, sys, args, env }) {
     return total;
   };
 
-  // A blocking read waits for data; a non-blocking one fails with EAGAIN.
-  const readv = (d, iovs, count) => {
-    const attempt = () => {
-      const bufs = mem.iovecs(iovs, count);
-      const want = bufs.reduce((s, [, len]) => s + len, 0);
-      if (want === 0) return 0;
-      if (bufs.length === 1) return d.read(mem.bytes(bufs[0][0], bufs[0][1]));
-      const tmp = new Uint8Array(want);
-      const r = d.read(tmp);
-      if (r <= 0) return r;
-      let off = 0;
-      for (const [ptr, len] of bufs) {
-        if (off >= r) break;
-        const take = Math.min(len, r - off);
-        mem.u8.set(tmp.subarray(off, off + take), ptr);
-        off += take;
-      }
-      return r;
-    };
-    if (d.nonblock || d instanceof FileDesc) return attempt();
-    return k.retry(attempt);
+  // One attempt at a read into iovs; -E.AGAIN if nothing is there yet.
+  const readOnce = (d, iovs, count) => {
+    const bufs = mem.iovecs(iovs, count);
+    const want = bufs.reduce((s, [, len]) => s + len, 0);
+    if (want === 0) return 0;
+    if (bufs.length === 1) return d.read(mem.bytes(bufs[0][0], bufs[0][1]));
+    const tmp = new Uint8Array(want);
+    const r = d.read(tmp);
+    if (r <= 0) return r;
+    let off = 0;
+    for (const [ptr, len] of bufs) {
+      if (off >= r) break;
+      const take = Math.min(len, r - off);
+      mem.u8.set(tmp.subarray(off, off + take), ptr);
+      off += take;
+    }
+    return r;
   };
+  // Whether a read of d that found nothing must wait (blocking mode).
+  const blocks = (d) => !d.nonblock && !(d instanceof FileDesc);
 
   const writev = (d, iovs, count, all) => {
     const bufs = mem.iovecs(iovs, count);
@@ -312,9 +491,9 @@ export function wasi({ mem, kernel, sys, args, env }) {
       const d = desc(fd);
       if (!d) return E.BADF;
       if (d instanceof FileDesc) return finish(transfer(iovs, count, (u8) => d.read(u8)), out);
-      const r = readv(d, iovs, count);
-      if (typeof r === 'number') return finish(r, out);
-      return r.then((v) => finish(v, out));
+      const r = readOnce(d, iovs, count);
+      if (r === -E.AGAIN && blocks(d)) return MUST_WAIT;
+      return finish(r, out);
     },
     fd_readdir(fd, buf, len, cookie, out) {
       const d = fileDesc(fd);
@@ -331,7 +510,7 @@ export function wasi({ mem, kernel, sys, args, env }) {
           const [name, type] = d.entries[i];
           const bytes = enc.encode(name);
           let ino = 0n;
-          try { ino = sys.fs.lstatSync(`${d.path}/${name}`, { bigint: true }).ino; } catch {}
+          try { ino = sys.fs.lstatSync(`${d.path === '/' ? '' : d.path}/${name}`, { bigint: true }).ino; } catch {}
           const head = new Uint8Array(24);
           const hv = new DataView(head.buffer);
           hv.setBigUint64(0, BigInt(i + 1), true);
@@ -376,66 +555,46 @@ export function wasi({ mem, kernel, sys, args, env }) {
     },
 
     path_create_directory(fd, p, len) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      return guard(() => (sys.fs.mkdirSync(path), 0));
+      return onPath(fd, p, len, false, (path) => (sys.fs.mkdirSync(path), 0));
     },
     path_filestat_get(fd, flags, p, len, out) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      return guard(() => {
+      return onPath(fd, p, len, (flags & 1) !== 0, (path) => {
         const st = (flags & 1) ? sys.fs.statSync(path, { bigint: true }) : sys.fs.lstatSync(path, { bigint: true });
         writeFilestat(out, st);
         return E.SUCCESS;
       });
     },
     path_filestat_set_times(fd, flags, p, len, atim, mtim, fst) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      return guard(() => {
-        const follow = (flags & 1) !== 0;
+      const follow = (flags & 1) !== 0;
+      return onPath(fd, p, len, follow, (path) => {
         const st = (fst & 5) !== 5 ? (follow ? sys.fs.statSync : sys.fs.lstatSync)(path, { bigint: true }) : null;
         (follow ? sys.fs.utimesSync : sys.fs.lutimesSync)(path, ...times(atim, mtim, fst, st));
         return E.SUCCESS;
       });
     },
     path_link(ofd, oflags, op, olen, nfd, np, nlen) {
-      const from = pathOf(ofd, op, olen), to = pathOf(nfd, np, nlen);
-      if (from === null || to === null) return E.NOTCAPABLE;
-      return guard(() => (sys.fs.linkSync(from, to), 0));
+      const to = pathOf(nfd, np, nlen, false);
+      if (typeof to === 'number') return -to;
+      return onPath(ofd, op, olen, (oflags & 1) !== 0, (from) => (sys.fs.linkSync(from, to), 0));
     },
     path_open(fd, dirflags, p, len, oflags, base, inheriting, fdflags, out) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      const C = sys.fs.constants;
-      const wantRead = (base & (R_READ | R_READDIR)) !== 0n;
-      const wantWrite = (base & R_WRITE) !== 0n;
-      let flags = wantWrite ? (wantRead ? C.O_RDWR : C.O_WRONLY) : C.O_RDONLY;
-      if (oflags & O.CREAT) flags |= C.O_CREAT;
-      if (oflags & O.EXCL) flags |= C.O_EXCL;
-      if (oflags & O.TRUNC) flags |= C.O_TRUNC;
-      if (oflags & O.DIRECTORY) flags |= C.O_DIRECTORY;
-      if (fdflags & FDF.APPEND) flags |= C.O_APPEND;
-      if (fdflags & (FDF.SYNC | FDF.RSYNC)) flags |= C.O_SYNC;
-      if (fdflags & FDF.DSYNC) flags |= C.O_DSYNC;
-      if (!(dirflags & 1)) flags |= C.O_NOFOLLOW;
-      return guard(() => {
-        const nfd = sys.fs.openSync(path, flags, 0o666);
-        let st;
-        try { st = sys.fs.fstatSync(nfd); } catch (err) { sys.fs.closeSync(nfd); throw err; }
-        const d = new FileDesc(sys, nfd, path, filetypeOf(st));
-        d.canRead = wantRead || !wantWrite;
-        d.canWrite = wantWrite;
-        d.append = (fdflags & FDF.APPEND) !== 0;
-        d.nonblock = (fdflags & FDF.NONBLOCK) !== 0;
-        mem.setU32(out, k.alloc(d));
-        return E.SUCCESS;
-      });
+      const d = desc(fd);
+      if (!d) return E.BADF;
+      const write = (base & R_WRITE) !== 0n;
+      const f = openAt(sys, d, mem.str(p, len), {
+        read: (base & (R_READ | R_READDIR)) !== 0n || !write, write,
+        creat: (oflags & O.CREAT) !== 0, excl: (oflags & O.EXCL) !== 0,
+        trunc: (oflags & O.TRUNC) !== 0, directory: (oflags & O.DIRECTORY) !== 0,
+        append: (fdflags & FDF.APPEND) !== 0, nonblock: (fdflags & FDF.NONBLOCK) !== 0,
+        sync: (fdflags & (FDF.SYNC | FDF.RSYNC)) !== 0, dsync: (fdflags & FDF.DSYNC) !== 0,
+        follow: (dirflags & 1) !== 0,
+      }, 0o666);
+      if (typeof f === 'number') return -f;
+      mem.setU32(out, k.alloc(f));
+      return E.SUCCESS;
     },
     path_readlink(fd, p, len, buf, buflen, out) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      return guard(() => {
+      return onPath(fd, p, len, false, (path) => {
         const target = sys.fs.readlinkSync(path, { encoding: 'buffer' });
         const m = Math.min(target.length, n(buflen));
         mem.u8.set(target.subarray(0, m), n(buf));
@@ -444,86 +603,25 @@ export function wasi({ mem, kernel, sys, args, env }) {
       });
     },
     path_remove_directory(fd, p, len) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      return guard(() => (sys.fs.rmdirSync(path), 0));
+      return onPath(fd, p, len, false, (path) => (sys.fs.rmdirSync(path), 0));
     },
     path_rename(fd, op, olen, nfd, np, nlen) {
-      const from = pathOf(fd, op, olen), to = pathOf(nfd, np, nlen);
-      if (from === null || to === null) return E.NOTCAPABLE;
-      return guard(() => (sys.fs.renameSync(from, to), 0));
+      const to = pathOf(nfd, np, nlen, false);
+      if (typeof to === 'number') return -to;
+      return onPath(fd, op, olen, false, (from) => (sys.fs.renameSync(from, to), 0));
     },
     path_symlink(op, olen, fd, np, nlen) {
-      const to = pathOf(fd, np, nlen);
-      if (to === null) return E.NOTCAPABLE;
-      return guard(() => (sys.fs.symlinkSync(mem.str(op, olen), to), 0));
+      return onPath(fd, np, nlen, false, (to) => (sys.fs.symlinkSync(mem.str(op, olen), to), 0));
     },
     path_unlink_file(fd, p, len) {
-      const path = pathOf(fd, p, len);
-      if (path === null) return E.NOTCAPABLE;
-      return guard(() => (sys.fs.unlinkSync(path), 0));
+      return onPath(fd, p, len, false, (path) => (sys.fs.unlinkSync(path), 0));
     },
 
     poll_oneoff(inp, outp, count, neventsp) {
-      const subs = [];
-      for (let i = 0; i < n(count); i++) {
-        const p = n(inp) + i * 48;
-        const tag = mem.u8at(p + 8);
-        const s = { userdata: mem.u64(p), tag };
-        if (tag === 0) {
-          const id = mem.u32(p + 16), timeout = mem.u64(p + 24), flags = mem.u16(p + 40);
-          const now = id === 0 ? BigInt(Date.now()) * 1000000n : sys.monotonicNs();
-          const rel = (flags & 1) ? timeout - now : timeout;
-          s.deadline = sys.monotonicNs() + (rel > 0n ? rel : 0n);
-        } else {
-          s.fd = mem.u32(p + 16);
-        }
-        subs.push(s);
-      }
-      if (subs.length === 0) return E.INVAL;
-      const check = () => {
-        const ready = [];
-        const now = sys.monotonicNs();
-        for (const s of subs) {
-          if (s.tag === 0) {
-            if (now >= s.deadline) ready.push([s, 0, 0]);
-            continue;
-          }
-          const d = k.get(s.fd);
-          if (!d) { ready.push([s, E.BADF, 0]); continue; }
-          const bits = d.poll();
-          const want = s.tag === 1 ? POLL.IN : POLL.OUT;
-          if (bits & (want | POLL.ERR | POLL.HUP)) ready.push([s, 0, (bits & POLL.HUP) ? 1 : 0]);
-        }
-        return ready;
-      };
-      const emit = (ready) => {
-        ready.forEach(([s, err, hup], i) => {
-          const p = n(outp) + i * 32;
-          mem.setU64(p, s.userdata);
-          mem.setU16(p + 8, err);
-          mem.setU8(p + 10, s.tag);
-          mem.setU64(p + 16, 0n);
-          mem.setU16(p + 24, hup);
-        });
-        mem.setSize(neventsp, ready.length);
-        return E.SUCCESS;
-      };
-      const ready = check();
-      if (ready.length > 0) return emit(ready);
-      return (async () => {
-        for (;;) {
-          const deadlines = subs.filter((s) => s.tag === 0).map((s) => s.deadline);
-          let ms = Infinity;
-          if (deadlines.length > 0) {
-            const first = deadlines.reduce((x, y) => (x < y ? x : y));
-            ms = Math.max(0, Math.ceil(Number(first - sys.monotonicNs()) / 1e6));
-          }
-          await k.until(ms);
-          const r = check();
-          if (r.length > 0) return emit(r);
-        }
-      })();
+      const p = pollRequest(inp, outp, count, neventsp);
+      if (typeof p === 'number') return p;
+      const ready = p.check();
+      return ready.length > 0 ? p.emit(ready) : MUST_WAIT;
     },
 
     proc_exit(code) { throw new ExitStatus(code); },
@@ -548,9 +646,10 @@ export function wasi({ mem, kernel, sys, args, env }) {
     sock_recv(fd, iovs, count, riflags, outlen, outflags) {
       const d = desc(fd);
       if (!d) return E.BADF;
-      const r = readv(d, iovs, count);
-      const done = (v) => { if (v >= 0) mem.setU16(outflags, 0); return finish(v, outlen); };
-      return typeof r === 'number' ? done(r) : r.then(done);
+      const r = readOnce(d, iovs, count);
+      if (r === -E.AGAIN && blocks(d)) return MUST_WAIT;
+      if (r >= 0) mem.setU16(outflags, 0);
+      return finish(r, outlen);
     },
     sock_send(fd, iovs, count, siflags, outlen) {
       const d = desc(fd);
@@ -565,16 +664,113 @@ export function wasi({ mem, kernel, sys, args, env }) {
     },
   };
 
-  // Imports for `module`, wrapping those that may wait in Suspending.
-  const suspending = new Set(['fd_read', 'poll_oneoff', 'sock_recv']);
+  // poll_oneoff's subscriptions: check() lists the ready ones, emit()
+  // writes them out; deadline() is the earliest clock's (null if none).
+  function pollRequest(inp, outp, count, neventsp) {
+    const subs = [];
+    for (let i = 0; i < n(count); i++) {
+      const p = n(inp) + i * 48;
+      const tag = mem.u8at(p + 8);
+      const s = { userdata: mem.u64(p), tag };
+      if (tag === 0) {
+        const id = mem.u32(p + 16), timeout = mem.u64(p + 24), flags = mem.u16(p + 40);
+        const now = id === 0 ? BigInt(Date.now()) * 1000000n : sys.monotonicNs();
+        const rel = (flags & 1) ? timeout - now : timeout;
+        s.deadline = sys.monotonicNs() + (rel > 0n ? rel : 0n);
+      } else {
+        s.fd = mem.u32(p + 16);
+      }
+      subs.push(s);
+    }
+    if (subs.length === 0) return E.INVAL;
+    const check = () => {
+      const ready = [];
+      const now = sys.monotonicNs();
+      for (const s of subs) {
+        if (s.tag === 0) {
+          if (now >= s.deadline) ready.push([s, 0, 0]);
+          continue;
+        }
+        const d = k.get(s.fd);
+        if (!d) { ready.push([s, E.BADF, 0]); continue; }
+        const bits = d.poll();
+        const want = s.tag === 1 ? POLL.IN : POLL.OUT;
+        if (bits & (want | POLL.ERR | POLL.HUP)) ready.push([s, 0, (bits & POLL.HUP) ? 1 : 0]);
+      }
+      return ready;
+    };
+    const emit = (ready) => {
+      ready.forEach(([s, err, hup], i) => {
+        const p = n(outp) + i * 32;
+        mem.setU64(p, s.userdata);
+        mem.setU16(p + 8, err);
+        mem.setU8(p + 10, s.tag);
+        mem.setU64(p + 16, 0n);
+        mem.setU16(p + 24, hup);
+      });
+      mem.setSize(neventsp, ready.length);
+      return E.SUCCESS;
+    };
+    const clocks = subs.filter((s) => s.tag === 0).map((s) => s.deadline);
+    const deadline = clocks.length > 0 ? clocks.reduce((x, y) => (x < y ? x : y)) : null;
+    return { check, emit, deadline, clocksOnly: clocks.length === subs.length };
+  }
+
+  const msUntil = (deadline) => Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6));
+
+  // The calls that wait (suspending): they start over and wait for a change
+  // between attempts.
+  const readWait = (fd, iovs, count, done) => (async () => {
+    for (;;) {
+      const d = desc(fd);
+      if (!d) return E.BADF;
+      const r = readOnce(d, iovs, count);
+      if (r !== -E.AGAIN || !blocks(d)) return done(r);
+      await k.changed();
+    }
+  })();
+  const waiting = {
+    fd_read: (fd, iovs, count, out) => readWait(fd, iovs, count, (r) => finish(r, out)),
+    sock_recv: (fd, iovs, count, riflags, outlen, outflags) => readWait(fd, iovs, count, (r) => {
+      if (r >= 0) mem.setU16(outflags, 0);
+      return finish(r, outlen);
+    }),
+    poll_oneoff: (inp, outp, count, neventsp) => (async () => {
+      const p = pollRequest(inp, outp, count, neventsp);
+      if (typeof p === 'number') return p;
+      for (;;) {
+        const r = p.check();
+        if (r.length > 0) return p.emit(r);
+        await k.until(p.deadline === null ? Infinity : msUntil(p.deadline));
+      }
+    })(),
+  };
+  // Where the caller cannot be suspended: a wait for clocks alone sleeps.
+  const synchronous = {
+    poll_oneoff(inp, outp, count, neventsp) {
+      const p = pollRequest(inp, outp, count, neventsp);
+      if (typeof p === 'number') return p;
+      let r = p.check();
+      if (r.length > 0) return p.emit(r);
+      if (!p.clocksOnly || typeof sys.sleepSync !== 'function') return MUST_WAIT;
+      sys.sleepSync(msUntil(p.deadline));
+      while ((r = p.check()).length === 0) sys.sleepSync(1);
+      return p.emit(r);
+    },
+  };
+
+  // Imports for `module`; those that may wait go through a trampoline.
   return (module) => {
     const imports = {};
-    for (const { module: mod, name, kind } of WebAssembly.Module.imports(module)) {
+    for (const { module: mod, name: imp, kind } of WebAssembly.Module.imports(module)) {
       if (mod !== 'wasi_snapshot_preview1' || kind !== 'function') continue;
-      const base = mem.is64 ? name.replace(/_wasm64$/, '') : name;
+      const base = mem.is64 ? imp.replace(/_wasm64$/, '') : imp;
       const f = calls[base];
-      if (!f) { imports[name] = () => E.NOSYS; continue; }
-      imports[name] = suspending.has(base) ? new WebAssembly.Suspending(f) : f;
+      if (!f) { imports[imp] = () => E.NOSYS; continue; }
+      if (!(base in WAITING)) { imports[imp] = f; continue; }
+      const t = { now: f, wait: k.suspending(waiting[base]) };
+      if (synchronous[base]) t.sync = synchronous[base];
+      imports[imp] = new WebAssembly.Instance(trampoline(WAITING[base][mem.is64 ? 1 : 0], !!t.sync), { t }).exports.f;
     }
     return imports;
   };

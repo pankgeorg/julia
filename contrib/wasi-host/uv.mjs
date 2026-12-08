@@ -10,7 +10,8 @@
 // block. wake and io never suspend and may be called from an export that was
 // not made suspendable. The host never suspends the module on its own.
 
-import { E, POLL, KIND, PipeEnd, unsigned } from './kernel.mjs';
+import { E, POLL, KIND, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
+import { resolveAt, resolveGuest, openAt } from './wasi.mjs';
 
 const OP = {
   SOCKET: 1, BIND: 2, LISTEN: 3, CONNECT: 4, GETSOCKNAME: 5, GETPEERNAME: 6,
@@ -18,8 +19,14 @@ const OP = {
   KILL: 13, GETADDRINFO: 14, GETNAMEINFO: 15, TAKE: 16, CANCEL: 17, POLL: 18,
   FDINFO: 19, TTY_MODE: 20, TTY_SIZE: 21, SIGNAL: 22, FS_WATCH: 23,
   FS_UNWATCH: 24, SYSINFO: 25, DUP: 26, SHUTDOWN: 27, NREAD: 28, FORGET: 29,
-  EVENTS: 30,
+  EVENTS: 30, STAT: 31, CHMOD: 32, CHOWN: 33, ACCESS: 34, STATFS: 35, OPEN: 36,
+  MKDIR: 37, DUP2: 38, IFADDRS: 39, MCAST: 40,
 };
+const PATH_FOLLOW = 1, PATH_EMPTY = 2;
+const OPEN = { READ: 1, WRITE: 2, CREAT: 4, EXCL: 8, TRUNC: 16, DIRECTORY: 32, APPEND: 64, NONBLOCK: 128, SYNC: 256, DSYNC: 512 };
+const IFADDR_SIZE = 320;
+// st_mode of descriptors that are not files at the host.
+const S_IFIFO = 0o010000, S_IFSOCK = 0o140000;
 const EV = { WAKE: 0, READY: 1, DONE: 2, EXIT: 3, FS: 4 };
 const DONE = 0, PENDING = 1;
 const IO_SYNC = 0x80000000;
@@ -128,6 +135,53 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     return out;
   };
   const writeAddr = (p, a) => mem.u8.set(addrBytes(a), Number(p));
+  // A local address with its path mapped to the host's (a.host), or
+  // -errno. Other addresses as they are.
+  const hostAddr = (a, follow) => {
+    if (a.family !== 'local' || !a.path) return a;
+    const host = resolveGuest(k, sys, a.path, follow);
+    return typeof host === 'number' ? host : { ...a, host };
+  };
+
+  // The file a path record at req names: {desc} (UV__WASI_PATH_EMPTY) or
+  // {path} on the host, or -errno.
+  const pathTarget = (req) => {
+    const d = k.get(mem.i32(req));
+    if (!d) return -E.BADF;
+    const flags = mem.u32(req + 4);
+    if (flags & PATH_EMPTY) return { desc: d };
+    const path = resolveAt(sys, d, mem.str(mem.size(req + 8), mem.size(req + 8 + S)), (flags & PATH_FOLLOW) !== 0);
+    return typeof path === 'number' ? path : { path, follow: (flags & PATH_FOLLOW) !== 0 };
+  };
+  const PATH_HDR = 8 + 2 * S;
+  const guard = (f) => { try { return f(); } catch (e) { return -errnoOf(e); } };
+  const nativeFd = (d) => (typeof d.nfd === 'number' ? d.nfd : null);
+  const writeStat = (res, st) => {
+    const p = Number(res);
+    const b = (x) => BigInt(x ?? 0);
+    mem.setU64(p, b(st.dev));
+    mem.setU64(p + 8, b(st.ino));
+    mem.setU64(p + 16, b(st.nlink));
+    mem.setU64(p + 24, b(st.size));
+    mem.setU64(p + 32, b(st.rdev));
+    mem.setU64(p + 40, b(st.blksize));
+    mem.setU64(p + 48, b(st.blocks));
+    mem.setU32(p + 56, Number(st.mode));
+    mem.setU32(p + 60, Number(st.uid));
+    mem.setU32(p + 64, Number(st.gid));
+    mem.setU32(p + 68, 0);
+    mem.setU64(p + 72, b(st.atimeNs));
+    mem.setU64(p + 80, b(st.mtimeNs));
+    mem.setU64(p + 88, b(st.ctimeNs));
+  };
+  // The status of a descriptor that is not a file at the host.
+  const streamStat = (d) => {
+    const { uid, gid } = sys.identity();
+    const now = BigInt(Date.now()) * 1000000n;
+    return { dev: 0, ino: 0, nlink: 1, size: d.nread(), rdev: 0, blksize: 4096, blocks: 0,
+      mode: d.kind === KIND.PIPE ? S_IFIFO | 0o600 : S_IFSOCK | 0o777, uid, gid,
+      atimeNs: now, mtimeNs: now, ctimeNs: now };
+  };
 
   const ready = () => {
     const out = [];
@@ -236,7 +290,9 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     [OP.BIND](req, res, token) {
       const d = sock(mem.i32(req));
       if (typeof d === 'number') return d;
-      return d.bind(readAddr(req + 8), begin(token));
+      const a = hostAddr(readAddr(req + 8), false);
+      if (typeof a === 'number') return a;
+      return d.bind(a, begin(token));
     },
     [OP.LISTEN](req) {
       const d = sock(mem.i32(req));
@@ -247,7 +303,9 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     [OP.CONNECT](req) {
       const d = sock(mem.i32(req));
       if (typeof d === 'number') return d;
-      return d.connect(readAddr(req + 8));
+      const a = hostAddr(readAddr(req + 8), true);
+      if (typeof a === 'number') return a;
+      return d.connect(a);
     },
     [OP.GETSOCKNAME](req, res) {
       const d = sock(mem.i32(req));
@@ -337,11 +395,16 @@ export function uvHost({ mem, kernel, sys, is64 }) {
         if (!d) return -E.BADF;
         stdio.push(d);
       }
+      let cwd;
+      if (ptr(5)) {
+        cwd = resolveGuest(k, sys, mem.cstr(ptr(5)), true);
+        if (typeof cwd === 'number') return cwd;
+      }
       const spec = {
         file: mem.cstr(ptr(0)),
         argv: mem.cstrs(ptr(1), argc),
         env: (flags & 2) ? mem.cstrs(ptr(3), envc) : null,
-        cwd: ptr(5) ? mem.cstr(ptr(5)) : undefined,
+        cwd,
         stdio,
         detached: (flags & 1) !== 0, hide: (flags & 4) !== 0, verbatim: (flags & 8) !== 0,
         uid: uid === NO_ID ? null : uid, gid: gid === NO_ID ? null : gid,
@@ -457,7 +520,8 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       return sys.signal(mem.i32(req), mem.u32(req + 4) !== 0, (signum) => emit(0n, EV.WAKE, 0, signum));
     },
     [OP.FS_WATCH](req, res, token) {
-      const path = mem.str(mem.size(req), mem.size(Number(req) + S));
+      const path = resolveGuest(k, sys, mem.str(mem.size(req), mem.size(Number(req) + S)), true);
+      if (typeof path === 'number') return path;
       const w = sys.watch(path, (mem.u32(Number(req) + 2 * S) & 1) !== 0, (status, bits, name) => {
         if (watchers.get(token) !== w) return;
         if (status < 0) return emit(token, EV.FS, status, 0);
@@ -514,6 +578,124 @@ export function uvHost({ mem, kernel, sys, is64 }) {
       const take = taker(res, Math.floor(resCap / EVENT_SIZE), token);
       return take === null ? -E.INVAL : take();
     },
+    [OP.STAT](req, res) {
+      const t = pathTarget(req);
+      if (typeof t === 'number') return t;
+      return guard(() => {
+        let st;
+        if (t.desc) st = typeof t.desc.stat === 'function' ? t.desc.stat() : streamStat(t.desc);
+        else st = (t.follow ? sys.fs.statSync : sys.fs.lstatSync)(t.path, { bigint: true });
+        writeStat(res, st);
+        return DONE;
+      });
+    },
+    [OP.CHMOD](req) {
+      const t = pathTarget(req);
+      if (typeof t === 'number') return t;
+      const mode = mem.u32(req + PATH_HDR) & 0o7777;
+      return guard(() => {
+        if (t.desc) {
+          const nfd = nativeFd(t.desc);
+          if (nfd !== null) sys.fs.fchmodSync(nfd, mode);
+        } else if (t.follow) sys.fs.chmodSync(t.path, mode);
+        else if (typeof sys.fs.lchmodSync === 'function') sys.fs.lchmodSync(t.path, mode);
+        else return -E.NOTSUP;
+        return DONE;
+      });
+    },
+    [OP.CHOWN](req) {
+      const t = pathTarget(req);
+      if (typeof t === 'number') return t;
+      const id = (v) => (v === NO_ID ? -1 : v);
+      const uid = id(mem.u32(req + PATH_HDR)), gid = id(mem.u32(req + PATH_HDR + 4));
+      return guard(() => {
+        if (t.desc) {
+          const nfd = nativeFd(t.desc);
+          if (nfd !== null) sys.fs.fchownSync(nfd, uid, gid);
+        } else (t.follow ? sys.fs.chownSync : sys.fs.lchownSync)(t.path, uid, gid);
+        return DONE;
+      });
+    },
+    [OP.ACCESS](req) {
+      const t = pathTarget(req);
+      if (typeof t === 'number') return t;
+      if (t.desc) return -E.INVAL;
+      const bits = mem.u32(req + PATH_HDR);
+      const C = sys.fs.constants;
+      const mode = (bits & 4 ? C.R_OK : 0) | (bits & 2 ? C.W_OK : 0) | (bits & 1 ? C.X_OK : 0);
+      return guard(() => (sys.fs.accessSync(t.path, mode || C.F_OK), DONE));
+    },
+    [OP.STATFS](req, res) {
+      const t = pathTarget(req);
+      if (typeof t === 'number') return t;
+      if (t.desc) return -E.INVAL;
+      return guard(() => {
+        const st = sys.fs.statfsSync(t.path, { bigint: true });
+        const p = Number(res);
+        [st.type, st.bsize, st.blocks, st.bfree, st.bavail, st.files, st.ffree]
+          .forEach((v, i) => mem.setU64(p + 8 * i, BigInt(v)));
+        return DONE;
+      });
+    },
+    [OP.OPEN](req, res) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      const pflags = mem.u32(req + 4);
+      if (pflags & PATH_EMPTY) return -E.INVAL;
+      const f = mem.u32(req + PATH_HDR), mode = mem.u32(req + PATH_HDR + 4) & 0o7777;
+      const r = openAt(sys, d, mem.str(mem.size(req + 8), mem.size(req + 8 + S)), {
+        read: (f & OPEN.READ) !== 0, write: (f & OPEN.WRITE) !== 0,
+        creat: (f & OPEN.CREAT) !== 0, excl: (f & OPEN.EXCL) !== 0, trunc: (f & OPEN.TRUNC) !== 0,
+        directory: (f & OPEN.DIRECTORY) !== 0, append: (f & OPEN.APPEND) !== 0,
+        nonblock: (f & OPEN.NONBLOCK) !== 0, sync: (f & OPEN.SYNC) !== 0, dsync: (f & OPEN.DSYNC) !== 0,
+        follow: (pflags & PATH_FOLLOW) !== 0,
+      }, mode);
+      if (typeof r === 'number') return r;
+      mem.setI32(res, k.alloc(r));
+      return DONE;
+    },
+    [OP.MKDIR](req) {
+      const t = pathTarget(req);
+      if (typeof t === 'number') return t;
+      if (t.desc) return -E.INVAL;
+      const mode = mem.u32(req + PATH_HDR) & 0o7777;
+      return guard(() => (sys.fs.mkdirSync(t.path, { mode }), DONE));
+    },
+    [OP.DUP2](req, res) {
+      const r = k.dup2(mem.i32(req), mem.i32(req + 4));
+      if (r < 0) return r;
+      mem.setI32(res, r);
+      return DONE;
+    },
+    [OP.IFADDRS](req, res, token, resCap) {
+      if (resCap < 8) return -E.NOBUFS;
+      const list = sys.interfaces();
+      const p = Number(res);
+      const fit = Math.min(list.length, Math.floor((resCap - 8) / IFADDR_SIZE));
+      mem.setU32(p, list.length);
+      mem.setU32(p + 4, 0);
+      const enc = new TextEncoder();
+      for (let i = 0; i < fit; i++) {
+        const e = list[i], q = p + 8 + i * IFADDR_SIZE;
+        mem.u8.fill(0, q, q + IFADDR_SIZE);
+        mem.u8.set(enc.encode(e.name).subarray(0, 15), q);
+        mem.setU32(q + 16, e.index);
+        mem.setU32(q + 20, e.internal ? 1 : 0);
+        mem.u8.set(e.mac.slice(0, 6), q + 24);
+        writeAddr(q + 32, { family: e.family, address: e.address, port: 0 });
+        writeAddr(q + 32 + ADDR_SIZE, { family: e.family, address: e.netmask, port: 0 });
+        if (e.family === 'inet6') mem.setU32(q + 32 + 8, e.scopeid ?? 0);
+      }
+      return DONE;
+    },
+    [OP.MCAST](req) {
+      const d = k.get(mem.i32(req));
+      if (!d) return -E.BADF;
+      if (typeof d.mcast !== 'function') return -E.NOPROTOOPT;
+      const p = Number(req);
+      const iface = readAddr(p + 8 + 2 * ADDR_SIZE);
+      return d.mcast(mem.u32(p + 4), readAddr(p + 8), readAddr(p + 8 + ADDR_SIZE), iface);
+    },
   };
 
   function forget(token) {
@@ -543,7 +725,24 @@ export function uvHost({ mem, kernel, sys, is64 }) {
     return r;
   }
 
-  return { wait: new WebAssembly.Suspending(wait), wake, io };
+  // Whether the module watches fd for readiness to read.
+  const watching = (fd) => ((watches.get(fd) ?? 0) & POLL.IN) !== 0;
+
+  // Releases what this module holds at the host: watches, pending
+  // operations and their results, and the event queue.
+  function dispose() {
+    for (const w of watchers.values()) try { w.close(); } catch {}
+    watchers.clear();
+    ops.clear();
+    results.clear();
+    syncOps.clear();
+    syncDone.clear();
+    watches.clear();
+    queue.length = 0;
+    woken = false;
+  }
+
+  return { imports: { wait: k.suspending(wait), wake, io }, watching, dispose };
 }
 
 export { KIND };

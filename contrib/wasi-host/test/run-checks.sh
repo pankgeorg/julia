@@ -1,7 +1,7 @@
 #!/bin/bash
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 #
-# Builds the C checks of the WASI host and libuv backend for wasm64 and wasm32,
+# Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
 #   run-checks.sh [--libuv-tests] WORKDIR
@@ -33,9 +33,26 @@ check() { # name command...
   if "$@"; then echo "---- $name: ok"; else echo "---- $name: FAILED (status $?)"; failed+=("$name"); fi
 }
 
-for W in 64 32; do
+# Runs a command; passes if it exits 0 and prints at least N lines "ok ...",
+# so that a check that stops checking fails.
+oks() { # N command...
+  local n=$1 out s; shift
+  out=$("$@" 2>&1); s=$?
+  printf '%s\n' "$out"
+  [ $s = 0 ] || return $s
+  [ "$(printf '%s\n' "$out" | grep -c '^ok ')" -ge "$n" ] || { echo "fewer than $n checks reported ok"; return 1; }
+}
+
+# The values t8-modes compares with.
+export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
+
+check "portable modules: no Node import or global, services as listed" \
+  oks 1 "$NODE" "$HERE/portable-check.mjs" "$HERE/.."
+
+for W in 32 64; do
   lib=LIBUV$W; lib=${!lib}
-  for t in t1-loop t2-fs t3-tty t4-net t5-spawn; do
+  for t in t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-paths t11-teardown \
+           t12-interrupt t13-exepath t14-suspend t15-sockets; do
     $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" -o "$WORK/$t-$W.wasm" \
       "$lib" $LDFLAGS $LIBS || failed+=("build $t-$W")
   done
@@ -69,6 +86,48 @@ for W in 64 32; do
     "! '$NODE' '$HOST' '$WORK/t7-two-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
   check "wasm$W t7-module: --module-name must match the module" bash -c \
     "! '$NODE' '$HOST' --module-name=$MODULE '$WORK/t7-module-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
+  check "wasm$W t8-modes" oks 8 "$NODE" "$HOST" "$WORK/t8-modes-$W.wasm"
+  check "wasm$W t9-dup" oks 6 "$NODE" "$HOST" "$WORK/t9-dup-$W.wasm" < /dev/null
+  rm -rf "$WORK/conf$W"; mkdir -p "$WORK/conf$W/box" "$WORK/conf$W/outside"
+  echo secret > "$WORK/conf$W/outside/secret"
+  check "wasm$W t10-paths, confined to one preopen" bash -c \
+    "cd '$WORK/conf$W/box' && TEST_BOX='$WORK/conf$W/box' TEST_OUTSIDE='$WORK/conf$W/outside' \
+     '$NODE' '$HOST' --dir='$WORK/conf$W/box::/box' '$WORK/t10-paths-$W.wasm' > ../out.txt 2>&1; s=\$?; cat ../out.txt;
+     [ \$s = 0 ] && [ \$(grep -c '^ok ' ../out.txt) -ge 6 ] && grep -qx secret ../outside/secret && [ ! -e ../outside/stolen ]"
+  for mode in exit trap; do
+    check "wasm$W t11-teardown: $mode, then nothing left" bash -c \
+      "timeout 30 '$NODE' '$HERE/teardown-driver.mjs' '$HERE/..' '$WORK/t11-teardown-$W.wasm' $mode \
+         < <(sleep 40) > td.out 2> td.err; s=\$?; cat td.out td.err; [ \$s = 0 ] && grep -q '^ok teardown' td.out"
+  done
+  IR="python3 $HERE/interrupt-run.py"
+  T12="'$NODE' '$HOST' '$WORK/t12-interrupt-$W.wasm'"
+  check "wasm$W t12-interrupt: SIGINT while waiting" bash -c \
+    "$IR signal - 30 $T12 respond | tee out.txt && grep -q interrupted out.txt && grep -qx 'status 0' out.txt"
+  check "wasm$W t12-interrupt: a second SIGINT within 1 s ends a module that ignores the first" bash -c \
+    "$IR signal 0.3 30 $T12 ignore | tee out.txt && grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
+  check "wasm$W t12-interrupt: SIGINTs 1.5 s apart are interrupts" bash -c \
+    "$IR signal 1.5,0.3 30 $T12 ignore | tee out.txt && [ \$(grep -c 'ignored an interrupt' out.txt) = 2 ] && grep -qx 'status 130' out.txt"
+  check "wasm$W t12-interrupt: SIGINT while computing ends the host" bash -c \
+    "$IR signal - 30 $T12 busy | tee out.txt && grep -qx 'signal 2' out.txt"
+  check "wasm$W t12-interrupt: ^C in raw mode, standard input not read" bash -c \
+    "$IR char 30 $T12 raw | tee out.txt && grep -q interrupted out.txt && grep -qx 'status 0' out.txt"
+  check "wasm$W t12-interrupt: ^C in raw mode is data while standard input is read" bash -c \
+    "$IR char 30 $T12 rawread | tee out.txt && grep -q 'read the interrupt character' out.txt && grep -qx 'status 0' out.txt"
+  rm -rf "$WORK/launch$W"; mkdir -p "$WORK/launch$W/bin" "$WORK/launch$W/other"
+  cp "$WORK/t13-exepath-$W.wasm" "$WORK/launch$W/bin/prog.wasm"
+  ln -s "$HERE/../launcher.sh" "$WORK/launch$W/bin/prog"
+  cp "$HERE/../launcher.sh" "$WORK/launch$W/other/prog"
+  check "wasm$W t13-exepath: through the launcher, linked" bash -c \
+    "cd '$WORK/launch$W' && TEST_LAUNCHER='$WORK/launch$W/bin/prog' NODE='$NODE' bin/prog > out.txt 2>&1; s=\$?; cat out.txt;
+     [ \$s = 0 ] && [ \$(grep -c '^ok ' out.txt) = 4 ]"
+  check "wasm$W t13-exepath: through a copy of the launcher, module and loader by option" bash -c \
+    "cd '$WORK/launch$W' && TEST_LAUNCHER='$WORK/launch$W/other/prog' NODE='$NODE' WASM_HOST='$HOST' \
+     WASM_MODULE='$WORK/launch$W/bin/prog.wasm' other/prog > out.txt 2>&1; s=\$?; cat out.txt;
+     [ \$s = 0 ] && [ \$(grep -c '^ok ' out.txt) = 4 ]"
+  rm -f fifo; mkfifo fifo
+  check "wasm$W t14-suspend: waiting imports from both kinds of entry" \
+    oks 17 bash -c "timeout 60 '$NODE' '$HERE/suspend-driver.mjs' '$HERE/..' '$WORK/t14-suspend-$W.wasm' fifo 0<> fifo"
+  check "wasm$W t15-sockets" oks 8 "$NODE" "$HOST" "$WORK/t15-sockets-$W.wasm"
   if [ $LIBUV_TESTS = 1 ]; then
     check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" $W "$LIBUV_SRC" "$lib" "$WORK/libuv-tests-$W"
   fi

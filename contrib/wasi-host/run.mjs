@@ -2,17 +2,32 @@
 
 // Runs a WASI preview1 module (wasm32 or wasm64) under Node with JSPI:
 //
-//   node run.mjs [--module-name=NAME] [--trace] module.wasm [args...]
+//   node run.mjs [options] module.wasm [args...]
 //
-// The module sees the host's standard streams as descriptors 0-2, the root
-// directory preopened as "/" (descriptor 3), and the host's environment
-// with PWD set to the host's working directory. Its libuv imports come from
-// the one import module, other than WASI's, that imports wait, wake or io;
-// its name is read from the module (--module-name only checks it).
-// --trace logs each call of that module to standard error.
+//   --dir=HOST[::GUEST]  preopen host directory HOST as GUEST (default: the
+//                        same name); repeatable. Without it, "/" is preopened.
+//   --argv0=NAME         the module's argv[0] (default: module.wasm)
+//   --module-name=NAME   check the name of the module's host import module
+//   --trace              log each call of that module to standard error
 //
-// Exit status: the module's, or 1 when the host detects a failure (a trap,
-// or a wait that nothing can end).
+// The module sees the host's standard streams as descriptors 0-2, the
+// preopened directories from descriptor 3 on, and the host's environment
+// with PWD set to the host's working directory as the module names it
+// (unset if no preopen contains it). Paths cannot leave the preopens;
+// children the module starts are not confined. Its libuv imports come from
+// the one import module, other than WASI's, that imports wait, wake or io.
+//
+// Interrupts: while the module waits in the host, SIGINT (or the terminal's
+// interrupt character in raw mode when the module is not reading standard
+// input) calls its `interrupt` export, if it has one, and wakes it. A second
+// one within INTERRUPT_GRACE ms ends the run with status 130. While the
+// module computes, the host cannot run, and SIGINT has its default action.
+//
+// Exit status: the module's, 130 as above, or 1 when the host detects a
+// failure (a trap, or a wait that nothing can end). When the module ends,
+// the host closes everything it had open and kills the children it did not
+// start detached, then ends when Node has nothing left to do (or after
+// EXIT_GRACE ms, saying what was left).
 
 import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -67,10 +82,25 @@ export function hostModuleName(module, expected = null) {
   return name;
 }
 
+// The module's name for the host path `path` through `preopens`
+// ([{host, guest}]), or null.
+export function guestPath(preopens, path) {
+  for (const { host, guest } of preopens) {
+    if (host === '/') return path;
+    if (path === host) return guest;
+    if (path.startsWith(`${host}/`)) return (guest === '/' ? '' : guest) + path.slice(host.length);
+  }
+  return null;
+}
+
 // Instantiates `bytes` and returns {instance, kernel, sys, is64,
-// moduleName}. `hostExtra` adds functions to the host import module (for
-// example the runtime's task switch); `extra` adds other import modules.
-export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false }) {
+// moduleName, host, dispose}. `preopens` ([{host, guest}]) are opened in
+// order from descriptor 3. `hostExtra` adds functions to the host import
+// module (for example the runtime's task switch); `extra` adds other import
+// modules. dispose() releases everything the instance holds at the host
+// (see the header for children).
+export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
+  preopens = [{ host: '/', guest: '/' }] }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const name = hostModuleName(module, moduleName);
@@ -79,8 +109,9 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
   const kernel = new Kernel();
   const sys = nodeSystem();
   for (let fd = 0; fd < 3; fd++) kernel.set(fd, sys.stdio(kernel, fd));
-  kernel.set(3, sys.preopen(kernel, '/'));
-  const host = uvHost({ mem, kernel, sys, is64 });
+  for (const { host: dir, guest } of preopens) kernel.preopen(guest, sys.preopen(kernel, dir));
+  const uv = uvHost({ mem, kernel, sys, is64 });
+  const host = { ...uv.imports };
   if (trace) traceHost(host);
   const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env })(module) };
   if (name !== null) {
@@ -91,8 +122,33 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
     imports[name] = provided;
   }
   instance = new WebAssembly.Instance(module, imports);
-  return { instance, kernel, sys, is64, moduleName: name };
+  const dispose = () => {
+    kernel.closeAll();
+    uv.dispose();
+    sys.dispose();
+  };
+  return { instance, kernel, sys, is64, moduleName: name, host: uv, dispose };
 }
+
+// Delivers interrupts to `instance` as the header describes; `fail(code)`
+// ends the run. Returns a function that stops delivering them.
+export function deliverInterrupts({ instance, kernel, sys, host }, fail, grace = INTERRUPT_GRACE) {
+  const interrupt = instance.exports.interrupt;
+  if (typeof interrupt !== 'function') return () => {};
+  let last = -Infinity;
+  const deliver = () => {
+    const now = sys.now();
+    if (now - last < grace) { fail(130); return; }
+    last = now;
+    try { interrupt(); } catch {}
+    host.imports.wake();
+  };
+  const source = sys.interruptSource(deliver);
+  sys.onInterruptChar = () => { if (!host.watching(0)) deliver(); };
+  kernel.onIdle = (waiting) => (waiting ? source.arm() : source.disarm());
+  return () => { kernel.onIdle = null; source.disarm(); sys.onInterruptChar = null; };
+}
+export const INTERRUPT_GRACE = 1000;
 
 function traceHost(host) {
   const log = (s) => process.stderr.write(`[host] ${s}\n`);
@@ -109,25 +165,44 @@ function traceHost(host) {
 async function main(argv) {
   let moduleName = null;
   let trace = false;
+  let argv0 = null;
+  const preopens = [];
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
+    if (a === '--') break;
     if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
-    else if (a === '--trace') trace = true;
+    else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
+    else if (a.startsWith('--dir=')) {
+      const [dir, guest] = a.slice('--dir='.length).split('::');
+      let host;
+      try { host = realpathSync(dir); } catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
+      preopens.push({ host, guest: guest ?? dir });
+    } else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
-  if (!file) { process.stderr.write('usage: run.mjs [--module-name=NAME] [--trace] module.wasm [args...]\n'); return 2; }
-  const env = { ...process.env, PWD: process.cwd() };
-  let instance, sys;
+  if (!file) { process.stderr.write('usage: run.mjs [--dir=HOST[::GUEST]]... [--argv0=NAME] [--module-name=NAME] [--trace] module.wasm [args...]\n'); return 2; }
+  if (preopens.length === 0) preopens.push({ host: '/', guest: '/' });
+  if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }
+  const env = { ...process.env };
+  delete env.PWD;
+  const pwd = guestPath(preopens, realpathSync(process.cwd()));
+  if (pwd !== null) env.PWD = pwd;
+  let inst;
   try {
-    ({ instance, sys } = instantiate(readFileSync(file), { args: [file, ...argv.slice(1)], env, moduleName, trace }));
+    inst = instantiate(readFileSync(file), { args: [argv0 ?? file, ...argv.slice(1)], env, moduleName, trace, preopens });
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
   }
+  const { instance, sys } = inst;
 
   let done;
   const finished = new Promise((resolve) => { done = resolve; });
+  const stopInterrupts = deliverInterrupts(inst, (code) => {
+    process.stderr.write('host: interrupted\n');
+    done(code);
+  });
   const start = WebAssembly.promising(instance.exports._start);
   start().then(() => done(0), (error) => {
     if (error instanceof ExitStatus) return done(error.code);
@@ -140,10 +215,19 @@ async function main(argv) {
   process.once('beforeExit', deadlock);
   const code = await finished;
   process.off('beforeExit', deadlock);
+  stopInterrupts();
   await sys.drainOutput();
-  sys.resetTerminal();
+  inst.dispose();
   return code;
 }
 
-if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url)
-  process.exit(await main(process.argv.slice(2)));
+const EXIT_GRACE = 1000;
+
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+  process.exitCode = await main(process.argv.slice(2));
+  setTimeout(() => {
+    const left = process.getActiveResourcesInfo().filter((r) => r !== 'Timeout');
+    if (left.length > 0) process.stderr.write(`host: left at exit: ${left.join(', ')}\n`);
+    process.exit();
+  }, EXIT_GRACE).unref();
+}
