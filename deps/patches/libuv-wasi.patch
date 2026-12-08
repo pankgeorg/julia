@@ -99,10 +99,10 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..4f7d2857
+index 00000000..365137ab
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,83 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -178,6 +178,12 @@ index 00000000..4f7d2857
 + * with errno set. */
 +UV_EXTERN int uv_wasi_dup(int fd);
 +UV_EXTERN int uv_wasi_dup2(int fd, int newfd);
++/* A zero lease duplicates fd and acquires its new slot's lease. A nonzero
++ * lease checks that fd still has that lease. */
++UV_EXTERN int uv_wasi_fd_lease(int fd, uint64_t* lease);
++
++/* Active filesystem event handles on this thread's loops. */
++extern UV_EXTERN size_t uv_wasi_fs_event_count;
 +
 +#endif /* UV_WASI_H */
 diff --git a/src/random.c b/src/random.c
@@ -1309,10 +1315,10 @@ index 00000000..009aafda
 +}
 diff --git a/src/unix/wasi-host.h b/src/unix/wasi-host.h
 new file mode 100644
-index 00000000..3965a896
+index 00000000..19b9daa8
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,637 @@
+@@ -0,0 +1,642 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1380,8 +1386,10 @@ index 00000000..3965a896
 + * with deadline 0 in a loop poll of UV_RUN_DEFAULT or UV_RUN_ONCE that has
 + * not let the host run for a millisecond, so that a loop that always has
 + * an event ready does not starve the host. A loop poll of UV_RUN_NOWAIT
-+ * never suspends. Letting the host run while the module computes outside
-+ * libuv is the business of the module's scheduler.
++ * never suspends. A suspendable caller can give active file watchers one
++ * host turn before such a poll when file watchers are active.
++ * Letting the host run while the module computes outside libuv is the
++ * business of the module's scheduler.
 + *
 + * The preview1 imports that may wait (fd_read, sock_recv and poll_oneoff)
 + * suspend the caller only when they must wait: a read that finds data, end
@@ -1657,7 +1665,10 @@ index 00000000..3965a896
 +  UV__WASI_OP_IFADDRS = 39,
 +  /* see uv__wasi_mcast_req_t -> {} ; multicast membership and interface
 +   * of a datagram socket. */
-+  UV__WASI_OP_MCAST = 40
++  UV__WASI_OP_MCAST = 40,
++  /* {lease u64, fd i32, pad} -> same layout when acquiring (lease zero).
++   * A nonzero lease checks ownership of the slot and returns -EBADF if lost. */
++  UV__WASI_OP_FD_LEASE = 43
 +};
 +
 +typedef struct {
@@ -2501,10 +2512,10 @@ index 00000000..314ea8f5
 +}
 diff --git a/src/unix/wasi-syscalls.c b/src/unix/wasi-syscalls.c
 new file mode 100644
-index 00000000..ce1fe010
+index 00000000..cd0e0165
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.c
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1206 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2833,6 +2844,25 @@ index 00000000..ce1fe010
 +
 +int uv_wasi_dup2(int fd, int newfd) {
 +  return uv__wasi_dup2(fd, newfd);
++}
++
++
++int uv_wasi_fd_lease(int fd, uint64_t* lease) {
++  struct {
++    uint64_t lease;
++    int32_t fd;
++    uint32_t pad;
++  } req = { *lease, fd, 0 }, res;
++  int r;
++
++  r = uv__wasi_io(UV__WASI_OP_FD_LEASE, &req, sizeof(req), &res, sizeof(res));
++  if (r < 0)
++    return uv__wasi_ret(r);
++  if (*lease == 0) {
++    *lease = res.lease;
++    return res.fd;
++  }
++  return fd;
 +}
 +
 +
@@ -4178,10 +4208,10 @@ index 00000000..6afa8a36
 +}
 diff --git a/src/unix/wasi.c b/src/unix/wasi.c
 new file mode 100644
-index 00000000..3b284699
+index 00000000..1ec62494
 --- /dev/null
 +++ b/src/unix/wasi.c
-@@ -0,0 +1,999 @@
+@@ -0,0 +1,1004 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5091,6 +5121,9 @@ index 00000000..3b284699
 +}
 +
 +
++size_t uv_wasi_fs_event_count;
++
++
 +int uv_fs_event_start(uv_fs_event_t* handle,
 +                      uv_fs_event_cb cb,
 +                      const char* path,
@@ -5126,6 +5159,7 @@ index 00000000..3b284699
 +  }
 +
 +  handle->cb = cb;
++  uv_wasi_fs_event_count++;
 +  uv__handle_start(handle);
 +  return 0;
 +}
@@ -5135,6 +5169,7 @@ index 00000000..3b284699
 +  if (!uv__is_active(handle))
 +    return 0;
 +
++  uv_wasi_fs_event_count--;
 +  uv__wasi_forget(handle);
 +  uv__free(handle->path);
 +  handle->path = NULL;
