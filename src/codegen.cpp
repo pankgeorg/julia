@@ -1466,6 +1466,25 @@ static const auto jlfieldisdefinedchecked_func = new JuliaFunction<TypeFnContext
             Attributes(C, {}),
             {}); },
 };
+static const auto jlinterpretcfunction_func = new JuliaFunction<>{
+    XSTR(jl_interpret_cfunction),
+    [](LLVMContext &C) {
+        auto T_pjlvalue = getPointerTy(C);
+        auto T_prjlvalue = PointerType::get(C, AddressSpace::Tracked);
+        return FunctionType::get(T_prjlvalue,
+            {
+                T_pjlvalue, // result type
+                T_prjlvalue, // f (object)
+                T_pjlvalue, // declared return type
+                T_pjlvalue, // argument types
+                T_pjlvalue, // calling convention
+            }, false);
+    },
+    [](LLVMContext &C) { return AttributeList::get(C,
+            AttributeSet(),
+            Attributes(C, {Attribute::NonNull}),
+            {}); },
+};
 static const auto jlgetcfunctiontrampoline_func = new JuliaFunction<>{
     XSTR(jl_get_cfunction_trampoline),
     [](LLVMContext &C) {
@@ -8614,6 +8633,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         sparam_vals = ctx.linfo->sparam_vals;
 
     jl_value_t *rt = declrt;
+    jl_value_t *written_rt = declrt;
     if (jl_is_abstract_ref_type(declrt)) {
         declrt = jl_tparam0(declrt);
         if (!verify_ref_type(ctx, declrt, unionall_env, 0, "cfunction")) {
@@ -8712,6 +8732,26 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     }
 
     bool nest = (!fexpr_val.constant || unionall_env);
+    if (nest && ctx.emission_context.TargetTriple.isWasm()) {
+        // Without writable code, a closure takes a callback from the runtime's
+        // pool of linked functions of its wasm type.
+        if (unionall_env) {
+            emit_error(ctx, "cfunction: closures with static parameters are not supported on this platform");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
+        if (argt_inst)
+            jl_temporary_root(ctx, (jl_value_t*)argt_inst);
+        Value *F = ctx.builder.CreateCall(prepare_call(jlinterpretcfunction_func), {
+                literal_pointer_val(ctx, output_type),
+                boxed(ctx, fexpr_val),
+                literal_pointer_val(ctx, written_rt),
+                literal_pointer_val(ctx, (jl_value_t*)argt),
+                literal_pointer_val(ctx, (jl_value_t*)jl_symbol("ccall"))
+            });
+        JL_GC_POP();
+        return mark_julia_type(ctx, F, true, output_type);
+    }
     if (ctx.emission_context.TargetTriple.isAArch64() || ctx.emission_context.TargetTriple.isARM() || ctx.emission_context.TargetTriple.isPPC64()) {
         if (nest) {
             emit_error(ctx, "cfunction: closures are not supported on this platform");
