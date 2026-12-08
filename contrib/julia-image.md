@@ -105,7 +105,8 @@ Run `make -C /absolute/path/to/wasm-build julia-wasm-seed` to build the dependen
 seed. For a release build, `cli/wasm-release/stage0` contains the guest's `stage.a` and
 `stage.ji`, the verified `emitted/manifest.json` and its members, and the linked `julia.wasm`.
 The linked module carries the Compiler definitions and can produce the next stage.
-`make check-wasm-seed` boots it and runs a small interpreted program.
+`make check-wasm-seed` boots the same seed in a compiler-free command, runs a full
+GC, checks the restored caches and rejects invalid member sets.
 
 `WASI_RUNNER` is the command prefix for running a module and its Julia arguments from
 the source tree's `base` directory. By default it uses `WASI_NODE` with
