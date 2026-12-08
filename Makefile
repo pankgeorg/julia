@@ -159,7 +159,11 @@ ifeq ($(OS),WASI)
 .PHONY: julia-wasm-build julia-wasm wasi-image-error
 wasi-image-error:
 	@echo "$(wasi_image_error)" >&2; exit 1
-ifeq ($(JULIACODEGEN),LLVM)
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+julia-wasm: julia-$(JULIA_BUILD_MODE)
+julia-wasm-build:
+	@echo "julia-wasm-build requires the IR-only WASI configuration" >&2; exit 1
+else ifeq ($(JULIACODEGEN),LLVM)
 julia-wasm-build: julia-$(JULIA_BUILD_MODE)
 julia-wasm:
 	@echo "julia-wasm requires a build directory with JULIACODEGEN=none" >&2; exit 1

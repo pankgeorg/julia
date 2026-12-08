@@ -106,6 +106,9 @@ struct OptimizationOptions {
     bool sanitize_memory;
     bool sanitize_thread;
     bool sanitize_address;
+#ifdef _OS_WASI_
+    bool runtime_emission = false;
+#endif
 
     static constexpr OptimizationOptions defaults(
         bool lower_intrinsics=true,
