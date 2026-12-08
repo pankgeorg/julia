@@ -50,158 +50,38 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
-import { Kernel, Memory, ExitStatus } from './kernel.mjs';
-import { wasi } from './wasi.mjs';
-import { uvHost } from './uv.mjs';
+import { ExitStatus } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
+import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
+
+export { hostModuleName, guestPath, deliverInterrupts, INTERRUPT_GRACE } from './instance.mjs';
 
 // Whether the module's memory (defined or imported) is a memory64.
-export function memoryIs64(bytes) {
-  let p = 8;
-  const u8 = () => bytes[p++];
-  const leb = () => { let r = 0, s = 0, b; do { b = bytes[p++]; r += (b & 0x7f) * 2 ** s; s += 7; } while (b & 0x80); return r; };
-  const name = () => { const n = leb(); p += n; };
-  const limits = () => { const f = leb(); leb(); if (f & 1) leb(); return f; };
-  while (p < bytes.length) {
-    const id = u8(), size = leb(), end = p + size;
-    if (id === 2) {
-      for (let n = leb(); n > 0; n--) {
-        name(); name();
-        const kind = u8();
-        if (kind === 0) leb();
-        else if (kind === 1) { u8(); limits(); }
-        else if (kind === 2) return (limits() & 4) !== 0;
-        else if (kind === 3) { u8(); u8(); }
-        else if (kind === 4) { u8(); leb(); }
-      }
-    } else if (id === 5) {
-      return leb() > 0 && (limits() & 4) !== 0;
-    }
-    p = end;
-  }
-  return false;
-}
+export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 
-const PREVIEW1 = 'wasi_snapshot_preview1';
-const HOST_NAMES = new Set(['wait', 'wake', 'io']);
-
-// The name of the import module through which `module` reaches the host
-// (null if it imports none of the host's functions). Throws if more than
-// one module does, or if the module is not `expected` (when given).
-export function hostModuleName(module, expected = null) {
-  const names = new Set();
-  for (const i of WebAssembly.Module.imports(module))
-    if (i.module !== PREVIEW1 && HOST_NAMES.has(i.name)) names.add(i.module);
-  if (names.size > 1) throw new Error(`host functions are imported from several modules: ${[...names].join(', ')}`);
-  const name = names.size === 1 ? [...names][0] : null;
-  if (expected !== null && name !== null && name !== expected)
-    throw new Error(`the module imports the host as "${name}", not "${expected}"`);
-  return name;
-}
-
-// The module's name for the host path `path` through `preopens`
-// ([{host, guest}]), or null.
-export function guestPath(preopens, path) {
-  for (const { host, guest } of preopens) {
-    if (host === '/') return guest === '/' ? path : path === '/' ? guest : guest + path;
-    if (path === host) return guest;
-    if (path.startsWith(`${host}/`)) return (guest === '/' ? '' : guest) + path.slice(host.length);
-  }
-  return null;
-}
-
-// Instantiates `bytes` and returns {instance, module, kernel, sys, is64,
-// moduleName, host, dispose}. `preopens` ([{host, guest}]) are opened in
-// order from descriptor 3. `processes`: whether the module may start
-// processes and signal those it did not start. `hostExtra` adds functions
-// to the host import module (for example the runtime's task switch);
-// `extra` adds other import modules. dispose() releases everything the
-// instance holds at the host (see the header for children); if
-// instantiation fails, what it had opened is released before it throws.
-export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
-  preopens = [{ host: '/', guest: '/' }], processes = true }) {
+// Instantiates `bytes` with the Node services and returns {instance,
+// module, kernel, sys, is64, moduleName, host, dispose}; the options are
+// instance.mjs link's, with `trace` a flag (lines go to standard error).
+// dispose() releases everything the instance holds at the host (see the
+// header for children); if instantiation fails, what it had opened is
+// released before it throws.
+export function instantiate(bytes, { trace = false, ...options }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
-  const name = hostModuleName(module, moduleName);
-  let instance;
-  const mem = new Memory(is64, () => instance.exports.memory);
-  const kernel = new Kernel();
   const sys = nodeSystem();
-  let uv = null;
-  const dispose = () => {
-    kernel.closeAll();
-    uv?.dispose();
-    sys.dispose();
-  };
+  const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
+  const linked = link(module, { ...options, is64, sys, trace: log });
+  let instance;
   try {
-    for (let fd = 0; fd < 3; fd++) kernel.set(fd, sys.stdio(kernel, fd));
-    for (const { host: dir, guest } of preopens) kernel.preopen(guest, sys.preopen(kernel, dir));
-    uv = uvHost({ mem, kernel, sys, is64, processes, env, cwd: env.PWD ?? '/' });
-    const host = { ...uv.imports };
-    if (trace) traceHost(host);
-    const stackPointer = () => instance?.exports.__stack_pointer ?? null;
-    const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env, stackPointer })(module) };
-    if (name !== null) {
-      const provided = { ...host, ...hostExtra };
-      const missing = WebAssembly.Module.imports(module)
-        .filter((i) => i.module === name && !(i.name in provided)).map((i) => i.name);
-      if (missing.length > 0) throw new Error(`the host does not provide ${name}.${missing.join(`, ${name}.`)}`);
-      imports[name] = provided;
-    }
-    instance = new WebAssembly.Instance(module, imports);
+    instance = new WebAssembly.Instance(module, linked.imports);
   } catch (e) {
-    dispose();
+    linked.dispose();
     throw e;
   }
-  return { instance, module, kernel, sys, is64, moduleName: name, host: uv, dispose };
-}
-
-// Delivers interrupts to `instance` as the header describes; `fail(code)`
-// ends the run. Returns a function that stops delivering them.
-export function deliverInterrupts({ instance, kernel, sys, host }, fail, grace = INTERRUPT_GRACE) {
-  const interrupt = instance.exports.interrupt;
-  if (typeof interrupt !== 'function') return () => {};
-  let last = -Infinity;
-  kernel.onInterrupt = () => {
-    try { interrupt(); } catch {}
-    host.imports.wake();
-  };
-  const request = () => {
-    const now = sys.now();
-    if (now - last < grace) { fail(130); return; }
-    last = now;
-    kernel.interrupt();
-  };
-  const source = sys.interruptSource(request);
-  // The terminal is read through any descriptor that refers to it (the
-  // module may read a duplicate of descriptor 0).
-  const terminal = kernel.get(0);
-  const readsTerminal = () => {
-    for (const fd of kernel.reading.keys()) if (kernel.get(fd) === terminal) return true;
-    for (const fd of host.watchedForReading()) if (kernel.get(fd) === terminal) return true;
-    return false;
-  };
-  sys.onInterruptChar = () => {
-    if (readsTerminal()) return false;
-    request();
-    return true;
-  };
-  kernel.onIdle = (waiting) => (waiting || kernel.yields > 0 ? source.arm() : source.disarm());
-  return () => { kernel.onIdle = null; kernel.onInterrupt = null; source.disarm(); sys.onInterruptChar = null; };
-}
-export const INTERRUPT_GRACE = 1000;
-
-function traceHost(host) {
-  const log = (s) => process.stderr.write(`[host] ${s}\n`);
-  const io = host.io;
-  host.io = (op, req, reqLen, res, resCap, token) => {
-    const r = io(op, req, reqLen, res, resCap, token);
-    log(`io op=${op} token=${BigInt.asUintN(64, token)} -> ${r}`);
-    return r;
-  };
-  const wake = host.wake;
-  host.wake = () => { log('wake'); wake(); };
+  linked.attach(instance);
+  const { kernel, host, moduleName, dispose } = linked;
+  return { instance, module, kernel, sys, is64, moduleName, host, dispose };
 }
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
