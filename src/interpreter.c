@@ -285,6 +285,30 @@ static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter
     JL_GC_POP();
     return r;
 }
+
+// Expr(:cfunction, type, callable, rt, at, cc)
+static jl_value_t *eval_cfunction(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (nargs != 5)
+        jl_error("malformed cfunction expression");
+    JL_TYPECHK(cfunction, quotenode, args[4]);
+    jl_value_t *type = NULL, *fobj = NULL, *rt = NULL, *at = NULL, *ti = NULL;
+    JL_GC_PUSH5(&type, &fobj, &rt, &at, &ti);
+    type = eval_value(args[0], s);
+    fobj = eval_value(args[1], s);
+    rt = eval_value(args[2], s);
+    rt = foreigncall_type_in_env(rt, s);
+    at = eval_value(args[3], s);
+    JL_TYPECHK(cfunction, simplevector, at);
+    at = (jl_value_t*)jl_svec_copy((jl_svec_t*)at);
+    for (size_t i = 0; i < jl_svec_len(at); i++) {
+        ti = foreigncall_type_in_env(jl_svecref(at, i), s);
+        jl_svecset(at, i, ti);
+    }
+    jl_value_t *r = jl_interpret_cfunction(type, fobj, rt, at, jl_quotenode_value(args[4]));
+    JL_GC_POP();
+    return r;
+}
 #endif
 
 static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
@@ -513,10 +537,7 @@ static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
     }
     else if (head == jl_cfunction_sym) {
 #if defined(_CPU_WASM_)
-        // (type, callable, rt, at, cc), the types resolved with the definition
-        jl_value_t *fobj = eval_value(args[1], s);
-        JL_GC_PUSH1(&fobj);
-        jl_interpret_cfunction(fobj, args[2], args[3]);
+        return eval_cfunction(args, nargs, s);
 #else
         jl_error("`cfunction` requires the compiler");
 #endif
