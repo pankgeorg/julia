@@ -436,6 +436,19 @@ void *jl_get_abi_converter(jl_task_t *ct, void *data)
                 }
             }
         }
+#ifdef _CPU_WASM_
+        // Every linked callback has an AOT dispatcher for worlds where its
+        // compiled Julia entry point is unavailable.
+        void *fallback = cfuncdata->unspecialized;
+        if (fallback) {
+            cfuncdata->plast_codeinst = NULL;
+            cfuncdata->last_codeinst = NULL;
+            jl_atomic_store_release(&cfuncdata->fptr, fallback);
+            jl_atomic_store_release(&cfuncdata->last_world, world);
+            JL_UNLOCK(&cfun_lock);
+            return fallback;
+        }
+#endif
         JL_UNLOCK(&cfun_lock);
         // next, try to figure out what the target should look like (outside of the lock since this is very slow)
         codeinst = mi != jl_nothing ? jl_type_infer((jl_method_instance_t*)mi, world, SOURCE_MODE_ABI, jl_options.trim) : NULL;
