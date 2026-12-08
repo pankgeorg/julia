@@ -37,6 +37,10 @@ if [[ $width == 64 ]]; then maxmem=17179869184; other=32; fi
 link=(-Wl,-z,stack-size=8388608 "-Wl,--max-memory=$maxmem" -Wl,--export=__stack_pointer
     -Wl,--error-limit=0 -lsetjmp -lwasi-emulated-signal -lwasi-emulated-process-clocks
     -lwasi-emulated-mman -lwasi-emulated-getpid -ldl)
+# Some sysroots package the single-thread pthread implementation separately (cli/wasm.mk).
+if [[ -f $WASI_SYSROOT/lib/wasm$width-wasip1/libwasi-emulated-pthread.a ]]; then
+    link+=(-lwasi-emulated-pthread)
+fi
 jit_link=(-Wl,--export-table -Wl,--growable-table)
 
 "$sdk/clang++" "${cpp[@]}" -c "$tree/src/wasm-jit-link.cpp" -o "$obj/link.o"
