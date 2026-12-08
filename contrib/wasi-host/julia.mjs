@@ -9,11 +9,23 @@
 // `self` 0 the calling execution has ended and returns at once. The runtime
 // pools executions itself; the host only starts and resumes them.
 //
+// An execution that ends because the engine's stack was exhausted has had its
+// frames unwound without the runtime's handlers, so the runtime's state cannot
+// be trusted: like any other error from an execution, it goes to `fail`, which
+// must end the instance (src/wasm-host.h). The root task's execution is the
+// module's entry (run.mjs).
+//
 // Once disposed, nothing is started or resumed: every suspended execution
 // stays suspended, and is released with what holds it.
 
 const isNull = (x) => x === 0 || x === 0n;
 const never = () => new Promise(() => {});
+
+// The engine's stack overflow, as V8 and JavaScriptCore (RangeError) and
+// SpiderMonkey (InternalError) report it.
+export const isStackExhaustion = (e) =>
+  (e instanceof RangeError && /call stack/i.test(e.message)) ||
+  (e?.name === 'InternalError' && /recursion/i.test(e.message));
 
 // Returns { imports, attach(instance, module, moduleName), stats(), dispose() }:
 // `imports` go into the host import module, and `attach` is called with the
