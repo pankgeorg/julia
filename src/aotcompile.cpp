@@ -56,6 +56,9 @@ using namespace llvm;
 #include "passes.h"
 #include "serialize.h"
 #include "julia_assert.h"
+#if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
+#include "wasm-limits.h"
+#endif
 #include "processor.h"
 
 #ifdef _OS_WINDOWS_
@@ -1671,6 +1674,12 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
         // Julia's tracked pointers have been lowered, so the backend owns AS10 again.
         if (M.getTargetTriple().isWasm())
             M.setDataLayout(TM->createDataLayout());
+#if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
+        if (M.getTargetTriple().isWasm())
+            for (Function &F : M)
+                if (!F.isDeclaration())
+                    jl_wasm_bound_locals(F);
+#endif
         assert(!verifyLLVMIR(M));
         bool inject_aliases = false;
         for (auto &F : M.functions()) {
@@ -1952,6 +1961,12 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
 template<typename CB>
 static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 {
+#ifdef _OS_WASI_
+    // Without threads, the work runs on the calling thread, which keeps its own
+    // time trace profiler.
+    (void)worker;
+    cb();
+#else
     auto func = new CB(std::move(cb));
     // Use libuv thread to avoid issues with stack sizes
     uv_thread_create(worker, [] (void *arg) {
@@ -1959,6 +1974,7 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
         (*func)();
         delete func;
     }, func);
+#endif
 }
 
 // Entrypoint to optionally-multithreaded image compilation. This handles global coordination of the threading,
@@ -2075,9 +2091,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, Stri
         auto spawn_worker = [&]() {
             unsigned t = spawned++;
             schedule_uv_thread(&worker_threads[t], [&, t]() {
+#ifndef _OS_WASI_
                 // Initialize time trace profiler for this thread if enabled
                 if (jl_is_timing_trace)
                     timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
+#endif
 #ifdef USE_TRACY
                 std::string tracy_thread_name = "AOT thread " + std::to_string(t);
                 TracyCSetThreadName(tracy_thread_name.c_str());
@@ -2117,9 +2135,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, Stri
 
                     outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
                 }
+#ifndef _OS_WASI_
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)
                     timeTraceProfilerFinishThread();
+#endif
                 if (jobserver) {
                     // Out of work: return the surplus token so siblings can scale
                     // into it. The baseline token covers one thread, so keep
@@ -2168,8 +2188,10 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, Stri
         }
 
         // Wait for all of the worker threads to finish
+#ifndef _OS_WASI_
         for (unsigned t = 0; t < spawned; t++)
             uv_thread_join(&worker_threads[t]);
+#endif
         assert(held_tokens == 0 && "precompile jobserver tokens leaked");
     }
 

@@ -152,7 +152,14 @@ for (const file of files) {
         nobjects++;
     }
 }
-const valid = t => t !== undefined && !t.includes('?');
+// Engines refuse a function type of more parameters (src/wasm-limits.h), so no
+// adapter or callback of such a type is generated; a module whose objects use
+// one fails to compile anyway.
+const MAX_PARAMS = 1000;
+const wide = new Set([...found.calls, ...found.callbacks].filter(t => t !== undefined && t.length - 1 > MAX_PARAMS));
+for (const t of wide)
+    console.error(`wasm-ffi-adapters: no adapter for a function type of ${t.length - 1} parameters (engines accept at most ${MAX_PARAMS})`);
+const valid = t => t !== undefined && !t.includes('?') && !wide.has(t);
 const callbacks = [...found.callbacks].filter(valid).sort();
 // a callback is also called through the adapter of its type
 const calls = [...new Set([...found.calls, ...callbacks])].filter(valid).sort();
