@@ -20,7 +20,7 @@ endif
 endif
 
 HEADERS := $(wildcard *.h) $(wildcard *.inc) $(LIBUV_INC)/uv.h
-ifneq (,$(filter WASI,$(OS))$(filter 1,$(BUILDING_HOST_TOOLS)))
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
 HEADERS := $(wildcard $(SRCDIR)/*.h $(SRCDIR)/*.inc) $(FLISP_DEP_HEADERS)
 endif
 
@@ -73,9 +73,11 @@ $(BUILDDIR)/host/libsupport.a: $(BUILDDIR)/host/Makefile
 $(BUILDDIR)/host/libsupport-debug.a: $(BUILDDIR)/host/Makefile
 	$(MAKE) -C $(BUILDDIR)/host libsupport-debug.a
 
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
 $(BUILDDIR)/host/libsupport.a $(BUILDDIR)/host/libsupport-debug.a: \
 		$(wildcard $(addprefix $(SRCDIR)/,*.c *.h *.inc *.S)) $(SRCDIR)/Makefile \
 		$(wildcard $(call libuv_headers,$(build_prefix)/host/include) $(build_prefix)/host/include/utf8proc.h)
+endif
 
 # Common flag patterns for all clang tooling (clang-sa, clang-tidy, compile-database)
 CLANG_TOOLING_S_FLAGS = $(CLANGSA_FLAGS) $(DEBUGFLAGS_CLANG) $(JCPPFLAGS_CLANG)
