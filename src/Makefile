@@ -102,6 +102,10 @@ endif
 ifeq ($(OS),WASI)
 # Code generated for wasm is kept within the limits of wasm engines (wasm-limits.h).
 CODEGEN_SRCS += wasm-limits
+ifneq ($(JULIACODEGEN_JIT),0)
+# Objects emitted for wasm have their frame records sized (aotcompile.cpp).
+CODEGEN_SRCS += wasm-frames
+endif
 endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
 CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
@@ -835,10 +839,13 @@ $(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSIN
 $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h $(SRCDIR)/wasm-limits.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
-# The emitter's aotcompile also keeps the wasm functions it emits within the limits of wasm engines.
-IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o
-$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+# The emitter's aotcompile also keeps the wasm functions it emits within the limits of wasm
+# engines and sizes their frame records.
+IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o \
+	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o
+$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
 $(BUILDDIR)/wasm-limits.o: $(SRCDIR)/wasm-limits.h
+$(BUILDDIR)/wasm-frames.o: $(SRCDIR)/aotcompile.h
 $(BUILDDIR)/aotcompile.image.o: $(SRCDIR)/aotcompile.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
 		$(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)

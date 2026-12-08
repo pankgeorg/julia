@@ -49,7 +49,7 @@
    "timeout": 120
   },
   {
-   "expect": "trace frames: [0-9]+ first: r\\(n::Any\\) at overflow\\.jl:(4|\\?)",
+   "expect": "trace frames: [0-9]+ first: r\\(n::(Any|Int64)\\) at overflow\\.jl:4:",
    "timeout": 120
   },
   {

@@ -56,10 +56,13 @@ int32_t jl_wasm_host_wait(uint64_t deadline, void *events, uint32_t capacity, ui
 
 // Stack: the export "engine_stack" (size_t bytes) tells the runtime how much
 // engine stack each execution has, the root's and every one the host starts
-// for task_switch; give the smallest if they differ. The value is a hint: the
-// runtime keeps each task's use of its linear stack under a share of it, which
-// bounds its engine stack use in the common case (julia_internal.h), and throws
-// StackOverflowError there. Call it plainly, before "_start" or "_initialize";
+// for task_switch; give the smallest if they differ. The runtime keeps each
+// task's use of its linear stack under that size less a reserve (64 KiB and
+// the largest engine stack the module's compiled code takes between two of
+// its checks; half of the size when that is less than twice the reserve) and
+// throws StackOverflowError there; every frame that can recur
+// takes at least as much linear stack as an upper estimate of its engine frame
+// (julia_internal.h), so the engine stack stays within the size given. Call it plainly, before "_start" or "_initialize";
 // a later call takes effect at the next task switch. Values below 64 KiB or
 // above 1 GiB are ignored; without a call 984 KiB is assumed. A host that
 // cannot read its engine's size (a browser) passes a value it knows to be no

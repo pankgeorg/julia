@@ -1625,11 +1625,16 @@ void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOT
 // A task runs on two stacks (task.c): its linear stack, which has no guard
 // page, and the engine's stack of its execution, which wasm cannot see and
 // whose exhaustion unwinds every frame without running a handler. The linear
-// stack meters both: an interpreter frame takes at least as much linear stack
-// as engine stack, and a compiled frame pads its linear frame to cover its
-// engine frame (codegen.cpp), so a limit `jl_wasm_stack_span` bytes below the
-// top of the task's linear stack, a fraction of the engine's stack, is reached
-// before either is exhausted. The limit also leaves room for raising the error.
+// stack meters both: the limit lies `jl_wasm_stack_span` bytes below the top
+// of the task's linear stack, the engine's stack less a reserve (task.c), and
+// every function that can recur takes at least as much linear stack as the
+// engine frames it brings to the cycle: compiled code by the size of its frame
+// record (wasm-frames.cpp), runtime functions on a cycle with frames that do
+// not meter themselves by JL_WASM_ENGINE_FRAME. The engine stack in use when
+// the linear stack reaches the limit is then at most the span plus what was in
+// use when the task's linear stack was empty, plus the frames entered since
+// the last check, which the reserve covers with what raising the error takes.
+// JL_STACK_LIMIT_RESERVE is linear stack below the limit for the same purpose.
 #define JL_STACK_LIMIT_RESERVE (64*1024)
 extern size_t jl_wasm_stack_span;
 // ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)
@@ -1648,19 +1653,45 @@ STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPO
     jl_wasm_stack_limit = limit;
 }
 extern void *__attribute__((address_space(1))) __stack_pointer;
+// Elements of a task's exception stack kept free beyond its top for raising
+// StackOverflowError without allocating (rtutils.c).
+#define JL_WASM_OVERFLOW_EXCSTACK 256
+void jl_wasm_reserve_excstack(jl_task_t *ct);
+int jl_wasm_push_stack_overflow(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+// Raises StackOverflowError where a stack check fails (task.c).
+JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void);
 // At the recursive C entry points (interpreter, flisp, inference, subtyping), before a
 // frame of `size` more bytes is written; compiled code checks in its prologue.
 STATIC_INLINE void jl_check_stack_limit_for(jl_ptls_t ptls, size_t size)
 {
     uintptr_t sp = (uintptr_t)__stack_pointer, limit = (uintptr_t)ptls->stack_limit;
     if (sp < limit || sp - limit < size)
-        jl_throw(jl_stackovf_exception);
+        jl_wasm_throw_stack_overflow();
+}
+STATIC_INLINE int jl_wasm_stack_exhausted(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    return (char*)__stack_pointer < ptls->stack_limit;
 }
 STATIC_INLINE void jl_check_stack_limit(jl_ptls_t ptls)
 {
-    if ((char*)__stack_pointer < ptls->stack_limit)
-        jl_throw(jl_stackovf_exception);
+    if (jl_wasm_stack_exhausted(ptls))
+        jl_wasm_throw_stack_overflow();
 }
+// At the top of a runtime function that may lie on a recursion cycle: takes
+// `bytes` of linear frame, at least the engine stack the cycle's runtime frames
+// take beyond their linear frames (estimated as in wasm-frames.cpp), and checks.
+// A function that may not throw takes the frame alone and, where
+// jl_wasm_stack_exhausted, returns an answer its callers refine.
+#define JL_WASM_ENGINE_FRAME_ONLY(bytes)                                       \
+    char jl_wasm_engine_frame_[bytes];                                         \
+    __asm__ volatile("" : : "r"(jl_wasm_engine_frame_) : "memory")
+#define JL_WASM_ENGINE_FRAME(bytes)                                            \
+    JL_WASM_ENGINE_FRAME_ONLY(bytes);                                          \
+    jl_check_stack_limit(jl_current_task->ptls)
+// A builtin calling back into Julia: its entry (jl_fptr_args), the builtin,
+// and what it calls up to and including the dispatch to its callee. The
+// dispatch to the builtin is its caller's (wasm-frames.cpp).
+#define JL_WASM_CALLBACK_ENGINE 1024
 #endif
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;

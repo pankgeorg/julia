@@ -26,4 +26,12 @@ llvm::Expected<std::unique_ptr<llvm::TargetMachine>> createAOTTargetMachine(
 llvm::Expected<AOTOutputs> emitImageMember(llvm::Module &M, llvm::TargetMachine &TM, int optlevel,
                                           bool bitcode, bool object, bool assembly);
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include <llvm/ADT/STLFunctionalExtras.h>
+// Compiles M to a wasm object with `emit` until every frame record is large
+// enough, growing the records; `obj` holds the object compiled last.
+llvm::Error size_wasm_frames(llvm::Module &M, llvm::SmallVectorImpl<char> &obj,
+                             llvm::function_ref<llvm::Error(llvm::Module &, llvm::SmallVectorImpl<char> &)> emit);
+#endif
+
 #endif
