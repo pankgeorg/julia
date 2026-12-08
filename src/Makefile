@@ -98,6 +98,11 @@ ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
 # Without a JIT the code generator only emits unoptimized bitcode: no ORC layers, object
 # cache, disassembler, optimization pipeline or passes that run after emission.
 CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+CODEGEN_SRCS += wasm-jit wasm-jit-link pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
+	llvm-alloc-opt llvm-alloc-helpers llvm-remove-addrspaces llvm-remove-ni llvm-julia-licm \
+	llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify $(GC_CODEGEN_SRCS)
+endif
 endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
 CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
@@ -635,6 +640,11 @@ $(BUILDDIR)/staticdata.o $(BUILDDIR)/staticdata.dbg.obj $(BUILDDIR)/staticdata.s
 $(BUILDDIR)/toplevel.o $(BUILDDIR)/toplevel.dbg.obj $(BUILDDIR)/toplevel.static.o $(BUILDDIR)/toplevel.static.dbg.obj: $(SRCDIR)/builtin_proto.h $(SRCDIR)/intrinsics.h
 $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BUILDDIR)/ircode.static.dbg.obj: $(SRCDIR)/serialize.h $(SRCDIR)/common_symbols1.inc $(SRCDIR)/common_symbols2.inc
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
+ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
+$(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h
+$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-link.h jitlayers.h aotcompile.h)
+$(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-host.h)
+endif
 $(BUILDDIR)/llvm_api.o $(BUILDDIR)/llvm_api.dbg.obj: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc jitlayers.h llvm-codegen-shared.h objcache.h)
 $(BUILDDIR)/objcache.o $(BUILDDIR)/objcache.dbg.obj: $(SRCDIR)/objcache.h $(SRCDIR)/jitlayers.h $(BUILDDIR)/jl_codegen_hash.inc
 
