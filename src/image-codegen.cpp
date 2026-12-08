@@ -5,6 +5,7 @@
 #include "julia_version.h"
 #include "llvm-runtime-layout.h"
 #include "passes.h"
+#include "serialize.h"
 
 #include <array>
 #include <cstdlib>
@@ -96,17 +97,26 @@ std::string sha256(StringRef contents)
 }
 
 // The header of a heap written by jl_create_system_image (staticdata_utils.c, write_header),
-// as a WebAssembly runtime of the given width reads it: little-endian, no package image.
+// as the WebAssembly runtime of the given width reads it (jl_read_verify_header): little-endian,
+// a system image written separately from its code, payload at the alignment the runtime
+// requires of the linked heap.
 struct HeapHeader {
     uint32_t checksum;
     uint64_t datastart;
     uint64_t dataend;
 };
 
+// The operating-system name a runtime built for the target writes (JL_BUILD_UNAME, from
+// the build's OS, which is WASI for wasm32/wasm64-unknown-wasip1).
+StringRef targetUname(const Triple &triple)
+{
+    require(triple.isWasm() && triple.getOS() == Triple::WASIp1, "heap: no runtime name for " + triple.str());
+    return "WASI";
+}
+
 HeapHeader parseHeap(StringRef heap, const Triple &triple, unsigned width)
 {
-    constexpr StringLiteral magic("\373jli\r\n\032\n");
-    constexpr uint32_t flagPackageImage = 1 << 0, flagSplit = 1 << 1;
+    StringRef magic(JI_MAGIC);
     size_t pos = 0;
     auto need = [&](size_t bytes) {
         require(heap.size() - pos >= bytes, "heap: truncated header");
@@ -120,24 +130,29 @@ HeapHeader parseHeap(StringRef heap, const Triple &triple, unsigned width)
     };
     need(magic.size() + 5);
     require(heap.starts_with(magic), "heap: not a Julia image");
-    pos = magic.size() + 2;
-    require(support::endian::read16le(heap.data() + pos) == 0xFEFF, "heap: byte order disagrees with WebAssembly");
+    pos = magic.size();
+    require(support::endian::read16le(heap.data() + pos) == JI_FORMAT_VERSION,
+            "heap: image format version " + Twine(support::endian::read16le(heap.data() + pos)) +
+                " is not this runtime's " + Twine(JI_FORMAT_VERSION));
+    pos += 2;
+    require(support::endian::read16le(heap.data() + pos) == JI_BOM, "heap: byte order disagrees with WebAssembly");
     pos += 2;
     require(uint8_t(heap[pos++]) == width / 8, "heap: pointer size disagrees with requested target");
-    string();
+    require(string() == targetUname(triple), "heap: written by a runtime for another operating system");
     require(string() == triple.getArchName(), "heap: written by a runtime for another architecture");
-    string();
-    string();
+    require(string() == JULIA_VERSION_STRING, "heap: written by another Julia version");
+    require(string() == jl_gc_image_abi(), "heap: written by a runtime with another garbage collector ABI");
     need(4 + 4 + 8 + 8);
     uint32_t flags = support::endian::read32le(heap.data() + pos);
-    require((flags & flagSplit) && !(flags & flagPackageImage),
+    require((flags & JI_FLAG_SPLIT) && !(flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE)),
             "heap: expected a system image heap written separately from its code (--output-ji)");
     HeapHeader header;
     header.checksum = support::endian::read32le(heap.data() + pos + 4);
     header.datastart = support::endian::read64le(heap.data() + pos + 8);
     header.dataend = support::endian::read64le(heap.data() + pos + 16);
     pos += 24;
-    require(header.datastart >= pos && header.datastart <= header.dataend && header.dataend <= heap.size(),
+    require(header.datastart >= pos && header.datastart <= header.dataend && header.dataend == heap.size() &&
+                header.datastart % JL_WASM_CACHE_BYTE_ALIGNMENT == 0,
             "heap: data bounds are invalid");
     require(jl_crc32c(0, heap.data() + header.datastart, header.dataend - header.datastart) == header.checksum,
             "heap: data does not match the checksum in its header");
@@ -271,7 +286,7 @@ void verifyHeapObject(const object::WasmObjectFile &object, ArrayRef<const objec
     require(sha256(toStringRef(blob)) == heap.sha256, name + ": heap bytes do not match manifest");
     const auto *symbol = findSymbol(symbols, "jl_system_image_data");
     const auto &segment = object.dataSegments()[symbol->Info.DataRef.Segment].Data;
-    require(symbol->Info.DataRef.Offset == 0 && (uint64_t(1) << segment.Alignment) >= heap.alignment,
+    require(symbol->Info.DataRef.Offset == 0 && (uint64_t(1) << segment.Alignment) == heap.alignment,
             name + ": heap is not placed at its declared alignment");
 }
 
@@ -365,6 +380,9 @@ void verifyManifest(StringRef manifest, StringRef arch = {}, StringRef layoutFil
     require(last->getString("kind") == StringRef("raw") && heap.size && isLowerHex(heap.sha256, 64) &&
                 heap.alignment && isPowerOf2_64(heap.alignment),
             "manifest heap member is incomplete");
+    require(heap.alignment >= JL_WASM_CACHE_BYTE_ALIGNMENT,
+            "manifest heap alignment " + Twine(heap.alignment) + " is below the runtime's " +
+                Twine(JL_WASM_CACHE_BYTE_ALIGNMENT));
     SmallVector<std::string, 8> names;
     for (const json::Value &entry : *members) {
         size_t index = names.size();
@@ -658,7 +676,8 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                                                              /*RequiresNullTerminator=*/false)));
         auto header = parseHeap(heap->getBuffer(), triple, dataLayout.getPointerSizeInBits());
         require(header.checksum == checksums.back(), "heap: written by another producer run than the code");
-        require(heapAlignment, "heap: the sysimg member declares no heap alignment");
+        require(heapAlignment >= JL_WASM_CACHE_BYTE_ALIGNMENT,
+                "heap: the sysimg member declares no heap alignment the runtime can restore from");
         producerInputs.push_back(MemoryBufferRef(heap->getBuffer(), heapInputName));
     }
     // the bitcode members, and the raw heap for WASI
