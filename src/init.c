@@ -500,8 +500,15 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         fd = CreateFile("NUL", readable ? FILE_GENERIC_READ : FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
 #elif defined(_OS_WASI_)
-        // (not on WASI, which cannot replace a descriptor: it is used as it is
-        // until W3, where the event loop owns the stdio descriptors)
+        {
+            // the bit bucket is a host file, which a narrowed file mapping may
+            // not contain: the descriptor is then used as it is
+            int nullfd = open("/dev/null", O_RDWR);
+            if (nullfd != -1) {
+                uv_wasi_dup2(nullfd, fd);
+                close(nullfd);
+            }
+        }
 #else
         {
             int nullfd;
@@ -581,6 +588,15 @@ static void jl_set_io_wait(int v)
 {
     jl_task_t *ct = jl_current_task;
     ct->ptls->io_wait = v;
+#ifdef _OS_WASI_
+    // The host ends a WASI wait that an interrupt arrives in with EINTR; the
+    // interrupt is delivered here, as a signal is during the wait elsewhere,
+    // before the caller retries.
+    if (v)
+        errno = 0;
+    else if (errno == EINTR)
+        jl_wasm_safepoint_poll(ct->ptls);
+#endif
 }
 
 extern jl_mutex_t jl_modules_mutex;
@@ -726,7 +742,9 @@ static void init_global_mutexes(void) JL_NOTSAFEPOINT {
 #ifdef _OS_WASI_
 // WASI has no working directory of its own: the C library starts at "/". The
 // host names the directory the module starts in by PWD, which is entered once,
-// before any relative path is resolved.
+// before any relative path is resolved. If PWD is unset, relative, or names no
+// directory the module can enter (outside its file mapping), the module starts
+// at "/" and PWD is removed, so that it never names another directory.
 void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT
 {
     static int entered = 0;
@@ -734,8 +752,8 @@ void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT
         return;
     entered = 1;
     const char *pwd = getenv("PWD");
-    if (pwd != NULL && pwd[0] == '/')
-        (void)chdir(pwd);
+    if (pwd != NULL && (pwd[0] != '/' || chdir(pwd) != 0))
+        unsetenv("PWD");
 }
 #endif
 
