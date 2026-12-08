@@ -1935,6 +1935,11 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
 template<typename CB>
 static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 {
+#ifdef _OS_WASI_
+    // Without threads, the work runs on the calling thread.
+    (void)worker;
+    cb();
+#else
     auto func = new CB(std::move(cb));
     // Use libuv thread to avoid issues with stack sizes
     uv_thread_create(worker, [] (void *arg) {
@@ -1942,6 +1947,7 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
         (*func)();
         delete func;
     }, func);
+#endif
 }
 
 // Entrypoint to optionally-multithreaded image compilation. This handles global coordination of the threading,
@@ -2151,8 +2157,10 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, Stri
         }
 
         // Wait for all of the worker threads to finish
+#ifndef _OS_WASI_
         for (unsigned t = 0; t < spawned; t++)
             uv_thread_join(&worker_threads[t]);
+#endif
         assert(held_tokens == 0 && "precompile jobserver tokens leaked");
     }
 
