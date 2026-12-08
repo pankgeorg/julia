@@ -170,7 +170,7 @@ def write_link_flags(args):
     symbols = {name for path in args.symbols for name in lines(path)}
     call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
                       r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
-    names = {bare or macro for path in args.sources
+    names = {bare or macro for path in Path(args.sources).read_text().splitlines()
              for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
     for name in sorted(names & symbols):
         print(f'--undefined={name}')
@@ -178,6 +178,7 @@ def write_link_flags(args):
 
 def write_descriptor(args):
     functions_by_name, intptr = linked_functions(args.module)
+    roots = {line.split('=', 1)[1] for line in lines(args.roots)}
     data = set(lines(args.data))
     declarations = {}
     for path in args.declarations:
@@ -186,14 +187,38 @@ def write_descriptor(args):
                 name, signature = line.split()
                 declarations.setdefault(name, set()).add(signature)
 
+    libraries = [(aliases, set(lines(path)) & functions_by_name.keys()) for aliases, path in args.library]
+    linked = set().union(*(functions for _, functions in libraries))
+    unsupported = {name for name in linked if '?' in functions_by_name[name]}
+    print(f'WASM FFI: dropped {len(unsupported)} functions with unsupported WebAssembly types',
+          file=sys.stderr)
+    if unsupported:
+        print('  ' + ', '.join(sorted(unsupported)), file=sys.stderr)
+
+    signatures = {}
+    for name in linked - unsupported:
+        actual = functions_by_name[name]
+        if declarations.get(name) == {actual}:
+            signatures[name] = actual
+        elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
+            signatures[name] = actual[:-1] + '.'
+    missing = roots - signatures.keys()
+    if missing:
+        print('WASM FFI: rooted ccall functions without usable types:', file=sys.stderr)
+        for name in sorted(missing):
+            actual = functions_by_name.get(name, 'not linked')
+            declared = ', '.join(sorted(declarations.get(name, ()))) or 'none'
+            print(f'  {name}: linked type {actual}, declarations {declared}', file=sys.stderr)
+        sys.exit(1)
+
     print('''#include <stddef.h>
 #include <stdint.h>
 typedef struct { const char *name; void *address; const char *signature; } jl_linked_symbol_t;
 typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
 typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
     counts = []
-    for index, (aliases, path) in enumerate(args.library):
-        functions = {name for name in lines(path) if name in functions_by_name and '?' not in functions_by_name[name]}
+    for index, (aliases, functions) in enumerate(libraries):
+        functions = functions - unsupported
         symbols = sorted(functions | (data if index == 0 else set()))
         counts.append(len(symbols))
         for number, name in enumerate(symbols):
@@ -211,13 +236,7 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
         for number, name in enumerate(symbols):
             signature = 'NULL'
             if name in functions:
-                actual = functions_by_name[name]
-                if declarations.get(name) == {actual}:
-                    signature = json.dumps(actual)
-                elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
-                    signature = json.dumps(actual[:-1] + '.')
-                else:
-                    signature = json.dumps(actual + '?')
+                signature = json.dumps(signatures.get(name, functions_by_name[name] + '?'))
             print(f'    {{ "{name}", (void *)&ffi_{index}_{number}, {signature} }},')
         print('};')
     print('static const jl_linked_library_t libraries[] = {')
@@ -238,11 +257,12 @@ def main():
     symbols.set_defaults(run=write_symbols)
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
-    flags.add_argument('--sources', nargs='+', required=True)
+    flags.add_argument('--sources', required=True)
     flags.set_defaults(run=write_link_flags)
     descriptor = commands.add_parser('descriptor')
     descriptor.add_argument('--library', nargs=2, action='append', required=True)
     descriptor.add_argument('--declarations', nargs='+', required=True)
+    descriptor.add_argument('--roots', required=True)
     descriptor.add_argument('module')
     descriptor.add_argument('data')
     descriptor.set_defaults(run=write_descriptor)

@@ -3,7 +3,8 @@
 // parameters end.
 //
 //   node wasm-ffi-declarations.mjs --cc CLANG --names FILE [--include HEADER]...
-//                         [--probe-include HEADER]... [--source FILE.c]... -- CFLAGS...
+//                         [--probe-include HEADER]... [--source FILE]...
+//                         [--depfile FILE --dep-target TARGET] -- CFLAGS...
 //
 // FILE lists function names, one per line. A translation unit includes each
 // HEADER and takes the address of each name; the compiler's LLVM IR for it
@@ -23,12 +24,12 @@
 // (--target=wasm32-* or wasm64-*) and the include paths and macros the headers
 // and sources need.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const argv = process.argv.slice(2);
-let cc = null, namesFile = null;
+let cc = null, namesFile = null, depfile = null, depTarget = null;
 const headers = [], optionalHeaders = [], sources = [], cflags = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--cc') cc = argv[++i];
@@ -36,11 +37,15 @@ for (let i = 0; i < argv.length; i++) {
   else if (argv[i] === '--include') headers.push(argv[++i]);
   else if (argv[i] === '--probe-include') optionalHeaders.push(argv[++i]);
   else if (argv[i] === '--source') sources.push(argv[++i]);
+  else if (argv[i] === '--depfile') depfile = argv[++i];
+  else if (argv[i] === '--dep-target') depTarget = argv[++i];
   else if (argv[i] === '--') { cflags.push(...argv.slice(i + 1)); break; }
   else throw new Error(`unknown argument ${argv[i]}`);
 }
 if (!cc || !namesFile)
-  throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--probe-include HEADER]... [--source FILE.c]... -- CFLAGS...');
+  throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--probe-include HEADER]... [--source FILE]... [--depfile FILE --dep-target TARGET] -- CFLAGS...');
+if (Boolean(depfile) !== Boolean(depTarget) || (depfile && (sources.length || !(headers.length || optionalHeaders.length))))
+  throw new Error('dependency output requires a header scan and both --depfile and --dep-target');
 const names = readFileSync(namesFile, 'utf8').split('\n').map(s => s.trim()).filter(s => s.length > 0);
 const wanted = new Set(names);
 const target = spawnSync(cc, [...cflags, '-print-target-triple'], { encoding: 'utf8' });
@@ -127,8 +132,15 @@ try {
     }
     const declared = names.filter((_, k) => !failing.has(k));
     write(declared);
-    const ir = compile(source, ['-std=gnu2x', '-S', '-emit-llvm', '-O0', '-o', '-']);
+    const deps = join(dir, 'decl.d');
+    const depFlags = depfile ? ['-MD', '-MP', '-MF', deps, '-MQ', depTarget] : [];
+    const ir = compile(source, ['-std=gnu2x', '-S', '-emit-llvm', '-O0', '-o', '-', ...depFlags]);
     if (ir.status !== 0) throw new Error(`the declarations do not compile:\n${ir.stderr.slice(0, 4000)}`);
+    if (depfile) {
+      // The generated translation unit vanishes after this scan.
+      writeFileSync(depfile + '.tmp', readFileSync(deps, 'utf8').replace(source.replaceAll(' ', '\\ '), ''));
+      renameSync(depfile + '.tmp', depfile);
+    }
     const lines = ir.stdout.split('\n');
     const target = new Map(), declarations = new Map(), defined = new Set();
     for (let i = 0; i < lines.length; i++) {

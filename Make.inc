@@ -579,11 +579,22 @@ USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
 # Node runs the link-time FFI generators and the WASI launcher.
 WASI_NODE ?= node
+# The linked-library descriptor generator requires Python 3.8 or newer.
+WASI_PYTHON ?= python3
 # Build the native tool with `make julia-image` in a separate build directory.
 WASI_JULIA_IMAGE ?= julia-image
-# Supply relocatable image objects in link order, or a julia-image manifest.
+# Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
 WASI_IMAGE_OBJECTS ?=
 WASI_IMAGE_MANIFEST ?=
+ifneq ($(word 2,$(WASI_IMAGE_OBJECTS)),)
+wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supply image members via WASI_IMAGE_MANIFEST.
+else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
+wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
+ifneq ($(JULIACODEGEN),LLVM)
+wasi_image_error := The compiler-free WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+endif
+endif
 # Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
 # from the image, static data and stack reservation.
 WASI_STACK_SIZE ?= 8388608
