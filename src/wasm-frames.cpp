@@ -6,7 +6,9 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Object/Wasm.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/MathExtras.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include "aotcompile.h"
@@ -35,6 +37,10 @@ using namespace llvm;
 #define JL_WASM_DISPATCH_ENGINE 256
 #define JL_WASM_ENTRY_ENGINE 224
 
+// An opcode the decoder treats as unknown, to exercise the conservative bound.
+static cl::opt<int> WasmFramesUnknownOpcode("wasm-frames-unknown-opcode", cl::init(-1), cl::Hidden,
+    cl::desc("Bound the engine frame of a function using this one-byte opcode as if it could not be decoded"));
+
 namespace {
 struct WasmFrameShape {
     uint64_t values = 0;      // parameters and locals
@@ -44,6 +50,7 @@ struct WasmFrameShape {
     uint64_t max_args = 0;    // most arguments of a call
     uint64_t frame = 0;       // linear frame taken from __stack_pointer
     bool indirect = false;
+    bool simd = false;        // vectors may be on the operand stack
     SmallVector<uint32_t, 4> callees;
 };
 }
@@ -63,20 +70,61 @@ static unsigned wasm_value_bytes(uint8_t t)
 // more for what they do not capture (an optimizing tier inlining a callee).
 // V8 (Liftoff, TurboFan) gives each value a slot of 8 bytes and a vector two;
 // SpiderMonkey (baseline, Ion) gives each its size. Arguments past those
-// passed in registers are stored in the caller's frame.
+// passed in registers are stored in the caller's frame. Operand stack slots
+// are counted as vectors in a function that uses vectors.
 static uint64_t wasm_engine_frame(const WasmFrameShape &f)
 {
     uint64_t stacked = f.max_args > 4 ? f.max_args - 4 : 0;
-    uint64_t v8 = 96 + 8 * (f.values + f.v128) + 8 * f.max_stack + 8 * stacked;
-    uint64_t sm = 128 + f.value_bytes + 8 * f.max_stack + 16 * stacked;
+    uint64_t slot = f.simd ? 16 : 8;
+    uint64_t v8 = 96 + 8 * (f.values + f.v128) + slot * f.max_stack + 8 * stacked;
+    uint64_t sm = 128 + f.value_bytes + slot * f.max_stack + 16 * stacked;
     uint64_t fit = std::max(v8, sm);
     return fit + fit / 8;
 }
 
+// Stack effect of a SIMD instruction (prefix 0xfd) and the size of its
+// immediates past the memory argument: pops, pushes, a memory argument, lane
+// or constant bytes. False for a code it does not know.
+static bool wasm_simd_effect(uint32_t sub, unsigned &pops, unsigned &pushes, bool &mem, unsigned &bytes)
+{
+    pops = 1; pushes = 1; mem = false; bytes = 0;
+    auto in = [&](uint32_t lo, uint32_t hi) { return sub >= lo && sub <= hi; };
+    if (in(0x00, 0x0a) || in(0x5c, 0x5d)) { mem = true; return true; }           // loads
+    if (sub == 0x0b) { mem = true; pops = 2; pushes = 0; return true; }           // v128.store
+    if (sub == 0x0c) { pops = 0; bytes = 16; return true; }                       // v128.const
+    if (sub == 0x0d) { pops = 2; bytes = 16; return true; }                       // i8x16.shuffle
+    if (in(0x15, 0x22)) {                                                         // extract, replace lane
+        bytes = 1;
+        pops = (sub == 0x17 || sub == 0x1a || sub == 0x1c || sub == 0x1e || sub == 0x20 || sub == 0x22) ? 2 : 1;
+        return true;
+    }
+    if (in(0x54, 0x57)) { mem = true; bytes = 1; pops = 2; return true; }         // load_lane
+    if (in(0x58, 0x5b)) { mem = true; bytes = 1; pops = 2; pushes = 0; return true; } // store_lane
+    if (sub == 0x52) { pops = 3; return true; }                                   // v128.bitselect
+    if (in(0x105, 0x10c) || sub == 0x113) { pops = 3; return true; }             // relaxed madd, laneselect, dot_add
+    if (in(0x0f, 0x14) || sub == 0x4d || sub == 0x53 || in(0x5e, 0x64) || in(0x67, 0x6a) ||
+        in(0x74, 0x75) || sub == 0x7a || in(0x7c, 0x81) || in(0x83, 0x84) || in(0x87, 0x8a) ||
+        sub == 0x94 || in(0xa0, 0xa1) || in(0xa3, 0xa4) || in(0xa7, 0xaa) || in(0xc0, 0xc1) ||
+        in(0xc3, 0xc4) || in(0xc7, 0xca) || in(0xe0, 0xe1) || sub == 0xe3 || in(0xec, 0xed) ||
+        sub == 0xef || in(0xf8, 0xff) || in(0x101, 0x104))
+        return true;                                                              // unary
+    if (in(0x0e, 0x0e) || in(0x23, 0x4c) || in(0x4e, 0x51) || in(0x65, 0x66) || in(0x6b, 0x73) ||
+        in(0x76, 0x79) || sub == 0x7b || sub == 0x82 || in(0x85, 0x86) || in(0x8b, 0x93) ||
+        in(0x95, 0x99) || in(0x9b, 0x9f) || in(0xab, 0xae) || sub == 0xb1 || in(0xb5, 0xba) ||
+        in(0xbc, 0xbf) || in(0xcb, 0xce) || sub == 0xd1 || in(0xd5, 0xdf) || in(0xe4, 0xeb) ||
+        in(0xf0, 0xf7) || sub == 0x100 || in(0x10d, 0x112)) {
+        pops = 2;                                                                 // binary
+        return true;
+    }
+    return false;
+}
+
 // Decodes one function body far enough to follow the operand stack height of
-// its reachable code, its direct calls and its prologue.
-static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::WasmFunction &fn,
-                              ArrayRef<uint32_t> func_sigs, uint32_t sp_global, WasmFrameShape &f)
+// its reachable code, its direct calls and its prologue. Returns the offset in
+// the body of the first instruction it cannot decode, or the body's size; `f`
+// then describes the code before that offset.
+static size_t wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::WasmFunction &fn,
+                               ArrayRef<uint32_t> func_sigs, uint32_t sp_global, WasmFrameShape &f)
 {
     auto sigs = obj.types();
     const wasm::WasmSignature &sig = sigs[fn.SigIndex];
@@ -90,6 +138,9 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
         f.value_bytes += (uint64_t)l.Count * wasm_value_bytes(l.Type);
         f.v128 += l.Type == wasm::WASM_TYPE_V128 ? l.Count : 0;
     }
+    f.simd = f.v128 != 0;
+    for (auto t : sig.Returns)
+        f.simd |= t == wasm::ValType::V128;
     const uint8_t *p = fn.Body.begin(), *end = fn.Body.end();
     bool bad = false;
     auto u8 = [&]() -> uint8_t { if (p >= end) { bad = true; return 0; } return *p++; };
@@ -104,26 +155,45 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
         if (sh < 64 && (b & 0x40)) r |= -((int64_t)1 << sh);
         return r;
     };
-    struct Ctl { uint64_t h, results; bool dead; };
+    auto skip = [&](size_t k) { if ((size_t)(end - p) < k) bad = true; else p += k; };
+    // h: the height below the block's parameters; params are pushed again at `else`
+    struct Ctl { uint64_t h, params, results; bool dead; };
     SmallVector<Ctl, 16> ctl;
-    ctl.push_back({0, sig.Returns.size(), false});
+    ctl.push_back({0, 0, sig.Returns.size(), false});
     uint64_t h = 0;
     bool dead = false;
     auto push = [&](uint64_t k) { if (!dead) { h += k; f.max_stack = std::max(f.max_stack, h); } };
     auto pop = [&](uint64_t k) { if (!dead) h = h >= k ? h - k : 0; };
+    // A block type is 0x40 (none), a value type (one result; the reference
+    // types 0x63 and 0x64 are followed by a heap type) or an s33 type index.
     auto blocktype = [&](uint64_t &np, uint64_t &nr) {
-        uint8_t b = p < end ? *p : 0;
         np = nr = 0;
-        if (b == 0x40) { p++; return; }
-        if (b >= 0x60) { p++; nr = 1; return; }
-        int64_t ti = sleb();
-        if (ti < 0 || (size_t)ti >= sigs.size()) { bad = true; return; }
-        np = sigs[ti].Params.size();
-        nr = sigs[ti].Returns.size();
+        int64_t v = sleb();
+        if (bad)
+            return;
+        if (v >= 0) {
+            if ((uint64_t)v >= sigs.size()) { bad = true; return; }
+            np = sigs[v].Params.size();
+            nr = sigs[v].Returns.size();
+            for (auto t : sigs[v].Params)
+                f.simd |= t == wasm::ValType::V128;
+            for (auto t : sigs[v].Returns)
+                f.simd |= t == wasm::ValType::V128;
+            return;
+        }
+        if (v == -0x40)
+            return;
+        if (v == -0x1d || v == -0x1c)
+            sleb();
+        if (v == -0x05)
+            f.simd = true;
+        nr = 1;
     };
-    auto enter = [&](uint64_t np, uint64_t nr) { pop(np); ctl.push_back({h, nr, dead}); push(np); };
+    auto enter = [&](uint64_t np, uint64_t nr) { pop(np); ctl.push_back({h, np, nr, dead}); push(np); };
     auto call = [&](const wasm::WasmSignature &cs, uint64_t extra, bool tail) {
         f.max_args = std::max<uint64_t>(f.max_args, cs.Params.size());
+        for (auto t : cs.Returns)
+            f.simd |= t == wasm::ValType::V128;
         pop(cs.Params.size() + extra);
         if (tail) dead = true; else push(cs.Returns.size());
     };
@@ -131,16 +201,25 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
     unsigned n = 0;
     int prologue = 0; // 1: __stack_pointer read, 2: then a constant
     uint64_t k = 0;
+    const uint8_t *at = p;
     while (p < end && !bad) {
+        at = p;
         uint8_t op = u8();
         n++;
         int step = 0;
+        if ((int)op == WasmFramesUnknownOpcode) {
+            bad = true;
+            break;
+        }
         switch (op) {
         case 0x00: dead = true; break;                              // unreachable
         case 0x01: break;                                           // nop
         case 0x02: case 0x03: { uint64_t np, nr; blocktype(np, nr); enter(np, nr); break; }
         case 0x04: { pop(1); uint64_t np, nr; blocktype(np, nr); enter(np, nr); break; }
-        case 0x05: h = ctl.back().h; dead = ctl.back().dead; break; // else
+        case 0x05:                                                  // else
+            if (ctl.size() < 2) { bad = true; break; }
+            h = ctl.back().h; dead = ctl.back().dead; push(ctl.back().params);
+            break;
         case 0x0b: {                                                // end
             Ctl c = ctl.pop_back_val();
             if (ctl.empty()) { p = end; break; }
@@ -175,7 +254,12 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
         }
         case 0x1a: pop(1); break;                                   // drop
         case 0x1b: pop(2); break;                                   // select
-        case 0x1c: { uint64_t m = uleb(); for (uint64_t i = 0; i < m; i++) u8(); pop(2); break; }
+        case 0x1c: {                                                // select t*
+            uint64_t m = uleb();
+            for (uint64_t i = 0; i < m && !bad; i++) f.simd |= u8() == wasm::WASM_TYPE_V128;
+            pop(2);
+            break;
+        }
         case 0x20: uleb(); push(1); break;                          // local.get
         case 0x21: uleb(); pop(1); break;                           // local.set
         case 0x22: uleb(); break;                                   // local.tee
@@ -184,15 +268,15 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
         case 0x25: uleb(); break;                                   // table.get
         case 0x26: uleb(); pop(2); break;                           // table.set
         case 0x41: case 0x42: { int64_t v = sleb(); push(1); if (prologue == 1) { k = v; step = 2; } break; }
-        case 0x43: p += 4; push(1); break;
-        case 0x44: p += 8; push(1); break;
+        case 0x43: skip(4); push(1); break;
+        case 0x44: skip(8); push(1); break;
         case 0x6b: case 0x7d:                                       // i32.sub, i64.sub
             if (prologue == 2 && !f.frame) f.frame = k;
             pop(1);
             break;
         case 0x3f: uleb(); push(1); break;                          // memory.size
         case 0x40: uleb(); break;                                   // memory.grow
-        case 0xd0: u8(); push(1); break;                            // ref.null
+        case 0xd0: sleb(); push(1); break;                          // ref.null
         case 0xd1: break;                                           // ref.is_null
         case 0xd2: uleb(); push(1); break;                          // ref.func
         case 0xfc: {
@@ -213,6 +297,22 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
             }
             break;
         }
+        case 0xfd: {
+            unsigned pops, pushes, bytes;
+            bool mem;
+            uint64_t sub = uleb();
+            if (sub > UINT32_MAX || !wasm_simd_effect((uint32_t)sub, pops, pushes, mem, bytes)) {
+                bad = true;
+                break;
+            }
+            f.simd = true;
+            if (mem)
+                memarg();
+            skip(bytes);
+            pop(pops);
+            push(pushes);
+            break;
+        }
         default:
             if (op >= 0x28 && op <= 0x35) { memarg(); break; }      // loads
             if (op >= 0x36 && op <= 0x3e) { memarg(); pop(2); break; } // stores
@@ -229,9 +329,35 @@ static Error wasm_frame_shape(const object::WasmObjectFile &obj, const wasm::Was
         prologue = step;
     }
     if (bad || !ctl.empty())
-        return createStringError(inconvertibleErrorCode(), "cannot bound the engine frame of %s: opcode at offset %zu",
-                                 fn.SymbolName.str().c_str(), (size_t)(p - fn.Body.begin()));
-    return Error::success();
+        return at - fn.Body.begin();
+    return fn.Body.size();
+}
+
+// Completes the shape of a function whose body could be decoded only up to
+// `at`: what follows may make any call the relocations there name, an indirect
+// call, a call with any signature's arguments, and may grow the operand stack
+// by at most the most values one instruction pushes (a call's results) per
+// byte left. Vectors are assumed.
+static void wasm_frame_shape_rest(const object::WasmObjectFile &obj, const wasm::WasmFunction &fn,
+                                  ArrayRef<wasm::WasmRelocation> code_relocs,
+                                  ArrayRef<int64_t> symbol_function, size_t at, WasmFrameShape &f)
+{
+    uint64_t most = 1;
+    for (auto &s : obj.types()) {
+        most = std::max<uint64_t>(most, s.Returns.size());
+        f.max_args = std::max<uint64_t>(f.max_args, s.Params.size());
+    }
+    f.max_stack += most * (fn.Body.size() - at);
+    f.simd = true;
+    f.indirect = true;
+    uint64_t body = fn.CodeSectionOffset + fn.Size - fn.Body.size();
+    for (auto &r : code_relocs) {
+        if (r.Offset < body + at || r.Offset >= body + fn.Body.size())
+            continue;
+        if (r.Type == wasm::R_WASM_FUNCTION_INDEX_LEB && r.Index < symbol_function.size() &&
+            symbol_function[r.Index] >= 0)
+            f.callees.push_back((uint32_t)symbol_function[r.Index]);
+    }
 }
 
 // Grows the frame records of M's functions until each linear frame meets the
@@ -282,12 +408,28 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
         for (auto &fn : wobj->functions())
             func_sigs.push_back(fn.SigIndex);
         auto fns = wobj->functions();
+        ArrayRef<wasm::WasmRelocation> code_relocs;
+        for (auto &sec : wobj->sections()) {
+            auto &ws = wobj->getWasmSection(sec);
+            if (ws.Type == wasm::WASM_SEC_CODE)
+                code_relocs = ws.Relocations;
+        }
+        SmallVector<int64_t, 0> symbol_function;
+        for (auto &sym : wobj->symbols()) {
+            auto &ws = wobj->getWasmSymbol(sym);
+            symbol_function.push_back(ws.isTypeFunction() ? (int64_t)ws.Info.ElementIndex : -1);
+        }
         SmallVector<WasmFrameShape, 0> shapes(fns.size());
         SmallVector<uint64_t, 0> entry(fns.size(), 0);
         SmallVector<AllocaInst*, 0> rec(fns.size(), nullptr);
         for (size_t i = 0; i < fns.size(); i++) {
-            if (auto error = wasm_frame_shape(*wobj, fns[i], func_sigs, sp_global, shapes[i]))
-                return error;
+            size_t at = wasm_frame_shape(*wobj, fns[i], func_sigs, sp_global, shapes[i]);
+            if (at < fns[i].Body.size()) {
+                wasm_frame_shape_rest(*wobj, fns[i], code_relocs, symbol_function, at, shapes[i]);
+                if (round == 0)
+                    errs() << "warning: the engine frame of " << fns[i].SymbolName
+                           << " is bounded conservatively: its code is not decoded from offset " << at << "\n";
+            }
             auto it = records.find(fns[i].SymbolName);
             if (it == records.end())
                 continue;
@@ -312,14 +454,14 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
             for (uint32_t c : shapes[i].callees)
                 dispatch |= c < nimported && calls_runtime[c];
             uint64_t need = wasm_engine_frame(shapes[i]) + (dispatch ? JL_WASM_DISPATCH_ENGINE : 0) + entry[i];
-            if (shapes[i].frame >= need)
-                continue;
-            if (round >= 3)
-                return createStringError(inconvertibleErrorCode(), "the linear frame of %s does not converge to %llu bytes",
-                                         fns[i].SymbolName.str().c_str(), (unsigned long long)need);
             AllocaInst *AI = rec[i];
             uint64_t size = DL.getTypeAllocSize(AI->getAllocatedType()).getFixedValue();
-            uint64_t grow = alignTo(need - shapes[i].frame, 16);
+            // The record lies in the linear frame: the frame is at least its
+            // size where the prologue is not recognized, so growing converges.
+            uint64_t frame = std::max(shapes[i].frame, size);
+            if (frame >= need)
+                continue;
+            uint64_t grow = alignTo(need - frame, 16);
             AI->setAllocatedType(ArrayType::get(Type::getInt8Ty(M.getContext()), size + grow));
             grown = true;
         }
