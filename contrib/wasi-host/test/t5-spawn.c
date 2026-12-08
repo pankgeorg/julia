@@ -271,11 +271,13 @@ static void test_shared_output(const char* node, int close_early) {
   CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
   CHECK_EQ(c.closed, 2);
   CHECK_EQ(c.exited, 1);
-  CHECK_EQ(c.status, 0);
-  CHECK_EQ(c.signal, 0);
   if (close_early) {
-    OK("child exits when the shared output reader closes early");
+    /* As with a pipe whose reader is gone: the writer's next write fails. */
+    CHECK(c.status != 0 || c.signal != 0);
+    OK("child's writes fail, and it exits, when the shared output reader closes early");
   } else {
+    CHECK_EQ(c.status, 0);
+    CHECK_EQ(c.signal, 0);
     CHECK_EQ(shared_bytes[0], 262144);
     CHECK_EQ(shared_bytes[1], 262144);
     OK("shared stdout and stderr drain to EOF");

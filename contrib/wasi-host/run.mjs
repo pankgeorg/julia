@@ -35,10 +35,19 @@
 // starts with the host's own environment, never the module's: the module's
 // environment and the map of the descriptors it is given (slot, kind,
 // direction, a file's position and append flags, bytes the parent's host
-// had read ahead) travel on a private stream the child reads and closes
-// before it instantiates. Its descriptors 0 and up are the slots given;
-// preopens follow them. A descriptor an instance was started with and
-// does not give its own child is not open in that child.
+// had read ahead) travel on a private stream the child reads whole before
+// it instantiates. Its descriptors 0 and up are the slots given; preopens
+// follow them. A descriptor an instance was started with and does not give
+// its own child is not open in that child.
+//
+// Signals: a signal the module sends itself is handled in the module (see
+// uv.mjs and kernel.mjs); when its default action ends the module, the exit
+// status is 128 + the signal, and a child instance also says so on its
+// private stream, so that the parent instance sees the child ended by that
+// signal. SIGUSR1 never starts Node's inspector: a listener for it is
+// installed when the loader starts, before the module is compiled (Node's
+// --disable-sigusr1 would keep it from the module too). One that arrives
+// before the module runs ends the run as its default action would.
 //
 // Interrupts: SIGINT, or the terminal's interrupt character in raw mode
 // when the module is not reading standard input (the character is then
@@ -58,11 +67,11 @@
 // start detached, then ends when Node has nothing left to do (or after
 // EXIT_GRACE ms, saying what was left).
 
-import { readFileSync, readSync, closeSync, realpathSync } from 'node:fs';
+import { readFileSync, readSync, writeSync, closeSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
-import { ExitStatus } from './kernel.mjs';
+import { ExitStatus, SIG } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
@@ -78,14 +87,16 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // whether the module may start processes and signal those it did not
 // start. `hostExtra` adds functions to the host import module (for example
 // the runtime's task switch); `extra` adds other import modules. `trace`:
-// whether host calls are logged to standard error. dispose() releases
+// whether host calls are logged to standard error. `held`: host descriptors
+// above 2 the host keeps for itself, which no child is given. dispose() releases
 // everything the instance holds at the host (see the header for children);
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
-  preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true, inherited = [], self = null }) {
+  preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true, inherited = [], self = null,
+  held = [] }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
-  const sys = nodeSystem({ self });
+  const sys = nodeSystem({ self, held });
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
   const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode,
     inherited, is64, sys, trace: log });
@@ -105,8 +116,9 @@ const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--ho
   + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
-// closing it: {fds, env}, the descriptor map and the module's environment.
-// Read whole before the module is instantiated; the descriptor is closed.
+// ending it: {fds, env}, the descriptor map and the module's environment.
+// Read whole before the module is instantiated. The descriptor stays open
+// for the child's report (reportSignal) until the process exits.
 function readControl(fd) {
   const chunks = [];
   const buf = Buffer.alloc(65536);
@@ -122,14 +134,27 @@ function readControl(fd) {
       if (n === 0) break;
       chunks.push(Buffer.from(buf.subarray(0, n)));
     }
-  } finally {
+  } catch (e) {
     closeSync(fd);
+    throw e;
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
+// Tells the parent instance on the control descriptor that a signal's
+// default action ended this one.
+function reportSignal(fd, signal) {
+  try { writeSync(fd, `signal ${signal}`); } catch {}
+}
+
 // Set when the run ends by a second interrupt: exit without waiting.
 let quit = false;
+
+// While no instance exists, SIGUSR1 is only recorded; an instance's host
+// has its own listener (uv.mjs).
+let usr1Early = false;
+let instantiated = false;
+const usr1Guard = () => { if (!instantiated) usr1Early = true; };
 
 async function main(argv) {
   let moduleName = null;
@@ -137,6 +162,7 @@ async function main(argv) {
   let argv0 = null;
   let inherited = [];
   let control = null;
+  let controlFd = null;
   let selfOnly = false;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
@@ -152,7 +178,8 @@ async function main(argv) {
     else if (a === '--self-spawn') selfOnly = true;
     else if (a.startsWith('--inherit=')) {
       try {
-        control = readControl(Number(a.slice('--inherit='.length)));
+        controlFd = Number(a.slice('--inherit='.length));
+        control = readControl(controlFd);
         inherited = control.fds;
         if (!Array.isArray(inherited) || !inherited.every((d) =>
           d === null || (Number.isInteger(d?.kind) && Number.isInteger(d.filetype) &&
@@ -196,15 +223,17 @@ async function main(argv) {
   let done;
   const finished = new Promise((resolve) => { done = resolve; });
   let inst;
+  let signal = 0;
   // The run ends: nothing the module waits for resumes it any more, while
   // what it wrote can still drain.
-  const finish = (code) => {
+  const finish = (code, signum = 0) => {
+    signal ||= signum;
     julia.dispose();
     inst?.kernel.stop();
     done(code);
   };
   const failed = (error) => {
-    if (error instanceof ExitStatus) return finish(error.code);
+    if (error instanceof ExitStatus) return finish(error.code, error.signal);
     if (isStackExhaustion(error))
       process.stderr.write(`host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`);
     else
@@ -223,13 +252,16 @@ async function main(argv) {
     if (trace) childOptions.push('--trace');
     const self = {
       command, only: selfOnly,
-      arguments: (controlFd, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
-        `--inherit=${controlFd}`, '--', moduleFile, ...args],
+      arguments: (fd, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
+        `--inherit=${fd}`, '--', moduleFile, ...args],
     };
+    instantiated = true;
     inst = instantiate(readFileSync(moduleFile), {
       args: [command, ...argv.slice(1)], env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
+      held: controlFd === null ? [] : [controlFd],
     });
+    inst.kernel.onTerminate = (signum) => finish(128 + signum, signum);
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
@@ -260,6 +292,12 @@ async function main(argv) {
     return 1;
   }
 
+  if (usr1Early) {
+    inst.dispose();
+    if (controlFd !== null) reportSignal(controlFd, SIG.USR1);
+    return 128 + SIG.USR1;
+  }
+
   // A second interrupt stops the module at once: nothing it waits for
   // resumes it, and its output is not waited for.
   const stopInterrupts = deliverInterrupts(inst, (code) => {
@@ -281,12 +319,14 @@ async function main(argv) {
   stopInterrupts();
   if (!quit) await sys.drainOutput();
   inst.dispose();
+  if (signal && controlFd !== null) reportSignal(controlFd, signal);
   return code;
 }
 
 const EXIT_GRACE = 1000;
 
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+  process.on('SIGUSR1', usr1Guard);
   process.exitCode = await main(process.argv.slice(2));
   if (quit) process.exit();
   setTimeout(() => {

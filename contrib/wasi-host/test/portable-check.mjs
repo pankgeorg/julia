@@ -182,6 +182,7 @@ export async function isolated(hostDir, called) {
     clearImmediate: (h) => clearImmediate(h),
     sleepSync: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     identity: () => ({ uid: 0, gid: 0 }),
+    signal: () => 0,
     sysinfo: () => ({ pid: 1, ppid: 0, ncpu: 1, pageSize: 65536, total: 1, free: 1, constrained: 1,
       rss: 1, uptimeMs: 1, loadavg: [0, 0, 0], hostname: 'isolated' }),
   });
