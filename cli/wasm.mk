@@ -34,11 +34,12 @@ ifneq ($(strip $(WASI_IMAGE_OBJECTS)),)
 $(error Specify WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS)
 endif
 wasi_image := $(wasi_work)/image.o
-$(wasi_work)/runtime-layout.txt: $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh | $(wasi_work)
+wasi_image_tool := $(shell command -v "$(WASI_JULIA_IMAGE)" 2>/dev/null)
+$(wasi_work)/runtime-layout.txt: $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh $(wasi_work)/config | $(wasi_work)
 	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< > $@.tmp
 	mv $@.tmp $@
 $(wasi_image): $(abspath $(WASI_IMAGE_MANIFEST)) $(wildcard $(dir $(WASI_IMAGE_MANIFEST))*.o) \
-		$(wasi_work)/runtime-layout.txt $(wasi_contrib)/link-wasm-image.sh $(wildcard $(WASI_JULIA_IMAGE))
+		$(wasi_work)/runtime-layout.txt $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
 	$(wasi_contrib)/link-wasm-image.sh "$(WASI_JULIA_IMAGE)" "$(LD)" $(ARCH) $(wasi_work)/runtime-layout.txt $< $@
 else ifeq ($(strip $(wasi_image)),)
 wasi_missing_image := $(wasi_work)/imageless.syms
@@ -64,8 +65,8 @@ $(wasi_work):
 	mkdir -p $@
 
 # Keep the link current when a command-line option or the ordered input list changes.
-$(wasi_work)/config: wasi_config_vars := CC CXX WASI_NODE WASI_JULIA_IMAGE wasi_flags wasi_inputs
-$(wasi_work)/ffi-config: wasi_config_vars := CC wasi_nm WASI_NODE wasi_generator_flags
+$(wasi_work)/config: wasi_config_vars := CC CXX WASI_NODE wasi_image_tool WASI_IMAGE_MANIFEST wasi_flags wasi_inputs
+$(wasi_work)/ffi-config: wasi_config_vars := CC wasi_nm WASI_NODE wasi_runtime wasi_sdk wasi_generator_flags
 $(wasi_work)/config $(wasi_work)/ffi-config: wasm-link-config-force | $(wasi_work)
 	@printf '%s\n' $(foreach v,$(wasi_config_vars),$(call shell_escape,$($v))) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
@@ -85,9 +86,6 @@ wasi_julia_sources := $(sort $(wildcard $(JULIAHOME)/base/*.jl $(JULIAHOME)/base
 	$(JULIAHOME)/Compiler/src/*.jl $(JULIAHOME)/Compiler/src/*/*.jl $(JULIAHOME)/stdlib/*/src/*.jl))
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_julia_sources) $(wasi_ffi)
 	$(PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_julia_sources) > $@
-$(wasi_work)/probe-exports.rsp: $(wasi_functions) $(wasi_ffi)
-	$(PYTHON) $(wasi_ffi) link-flags $(wasi_functions) > $@
-
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \
@@ -145,9 +143,10 @@ $(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_runtime) \
 		$(call wasi_archives,$(wasi_packages)) $(wasi_sdk) $(wasi_contrib)/wasm-ffi-adapters.mjs $(wasi_rules) $(wasi_work)/config
 	$(WASI_NODE) $(wasi_contrib)/wasm-ffi-adapters.mjs $(filter %.a %.o %.obj,$^) > $@
 
-$(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp $(wasi_work)/probe-exports.rsp \
+# The retained symbol table maps aliases to the linker-selected function types.
+$(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
 		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config
-	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections -Wl$(COMMA)@$(wasi_work)/probe-exports.rsp -o $@)
+	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
 $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_functions) $(wasi_wanted) $(wasi_ffi)
 	$(PYTHON) $(wasi_ffi) descriptor $< $(wasi_work)/julia.data \

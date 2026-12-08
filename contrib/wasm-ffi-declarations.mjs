@@ -3,14 +3,15 @@
 // parameters end.
 //
 //   node wasm-ffi-declarations.mjs --cc CLANG --names FILE [--include HEADER]...
-//                                  [--source FILE.c]... -- CFLAGS...
+//                         [--probe-include HEADER]... [--source FILE.c]... -- CFLAGS...
 //
 // FILE lists function names, one per line. A translation unit includes each
 // HEADER and takes the address of each name; the compiler's LLVM IR for it
 // declares the function the name refers to (through any macro) with its C ABI
 // parameters. Each SOURCE, a file the library is compiled from, is compiled to
 // LLVM IR as well, and its external definitions are read the same way, so that a
-// function declared only where it is defined is found.
+// function declared only where it is defined is found. Headers passed with
+// --probe-include are added if they compile with the headers included so far.
 //
 // Prints "name type" for every name found, the type written as the runtime
 // reads it: the letter of the result ('v' none, 'i' i32, 'j' i64, 'f' f32,
@@ -39,13 +40,14 @@ for (let i = 0; i < argv.length; i++) {
   else throw new Error(`unknown argument ${argv[i]}`);
 }
 if (!cc || !namesFile)
-  throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--source FILE.c]... -- CFLAGS...');
+  throw new Error('usage: --cc CLANG --names FILE [--include HEADER]... [--probe-include HEADER]... [--source FILE.c]... -- CFLAGS...');
 const names = readFileSync(namesFile, 'utf8').split('\n').map(s => s.trim()).filter(s => s.length > 0);
 const wanted = new Set(names);
-const target = cflags.find(f => f.startsWith('--target='));
-if (!/^--target=wasm(32|64)(-|$)/.test(target))
-  throw new Error('an explicit --target=wasm32-* or --target=wasm64-* is required');
-const ptr = target.startsWith('--target=wasm64') ? 'j' : 'i';
+const target = spawnSync(cc, [...cflags, '-print-target-triple'], { encoding: 'utf8' });
+const width = target.stdout?.match(/^wasm(32|64)-/);
+if (target.status !== 0 || !width)
+  throw new Error(`expected a WebAssembly compiler target: ${target.error ?? target.stderr ?? target.stdout}`);
+const ptr = width[1] === '64' ? 'j' : 'i';
 
 function compile(file, extra) {
   return spawnSync(cc, [...cflags, '-w', '-ferror-limit=0', '-fno-color-diagnostics', ...extra, file],

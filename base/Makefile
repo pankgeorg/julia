@@ -98,7 +98,11 @@ ifeq ($(USE_GPL_LIBS), 1)
 else
 	@printf "%s\n" "const USE_GPL_LIBS = false" >> $@
 endif
+ifeq ($(OS),WASI)
+	@printf "%s\n" "const libllvm_version_string = \"$(LLVM_VER)\"" >> $@
+else
 	@printf "%s\n" "const libllvm_version_string = \"$$($(LLVM_CONFIG_HOST) --version)\"" >> $@
+endif
 	@printf "%s\n" "const libllvm_name = \"$(LLVM_SHARED_LIB_NAME)\"" >> $@
 	@printf "%s\n" "const VERSION_STRING = \"$(JULIA_VERSION)\"" >> $@
 	@printf "%s\n" "const TAGGED_RELEASE_BANNER = \"$(TAGGED_RELEASE_BANNER)\"" >> $@
@@ -166,7 +170,7 @@ else
 endif
 endif
 
-ifeq (,$(filter $(OS), WINNT emscripten))
+ifeq (,$(filter $(OS), WINNT emscripten WASI))
 # For any USE_SYSTEM_* libraries that will be dynamically loaded by libjulia,
 # put a symlink in the private libdir.
 # System package managers may want to install these links manually,

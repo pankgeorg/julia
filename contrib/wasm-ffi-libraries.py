@@ -44,27 +44,66 @@ class Section:
         if flags & 1:
             self.leb()
 
+    def subsection(self):
+        size = self.leb()
+        start = self.pos
+        self.pos += size
+        return Section(self.data[start:self.pos])
+
+
+def stream_leb(module):
+    value = shift = 0
+    while True:
+        byte = module.read(1)[0]
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value
+        shift += 7
+
 
 def wasm_sections(path):
     with open(path, 'rb') as module:
         if module.read(8) != b'\0asm\1\0\0\0':
             raise ValueError(f'{path}: expected a WebAssembly module')
         while kind := module.read(1):
-            size = shift = 0
-            while True:
-                byte = module.read(1)[0]
-                size |= (byte & 0x7f) << shift
-                if byte < 0x80:
-                    break
-                shift += 7
-            if kind[0] in (1, 2, 3, 5, 7):
+            size = stream_leb(module)
+            end = module.tell() + size
+            if kind[0] == 0:
+                name = module.read(stream_leb(module))
+                if name == b'linking':
+                    yield 0, Section(module.read(end - module.tell()))
+            elif kind[0] in (1, 2, 3, 5):
                 yield kind[0], Section(module.read(size))
+            module.seek(end)
+
+
+def linked_symbols(section):
+    if section.leb() != 2:
+        raise ValueError('unsupported WebAssembly linking metadata version')
+    while section.pos < len(section.data):
+        kind, symbols = section.byte(), section.subsection()
+        if kind != 8:
+            continue
+        for _ in range(symbols.leb()):
+            kind, flags = symbols.byte(), symbols.leb()
+            defined = not (flags & 0x10)
+            if kind == 1:  # data
+                symbols.name()
+                if defined:
+                    symbols.leb()
+                    symbols.leb()
+                    symbols.leb()
+            elif kind == 3:  # section
+                symbols.leb()
             else:
-                module.seek(size, 1)
+                index = symbols.leb()
+                name = symbols.name() if defined or flags & 0x40 else None
+                if kind == 0 and defined and not (flags & 0x02):
+                    yield name, index
 
 
-def exported_functions(path):
-    types, functions, exports = [], [], {}
+def linked_functions(path):
+    types, functions, definitions = [], [], {}
     memory64 = False
     for kind, section in wasm_sections(path):
         if kind == 1:
@@ -97,18 +136,21 @@ def exported_functions(path):
             if section.leb() != 1:
                 raise ValueError('expected one linear memory in the command module')
             memory64 = bool(section.leb() & 4)
-        elif kind == 7:
-            for _ in range(section.leb()):
-                name, export_kind, index = section.name(), section.byte(), section.leb()
-                if export_kind == 0:
-                    exports[name] = types[functions[index]]
-    return exports, 'j' if memory64 else 'i'
+        elif kind == 0:
+            definitions.update(linked_symbols(section))
+    if not definitions:
+        raise ValueError('the link probe must retain its WebAssembly symbol table')
+    return {name: types[functions[index]] for name, index in definitions.items()}, 'j' if memory64 else 'i'
 
 
 def write_symbols(args):
     kinds = set('DBR' if args.data else 'TW')
     result = subprocess.run([args.nm, '-g', '--defined-only', '-P', *args.archives],
-                            check=True, stdout=subprocess.PIPE, text=True)
+                            capture_output=True, text=True)
+    for line in result.stderr.splitlines():
+        if not line.endswith(': no symbols'):
+            print(line, file=sys.stderr)
+    result.check_returncode()
     symbols = set()
     for line in result.stdout.splitlines():
         fields = line.split()
@@ -126,20 +168,16 @@ def lines(path):
 
 def write_link_flags(args):
     symbols = {name for path in args.symbols for name in lines(path)}
-    if args.sources:
-        call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
-                          r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
-        names = {bare or macro for path in args.sources
-                 for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
-        for name in sorted(names & symbols):
-            print(f'--undefined={name}')
-    else:
-        for name in sorted(symbols):
-            print(f'--export-if-defined={name}')
+    call = re.compile(r'\bccall\s*\(\s*\(?\s*:([A-Za-z_][A-Za-z_0-9]*)|'
+                      r'@ccall\s+(?:\w+\.)?([A-Za-z_][A-Za-z_0-9]*)\s*\(')
+    names = {bare or macro for path in args.sources
+             for bare, macro in call.findall(Path(path).read_text(encoding='utf-8'))}
+    for name in sorted(names & symbols):
+        print(f'--undefined={name}')
 
 
 def write_descriptor(args):
-    exports, intptr = exported_functions(args.module)
+    functions_by_name, intptr = linked_functions(args.module)
     data = set(lines(args.data))
     declarations = {}
     for path in args.declarations:
@@ -155,14 +193,14 @@ typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; si
 typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
     counts = []
     for index, (aliases, path) in enumerate(args.library):
-        functions = {name for name in lines(path) if name in exports and '?' not in exports[name]}
+        functions = {name for name in lines(path) if name in functions_by_name and '?' not in functions_by_name[name]}
         symbols = sorted(functions | (data if index == 0 else set()))
         counts.append(len(symbols))
         for number, name in enumerate(symbols):
             label = f'ffi_{index}_{number}'
             asm_name = f'__asm__("{name}")'
             if name in functions:
-                result, *params = exports[name]
+                result, *params = functions_by_name[name]
                 params = ', '.join(C_TYPES[param] for param in params) or 'void'
                 print(f'extern {C_TYPES[result]} {label}({params}) {asm_name};')
             else:
@@ -173,7 +211,7 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
         for number, name in enumerate(symbols):
             signature = 'NULL'
             if name in functions:
-                actual = exports[name]
+                actual = functions_by_name[name]
                 if declarations.get(name) == {actual}:
                     signature = json.dumps(actual)
                 elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
@@ -200,7 +238,7 @@ def main():
     symbols.set_defaults(run=write_symbols)
     flags = commands.add_parser('link-flags')
     flags.add_argument('symbols', nargs='+')
-    flags.add_argument('--sources', nargs='+')
+    flags.add_argument('--sources', nargs='+', required=True)
     flags.set_defaults(run=write_link_flags)
     descriptor = commands.add_parser('descriptor')
     descriptor.add_argument('--library', nargs=2, action='append', required=True)
