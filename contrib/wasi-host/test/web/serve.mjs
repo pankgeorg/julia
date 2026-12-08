@@ -19,6 +19,7 @@
 //   --out=FILE           where the page's `out` records go (default stdout)
 //   --query=Q            query string added to PAGE
 //   --browser-flag=F     an extra browser flag (repeatable)
+//   --pref=NAME=JSON     an extra Firefox preference (repeatable)
 //
 // The page talks to the server with POST requests: /log (a line for the
 // log), /out (bytes the module wrote to its standard output), /err (to its
@@ -33,7 +34,7 @@ import { spawn } from 'node:child_process';
 import process from 'node:process';
 
 const args = process.argv.slice(2);
-const opt = { flags: [], maps: [], isolate: false, timeout: 600, keep: false, out: null, query: '' };
+const opt = { flags: [], maps: [], isolate: false, timeout: 600, keep: false, out: null, query: '', prefs: {} };
 let page = null;
 for (const a of args) {
   if (a.startsWith('--browser=')) opt.browser = a.slice(10);
@@ -47,6 +48,7 @@ for (const a of args) {
   else if (a.startsWith('--out=')) opt.out = a.slice(6);
   else if (a.startsWith('--query=')) opt.query = a.slice(8);
   else if (a.startsWith('--browser-flag=')) opt.flags.push(a.slice(15));
+  else if (a.startsWith('--pref=')) { const [k, v] = a.slice(7).split(/=(.*)/s); opt.prefs[k] = JSON.parse(v); }
   else page = a;
 }
 if (!opt.browser || !opt.profile || !page) {
@@ -212,6 +214,7 @@ server.listen(0, '127.0.0.1', () => {
       'browser.shell.checkDefaultBrowser': false, 'browser.startup.homepage_override.mstone': 'ignore',
       'browser.newtabpage.enabled': false, 'browser.ping-centre.telemetry': false,
       'devtools.console.stdout.content': true, 'browser.aboutwelcome.enabled': false,
+      ...opt.prefs,
     };
     fs.writeFileSync(path.join(opt.profile, 'user.js'),
       Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(''));

@@ -62,7 +62,7 @@ const exited = new Promise((resolve) => {
   if (where === 'page') {
     import('../../web-run.mjs').then(async ({ boot }) => {
       const s = await boot(kase.config, onOut);
-      log(`started in the page: ${JSON.stringify(s.times)}; bundles ${s.bundleBytes} bytes`);
+      log(`started in the page: ${JSON.stringify(s.times)}; bundles ${s.bundleBytes} bytes; engine stack ${s.engineStack} bytes`);
       control = s.sys;
       resolve(await s.run.done);
     }).catch((e) => { log(`failed to start: ${e?.stack ?? e}`); resolve(-1); });
@@ -77,7 +77,7 @@ const exited = new Promise((resolve) => {
     w.onmessage = (e) => {
       const m = e.data;
       if (m.type === 'out') onOut(m.fd, m.bytes);
-      else if (m.type === 'started') log(`started in a worker: ${JSON.stringify(m.times)}; bundles ${m.bundleBytes} bytes`);
+      else if (m.type === 'started') log(`started in a worker: ${JSON.stringify(m.times)}; bundles ${m.bundleBytes} bytes; engine stack ${m.engineStack} bytes`);
       else if (m.type === 'exit') resolve(m.code);
       else if (m.type === 'error') { log(`failed to start: ${m.message}`); resolve(-1); }
     };

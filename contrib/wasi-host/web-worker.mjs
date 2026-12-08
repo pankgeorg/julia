@@ -8,7 +8,7 @@
 //   {type: 'resize', cols, rows}
 // Messages out:
 //   {type: 'out', fd, bytes}    output of descriptor 1 or 2
-//   {type: 'started', times}
+//   {type: 'started', times, bundleBytes, engineStack}
 //   {type: 'exit', code, times}
 //   {type: 'error', message}    the module could not be started
 // The worker's JavaScript runs only while the module waits; the embedder
@@ -36,7 +36,7 @@ self.onmessage = async (e) => {
   try {
     const out = (fd, u8) => postMessage({ type: 'out', fd, bytes: u8.slice() });
     session = await boot(m.config, out);
-    postMessage({ type: 'started', times: session.times, bundleBytes: session.bundleBytes });
+    postMessage({ type: 'started', times: session.times, bundleBytes: session.bundleBytes, engineStack: session.engineStack });
     for (const p of pending.splice(0)) handle(p);
     const code = await session.run.done;
     postMessage({ type: 'exit', code, times: session.times });

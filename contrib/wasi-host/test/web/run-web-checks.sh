@@ -15,12 +15,14 @@
 #              image instance) and its Node output run.log, per width
 #   INSTALL    an installed wasm64 Julia: bin/julia.wasm and share/julia
 #   BUNDLE     the tar of INSTALL's share/julia (made if missing)
+#   W3_32, W3_64   directories holding instance.wasm built with the stack and
+#              interrupt checks of compiled code (the w3 fixture), per width
 # --quick runs each case in a worker only.
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 : "${BROWSER:?set BROWSER}" "${NODE:?set NODE}" "${WORK:?set WORK}"
-: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}"
+: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}" "${W3_32:?}" "${W3_64:?}"
 RUN=${RUN:-}
 quick=0
 [ "${1:-}" = --quick ] && quick=1
@@ -39,7 +41,7 @@ serve() {
   rm -rf "$WORK/profiles/$n" "$WORK/profiles/$n.browser.log"
   (cd "$here" && $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/$n" \
     --map=h=../.. --map=bin-cached="$INSTALL/bin" --map=b="$(dirname "$BUNDLE")" \
-    --map=m32="$SMALL32" --map=m64="$SMALL64" --out="$WORK/$n.out" --timeout=900 \
+    --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --out="$WORK/$n.out" --timeout=900 \
     --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html) > "$WORK/$n.log" 2>&1
   local rc=$?
   grep -E 'started in|first byte|done:|FAILED|failed|error' "$WORK/$n.log" | sed "s/^/  $n: /"
@@ -98,12 +100,39 @@ for s in repl-basic repl-ctrld repl-interrupt; do
 done
 grep -E 'STEP [0-9]+ expect "(InterruptException|julia> )"' "$WORK/repl-interrupt-worker.log" | sed 's/^/  repl-interrupt-worker: /'
 
-echo "== a compiled loop without a safepoint, in a worker (expected failure: Ctrl-C cannot reach it; the page stays responsive and ends the worker)"
+echo "== 4. the engine's stack and interrupts in compiled code"
+rm -rf "$WORK/profiles/stack"
+(cd "$here" && $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/stack" --map=h=../.. \
+  --timeout=300 /h/test/web/stack.html) > "$WORK/stack.log" 2>&1 || fail "stack probe"
+rm -rf "$WORK/profiles/stack"
+for realm in page worker; do
+  b=$(grep -oE "$realm \{\"realm\":\"$realm\",\"loaderBound\":\{[^}]*\}" "$WORK/stack.log" | grep -oE '"jspi":[0-9]+' | cut -d: -f2)
+  echo "  $realm: JSPI execution stack at least ${b:-?} bytes"
+  [ "${b:-0}" -ge 65536 ] || fail "stack probe: $realm JSPI bound"
+done
+for w in 32 64; do
+  for where in $(wheres); do
+    n=w3-so$w-$where
+    serve $n w3-so$w $where || fail "$n: status $?"
+    grep -E '^rec, round 2|^big' "$WORK/$n.out" | sed "s/^/  $n: /"
+    n=w3-spin$w-$where
+    serve $n w3-spin$w $where || fail "$n: status $?"
+    grep -E '^spin ended' "$WORK/$n.out" | sed "s/^/  $n: /"
+  done
+done
+serve overflow overflow worker || fail "overflow: status $?"
+sed 's/^/  overflow: /' "$WORK/overflow.out"
+for s in overflow-fatal-task overflow-fatal-root; do
+  serve $s $s worker || fail "$s: status $?"
+  grep -q 'not reached' "$WORK/$s.out" && fail "$s: the module ran after the engine's stack was exhausted"
+done
+
+echo "== a loop compiled by the scaffold producer, which emits no back-edge poll, in a worker (expected failure: Ctrl-C cannot reach it; the page stays responsive and ends the worker)"
 serve spin repl-spin-compiled worker
 rc=$?
 if [ $rc -eq 0 ]; then fail "spin: the compiled loop is interruptible now: make it a check"
 elif grep -q 'expect "InterruptException": FAILED' "$WORK/spin.log" && grep -q 'worker terminated' "$WORK/spin.log"; then
-  echo "  EXPECTED FAILURE: no safepoint in a compiled call-free loop (as on Node); the worker was terminated"
+  echo "  EXPECTED FAILURE: no poll in a scaffold-compiled call-free loop (as on Node); the worker was terminated"
 else fail "spin: status $rc without the expected diagnostic"; fi
 
 echo "== cross-origin isolated: SharedArrayBuffer and Atomics.wait in a worker; the module unchanged"

@@ -17,16 +17,30 @@
 // without waiting: only the embedder can stop such a module, by ending the
 // worker it runs in (a page has no such escape).
 //
+// The engine's stack size cannot be read on the web: the loader measures the
+// stack of an execution entered through WebAssembly.promising, as every
+// execution of the module is, and passes ENGINE_STACK_SHARE of it to the
+// export engine_stack (engine-stack.mjs, src/wasm-host.h).
+//
 // Status: the module's, 130 as above, or 1 when the host detects a failure
-// (a trap). Unlike Node, a page has no "nothing left to do" moment, so a
-// wait that nothing can end is not detected.
+// (a trap, or the engine's stack exhausted, after which the module is not
+// entered again). Unlike Node, a page has no "nothing left to do" moment, so
+// a wait that nothing can end is not detected.
 
 import { Kernel, Memory, ExitStatus } from './kernel.mjs';
 import { wasi } from './wasi.mjs';
 import { uvHost } from './uv.mjs';
-import { juliaHost } from './julia.mjs';
+import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { MemFS, addTar } from './memfs.mjs';
 import { webSystem } from './web.mjs';
+import { measureEngineStack } from './engine-stack.mjs';
+
+// The runtime bounds a task's engine stack use by its linear stack, allowing
+// a compiled frame 4/3 of its linear frame in engine stack. SpiderMonkey's
+// frames for that code take up to 1.47 times their linear frame, so the
+// loader declares 7/8 of the measured stack: enough for frames up to 1.52
+// times their linear frame.
+export const ENGINE_STACK_SHARE = 7 / 8;
 
 const PREVIEW1 = 'wasi_snapshot_preview1';
 const HOST_NAMES = new Set(['wait', 'wake', 'io']);
@@ -107,11 +121,13 @@ export function hostModuleName(module, expected = null) {
 
 // Instantiates `module` (a WebAssembly.Module whose memory is 64-bit if
 // `is64`) with the services `sys` (web.mjs) and starts its _start.
-// `preopens`: [{host, guest}], MemFS directories. Returns {instance,
-// kernel, host, julia, done, stop(code)}; `done` resolves to the exit
-// status once the module has ended and its output was handed on.
+// `preopens`: [{host, guest}], MemFS directories. `engineStack`: the bytes
+// of engine stack each execution has, measured here if not given. Returns
+// {instance, kernel, host, julia, done, stop(code), engineStack}; `done`
+// resolves to the exit status once the module has ended and its output was
+// handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
-  moduleName = null, processes = true }) {
+  moduleName = null, processes = true, engineStack = null }) {
   const name = hostModuleName(module, moduleName);
   let instance;
   const mem = new Memory(is64, () => instance.exports.memory);
@@ -135,7 +151,9 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   };
   const failed = (error) => {
     if (error instanceof ExitStatus) return finish(error.code);
-    const text = `host: ${error?.stack ?? error}\n`;
+    const text = isStackExhaustion(error)
+      ? `host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`
+      : `host: ${error?.stack ?? error}\n`;
     try { kernel.get(2)?.write(new TextEncoder().encode(text), true); } catch {}
     finish(1);
   };
@@ -154,9 +172,13 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
       if (missing.length > 0) throw new Error(`the host does not provide ${name}.${missing.join(`, ${name}.`)}`);
       imports[name] = provided;
     }
+    if (engineStack === null && WebAssembly.Module.exports(module).some((e) => e.name === 'engine_stack'))
+      engineStack = Math.floor((await measureEngineStack()).jspi * ENGINE_STACK_SHARE);
     instance = await WebAssembly.instantiate(module, imports);
     if (typeof instance.exports._start !== 'function') throw new Error('the module exports no _start function');
     julia.attach(instance, module, name);
+    if (engineStack !== null && typeof instance.exports.engine_stack === 'function')
+      instance.exports.engine_stack(is64 ? BigInt(engineStack) : engineStack);
   } catch (e) {
     julia.dispose();
     dispose();
@@ -166,7 +188,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   const instantiated = performance.now();
   const run = WebAssembly.promising(instance.exports._start);
   run().then(() => finish(0), failed);
-  return { instance, kernel, host: uv, julia, done: result, stop: finish, instantiated };
+  return { instance, kernel, host: uv, julia, done: result, stop: finish, instantiated, engineStack };
 }
 
 // As run.mjs's deliverInterrupts.
@@ -203,10 +225,11 @@ function deliverInterrupts({ instance, kernel, sys, host }, fail, grace = INTERR
 // Everything from a description to a running module, in the realm that
 // calls it. `config`: {module (URL), args, env, bundles: [{url, at}] (tar
 // archives added to the MemFS below `at`), dirs (directories to create),
-// files: [{path, text} or {path, url}], terminal ({cols, rows} or null), pid}. `out(fd,
-// u8)` receives output (u8 is only valid during the call). Returns {run,
-// sys, fs, times} once the module has started; times are milliseconds
-// from the call (`instantiated`: when _start was called).
+// files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
+// pid, engineStack (bytes; measured if absent)}. `out(fd, u8)` receives
+// output (u8 is only valid during the call). Returns {run, sys, fs, times,
+// bundleBytes, engineStack} once the module has started; times are
+// milliseconds from the call (`instantiated`: when _start was called).
 export async function boot(config, out) {
   const t0 = performance.now();
   const times = {};
@@ -235,8 +258,9 @@ export async function boot(config, out) {
   });
   const module = await compiled;
   mark('compiled');
-  const run = await start({ module, is64: await is64, sys, args: config.args, env: config.env ?? {} });
+  const run = await start({ module, is64: await is64, sys, args: config.args, env: config.env ?? {},
+    engineStack: config.engineStack ?? null });
   times.instantiated = Math.round(run.instantiated - t0);
   mark('first suspension');
-  return { run, sys, fs, times, bundleBytes };
+  return { run, sys, fs, times, bundleBytes, engineStack: run.engineStack };
 }
