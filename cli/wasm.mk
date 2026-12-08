@@ -3,7 +3,7 @@
 WASI_MODE ?= $(JULIA_BUILD_MODE)
 wasi_debug_suffix := $(if $(filter debug,$(WASI_MODE)),-debug)
 wasi_codegen := $(filter LLVM,$(JULIACODEGEN))
-wasi_work := $(abspath $(BUILDDIR)/wasm-$(WASI_MODE))
+wasi_work := $(abspath $(or $(WASI_IMAGE_STAGE_DIR),$(BUILDDIR)/wasm-$(WASI_MODE)))
 wasi_contrib := $(JULIAHOME)/contrib
 wasi_ffi := $(wasi_contrib)/wasm-ffi-libraries.py
 wasi_declare := $(wasi_contrib)/wasm-ffi-declarations.mjs
@@ -13,7 +13,7 @@ wasi_readobj := $(WASI_TOOLCHAIN_PREFIX)llvm-readobj
 # Embedders may supply an entry object defining main and a static Julia runtime.
 WASI_COMMAND_OBJECT ?= $(if $(wasi_debug_suffix),$(EXE_DOBJS),$(EXE_OBJS))
 WASI_RUNTIME_ARCHIVE ?= $(build_libdir)/libjulia-internal$(wasi_debug_suffix).a
-wasi_output := $(build_bindir)/julia$(if $(wasi_codegen),-build)$(wasi_debug_suffix).wasm
+wasi_output := $(if $(WASI_IMAGE_STAGE_DIR),$(wasi_work)/julia.wasm,$(build_bindir)/julia$(if $(wasi_codegen),-build)$(wasi_debug_suffix).wasm)
 wasi_runtime := $(if $(wasi_codegen),$(build_libdir)/libjulia-codegen$(wasi_debug_suffix).a) $(WASI_RUNTIME_ARCHIVE)
 wasi_llvm := $(if $(wasi_codegen),$(addprefix $(build_libdir)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
 wasi_libc := $(shell $(CC) -print-file-name=libc.a)
@@ -40,19 +40,20 @@ $(error $(wasi_image_error))
 endif
 # Direct input is one object the caller already relocated. A manifest verifies every member before relocation.
 wasi_image := $(abspath $(WASI_IMAGE_OBJECTS))
-ifneq ($(strip $(WASI_IMAGE_MANIFEST)),)
-wasi_image := $(wasi_work)/image.o
 wasi_image_tool := $(shell command -v "$(WASI_JULIA_IMAGE)" 2>/dev/null)
 wasi_image_tools := $(foreach tool,$(AR) $(LD) $(WASI_NODE),$(shell command -v "$(tool)" 2>/dev/null))
-wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
-wasi_image_dir := $(dir $(wasi_manifest))
-$(wasi_work)/runtime-layout.txt: $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh \
+wasi_layout := $(wasi_work)/runtime-layout.txt
+$(wasi_layout): $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh \
 		$(wasi_work)/image-config $(wasi_image_tools)
 	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< $(WASI_MODE) > $@.tmp
 	mv $@.tmp $@
+ifneq ($(strip $(WASI_IMAGE_MANIFEST)),)
+wasi_image := $(wasi_work)/image.o
+wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
+wasi_image_dir := $(dir $(wasi_manifest))
 $(wasi_image): $(wasi_manifest) $(wasi_image_dir) $(wildcard $(wasi_image_dir)*.o) \
-		$(wasi_work)/runtime-layout.txt $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
-	$(wasi_contrib)/link-wasm-image.sh "$(WASI_JULIA_IMAGE)" "$(LD)" $(ARCH) $(wasi_work)/runtime-layout.txt $< $@
+		$(wasi_layout) $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
+	$(wasi_contrib)/link-wasm-image.sh "$(WASI_JULIA_IMAGE)" "$(LD)" $(ARCH) $(wasi_layout) $< $@
 else ifneq ($(and $(wasi_codegen),$(if $(wasi_image),,1)),)
 wasi_missing_image := $(wasi_work)/imageless.syms
 $(wasi_missing_image): $(SRCDIR)/wasm.mk | $(wasi_work)
