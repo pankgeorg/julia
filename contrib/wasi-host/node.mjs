@@ -810,11 +810,16 @@ export function nodeSystem() {
         }
         if (d.canWrite && i !== 0 && s.readable) {
           open++;
+          const reader = d.peer;
+          const resume = () => { if (s.isPaused()) s.resume(); };
+          if (reader && !reader.released) reader.drainListeners.add(resume);
           s.on('data', (c) => { if (!d.writeAll(u8of(c))) s.pause(); });
-          if (d.peer) d.peer.onDrain = () => { if (s.isPaused()) s.resume(); };
           // A one-way pipe gets EOF when its last writer releases it.
           if (forwardsInput) s.on('end', () => d.shutdownWrite());
-          s.on('close', done);
+          s.once('close', () => {
+            reader?.drainListeners.delete(resume);
+            done();
+          });
         }
         if (open === 0) kernel.unref(d);
       });
