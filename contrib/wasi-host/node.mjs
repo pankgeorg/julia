@@ -925,12 +925,13 @@ export function nodeSystem({ self = null } = {}) {
                 if (stream.writable && (!target || stream.writableLength < target.writableLength)) target = stream;
               return target;
             };
+            // Like a pipe read by several processes: the reader that took
+            // the last bytes takes the next while it keeps up.
+            let current;
             d.sink = (chunk) => {
-              const target = leastBacklog();
-              if (!target) return;
-              readers.delete(target);
-              readers.add(target);
-              target.write(Buffer.from(chunk));
+              if (!(current && readers.has(current) && current.writable && current.writableLength < HIGH_WATER))
+                current = leastBacklog();
+              current?.write(Buffer.from(chunk));
             };
             d.sinkBacklog = () => leastBacklog()?.writableLength ?? Infinity;
             d.onEof = () => { for (const stream of readers) stream.end(); };
