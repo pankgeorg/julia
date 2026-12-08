@@ -37,32 +37,10 @@ JLL_NAMES += $$($(1)_JLL_NAME)_jll
 $(1)_STDLIB_PATH := $$(JULIAHOME)/stdlib/$$($(1)_JLL_NAME)_jll
 $(1)_JLL_VER ?= $$(shell [ -f $$($(1)_STDLIB_PATH)/Project.toml ] && grep "^version" $$($(1)_STDLIB_PATH)/Project.toml | sed -E 's/version[[:space:]]*=[[:space:]]*"?([^"]+)"?/\1/')
 
-$(1)_STDLIB_ARTIFACTS := $$(BUILDROOT)/stdlib/$$($(1)_JLL_NAME)_jll/StdlibArtifacts.toml
-$$($(1)_STDLIB_ARTIFACTS):
-ifneq ($$(BUILDROOT),$$(JULIAHOME))
-	@mkdir -p $$(@D)
-endif
+$$($(1)_STDLIB_PATH)/StdlibArtifacts.toml:
 	$(JLDOWNLOAD) $$@ https://github.com/JuliaBinaryWrappers/$$($(1)_JLL_NAME)_jll.jl/raw/$$($(1)_JLL_NAME)-v$$($(1)_JLL_VER)/Artifacts.toml
-get-$$($(1)_JLL_NAME)_jll: $$($(1)_STDLIB_ARTIFACTS)
+get-$$($(1)_JLL_NAME)_jll: $$($(1)_STDLIB_PATH)/StdlibArtifacts.toml
 install-$$($(1)_JLL_NAME)_jll: get-$$($(1)_JLL_NAME)_jll
-
-ifneq ($$(BUILDROOT),$$(JULIAHOME))
-$(1)_JLL_STAGE := $$(build_datarootdir)/julia/stdlib/$$(VERSDIR)/$$($(1)_JLL_NAME)_jll
-$$($(1)_JLL_STAGE): $$($(1)_STDLIB_ARTIFACTS) $$(SRCDIR)/Makefile \
-		$$(shell find $$($(1)_STDLIB_PATH) -name StdlibArtifacts.toml -prune -o -print) | $$(build_datarootdir)/julia/stdlib/$$(VERSDIR)
-	rm -rf $$@.tmp
-	mkdir -p $$@.tmp
-	cp -R $$($(1)_STDLIB_PATH)/. $$@.tmp/
-	rm -f $$@.tmp/StdlibArtifacts.toml
-	cp $$< $$@.tmp/StdlibArtifacts.toml
-	rm -rf $$@
-	mv $$@.tmp $$@
-CLEAN_TARGETS += clean-$$($(1)_JLL_NAME)_jll
-.PHONY: clean-$$($(1)_JLL_NAME)_jll
-clean-$$($(1)_JLL_NAME)_jll:
-	rm -rf $$($(1)_JLL_STAGE) $$($(1)_JLL_STAGE).tmp
-JLL_STAGED += $$($(1)_JLL_NAME)_jll
-endif
 endef
 $(foreach jll,$(JLLS),$(eval $(call download-artifacts-toml,$(jll))))
 
@@ -86,8 +64,8 @@ ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
 $(error ERROR duplicated STDLIBS in list)
 endif
 
-# Link the stdlibs that do not have a staged copy.
-$(foreach module, $(filter-out $(JLL_STAGED),$(STDLIBS)), $(eval $(call symlink_target,$$(JULIAHOME)/stdlib/$(module),$$(build_datarootdir)/julia/stdlib/$$(VERSDIR),$(module))))
+# Generate symlinks to all stdlibs at usr/share/julia/stdlib/vX.Y/
+$(foreach module, $(STDLIBS), $(eval $(call symlink_target,$$(JULIAHOME)/stdlib/$(module),$$(build_datarootdir)/julia/stdlib/$$(VERSDIR),$(module))))
 
 STDLIBS_LINK_TARGETS := $(addprefix $(build_datarootdir)/julia/stdlib/$(VERSDIR)/,$(STDLIBS))
 
@@ -121,7 +99,7 @@ version-check: $(addprefix version-check-, $(STDLIBS_EXT))
 uninstall: $(addprefix uninstall-, $(STDLIBS_EXT))
 extstdlibclean:
 	for module in $(STDLIBS_EXT) ; do \
-		rm -rf $(BUILDROOT)/stdlib/$${module}-*; \
+		rm -rf $(JULIAHOME)/stdlib/$${module}-*; \
 	done
 clean: $(addprefix clean-, $(STDLIBS_EXT)) $(CLEAN_TARGETS) extstdlibclean
 distclean: $(addprefix distclean-, $(STDLIBS_EXT)) clean

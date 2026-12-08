@@ -142,4 +142,4 @@ echo ")"
 
 # Write dirty status to a separate file to avoid triggering rebuilds
 # when only the dirty status changes
-echo "$dirty" > "${2:-version_git_dirty}"
+echo "$dirty" > version_git_dirty
