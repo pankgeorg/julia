@@ -65,7 +65,7 @@ def stage(cache, dest):
                 raise ValueError(f"{name}: package identity does not match the pinned project and manifest")
             for patch in patches.get(name, ()):
                 with (recipe / patch).open("rb") as patch_file:
-                    subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1"],
+                    subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1"],
                                    cwd=package, stdin=patch_file, check=True)
         for name in ("Project.toml", "Manifest.toml"):
             shutil.copyfile(recipe / name, staging / name)

@@ -16,14 +16,14 @@ define stdlib-external
 $$(eval $$(call git-external,$1,$2,,,$$(BUILDDIR)))
 ifneq ($3,)
 $2_INSTALL_DIR := $$($2_SRC_DIR)-patched
-$$(BUILDDIR)/$$($2_INSTALL_DIR)/build-compiled: $$(BUILDDIR)/$$($2_SRC_DIR)/source-extracted $3 $3.tree $$(JULIAHOME)/deps/tools/verify-git-tree.py $$(SRCDIR)/$1.version
+$$(BUILDDIR)/$$($2_INSTALL_DIR)/build-compiled: $$(BUILDDIR)/$$($2_SRC_DIR)/source-extracted $3 $3.tree $$(JULIAHOME)/deps/tools/verify-git-tree.py $$(JULIAHOME)/deps/tools/stdlib-external.mk $$(SRCDIR)/$1.version
 	rm -rf $$(@D).tmp
 	mkdir -p $$(@D).tmp
 	cp -R $$(dir $$<). $$(@D).tmp
 	rm -rf $$(@D).tmp/.git
 	rm -f $$(@D).tmp/source-extracted
 	$$(PYTHON) "$$(JULIAHOME)/deps/tools/verify-git-tree.py" "$$(@D).tmp" "$$$$(cat '$3.tree')" $1
-	cd $$(@D).tmp && patch --batch --forward --fuzz=0 -p1 < $3
+	cd $$(@D).tmp && patch --batch --forward --fuzz=0 --no-backup-if-mismatch -p1 < $3
 	echo 1 > $$(@D).tmp/build-compiled
 	rm -rf $$(@D)
 	mv $$(@D).tmp $$(@D)
