@@ -60,7 +60,8 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 // code compiled for wasm pushes for itself, (pc << 1) | 1, where pc is the
 // 1-based statement of the call being made (0 when unknown) and the frame's
 // first root is the CodeInstance. Other frames, and compiled functions that push
-// no such frame, are not shown; neither are C frames.
+// no such frame, are not shown. Task entry is recorded explicitly when an
+// exception is delivered before the task invokes any Julia code.
 //
 // A compiled frame is recorded as a native entry whose address is a record of
 // its CodeInstance and pc. Records are interned for the life of the process, so
@@ -77,6 +78,13 @@ typedef struct {
 
 #define JL_WASM_CODELOC_CHUNK 1024
 static jl_wasm_codeloc_t jl_wasm_codeloc_unknown;
+static jl_wasm_codeloc_t jl_wasm_codeloc_task_entry;
+
+void jl_wasm_record_task_entry(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    ptls->bt_data[0].uintptr = (uintptr_t)&jl_wasm_codeloc_task_entry;
+    ptls->bt_size = 1;
+}
 static jl_wasm_codeloc_t **jl_wasm_codeloc_chunks;
 static size_t jl_wasm_codeloc_nchunks;
 static size_t jl_wasm_codeloc_count;
@@ -144,6 +152,8 @@ static jl_wasm_codeloc_t *jl_wasm_codeloc_at(uintptr_t ip) JL_NOTSAFEPOINT
 {
     if (ip == (uintptr_t)&jl_wasm_codeloc_unknown)
         return &jl_wasm_codeloc_unknown;
+    if (ip == (uintptr_t)&jl_wasm_codeloc_task_entry)
+        return &jl_wasm_codeloc_task_entry;
     for (size_t c = 0; c < jl_wasm_codeloc_nchunks; c++) {
         uintptr_t lo = (uintptr_t)jl_wasm_codeloc_chunks[c];
         size_t n = c + 1 == jl_wasm_codeloc_nchunks ? (jl_wasm_codeloc_count - 1) % JL_WASM_CODELOC_CHUNK + 1 : JL_WASM_CODELOC_CHUNK;
@@ -236,6 +246,10 @@ static int jl_wasm_codeloc_info(jl_frame_t **frames_out, uintptr_t ip) JL_NOTSAF
     frame->line = -1;
     jl_code_instance_t *ci = r->ci;
     if (ci == NULL) {
+        if (r == &jl_wasm_codeloc_task_entry) {
+            frame->func_name = strdup("_start_task");
+            frame->file_name = strdup("task.c");
+        }
         frame->fromC = 1;
         return 1;
     }

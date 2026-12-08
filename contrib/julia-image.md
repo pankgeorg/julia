@@ -134,3 +134,16 @@ make -C "$out" check-wasm-seed WASI_RUNNER="$runner"
 The seed is a bootstrap image with a partial Base. A full command installation
 requires the final system image. The compiler-free WASI link and install rules
 accept a manifest via `WASI_IMAGE_MANIFEST` in a separate `JULIACODEGEN=none` build.
+
+## Temporary directories and user lookup on WASI
+
+`tempdir()` checks `TMPDIR`, `TMP`, `TEMP`, and `TEMPDIR` in that order. With no
+override, it tries `/tmp` and then the guest's current working directory. Each
+fallback must be writable and searchable. If neither is usable, `tempdir()` throws
+an error (`UV_EACCES`).
+
+WASI provides a single synthetic account named `wasi` with UID and GID 65534.
+`Sys.username()` returns `"wasi"`. `homedir()` uses `HOME` and falls back to `/`
+when it is unset. `expanduser("~")` uses that home directory. `homedir("wasi")`
+returns the same directory, and `homedir(username)` returns `nothing` for all
+other names.
