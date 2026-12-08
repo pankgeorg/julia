@@ -12,6 +12,7 @@
 //   --env=NAME[=VALUE]   give the module NAME, with VALUE or the host's
 //                        value; repeatable
 //   --argv0=NAME         the module's argv[0] (default: module.wasm)
+//   --self-spawn        start only the invoking command (a new instance of the same module)
 //   --module-name=NAME   check the name of the module's host import module
 //   --trace              log each call of that module to standard error
 //
@@ -62,7 +63,7 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 
 // Instantiates `bytes` with the Node services and returns {instance,
 // module, kernel, sys, is64, moduleName, host, dispose}. `preopens`
-// ([{host, guest}]) are opened in order from descriptor 3. `processes`:
+// ([{host, guest}]) are opened after the inherited slots. `processes`:
 // whether the module may start processes and signal those it did not
 // start. `hostExtra` adds functions to the host import module (for example
 // the runtime's task switch); `extra` adds other import modules. `trace`:
@@ -70,12 +71,13 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // everything the instance holds at the host (see the header for children);
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
-  preopens = [{ host: '/', guest: '/' }], processes = true }) {
+  preopens = [{ host: '/', guest: '/' }], processes = true, inherited = [], self = null }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
-  const sys = nodeSystem();
+  const sys = nodeSystem({ self });
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
-  const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, is64, sys, trace: log });
+  const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes,
+    inherited, is64, sys, trace: log });
   let instance;
   try {
     instance = new WebAssembly.Instance(module, linked.imports);
@@ -89,7 +91,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 }
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
-  + '              [--argv0=NAME] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
+  + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
 
 // Set when the run ends by a second interrupt: exit without waiting.
 let quit = false;
@@ -98,6 +100,8 @@ async function main(argv) {
   let moduleName = null;
   let trace = false;
   let argv0 = null;
+  let inherited = [];
+  let selfOnly = false;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
   const vars = [];
@@ -109,6 +113,18 @@ async function main(argv) {
     else if (a.startsWith('--env=')) vars.push(a.slice('--env='.length));
     else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
     else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
+    else if (a === '--self-spawn') selfOnly = true;
+    else if (a.startsWith('--inherit-fds=')) {
+      try {
+        inherited = JSON.parse(a.slice('--inherit-fds='.length));
+        if (!Array.isArray(inherited) || !inherited.every((d) =>
+          d === null || (Number.isInteger(d?.kind) && Number.isInteger(d.filetype) &&
+            typeof d.read === 'boolean' && typeof d.write === 'boolean'))) throw new Error();
+      } catch {
+        process.stderr.write('host: invalid inherited descriptors\n');
+        return 2;
+      }
+    }
     else if (a.startsWith('--dir=')) {
       const [dir, guest] = a.slice('--dir='.length).split('::');
       let host;
@@ -151,8 +167,21 @@ async function main(argv) {
   };
   const julia = juliaHost({ fail: failed });
   try {
-    inst = instantiate(readFileSync(file), {
-      args: [argv0 ?? file, ...argv.slice(1)], env, moduleName, trace, preopens,
+    const moduleFile = realpathSync(file);
+    const command = argv0 ?? file;
+    const childOptions = ['--host-env', `--argv0=${command}`];
+    if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
+    if (allowProcesses) childOptions.push('--allow-processes');
+    if (selfOnly) childOptions.push('--self-spawn');
+    if (moduleName !== null) childOptions.push(`--module-name=${moduleName}`);
+    if (trace) childOptions.push('--trace');
+    const self = {
+      command, only: selfOnly,
+      arguments: (mapping, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
+        `--inherit-fds=${JSON.stringify(mapping)}`, '--', moduleFile, ...args],
+    };
+    inst = instantiate(readFileSync(moduleFile), {
+      args: [command, ...argv.slice(1)], env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
     });
   } catch (e) {

@@ -24,6 +24,7 @@ const WRITE_CAPACITY = 1 << 20;
 const STDIO_QUEUE = 65536;
 const STDIO_RETRY_MS = [1, 2, 5, 10, 20, 50];
 const PENDING = 1;
+const WASI_ID = 65534;
 
 // Signal numbers as the module's libc defines them (Linux's).
 export const SIGNALS = [
@@ -67,9 +68,9 @@ class Inbox {
 // wait: what the stream does not take at once is queued (STDIO_QUEUE bytes
 // at most, reported writable while there is room) and retried from a timer.
 export class Stdio extends Desc {
-  constructor(kernel, nfd) {
+  constructor(kernel, nfd, inherited = null) {
     let st = null;
-    try { st = fs.fstatSync(nfd); } catch {}
+    try { st = fs.fstatSync(nfd); } catch (e) { if (inherited !== null) throw e; }
     const isTTY = tty.isatty(nfd);
     let kind = KIND.UNKNOWN, filetype = FT.UNKNOWN;
     if (isTTY) { kind = KIND.TTY; filetype = FT.CHAR; }
@@ -77,13 +78,14 @@ export class Stdio extends Desc {
     else if (st?.isFIFO()) { kind = KIND.PIPE; }
     else if (st?.isSocket()) { kind = KIND.LOCAL; filetype = FT.STREAM; }
     else if (st?.isCharacterDevice()) { kind = KIND.FILE; filetype = FT.CHAR; }
-    super(kind, filetype);
+    super(inherited?.kind ?? kind, inherited?.filetype ?? filetype);
     this.k = kernel;
     this.nfd = nfd;
-    this.canRead = nfd === 0;
-    this.canWrite = nfd !== 0;
-    this.direct = st === null || st.isFile() || (!isTTY && st.isCharacterDevice());
-    this.pos = null;
+    this.canRead = inherited?.read ?? (nfd === 0);
+    this.canWrite = inherited?.write ?? (nfd !== 0);
+    this.owned = inherited !== null && nfd > 2;
+    this.direct = st === null || (!isTTY && !st.isFIFO() && !st.isSocket());
+    this.pos = inherited?.pos ?? null;
     this.stream = null;
     this.inbox = new Inbox();
     this.eof = false;
@@ -94,6 +96,9 @@ export class Stdio extends Desc {
     this.retry = 0;
     this.timer = null;
     this.drained = [];
+  }
+  release() {
+    if (this.owned) void this.drain().then(() => fs.closeSync(this.nfd)).catch(() => {});
   }
   startStream() {
     if (this.stream !== null) return;
@@ -149,12 +154,14 @@ export class Stdio extends Desc {
       let off = 0;
       while (off < u8.length) {
         try {
-          off += fs.writeSync(this.nfd, u8, off, u8.length - off, this.pos);
+          const n = fs.writeSync(this.nfd, u8, off, u8.length - off, this.pos);
+          if (n === 0) break;
+          off += n;
+          if (this.pos !== null) this.pos += n;
         } catch (e) {
           return off > 0 ? off : -errnoOf(e);
         }
       }
-      if (this.pos !== null) this.pos += off;
       return off;
     }
     if (this.outErr) return -this.outErr;
@@ -275,6 +282,7 @@ class StreamSocket extends Desc {
     this.writeEnded = false;
     this.opts = {};
     this.peerPath = '';
+    this.shared = false;
     if (socket !== null) this.attach(socket, 'connected');
   }
   attach(sock, state) {
@@ -297,8 +305,8 @@ class StreamSocket extends Desc {
       sock.on('connect', () => { this.state = 'connected'; this.applyOpts(); this.k.notify(); });
     } else {
       this.applyOpts();
-      sock.resume();
     }
+    sock.pause();
   }
   applyOpts() {
     const s = this.socket;
@@ -370,6 +378,7 @@ class StreamSocket extends Desc {
     return -E.INPROGRESS;
   }
   read(u8) {
+    if (!this.canRead) return -E.BADF;
     if (this.inbox.size > 0) {
       const n = this.inbox.take(u8);
       if (this.inbox.size < HIGH_WATER && this.socket.isPaused()) this.socket.resume();
@@ -377,10 +386,14 @@ class StreamSocket extends Desc {
     }
     if (this.err) return -this.err;
     if (this.eof) return 0;
-    if (this.state === 'connected') return -E.AGAIN;
+    if (this.state === 'connected') {
+      this.socket.resume();
+      return -E.AGAIN;
+    }
     return -E.NOTCONN;
   }
   write(u8, all = false) {
+    if (!this.canWrite) return -E.BADF;
     if (this.state !== 'connected') return this.state === 'failed' ? -E.PIPE : -E.NOTCONN;
     if (this.err) return -this.err;
     if (this.writeEnded || this.socket.destroyed) return -E.PIPE;
@@ -388,15 +401,18 @@ class StreamSocket extends Desc {
     this.socket.write(Buffer.from(u8));
     return u8.length;
   }
-  poll() {
+  poll(interest = POLL.IN | POLL.OUT) {
     switch (this.state) {
       case 'listening': return this.acceptq.length > 0 ? POLL.IN : 0;
       case 'failed': return POLL.OUT | POLL.ERR;
       case 'connected': {
         let bits = 0;
-        if (this.inbox.size > 0 || this.eof || this.err) bits |= POLL.IN;
+        if (this.canRead && (interest & POLL.IN)) {
+          if (this.inbox.size > 0 || this.eof || this.err) bits |= POLL.IN;
+          else this.socket.resume();
+        }
         if (this.err) bits |= POLL.ERR;
-        else if (!this.writeEnded && !this.socket.destroyed && this.socket.writableLength < WRITE_CAPACITY) bits |= POLL.OUT;
+        else if (this.canWrite && !this.writeEnded && !this.socket.destroyed && this.socket.writableLength < WRITE_CAPACITY) bits |= POLL.OUT;
         if (this.eof && this.inbox.size === 0 && (this.writeEnded || this.socket.destroyed)) bits |= POLL.HUP;
         return bits;
       }
@@ -439,6 +455,12 @@ class StreamSocket extends Desc {
     if (opt === 5 || opt === 6) return this.opts[opt] ?? 65536;
     return this.opts[opt] ?? 0;
   }
+  drain() {
+    const s = this.socket;
+    if (s === null || !s.writable || s.writableLength === 0) return Promise.resolve();
+    return new Promise((resolve) => s.write(Buffer.alloc(0), resolve));
+  }
+
   // Like a kernel after close(): bytes the socket accepted are still sent,
   // then the connection is shut down; what arrives afterwards is dropped.
   release() {
@@ -446,7 +468,9 @@ class StreamSocket extends Desc {
     if (s !== null) {
       s.removeAllListeners('data');
       s.on('error', () => {});
-      if (this.state === 'connected' && !s.destroyed && !s.writableFinished) {
+      if (this.shared) {
+        void this.drain().then(() => s.destroy());
+      } else if (this.state === 'connected' && !s.destroyed && !s.writableFinished) {
         s.resume();
         s.once('finish', () => s.destroy());
         s.end();
@@ -692,10 +716,12 @@ function interfaces() {
   return out;
 }
 
-export function nodeSystem() {
+export function nodeSystem({ self = null } = {}) {
   const signalListeners = new Map();
   const stdios = [];
+  const inherited = [];
   const children = new Set();
+  const pipeReaders = new WeakMap();
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   let raw = false;
   const sys = {
@@ -732,8 +758,24 @@ export function nodeSystem() {
       stdios.push(d);
       return d;
     },
-    // Resolves once output queued for the standard streams is written.
-    drainOutput: () => Promise.all(stdios.map((d) => d.drain())),
+    inherit: (kernel, nfd, info) => {
+      let d;
+      if (info.kind === KIND.PIPE || info.kind === KIND.TCP || info.kind === KIND.LOCAL) {
+        const socket = new net.Socket({ fd: nfd, readable: info.read, writable: info.write, allowHalfOpen: true });
+        d = new StreamSocket(kernel, info.family ?? 'local', socket, info.localPath);
+        d.kind = info.kind;
+        d.filetype = info.filetype;
+        d.peerPath = info.peerPath ?? '';
+        d.canRead = info.read;
+        d.canWrite = info.write;
+        d.shared = true;
+      } else {
+        d = new Stdio(kernel, nfd, info);
+      }
+      inherited.push(d);
+      return d;
+    },
+    drainOutput: () => Promise.all([...stdios, ...inherited].map((d) => d.drain())),
     // The host directory `path` as a directory descriptor whose paths
     // cannot leave it.
     preopen: (kernel, path) => {
@@ -753,13 +795,35 @@ export function nodeSystem() {
     // Starts a child. `stdio[i]` is null (ignore) or a descriptor. Calls
     // started(status, pid) once, then exited(code, signum) if it started.
     spawn(kernel, req, started, exited) {
-      const stdio = req.stdio.map((d, i) => {
-        if (d === null) return 'ignore';
-        if (d instanceof PipeEnd) return 'pipe';
-        if (typeof d.nfd === 'number') return d.nfd;
-        if (d instanceof StreamSocket && d.socket !== null) return d.socket;
-        return 'ignore';
-      });
+      const fail = (status) => queueMicrotask(() => started(status, 0));
+      const own = self !== null && req.file === self.command;
+      if (!own && self?.only) return fail(-E.NOSYS);
+      if (own && [req.uid, req.gid].some((id) => id !== null && id !== WASI_ID))
+        return fail(-E.PERM);
+      const stdio = [];
+      const mapping = [];
+      const sockets = new Set();
+      for (const [fd, d] of req.stdio.entries()) {
+        if (d === null) {
+          stdio.push('ignore');
+          mapping.push(null);
+          continue;
+        }
+        let target;
+        if (d instanceof PipeEnd) target = 'pipe';
+        else if (typeof d.nfd === 'number') target = d.nfd;
+        else if (d instanceof StreamSocket && d.state === 'connected' && !d.socket.destroyed) {
+          if (d.inbox.size > 0) return fail(-E.BUSY);
+          target = d.socket;
+          sockets.add(d);
+        } else return fail(-E.NOTSUP);
+        stdio.push(target);
+        mapping.push({
+          kind: d.kind, filetype: d.filetype, family: d.family, localPath: d.localPath, peerPath: d.peerPath,
+          read: d.canRead && (fd === 0 || fd > 2), write: d.canWrite && fd !== 0,
+          pos: fd > 2 && !d.append ? d.pos : undefined,
+        });
+      }
       const env = req.env === null ? process.env : Object.fromEntries(req.env.map((kv) => {
         const i = kv.indexOf('=');
         return i < 0 ? [kv, ''] : [kv.slice(0, i), kv.slice(i + 1)];
@@ -768,15 +832,17 @@ export function nodeSystem() {
         argv0: req.argv[0] ?? req.file, cwd: req.cwd, env, stdio,
         detached: req.detached, windowsHide: req.hide, windowsVerbatimArguments: req.verbatim,
       };
-      if (req.uid !== null) options.uid = req.uid;
-      if (req.gid !== null) options.gid = req.gid;
+      if (!own && req.uid !== null) options.uid = req.uid;
+      if (!own && req.gid !== null) options.gid = req.gid;
       let child;
       try {
-        child = child_process.spawn(req.file, req.argv.slice(1), options);
+        const argv = own ? self.arguments(mapping, req.argv.slice(1)) : req.argv.slice(1);
+        child = child_process.spawn(own ? process.execPath : req.file, argv, options);
       } catch (e) {
-        queueMicrotask(() => started(-errnoOf(e), 0));
-        return;
+        return fail(-errnoOf(e));
       }
+      if (child.pid !== undefined)
+        for (const d of sockets) d.shared = true;
       let spawned = false;
       child.detachedChild = req.detached;
       children.add(child);
@@ -797,16 +863,44 @@ export function nodeSystem() {
         const forwardsInput = d.canRead && (i === 0 || i > 2) && s.writable;
         if (forwardsInput) {
           open++;
-          d.sink = (c) => s.write(Buffer.from(c));
-          d.sinkBacklog = () => s.writableLength;
+          let readers = pipeReaders.get(d);
+          if (!readers) {
+            readers = new Set();
+            pipeReaders.set(d, readers);
+            const leastBacklog = () => {
+              let target;
+              for (const stream of readers)
+                if (stream.writable && (!target || stream.writableLength < target.writableLength)) target = stream;
+              return target;
+            };
+            d.sink = (chunk) => {
+              const target = leastBacklog();
+              if (!target) return;
+              readers.delete(target);
+              readers.add(target);
+              target.write(Buffer.from(chunk));
+            };
+            d.sinkBacklog = () => leastBacklog()?.writableLength ?? Infinity;
+            d.onEof = () => { for (const stream of readers) stream.end(); };
+          }
+          readers.add(s);
           s.on('drain', () => kernel.notify());
           const chunks = d.queue;
           d.queue = [];
           d.queued = 0;
           for (const c of chunks) d.sink(c);
-          d.onEof = () => s.end();
           if (d.eof) s.end();
-          s.on('close', done);
+          s.once('close', () => {
+            readers.delete(s);
+            if (readers.size === 0) {
+              pipeReaders.delete(d);
+              d.sink = null;
+              d.sinkBacklog = () => 0;
+              d.onEof = null;
+            }
+            done();
+            kernel.notify();
+          });
         }
         if (d.canWrite && i !== 0 && s.readable) {
           open++;
@@ -827,7 +921,7 @@ export function nodeSystem() {
 
     kill(pid, signum) {
       const name = signum === 0 ? 0 : SIGNALS[signum];
-      if (name === undefined || name === null) return -E.INVAL;
+      if (name !== 0 && !Object.hasOwn(os.constants.signals, name)) return -E.INVAL;
       try { process.kill(pid, name); return 0; } catch (e) { return -errnoOf(e); }
     },
 
@@ -944,6 +1038,8 @@ export function nodeSystem() {
       for (const [signum, f] of signalListeners) process.off(SIGNALS[signum], f);
       signalListeners.clear();
       for (const d of stdios) d.detach();
+      for (const d of inherited) if (d instanceof Stdio) d.detach();
+      inherited.length = 0;
       for (const child of children) {
         if (!child.detachedChild) { try { child.kill('SIGKILL'); } catch {} }
         for (const st of child.stdio) st?.destroy();

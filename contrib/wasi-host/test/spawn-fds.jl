@@ -1,0 +1,141 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+using Test, Sockets
+
+julia = `$(Base.julia_cmd()) --startup-file=no --color=no`
+
+@testset "Inherited child descriptors" begin
+    buf = IOBuffer()
+    run(pipeline(`$julia -e 'println(Base.PipeEndpoint(RawFD(3)), "Hello")'`, 3 => buf))
+    @test String(take!(buf)) == "Hello\n"
+
+    text = "input-test-text"
+    code = """
+        input = Base.open(RawFD(14))
+        output = Base.open(RawFD(15))
+        write(output, input)
+        """
+    cmd = Base.CmdRedirect(Base.CmdRedirect(`$julia -E $code`, IOBuffer(text), 14, true), buf, 15, false)
+    @test read(cmd, String) == string(ncodeunits(text), '\n')
+    @test String(take!(buf)) == text
+
+    mktempdir() do dir
+        path = joinpath(dir, "test.sock")
+        server = Sockets.PipeServer()
+        try
+            bind(server, path)
+            err = try
+                run(`$julia -e 'exit(2)'`, devnull, devnull, stderr, server)
+            catch e
+                e
+            end
+            @test err isa Base.IOError && err.code == Base.UV_ENOTSUP
+            listen(server)
+            client = Sockets.connect(path)
+            accepted = accept(server)
+            try
+                echo = `$julia -e 'io = Base.PipeEndpoint(RawFD(3)); write(io, read(io, UInt8)); close(io)'`
+                child = run(echo, devnull, devnull, stderr, accepted; wait=false)
+                close(accepted)
+                write(client, 0x7f)
+                @test read(client, UInt8) == 0x7f
+                @test success(child)
+            finally
+                close(client)
+                close(accepted)
+            end
+        finally
+            close(server)
+        end
+    end
+end
+
+@testset "Julia child processes" begin
+    cat = `$julia -e 'write(stdout, read(stdin))'`
+    emit = `$julia -e 'println("first"); println(stderr, "second")'`
+    quiet = pipeline(emit; stderr=devnull)
+    @test read(pipeline(quiet, cat), String) == "first\n"
+    @test read(pipeline(quiet, cat & cat), String) == "first\n"
+    mktempdir() do dir
+        path = joinpath(dir, "out")
+        run(pipeline(quiet; stdout=path))
+        run(pipeline(quiet; stdout=path, append=true))
+        @test read(pipeline(path, cat), String) == "first\nfirst\n"
+        @test success(pipeline(emit; stdout=devnull, stderr=devnull))
+        cmd = addenv(Cmd(`$julia -e 'println(get(ENV, "SPAWN_FDS", "")); println(pwd())'`; dir),
+                     "SPAWN_FDS" => "value with spaces")
+        @test read(cmd, String) == "value with spaces\n$dir\n"
+        svc = `$julia -e 'println(get(ENV, "SPAWN_FDS", ""))'`
+        withenv("SPAWN_FDS" => "inherited") do
+            @test read(svc, String) == "inherited\n"
+            @test read(addenv(svc, "SPAWN_FDS" => "override"), String) == "override\n"
+        end
+    end
+
+    binary = repeat(UInt8[0x00, 0x0a, 0x80, 0xff], 1 << 19)
+    open(cat, "r+") do proc
+        @sync begin
+            @async begin
+                write(proc, binary)
+                closewrite(proc)
+            end
+            @test read(proc) == binary
+        end
+    end
+
+    out = IOBuffer()
+    open(cat, "w", out) do proc
+        write(proc, "write only")
+    end
+    @test String(take!(out)) == "write only"
+    @test open(read, `$julia -e 'write(stdout, UInt8[0, 0xff])'`) == UInt8[0, 0xff]
+
+    p = run(ignorestatus(`$julia -e 'exit(23)'`))
+    @test process_exited(p) && !process_running(p)
+    @test p.exitcode == 23
+    @test_throws ProcessFailedException run(`$julia -e 'exit(23)'`)
+    for (signal, detached) in ((Base.SIGTERM, false), (Base.SIGKILL, true))
+        cmd = Cmd(`$julia -e 'println("ready"); sleep(30)'`; detach=detached)
+        proc = open(cmd)
+        try
+            @test readline(proc) == "ready"
+            @test process_running(proc) && !process_exited(proc)
+            @test_throws Base.IOError kill(proc, typemax(Cint))
+            kill(getpid(proc), 0)
+            kill(proc, signal)
+            wait(proc)
+            @test process_exited(proc) && proc.termsignal == signal
+            kill(proc)
+        finally
+            process_running(proc) && kill(proc, Base.SIGKILL)
+            wait(proc)
+            close(proc.out)
+        end
+    end
+
+    watcher = open(`$julia -e 's = Base.SignalCondition(Base.SIGUSR2; intercept=true);
+                              println("ready"); wait(s); println("observed"); close(s)'`)
+    try
+        @test readline(watcher) == "ready"
+        kill(watcher, Base.SIGUSR2)
+        @test readline(watcher) == "observed"
+        @test success(watcher)
+    finally
+        process_running(watcher) && kill(watcher, Base.SIGKILL)
+        wait(watcher)
+        close(watcher.out)
+    end
+
+    cmd = `$julia -e 'write(stdout, "done"); closewrite(stdout); close(stdout); read(stdin, UInt8)'`
+    proc = open(cmd, "r+")
+    try
+        @test read(proc.out, String) == "done"
+        @test process_running(proc)
+        write(proc, 0x01)
+        closewrite(proc)
+        @test success(proc)
+    finally
+        process_running(proc) && kill(proc, Base.SIGKILL)
+        wait(proc)
+    end
+end
