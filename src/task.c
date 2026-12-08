@@ -1484,10 +1484,14 @@ static void jl_wasm_free_ended(void) JL_NOTSAFEPOINT
 // if `start`. With `self` NULL the running execution ends instead: the call
 // returns at once, and the caller must return to the host. An execution
 // resumed to retire unwinds to its loop from here.
+static int jl_wasm_switching;
+
 static NOINLINE void jl_wasm_switch(jl_wasm_execution_t *self, jl_wasm_execution_t *next, int start) JL_NOTSAFEPOINT
 {
     void *sp = __stack_pointer;
+    jl_wasm_switching = 1;
     jl_wasm_host_task_switch(self, next, start);
+    jl_wasm_switching = 0;
     if (self == NULL)
         return;
     __stack_pointer = sp;
@@ -1563,9 +1567,14 @@ static void jl_wasm_retire_orphans(jl_ptls_t ptls) JL_NOTSAFEPOINT
     }
 }
 
+static void JL_NORETURN jl_wasm_end_overflowed_task(void);
+
+// Runs a new task, or ends one whose frames the engine unwound (task_overflow).
 static NOINLINE void jl_wasm_run_task(jl_task_t *t)
 {
     __stack_pointer = (void*)(((uintptr_t)t->ctx.stkbuf + t->ctx.bufsz) & ~(uintptr_t)15);
+    if (t->ctx.started)
+        jl_wasm_end_overflowed_task();
     start_task();
 }
 
@@ -1647,8 +1656,86 @@ void jl_wasm_yield_to_host(void) JL_NOTSAFEPOINT
 JL_WASM_HOST_EXPORT("task_entry") void jl_wasm_task_entry(jl_wasm_execution_t *self)
 {
     __stack_pointer = self->stack + sizeof(self->stack);
+    jl_wasm_switching = 0;
     jl_wasm_current = self;
     jl_wasm_free_ended();
+    jl_wasm_execution_loop(self);
+}
+
+// The engine's stack size the host gives each execution (wasm-host.h), and
+// the share of it that the linear stack limit allows (julia_internal.h). V8's
+// stacks, JSPI's included, are 984 KiB unless the host says otherwise; a frame
+// of the interpreter takes about as much engine stack as linear stack.
+#define JL_WASM_ENGINE_STACK_DEFAULT (984 * 1024)
+size_t jl_wasm_stack_span = JL_WASM_ENGINE_STACK_DEFAULT / 4 * 3;
+
+JL_DLLEXPORT char *jl_wasm_stack_limit;
+
+JL_WASM_HOST_EXPORT("engine_stack") void jl_wasm_set_engine_stack(size_t bytes)
+{
+    jl_wasm_stack_span = bytes / 4 * 3;
+}
+
+// Called by compiled code whose frame would pass the stack limit.
+JL_DLLEXPORT JL_NORETURN void jl_wasm_stack_overflow(void)
+{
+    jl_throw(jl_stackovf_exception);
+}
+
+// The task whose frames the engine unwound ends as if its function had thrown
+// StackOverflowError, with the backtrace its frames had. Runs on its own
+// linear stack, whose frames are no longer used.
+static void JL_NORETURN NOINLINE jl_wasm_end_overflowed_task(void)
+{
+    jl_task_t *ct = jl_current_task;
+    jl_ptls_t ptls = ct->ptls;
+    jl_push_excstack(ct, &ct->excstack, jl_stackovf_exception, ptls->bt_data, ptls->bt_size);
+    jl_atomic_store_relaxed(&ct->_isexception, 1);
+    jl_gc_write(ct, ct->result, jl_value_t, jl_stackovf_exception);
+    jl_gc_write(ct, ct->invoked, jl_value_t, NULL);
+    jl_finish_task(ct);
+    abort();
+}
+
+// The host calls this, as a new execution under the name `self`, when the
+// execution of that name ended because the engine's stack was exhausted: the
+// host's exception unwound its frames without running any handler, so none
+// of the task's own cleanup ran. If what the task left behind is only its
+// own, the task fails with StackOverflowError and the execution then serves
+// other tasks as one entered through task_entry does; otherwise the module
+// exits. The root task's execution is the module's entry and never comes here.
+JL_WASM_HOST_EXPORT("task_overflow") void jl_wasm_task_overflow(jl_wasm_execution_t *self)
+{
+    __stack_pointer = self->stack + sizeof(self->stack);
+    jl_wasm_current = self;
+    jl_wasm_free_ended();
+    jl_task_t *ct = jl_current_task;
+    jl_ptls_t ptls = ct->ptls;
+    const char *why = NULL;
+    if (jl_wasm_switching)
+        why = "while switching tasks";
+    else if (ct == ptls->root_task || !ct->ctx.started)
+        why = "in a task that cannot be ended";
+    else if (ptls->locks.len != 0 || ptls->finalizers_inhibited)
+        why = "while the task held a lock";
+    else if (ptls->in_finalizer)
+        why = "in a finalizer";
+    else if (jl_atomic_load_relaxed(&jl_gc_running) || jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_WAITING)
+        why = "during garbage collection";
+    if (why != NULL) {
+        jl_safe_printf("fatal: the engine's stack was exhausted %s; exiting\n", why);
+        _exit(1);
+    }
+    // the unwound frames are still in linear memory: record them
+    ptls->bt_size = rec_backtrace(ptls->bt_data, JL_MAX_BT_SIZE, 0);
+    ct->gcstack = NULL;
+    ct->eh = NULL;
+    if (ct->excstack != NULL)
+        ct->excstack->top = 0;
+    ptls->defer_signal = 0;
+    jl_atomic_store_relaxed(&ptls->gc_state, JL_GC_STATE_UNSAFE);
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    self->start = ct;
     jl_wasm_execution_loop(self);
 }
 

@@ -54,7 +54,7 @@ import { Kernel, Memory, ExitStatus } from './kernel.mjs';
 import { wasi } from './wasi.mjs';
 import { uvHost } from './uv.mjs';
 import { nodeSystem } from './node.mjs';
-import { juliaHost } from './julia.mjs';
+import { juliaHost, isStackExhaustion } from './julia.mjs';
 
 // Whether the module's memory (defined or imported) is a memory64.
 export function memoryIs64(bytes) {
@@ -259,7 +259,10 @@ async function main(argv) {
   };
   const failed = (error) => {
     if (error instanceof ExitStatus) return finish(error.code);
-    process.stderr.write(`host: ${error?.stack ?? error}\n`);
+    if (isStackExhaustion(error))
+      process.stderr.write(`host: the engine's stack was exhausted outside any task the runtime can end (${error.message}); exiting\n`);
+    else
+      process.stderr.write(`host: ${error?.stack ?? error}\n`);
     finish(1);
   };
   const julia = juliaHost({ fail: failed });
@@ -273,6 +276,16 @@ async function main(argv) {
     return 1;
   }
   const { instance, sys } = inst;
+  // The size of the engine's stacks, which the runtime's stack limits are a
+  // share of: with JSPI each execution's is the smaller of the two flags.
+  if (typeof instance.exports.engine_stack === 'function') {
+    const kib = (flag) => {
+      const a = process.execArgv.findLast((x) => x.startsWith(`--${flag}=`));
+      return a === undefined ? 984 : Number(a.slice(flag.length + 3));
+    };
+    const bytes = Math.min(kib('stack-size'), kib('wasm-stack-switching-stack-size')) * 1024;
+    instance.exports.engine_stack(inst.is64 ? BigInt(bytes) : bytes);
+  }
   if (typeof instance.exports._start !== 'function') {
     process.stderr.write('host: the module exports no _start function\n');
     inst.dispose();
