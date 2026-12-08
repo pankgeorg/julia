@@ -1190,6 +1190,8 @@ restart_switch:
     jl_options.code_coverage = codecov;
     jl_options.malloc_log = malloclog;
 #ifdef _OS_WASI_
+    if (jl_wasm_seed && jl_options.strip_ir)
+        jl_error("--output-wasm-seed is incompatible with --strip-ir");
     if (jl_wasm_seed && (!jl_options.outputunoptbc || !jl_options.outputji ||
             jl_options.image_file_specified || jl_options.incremental ||
             jl_options.compress_sysimage || jl_options.trim != JL_TRIM_NO ||
