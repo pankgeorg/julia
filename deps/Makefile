@@ -222,6 +222,7 @@ DEP_LIBS := $(filter-out blastrampoline openblas lapack objconv csl lld lmdb \
 ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 endif
+DEP_LIBS += pureblas
 endif
 
 DEP_LIBS_STAGED := $(DEP_LIBS)
@@ -232,6 +233,9 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd lmdb p7zip libpicosat csl \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
 	terminfo cpufeatures
+ifeq ($(OS),WASI)
+DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) pureblas
+endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
@@ -299,10 +303,14 @@ include $(SRCDIR)/pcre.mk
 include $(SRCDIR)/openlibm.mk
 include $(SRCDIR)/dsfmt.mk
 include $(SRCDIR)/objconv.mk
+ifeq ($(OS),WASI)
+include $(SRCDIR)/pureblas.mk
+else
 include $(SRCDIR)/blastrampoline.mk
 include $(SRCDIR)/openblas.mk
-include $(SRCDIR)/utf8proc.mk
 include $(SRCDIR)/libsuitesparse.mk
+endif
+include $(SRCDIR)/utf8proc.mk
 include $(SRCDIR)/zlib.mk
 include $(SRCDIR)/zstd.mk
 include $(SRCDIR)/lmdb.mk

@@ -1,0 +1,14 @@
+# Name	UUID	Version	Git tree SHA-1	Repository	Archive override
+CPUSummary	2a0fbf3d-bb9c-48f3-b0a9-814d99fd7ab9	0.2.7	f3a21d7fc84ba618a779d1ed2fcca2e682865bab	https://github.com/JuliaSIMD/CPUSummary.jl.git
+CommonWorldInvalidations	f70d9fcc-98c5-4d4a-abd7-e4cdeebd8ca8	1.2.2	7c4ea0adfb7238bf4678aa36325863fab6163f6f	https://github.com/SciML/CommonWorldInvalidations.jl.git
+CpuId	adafc99b-e345-5852-983c-f28acb93d879	0.3.3	5dbd5150b96f29553fc3b553c6bfb0eadf7ac204	https://github.com/m-j-w/CpuId.jl.git
+IfElse	615f187c-cbe4-4ef1-ba3b-2fcf58d6d173	0.1.1	debdd00ffef04665ccbb3e150747a77560e8fad1	https://github.com/SciML/IfElse.jl.git
+PrecompileTools	aea7be01-6a6a-4083-8856-8a6e6704d82a	1.4.0	1e697ad6f68af89cd3651bbe9b4a7b5d800adf5a	https://github.com/JuliaLang/PrecompileTools.jl.git
+Preferences	21216c6a-2e73-6563-6e65-726566657250	1.6.1	aef1987d90dcc2e2cbd919ad10b2d25bcce4f418	https://github.com/JuliaPackaging/Preferences.jl.git
+PureBLAS	cc9e14db-574f-4602-bf53-1167cc4b26d2	0.1.0	e43ba79f7a1d6accdb003d0530882b65e8b01330	https://github.com/el-oso/PureBLAS.jl	https://api.github.com/repos/el-oso/PureBLAS.jl/tarball/948fc8505021fa0659b4d3dea28f17a486b58ee7
+SIMD	fdea26ae-647d-5447-a871-4b548cad5224	3.8.2	0651e0ac84b2027c5f227c058d37f81b5be373bd	https://github.com/eschnett/SIMD.jl.git
+SciMLPublic	431bcebd-1456-4ced-9d72-93c2757fff0b	1.3.0	74685afb51732a464fbce79a72708f7c4203ceb7	https://github.com/SciML/SciMLPublic.jl.git
+Scratch	6c6a2e73-6563-6170-7368-637461726353	1.3.0	9b81b8393e50b7d4e6d0a9f14e192294d3b7c109	https://github.com/JuliaPackaging/Scratch.jl.git
+Static	aedffcd0-7271-4cad-89d0-dc628f76c6d3	1.4.6	474a5283ad435618090122872eea6a8165ea6bcf	https://github.com/SciML/Static.jl.git
+StrictMode	0e98b4f4-d0e6-42ac-af0a-707c24852f32	0.5.25	4767abb21aa84ac5b88d5706346922e43615cfbe	https://github.com/el-oso/StrictMode.jl.git
+TypeContracts	c7a3f1e2-84b5-4d69-9e0a-1f2b3c4d5e6f	0.14.7	691ea613014dc27b0076e729621e5705d2125696	https://github.com/el-oso/TypeContracts.jl.git

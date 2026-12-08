@@ -1,0 +1,111 @@
+diff --git a/src/CPUSummary.jl b/src/CPUSummary.jl
+index 73b7063..4ae695d 100644
+--- a/src/CPUSummary.jl
++++ b/src/CPUSummary.jl
+@@ -41,26 +41,15 @@ Returns the cache size per core of the `N`th cache
+ """
+ function cache_size end
+ 
+-function get_cpu_threads()::Int
+-  if isdefined(Sys, :CPU_THREADS)
+-    return Sys.CPU_THREADS
+-  else
+-    return Int(ccall(:jl_cpu_threads, Int32, ()))::Int
+-  end
+-end
+-
+-@static if (Sys.ARCH === :x86_64)
+-  include("x86.jl")
+-else
+-  include("generic_topology.jl")
+-end
++get_cpu_threads() = 1
++include("generic_topology.jl")
+ 
+ # end
+ num_cache(::Union{Val{1},StaticInt{1}}) = num_l1cache()
+ num_cache(::Union{Val{2},StaticInt{2}}) = num_l2cache()
+ num_cache(::Union{Val{3},StaticInt{3}}) = num_l3cache()
+ num_cache(::Union{Val{4},StaticInt{4}}) = num_l4cache()
+-const BASELINE_CORES = Int(num_cores()) * ((Sys.ARCH === :aarch64) && Sys.isapple() ? 2 : 1)
++const BASELINE_CORES = Int(num_cores())
+ cache_linesize() = cache_linesize(Val(1))
+ function num_cache_levels()
+   numl4 = num_l4cache()
+@@ -80,6 +69,5 @@ function num_cache_levels()
+   )
+ end
+ 
+-include("precompile.jl")
+ 
+ end
+diff --git a/src/generic_topology.jl b/src/generic_topology.jl
+index 44af90c..46671d3 100644
+--- a/src/generic_topology.jl
++++ b/src/generic_topology.jl
+@@ -1,52 +1,23 @@
+-
+ num_machines() = static(1)
+ num_sockets() = static(1)
+-
+-const syst = @load_preference("syst", get_cpu_threads())
+-const nc = @load_preference("nc", syst >> (Sys.ARCH !== :aarch64))
+-
++const syst = 1
++const nc = 1
+ _get_num_cores() = nc
+-num_l1cache() = static(nc)
+ num_cores() = static(nc)
+ sys_threads() = static(syst)
+-
+-@static if Sys.ARCH === :aarch64
+-  num_l2cache() = static(1)
+-  num_l3cache() = static(0)
+-else
+-  num_l2cache() = num_l1cache()
+-  num_l3cache() = static(1)
+-end
++num_l1cache() = static(1)
++num_l2cache() = static(1)
++num_l3cache() = static(1)
+ num_l4cache() = static(0)
+ 
+-if Sys.ARCH === :aarch64 && (Sys.isapple() || occursin("apple", Sys.CPU_NAME::String))
+-  cache_size(::Union{Val{1},StaticInt{1}}) = StaticInt{131072}()
+-else
+-  cache_size(::Union{Val{1},StaticInt{1}}) = StaticInt{32768}()
+-end
+-cache_associativity(::Union{Val{1},StaticInt{1}}) = StaticInt{0}()
++cache_size(::Union{Val{1},StaticInt{1}}) = StaticInt{32768}()
++cache_size(::Union{Val{2},StaticInt{2}}) = StaticInt{262144}()
++cache_size(::Union{Val{3},StaticInt{3}}) = StaticInt{8388608}()
++cache_size(_) = static(0)
++cache_associativity(::Union{Val{1},StaticInt{1}}) = static(8)
++cache_associativity(_) = static(0)
+ cache_type(::Union{Val{1},StaticInt{1}}) = Val{:Data}()
+-cache_inclusive(::Union{Val{1},StaticInt{1}}) = False()
+-
+-if Sys.ARCH === :aarch64 && (Sys.isapple() || occursin("apple", Sys.CPU_NAME::String))
+-  cache_size(::Union{Val{2},StaticInt{2}}) = StaticInt{3145728}()
+-else
+-  cache_size(::Union{Val{2},StaticInt{2}}) = StaticInt{65536}()
+-end
+-cache_associativity(::Union{Val{2},StaticInt{2}}) = StaticInt{0}()
+-cache_type(::Union{Val{2},StaticInt{2}}) = Val{:Unified}()
++cache_type(::Union{Val{2},StaticInt{2},Val{3},StaticInt{3}}) = Val{:Unified}()
++cache_linesize(_) = static(64)
+ cache_inclusive(_) = False()
+-@static if Sys.ARCH === :aarch64 && (Sys.isapple() || occursin("apple", Sys.CPU_NAME::String))
+-  cache_linesize(_) = StaticInt{128}() # assume...
+-else
+-  cache_linesize(_) = StaticInt{64}() # assume...
+-end
+-cache_size(_) = StaticInt{0}()
+-
+-@static if Sys.ARCH === :aarch64 && (Sys.isapple() || occursin("apple", Sys.CPU_NAME::String))
+-else
+-  cache_type(::Union{Val{3},StaticInt{3}}) = Val{:Unified}()
+-  cache_size(::Union{Val{3},StaticInt{3}}) = StaticInt{1441792}()
+-end
+-
+ _extra_init() = nothing
