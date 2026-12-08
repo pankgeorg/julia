@@ -70,12 +70,12 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // everything the instance holds at the host (see the header for children);
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
-  preopens = [{ host: '/', guest: '/' }], processes = true }) {
+  preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const sys = nodeSystem();
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
-  const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, is64, sys, trace: log });
+  const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode, is64, sys, trace: log });
   let instance;
   try {
     instance = new WebAssembly.Instance(module, linked.imports);

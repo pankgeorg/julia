@@ -9,6 +9,7 @@
 import { Kernel, Memory } from './kernel.mjs';
 import { wasi } from './wasi.mjs';
 import { uvHost } from './uv.mjs';
+import { CODE_INSTALL_IO, codeInstaller } from './code-install.mjs';
 
 // Whether the memory (defined or imported) of the module whose bytes, or
 // the start of them, are `bytes` is a memory64: true or false, or null if
@@ -84,7 +85,7 @@ export function guestPath(preopens, path) {
 // at the host. If linking fails, what it had opened is released before it
 // throws.
 export function link(module, { is64, sys, args, env, moduleName = null, hostExtra = {}, extra = {},
-  trace = null, preopens = [{ host: '/', guest: '/' }], processes = true }) {
+  trace = null, installCode = false, preopens = [{ host: '/', guest: '/' }], processes = true }) {
   const name = hostModuleName(module, moduleName);
   let instance = null;
   const mem = new Memory(is64, () => instance.exports.memory);
@@ -100,6 +101,14 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     for (const { host: dir, guest } of preopens) kernel.preopen(guest, sys.preopen(kernel, dir));
     uv = uvHost({ mem, kernel, sys, is64, processes, env, cwd: env.PWD ?? '/' });
     const host = { ...uv.imports };
+    if (installCode && WebAssembly.Module.exports(module).some(
+      ({ name, kind }) => name === '__indirect_function_table' && kind === 'table')) {
+      const install = codeInstaller(() => instance?.exports, is64, { reportError: (error) => trace?.(error.message) });
+      const io = host.io;
+      host.io = (op, req, reqLen, res, resLen, token) => op === CODE_INSTALL_IO
+        ? install(req, Number(reqLen), res, Number(resLen), token)
+        : io(op, req, reqLen, res, resLen, token);
+    }
     if (trace) traceHost(host, trace);
     const stackPointer = () => instance?.exports.__stack_pointer ?? null;
     const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env, stackPointer })(module) };
