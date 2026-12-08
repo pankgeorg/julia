@@ -29,7 +29,7 @@ struct ABI_WasmLayout : AbiLayout {
 // The type a value of type `dt` is passed as in place of the struct, or NULL
 // if it is not a single-element struct: a primitive type, or a tuple of
 // VecElement lowered as an LLVM vector.
-static jl_datatype_t *single_element(jl_datatype_t *dt) JL_NOTSAFEPOINT
+static jl_datatype_t *single_element(jl_datatype_t *dt) JL_CANSAFEPOINT
 {
     size_t size = jl_datatype_size(dt);
     if (!jl_is_structtype(dt) || size == 0)
@@ -55,7 +55,7 @@ static jl_datatype_t *single_element(jl_datatype_t *dt) JL_NOTSAFEPOINT
 
 // Whether `dt` is a struct passed through memory: byval as an argument, sret
 // as a result.
-static bool in_memory(jl_datatype_t *dt) JL_NOTSAFEPOINT
+static bool in_memory(jl_datatype_t *dt) JL_CANSAFEPOINT
 {
     if (!jl_is_structtype(dt) || jl_is_mutable(dt) || dt->layout == NULL ||
         jl_is_layout_opaque(dt->layout) || jl_datatype_size(dt) == 0)
@@ -70,7 +70,7 @@ static bool in_memory(jl_datatype_t *dt) JL_NOTSAFEPOINT
 // alignment Julia gives it, and a struct is laid out by `c_struct_layout`.
 // Returns false, with `why` set, if C has no such type or lays it out
 // otherwise than Julia.
-static bool c_field_layout(jl_value_t *ft, size_t fsize, size_t *size, size_t *align, std::string &why)
+static bool c_field_layout(jl_value_t *ft, size_t fsize, size_t *size, size_t *align, std::string &why) JL_CANSAFEPOINT
 {
     if (jl_is_uniontype(ft)) {
         size_t usz = 0, ual = 0;
@@ -103,7 +103,7 @@ static bool c_field_layout(jl_value_t *ft, size_t fsize, size_t *size, size_t *a
     return c_struct_layout(dt, size, align, why);
 }
 
-static bool c_struct_layout(jl_datatype_t *dt, size_t *size, size_t *align, std::string &why)
+static bool c_struct_layout(jl_datatype_t *dt, size_t *size, size_t *align, std::string &why) JL_CANSAFEPOINT
 {
     if (!jl_is_structtype(dt) || dt->layout == NULL || jl_is_layout_opaque(dt->layout)) {
         why = "it has no C layout";
@@ -145,12 +145,12 @@ static bool c_struct_layout(jl_datatype_t *dt, size_t *size, size_t *align, std:
     return true;
 }
 
-bool use_sret(jl_datatype_t *dt, LLVMContext &ctx) override
+bool use_sret(jl_datatype_t *dt, LLVMContext &ctx) override JL_CANSAFEPOINT
 {
     return in_memory(dt);
 }
 
-bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *Ty) override
+bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *Ty) override JL_CANSAFEPOINT
 {
     if (!in_memory(dt))
         return false;
@@ -159,7 +159,7 @@ bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *T
     return true;
 }
 
-Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const override
+Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const override JL_CANSAFEPOINT
 {
     if (!jl_is_structtype(dt) || jl_is_primitivetype(dt) || is_vector_type(dt))
         return NULL;
@@ -178,7 +178,7 @@ Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const
     return t;
 }
 
-std::string by_value_error(jl_datatype_t *dt) const override
+std::string by_value_error(jl_datatype_t *dt) const override JL_CANSAFEPOINT
 {
     if (!jl_is_structtype(dt) || jl_is_mutable(dt) || dt->layout == NULL ||
         jl_is_layout_opaque(dt->layout) || jl_datatype_size(dt) == 0 || is_vector_type(dt))
