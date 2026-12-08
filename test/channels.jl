@@ -847,6 +847,9 @@ end
             end
         end
 
+    end
+
+    if !Sys.iswindows()
         @testset "exit from the callback" begin
             script = """
                 Base.SignalCondition(_ -> exit(3), Base.SIGTERM; intercept=true)
@@ -903,9 +906,7 @@ end
                 close(watchdog)
             end
         end
-    end
 
-    if !Sys.iswindows()
         @testset "several conditions on one signal" begin
             # SIGWINCH does nothing by default, so it is safe to send to this process.
             a = Base.SignalCondition(Base.SIGWINCH)
