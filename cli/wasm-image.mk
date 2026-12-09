@@ -4,6 +4,9 @@
 WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
 	$(JULIAHOME)/contrib/wasi-host/run.mjs
 
+wasi_image_stage_goals := wasm-lowered wasm-kernel wasm-compiler wasm-image-fixture \
+	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-image-fixture
+
 ifdef wasi_output
 WASI_IMAGE_RUNNER_FLAGS ?= --reproducible-image
 WASI_IMAGE_FEATURES ?= +exception-handling,+tail-call
@@ -32,34 +35,39 @@ $1: $(call wasi_stage_signature_changed,$1,$2) | $3
 	@mv "$1.tmp" "$1"
 endef
 
+# The guest command of stage $1 in directory $2, from module $3 and optional heap $4.
+# The stage helper replaces the placeholders with the staged sources and the candidate directory.
+wasi_stage_guest = $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1 \
+	--image-dir="@WASI_STAGE_SOURCES@::$(WASI_IMAGE_ROOT)" $(wasi_stage_$1_mounts) \
+	--image-dir="@WASI_STAGE_OUTPUT@::$(WASI_IMAGE_ROOT)/output" $(wasi_stage_$1_runner_flags) \
+	$(if $4,--image-dir="$(dir $4)::$(WASI_IMAGE_ROOT)/input") \
+	$(if $(filter --reproducible-image,$(wasi_stage_$1_runner_flags)),--image-sources="$2/sources.list") "$3" \
+	$(if $4,-J "$(WASI_IMAGE_ROOT)/input/$(notdir $4)") \
+	--compile=min -C "native$(COMMA)$(WASI_IMAGE_FEATURES)" --startup-file=no \
+	--compress-sysimage=no --warn-overwrite=yes --depwarn=error -g1 -O1 \
+	$(WASI_IMAGE_GUEST_FLAGS) $(wasi_stage_$1_flags) \
+	--output-unopt-bc "$(WASI_IMAGE_ROOT)/output/stage.a" --output-ji "$(WASI_IMAGE_ROOT)/output/stage.ji" \
+	-- "$(wasi_stage_$1_guest_program)" $(wasi_stage_$1_args)
+
 # Arguments: stage number, output directory, input module, optional input heap.
 # Stages provide a program, its source files and options, and can supply a link source list.
+# Each step depends on the configuration it records and its own inputs, not on these rules.
 define wasi_image_stage
 $2 $2/logs/$(ARCH):
 	mkdir -p "$$@"
 
 $(call wasi_stage_signature,$2/sources.list,$(sort $(wasi_stage_$1_guest_sources)),$2)
-$(call wasi_stage_signature,$2/guest-config,$(call shell_escape,$(ARCH) $(WASI_RUNNER) $(wasi_stage_$1_runner_flags) $(WASI_IMAGE_FEATURES) $(WASI_IMAGE_GUEST_FLAGS)) \
-	$(call shell_escape,$3 $4 $(wasi_stage_$1_source_dirs) $(wasi_stage_$1_mounts) $(wasi_stage_$1_flags) $(wasi_stage_$1_guest_program) $(wasi_stage_$1_args)),$2)
+$(call wasi_stage_signature,$2/guest-config,$(ARCH) $(call shell_escape,$(wasi_stage_$1_source_dirs)) \
+	$(call shell_escape,$(call wasi_stage_guest,$1,$2,$3,$4)),$2)
 
 # The guest candidate is visible only to the emitter until verification commits it.
 $2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) $(wasi_stage_$1_dependencies) \
-		$(wasi_image_rules) $(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) \
+		$(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) \
 		$2/guest-config $2/sources.list \
 		$(if $(wildcard $2/.image),$(if $(filter 2,$(words $(wildcard $2/stage.a $2/stage.ji))),,wasm-link-config-force)) \
 		| $2/logs/$(ARCH)
 	$(wasi_stage_run) guest "$2" "$2/logs/$(ARCH)/guest.log" $(wasi_stage_$1_source_dirs) \
-		$(SHELL) -ec $(call shell_escape,exec $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1 \
-		--image-dir="$$$$WASI_STAGE_SOURCES::$(WASI_IMAGE_ROOT)" $(wasi_stage_$1_mounts) \
-		--image-dir="$$$$WASI_STAGE_TMP::$(WASI_IMAGE_ROOT)/output" $(wasi_stage_$1_runner_flags) \
-		$(if $4,--image-dir="$(dir $4)::$(WASI_IMAGE_ROOT)/input") \
-		$(if $(filter --reproducible-image,$(wasi_stage_$1_runner_flags)),--image-sources="$2/sources.list") "$3" \
-		$(if $4,-J "$(WASI_IMAGE_ROOT)/input/$(notdir $4)") \
-		--compile=min -C "native$(COMMA)$(WASI_IMAGE_FEATURES)" --startup-file=no \
-		--compress-sysimage=no --warn-overwrite=yes --depwarn=error -g1 -O1 \
-		$(WASI_IMAGE_GUEST_FLAGS) $(wasi_stage_$1_flags) \
-		--output-unopt-bc "$(WASI_IMAGE_ROOT)/output/stage.a" --output-ji "$(WASI_IMAGE_ROOT)/output/stage.ji" \
-		-- "$(wasi_stage_$1_guest_program)" $(wasi_stage_$1_args))
+		$(call wasi_stage_guest,$1,$2,$3,$4)
 
 $(call wasi_stage_signature,$2/emitter-config, \
 	$(call shell_escape,$(ARCH) $(wasi_image_tool) $(WASI_IMAGE_FEATURES) $(WASI_IMAGE_OPTLEVEL)),$2)
@@ -68,7 +76,7 @@ $(call wasi_stage_signature,$2/emitter-config, \
 wasi_stage_$1_members := $$(strip $$(file <$2/emitted/members.list))
 wasi_stage_$1_objects := $$(wildcard $$(addprefix $2/emitted/,$$(wasi_stage_$1_members)))
 $2/emitted/manifest.json $2/emitted/members.list &: $2/.guest/stage.a $2/.guest/stage.ji \
-		$(wasi_layout) $(wasi_image_tool) $2/emitter-config $(wasi_image_rules) $(wasi_stage_helper) \
+		$(wasi_layout) $(wasi_image_tool) $2/emitter-config $(wasi_stage_helper) \
 		$$(if $$(strip $$(filter-out $$(wasi_stage_$1_members),$$(notdir $$(wildcard $2/emitted/*.o))) \
 		       $$(filter-out $$(notdir $$(wasi_stage_$1_objects)),$$(wasi_stage_$1_members))),wasm-link-config-force) \
 		| $2/logs/$(ARCH)
@@ -87,7 +95,7 @@ $(call wasi_stage_signature,$2/link-config, \
 	$(foreach v,ARCH WASI_MODE CXX wasi_flags wasi_inputs wasi_generator_flags WASI_NODE WASI_PYTHON,$(call shell_escape,$($v))),$2)
 
 $2/julia.wasm: $2/image.o $2/link-config $2/link.sources $(wasi_stage_$1_link_sources) $3 \
-		$(wasi_image_rules) $(wasi_stage_helper) $(SRCDIR)/wasm.mk $(wasi_runtime) $(WASI_COMMAND_OBJECT) $(wasi_link_deps) | $2/logs/$(ARCH)
+		$(wasi_stage_helper) $(SRCDIR)/wasm.mk $(wasi_runtime) $(WASI_COMMAND_OBJECT) $(wasi_link_deps) | $2/logs/$(ARCH)
 	+$$(if $$(wasi_stage_dry_run),,$(wasi_stage_run) link "$2" "$2/logs/$(ARCH)/link.log") \
 		$$(MAKE) $$(QUIET_MAKE) $$(if $$(wasi_stage_dry_run),-o "$2/image.o") wasm-command \
 		WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$2" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$2/image.o" \
@@ -145,7 +153,101 @@ check-wasm-seed-graph: $(wasi_seed_check_module)
 		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_seed_manifest)")
 	cat "$(wasi_seed_logs)/boot.log"
 
+# Stages 1-3 run collect.jl in the previous stage's linked producer (contrib/wasm-image).
+wasi_collect_dir := $(wasi_contrib)/wasm-image
+wasi_collect_guest_dir := $(WASI_IMAGE_SOURCE_ROOT)/contrib/wasm-image
+wasi_collect_mount := --image-dir="$(wasi_collect_dir)::$(wasi_collect_guest_dir)"
+WASI_IMAGE_COMPILER_BATCH ?= 500
+
+# Arguments: stage number, collect.jl arguments, further sources in the collector's directory.
+define wasi_collect_stage
+wasi_stage_$1_program := $(wasi_collect_dir)/collect.jl
+wasi_stage_$1_sources := $(wasi_collect_dir)/collector.jl $(addprefix $(wasi_collect_dir)/,$3)
+wasi_stage_$1_guest_program := $(wasi_collect_guest_dir)/collect.jl
+wasi_stage_$1_guest_sources := $(addprefix $(wasi_collect_guest_dir)/,collect.jl collector.jl $3)
+wasi_stage_$1_source_dirs := $(wasi_stage_0_source_dirs)
+wasi_stage_$1_mounts := $(wasi_collect_mount)
+wasi_stage_$1_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
+wasi_stage_$1_args := $2
+endef
+$(eval $(call wasi_collect_stage,1,lowered))
+$(eval $(call wasi_collect_stage,2,kernel $(wasi_collect_guest_dir)/kernel-roots.jl,kernel-roots.jl))
+$(eval $(call wasi_collect_stage,3,compiler $(WASI_IMAGE_COMPILER_BATCH)))
+$(eval $(call wasi_image_stage,1,$(call wasi_stage_dir,1),$(call wasi_stage_module,0),$(call wasi_stage_dir,0)/stage.ji))
+$(eval $(call wasi_image_stage,2,$(call wasi_stage_dir,2),$(call wasi_stage_module,1),$(call wasi_stage_dir,1)/stage.ji))
+$(eval $(call wasi_image_stage,3,$(call wasi_stage_dir,3),$(call wasi_stage_module,2),$(call wasi_stage_dir,2)/stage.ji))
+
+# The image fixture: a few methods of a program run in the seed producer, boxed or inferred
+# with the collector's functions (contrib/wasi-host/test/image-fixture.jl).
+wasi_test_dir := $(wasi_contrib)/wasi-host/test
+wasi_test_guest_dir := $(WASI_IMAGE_SOURCE_ROOT)/contrib/wasi-host/test
+wasi_fixture_dir := $(wasi_work)/fixture
+wasi_stage_fixture_program := $(wasi_test_dir)/image-fixture.jl
+wasi_stage_fixture_sources := $(wasi_collect_dir)/collector.jl
+wasi_stage_fixture_guest_program := $(wasi_test_guest_dir)/image-fixture.jl
+wasi_stage_fixture_guest_sources := $(wasi_test_guest_dir)/image-fixture.jl $(wasi_collect_guest_dir)/collector.jl
+wasi_stage_fixture_source_dirs := $(wasi_stage_0_source_dirs)
+wasi_stage_fixture_mounts := $(wasi_collect_mount) --image-dir="$(wasi_test_dir)::$(wasi_test_guest_dir)"
+wasi_stage_fixture_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
+wasi_stage_fixture_args := $(wasi_collect_guest_dir)/collector.jl
+$(eval $(call wasi_image_stage,fixture,$(wasi_fixture_dir),$(call wasi_stage_module,0),$(call wasi_stage_dir,0)/stage.ji))
+
+# Arguments: stage directory, goal, boot program and its arguments.
+# The check boots the stage's image in a compiler-free command and has invalid member sets rejected.
+define wasi_stage_check
+$1/check/julia.wasm: $1/julia.wasm | $1/logs/$(ARCH)
+	+$$(if $$(wasi_stage_dry_run),,$(wasi_stage_run) link "$1" "$1/logs/$(ARCH)/check-link.log") \
+		$$(MAKE) $$(QUIET_MAKE) $$(if $$(wasi_stage_dry_run),-o "$1/emitted/manifest.json" -o "$1/emitted/") \
+		wasm-command JULIACODEGEN=none WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$1/check" \
+		WASI_IMAGE_MANIFEST="$1/emitted/manifest.json" WASI_IMAGE_OBJECTS= WASI_FFI_SOURCE_LIST=
+
+.PHONY: $2-graph
+$2-graph: $1/check/julia.wasm
+	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$1" "$1/logs/$(ARCH)/boot.log" \
+		$(SHELL) -ec $(call shell_escape,$(wasi_seed_boot_runner) "$1/check/julia.wasm" --compile=min -- $3; \
+		"$(WASI_NODE)" "$(wasi_test_dir)/seed-manifest.mjs" \
+		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$1/emitted/manifest.json")
+	cat "$1/logs/$(ARCH)/boot.log"
+endef
+wasi_stage_boot := "$(wasi_test_dir)/image-stage.jl"
+$(eval $(call wasi_stage_check,$(call wasi_stage_dir,1),check-wasm-lowered,$(wasi_stage_boot) lowered))
+$(eval $(call wasi_stage_check,$(call wasi_stage_dir,2),check-wasm-kernel,$(wasi_stage_boot) kernel))
+$(eval $(call wasi_stage_check,$(call wasi_stage_dir,3),check-wasm-compiler,$(wasi_stage_boot) compiler \
+	"$(wasi_collect_dir)/kernel-roots.jl" "$(wasi_collect_dir)/collector.jl"))
+$(eval $(call wasi_stage_check,$(wasi_fixture_dir),check-wasm-image-fixture,"$(wasi_test_dir)/image-fixture-check.jl"))
+
+.PHONY: wasm-lowered-graph wasm-kernel-graph wasm-compiler-graph wasm-image-fixture-graph
+wasm-lowered-graph: $(call wasi_stage_module,1)
+wasm-kernel-graph: $(call wasi_stage_module,2)
+wasm-compiler-graph: $(call wasi_stage_module,3)
+wasm-image-fixture-graph: $(wasi_fixture_dir)/julia.wasm
+
+# One locked submake builds every requested stage goal.
+.PHONY: $(wasi_image_stage_goals) wasm-image-stages
+$(wasi_image_stage_goals): wasm-image-stages
+wasm-image-stages:
+	+$(if $(wasi_stage_dry_run),,$(wasi_stage_run) lock "$(wasi_work)") $(MAKE) $(QUIET_MAKE) \
+		$(addsuffix -graph,$(or $(filter $(wasi_image_stage_goals),$(MAKECMDGOALS)),wasm-compiler))
+
 else
+wasi_stage_top := $(addprefix julia-,$(filter wasm-%,$(wasi_image_stage_goals))) \
+	$(filter check-%,$(wasi_image_stage_goals))
+.PHONY: $(wasi_stage_top) julia-wasm-image-stages
+ifeq ($(JULIACODEGEN),LLVM)
+# A target LLVM built from source here restarts whenever its configuration inputs change.
+ifneq (,$(and $(filter $(wasi_stage_top),$(MAKECMDGOALS)),$(if $(strip $(WASI_LLVM_PREFIX)),,1)))
+$(error The WASI image stages need WASI_LLVM_PREFIX, an IR-only LLVM installation for $(XC_HOST). \
+	To use LLVM built by this tree, run `make -C deps install-llvm` and set WASI_LLVM_PREFIX=$(build_prefix))
+endif
+$(wasi_stage_top): julia-wasm-image-stages
+julia-wasm-image-stages: julia-wasm-build $(build_datarootdir)/julia/Compiler
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli \
+		$(patsubst julia-%,%,$(or $(filter $(wasi_stage_top),$(MAKECMDGOALS)),julia-wasm-compiler)) \
+		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
+else
+$(wasi_stage_top):
+	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
+endif
 .PHONY: julia-wasm-seed check-wasm-seed
 ifeq ($(JULIACODEGEN),LLVM)
 julia-wasm-seed: julia-wasm-build $(build_datarootdir)/julia/Compiler
