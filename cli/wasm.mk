@@ -16,17 +16,27 @@ WASI_COMMAND_OBJECT ?= $(if $(wasi_debug_suffix),$(EXE_DOBJS),$(EXE_OBJS))
 WASI_RUNTIME_ARCHIVE ?= $(build_libdir)/libjulia-internal$(wasi_debug_suffix).a
 wasi_output := $(if $(WASI_IMAGE_STAGE_DIR),$(wasi_work)/julia.wasm,$(build_bindir)/julia$(wasi_build_suffix)$(wasi_debug_suffix).wasm)
 wasi_runtime := $(if $(wasi_codegen),$(build_libdir)/libjulia-codegen$(wasi_debug_suffix).a) $(WASI_RUNTIME_ARCHIVE)
-wasi_llvm := $(if $(wasi_codegen),$(addprefix $(build_libdir)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
+wasi_llvm_safe_prefix := $(wasi_llvm_make_path)
+wasi_llvm := $(if $(wasi_codegen),$(addprefix $(WASI_LLVM_LIBDIR)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+wasi_sdk_dir := $(WASI_SYSROOT)/lib/$(XC_HOST)/
+wasi_libc := $(wasi_sdk_dir)libc.a
+wasi_driver_inputs := $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a) \
+	$(WASI_RESOURCE_DIR)/lib/$(ARCH)-unknown-wasip1/libclang_rt.builtins.a
+wasi_pthread := $(filter wasm64,$(ARCH))
+else
 wasi_libc := $(shell $(CC) -print-file-name=libc.a)
 wasi_sdk_dir := $(dir $(wasi_libc))
+wasi_driver_inputs := $(wildcard $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a)) \
+	$(shell $(CC) -print-libgcc-file-name)
+wasi_pthread := $(wildcard $(wasi_sdk_dir)libwasi-emulated-pthread.a)
+endif
 wasi_emulated := setjmp wasi-emulated-signal wasi-emulated-mman wasi-emulated-process-clocks wasi-emulated-getpid dl
 # Some sysroots package the single-thread pthread implementation separately.
-ifneq (,$(wildcard $(wasi_sdk_dir)libwasi-emulated-pthread.a))
+ifneq (,$(wasi_pthread))
 wasi_emulated += wasi-emulated-pthread
 endif
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
-wasi_driver_inputs := $(wildcard $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a)) \
-	$(shell $(CC) -print-libgcc-file-name)
 
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
@@ -35,7 +45,12 @@ wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
 wasi_lib_aliases = $(or $(wasi_aliases_$1),lib$1)
 wasi_aliases_julia := libjulia-internal,libjulia
 wasi_aliases_libc := libc,liblibc
-wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_sdk) $(wasi_driver_inputs)
+wasi_llvm_deps := $(wasi_llvm)
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+# The prefix checker diagnoses missing archives. Track existing archives for relinks.
+wasi_llvm_deps := $(wildcard $(wasi_llvm))
+endif
+wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
 $(error $(wasi_image_error))
 endif
@@ -169,7 +184,7 @@ wasi_rt_headers := $(filter-out $(addprefix $(wasi_src)/,julia.h julia_internal.
 wasi_mode_flags := $(if $(wasi_debug_suffix),DEBUGFLAGS,SHIPFLAGS DISABLE_ASSERTIONS)
 wasi_cxx_mode_flags := $(if $(wasi_debug_suffix),DEBUGFLAGS,SHIPFLAGS CXX_DISABLE_ASSERTION)
 $(wasi_work)/julia.decl: $(wasi_work)/julia.functions $(wasi_declare) $(wasi_src)/Makefile \
-		$(wasi_src)/flisp/Makefile $(wasi_src)/support/Makefile $(wasi_rt_headers)
+		$(wasi_src)/flisp/Makefile $(wasi_src)/support/Makefile $(wasi_rt_headers) | $(WASI_LLVM_PREFIX_CHECK)
 	@set -e; \
 	cd $(wasi_src_build); \
 	flags=$$($(MAKE) -s --no-print-directory $(addprefix print-,LLVM_CFLAGS JCPPFLAGS JCFLAGS $(wasi_mode_flags)) | sed 's/^[^=]*=//' | paste -sd ' '); \
@@ -211,7 +226,7 @@ $(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_runtime) \
 
 # The retained symbol table maps aliases to the linker-selected function types.
 $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
-		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config
+		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config | $(WASI_LLVM_PREFIX_CHECK)
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
 $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
@@ -224,7 +239,14 @@ $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi
 $(wasi_work)/adapters.o $(wasi_work)/libraries.o: $(wasi_work)/%.o: $(wasi_work)/%.c $(wasi_rules)
 	@$(call PRINT_CC,$(CC) $(wasi_generator_flags) -fno-builtin -c $< -o $@)
 
-$(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm | $(build_bindir)
+ifeq ($(WASI_MODE),release)
+wasi_check_locals := $(wasi_contrib)/check-wasm-locals.py
+endif
+$(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm $(wasi_check_locals) | $(build_bindir) $(WASI_LLVM_PREFIX_CHECK)
 	@$(call PRINT_LINK,$(wasi_link) $< -o $@)
+ifeq ($(WASI_MODE),release)
+	$(WASI_PYTHON) $(wasi_check_locals) --nm=$(wasi_nm) $(addprefix --julia=,$(wasi_image)) \
+		$(addprefix --audited=,$(wasi_runtime) $(call wasi_archives,$(wasi_c_packages))) $@
+endif
 
 -include $(addsuffix .d,$(wasi_header_decls))

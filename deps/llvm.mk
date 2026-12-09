@@ -107,11 +107,14 @@ endif
 	echo 1 > $@
 
 LLVM_WASI_INSTALL = \
-	DESTDIR="$2" $$(CMAKE) --install "$1" --component llvm-headers && \
+	DESTDIR="$2" $$(CMAKE) --install "$1" --prefix "$$(build_prefix)" --component llvm-headers && \
 	mkdir -p "$2$$(build_libdir)" && \
-	install -m 644 $(addprefix $1/lib/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))) "$2$$(build_libdir)"
+	install -m 644 $(addprefix $1/lib/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))) "$2$$(build_libdir)" && \
+	sh "$(LLVM_WASI_CHECK)" "$2$$(build_includedir)" "$2$$(build_libdir)" \
+		$(LLVM_VER) $(ARCH)-unknown-wasip1 $(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS)
 
 $(eval $(call staged-install,llvm,$(LLVM_WASI_BUILD),LLVM_WASI_INSTALL,,,))
+$(build_staging)/$(LLVM_WASI_BUILD).tar: $(LLVM_WASI_CHECK)
 
 clean-llvm:
 	rm -rf $(BUILDDIR)/$(LLVM_WASI_BUILD) $(build_staging)/$(LLVM_WASI_BUILD).tar

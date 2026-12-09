@@ -623,6 +623,23 @@ LLVM_WASI_LIBS += LLVMPasses LLVMWebAssemblyCodeGen LLVMWebAssemblyDesc LLVMWebA
 	LLVMFrontendDriver LLVMFrontendDirective LLVMCGData LLVMObjectYAML LLVMSandboxIR
 LLVM_WASI_LIBS := $(sort $(LLVM_WASI_LIBS))
 endif
+LLVM_WASI_CHECK := $(JULIAHOME)/deps/tools/check-wasi-llvm.sh
+WASI_LLVM_INCDIR = $(if $(wasi_llvm_safe_prefix),$(wasi_llvm_safe_prefix)/include,$(build_includedir))
+WASI_LLVM_LIBDIR = $(if $(wasi_llvm_safe_prefix),$(wasi_llvm_safe_prefix)/lib,$(build_libdir))
+ifeq ($(USE_LLVM),1)
+ifneq ($(strip $(WASI_LLVM_PREFIX)),)
+include $(JULIAHOME)/deps/llvm.version
+WASI_LLVM_PREFIX_CHECK := .check-wasi-llvm-prefix
+# Only paths that are safe for Make and the shell can become build inputs.
+wasi_llvm_make_path = $(shell sh $(call shell_escape,$(LLVM_WASI_CHECK)) --make-path \
+	$(call shell_escape,$(WASI_LLVM_PREFIX)))
+.PHONY: $(WASI_LLVM_PREFIX_CHECK)
+$(WASI_LLVM_PREFIX_CHECK):
+	@sh $(call shell_escape,$(LLVM_WASI_CHECK)) --prefix $(call shell_escape,$(WASI_LLVM_PREFIX)) \
+		$(USE_SYSTEM_LLVM) $(LLVM_VER) $(patsubst %-wasip1,%-unknown-wasip1,$(XC_HOST)) \
+		$(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS)
+endif
+endif
 override USE_CROSS_FLISP := 1
 # Host tools use their own configuration and share the target build's jobserver.
 host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \
@@ -801,9 +818,17 @@ ifeq ($(OS), WASI)
 # Every object uses the standard encoding of WebAssembly exception handling and
 # lowers setjmp/longjmp onto it, so that C, C++ and generated code unwind alike.
 # No C or C++ call becomes a tail call: LLVM's wasm sibling-call lowering can pass a by-value argument from the caller's released frame.
-WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
-	-mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
+USE_SYSTEM_WASI_SDK ?= 1
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+WASI_SDK_BUILDDIR := $(BUILDROOT)/deps/wasi-sdk/$(XC_HOST)
+override WASI_SYSROOT := $(WASI_SDK_BUILDDIR)/sysroot
+WASI_SDK_STAMP := $(WASI_SYSROOT)/.complete
+WASI_RESOURCE_DIR := $(WASI_SYSROOT)/lib/clang-resource
+endif
+WASI_EH_FLAGS := -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
 	-fno-optimize-sibling-calls
+WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
+	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS)
 ifneq (,$(filter command override,$(origin CC)))
 override CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
 else

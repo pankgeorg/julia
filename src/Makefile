@@ -99,7 +99,7 @@ ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
 # cache, disassembler, optimization pipeline or passes that run after emission.
 CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
 ifeq ($(WASM_RUNTIME_CODEGEN),1)
-CODEGEN_SRCS += wasm-jit wasm-jit-link pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
+CODEGEN_SRCS += wasm-jit wasm-jit-link wasm-frames pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
 	llvm-alloc-opt llvm-alloc-helpers llvm-remove-addrspaces llvm-remove-ni llvm-julia-licm \
 	llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify $(GC_CODEGEN_SRCS)
 endif
@@ -110,6 +110,10 @@ CODEGEN_SRCS += wasm-limits
 ifneq ($(JULIACODEGEN_JIT),0)
 # Objects emitted for wasm have their frame records sized (aotcompile.cpp).
 CODEGEN_SRCS += wasm-frames
+endif
+# The optimization pipeline puts the polls of compiled loops in (wasm-loop-poll.cpp).
+ifneq ($(filter pipeline,$(CODEGEN_SRCS)),)
+CODEGEN_SRCS += wasm-loop-poll
 endif
 endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
@@ -175,15 +179,14 @@ PUBLIC_HEADERS += $(addprefix $(SRCDIR)/,julia_gcext.h)
 PUBLIC_HEADER_TARGETS := $(addprefix $(build_includedir)/julia/,$(notdir $(PUBLIC_HEADERS)) $(UV_HEADERS))
 
 ifeq ($(USE_LLVM)_$(OS),1_WASI)
-# No llvm-config describes the target's LLVM: deps installs its headers and archives
-# under the build prefix.
-LLVM_LDFLAGS := -L$(build_libdir)
-LLVM_CXXFLAGS := -isystem $(build_includedir) -fno-exceptions -fno-rtti \
+wasi_llvm_safe_prefix := $(wasi_llvm_make_path)
+LLVM_LDFLAGS := -L$(WASI_LLVM_LIBDIR)
+LLVM_CXXFLAGS := -isystem $(WASI_LLVM_INCDIR) -fno-exceptions -fno-rtti \
 	-D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
 ifneq ($(LLVM_ASSERTIONS),1)
 LLVM_CXXFLAGS += -DNDEBUG
 endif
-LLVM_CFLAGS := -isystem $(build_includedir)
+LLVM_CFLAGS := -isystem $(WASI_LLVM_INCDIR)
 else ifneq ($(OS),WASI)
 LLVM_LDFLAGS := $(shell $(LLVM_CONFIG_HOST) --ldflags)
 LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG_HOST) --cxxflags)
@@ -363,7 +366,13 @@ $(BUILDDIR):
 ifneq ($(OS),WASI)
 LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
 else ifeq ($(USE_LLVM),1)
-LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
+LLVM_CONFIG_ABSOLUTE := $(wildcard $(WASI_LLVM_INCDIR)/llvm/Config/llvm-config.h)
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+$(OBJS) $(DOBJS) $(STATIC_OBJS) $(STATIC_DOBJS) \
+	$(CODEGEN_OBJS) $(CODEGEN_DOBJS) $(CODEGEN_STATIC_OBJS) $(CODEGEN_STATIC_DOBJS) \
+	$(BUILDDIR)/jl_codegen_hash.inc $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT) \
+	regenerate-compile_commands: | $(WASI_LLVM_PREFIX_CHECK)
+endif
 endif
 
 # Generate the DTrace header file, while also renaming the macros from
@@ -650,8 +659,9 @@ $(BUILDDIR)/toplevel.o $(BUILDDIR)/toplevel.dbg.obj $(BUILDDIR)/toplevel.static.
 $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BUILDDIR)/ircode.static.dbg.obj: $(SRCDIR)/serialize.h $(SRCDIR)/common_symbols1.inc $(SRCDIR)/common_symbols2.inc
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
 ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
-$(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h
-$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-link.h jitlayers.h aotcompile.h)
+$(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-loop-poll.h
+$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-link.h jitlayers.h aotcompile.h wasm-limits.h)
+$(BUILDDIR)/wasm-frames.static.o $(BUILDDIR)/wasm-frames.static.dbg.obj: $(SRCDIR)/aotcompile.h
 $(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-host.h)
 endif
 $(BUILDDIR)/llvm_api.o $(BUILDDIR)/llvm_api.dbg.obj: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc jitlayers.h llvm-codegen-shared.h objcache.h)
@@ -851,11 +861,16 @@ $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layou
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
 # The emitter's aotcompile also keeps the wasm functions it emits within the limits of wasm
 # engines and sizes their frame records.
-IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o \
-	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o
-$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+# Its optimization pipeline puts the polls of compiled loops in for wasm.
+IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o $(BUILDDIR)/pipeline.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o \
+	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/pipeline.image.o $(BUILDDIR)/wasm-loop-poll.o
+$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/pipeline.image.o $(BUILDDIR)/wasm-loop-poll.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
 $(BUILDDIR)/wasm-limits.o: $(SRCDIR)/wasm-limits.h
 $(BUILDDIR)/wasm-frames.o: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/wasm-loop-poll.o: $(SRCDIR)/wasm-loop-poll.h
+$(BUILDDIR)/pipeline.image.o: $(SRCDIR)/pipeline.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
+		$(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc wasm-loop-poll.h) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
 $(BUILDDIR)/aotcompile.image.o: $(SRCDIR)/aotcompile.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
 		$(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)

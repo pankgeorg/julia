@@ -1,0 +1,26 @@
+{
+ "config": {
+  "module": "/w3-64/file-watch.wasm",
+  "args": [
+   "file-watch",
+   "browser"
+  ],
+  "env": {
+   "PWD": "/tmp",
+   "HOME": "/tmp"
+  },
+  "dirs": [
+   "/tmp"
+  ]
+ },
+ "steps": [
+  {
+   "expect": "ok fs_event_start returned UV_ENOSYS",
+   "timeout": 60
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

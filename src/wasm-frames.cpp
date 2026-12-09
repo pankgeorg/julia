@@ -390,7 +390,8 @@ static void wasm_frame_shape_rest(const object::WasmObjectFile &obj, const wasm:
 // Grows the frame records of M's functions until each linear frame meets the
 // bound above, judging from M compiled to an object, which is left in `obj`.
 Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
-                       function_ref<Error(Module &, SmallVectorImpl<char> &)> emit)
+                       function_ref<Error(Module &, SmallVectorImpl<char> &)> emit,
+                       WasmEngineSteps *steps)
 {
     StringMap<AllocaInst*> records;
     for (auto &F : M) {
@@ -408,6 +409,8 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
     Function *step_ctor = nullptr;
     CallInst *step_call = nullptr;
     for (int round = 0; ; round++) {
+        if (steps)
+            steps->rounds = round + 1;
         auto clone = CloneModule(M);
         obj.clear();
         if (auto error = emit(*clone, obj))
@@ -542,6 +545,13 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
         }
         // The steps do not depend on the records' sizes; they are registered
         // when the module is instantiated, before any of it runs.
+        if (steps) {
+            steps->step = step;
+            steps->step_out = step_out;
+            if (!grown)
+                return Error::success();
+            continue;
+        }
         if (step == 0 && step_out == 0 && !step_ctor)
             return Error::success();
         Type *T_size = DL.getIntPtrType(M.getContext());

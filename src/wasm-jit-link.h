@@ -28,6 +28,8 @@ enum class Status : int32_t {
 struct Symbol {
     uintptr_t address;
     std::optional<llvm::wasm::WasmSignature> signature;
+    // A function whose type is not known here; the engine checks it against the import.
+    bool engine_typed = false;
 };
 struct Symbols {
     unsigned version = SymbolMapVersion;

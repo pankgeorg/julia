@@ -69,6 +69,11 @@ const onOut = (fd, u8) => {
 };
 
 let control;
+const pendingControl = [];
+const sendControl = (method, ...args) => {
+  if (control) control[method](...args);
+  else pendingControl.push([method, args]);
+};
 let terminate = null;
 const exited = new Promise((resolve) => {
   if (where === 'page') {
@@ -76,6 +81,7 @@ const exited = new Promise((resolve) => {
       const s = await boot(kase.config, onOut);
       log(`started in the page: ${JSON.stringify(s.times)}; bundles ${s.bundleBytes} bytes; engine stack ${stackText(s.engineStack)}`);
       control = s.sys;
+      for (const [method, args] of pendingControl.splice(0)) control[method](...args);
       resolve(await s.run.done);
     }).catch((e) => { log(`failed to start: ${errorText(e)}`); resolve(-1); });
   } else {
@@ -124,12 +130,12 @@ for (let i = 0; i < steps.length && ok; i++) {
       await log(`STEP ${i} expect ${JSON.stringify(step.expect)}: FAILED after ${((performance.now() - t) / 1000).toFixed(2)}s${exitCode !== null ? ` (exited ${exitCode})` : ''}`);
     }
   } else if ('send' in step) {
-    control.input(enc.encode(step.send));
+    sendControl('input', enc.encode(step.send));
     await log(`STEP ${i} send ${JSON.stringify(step.send)} (t=${secs()}s)`);
   } else if ('eof' in step) {
-    control.endInput();
+    sendControl('endInput');
   } else if ('interrupt' in step) {
-    control.interrupt();
+    sendControl('interrupt');
     await log(`STEP ${i} interrupt (t=${secs()}s)`);
   } else if ('sleep' in step) {
     await sleep(step.sleep);

@@ -221,8 +221,13 @@ DEP_LIBS := $(filter-out blastrampoline openblas lapack objconv csl lld lmdb \
 	$(DEP_LIBS))
 ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
+else ifneq ($(strip $(WASI_LLVM_PREFIX)),)
+DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 endif
 DEP_LIBS += pureblas
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+DEP_LIBS += wasi-sdk
+endif
 endif
 
 DEP_LIBS_STAGED := $(DEP_LIBS)
@@ -237,6 +242,10 @@ ifeq ($(OS),WASI)
 DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) pureblas
 endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
+ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
+DEP_LIBS_STAGED := $(filter-out wasi-sdk,$(DEP_LIBS_STAGED))
+DEP_LIBS_ALL += wasi-sdk
+endif
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
 DEP_LIBS_ALL := $(filter-out lapack,$(DEP_LIBS_ALL))
@@ -329,5 +338,11 @@ include $(SRCDIR)/libwhich.mk
 include $(SRCDIR)/p7zip.mk
 include $(SRCDIR)/libtracyclient.mk
 include $(SRCDIR)/terminfo.mk
+
+ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
+include $(SRCDIR)/wasi-sdk.mk
+stage: stage-wasi-sdk
+uninstall: uninstall-wasi-sdk
+endif
 
 include $(SRCDIR)/tools/uninstallers.mk

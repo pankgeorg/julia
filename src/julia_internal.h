@@ -1649,6 +1649,10 @@ void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOT
 extern size_t jl_wasm_stack_span;
 // ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)
 extern JL_DLLEXPORT char *jl_wasm_stack_limit;
+// Counted down at each compiled call and loop iteration; jl_wasm_loop_poll
+// takes interrupts and refills it when it goes below zero (signals-wasi.c).
+extern JL_DLLEXPORT int32_t jl_wasm_loop_budget;
+JL_DLLEXPORT void jl_wasm_loop_poll(void);
 STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
 {
     char *lo = (char*)t->ctx.stkbuf;
@@ -1670,6 +1674,8 @@ void jl_wasm_reserve_excstack(jl_task_t *ct);
 #ifdef _OS_WASI_
 int jl_wasi_push_emergency_exception(jl_task_t *ct, jl_value_t *exception,
                                      struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+// Raises InterruptException without allocating, or returns (task.c).
+void jl_wasm_throw_interrupt(jl_task_t *ct);
 #else
 int jl_wasm_push_stack_overflow(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
 #endif
