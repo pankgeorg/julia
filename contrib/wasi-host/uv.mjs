@@ -24,7 +24,8 @@
 // Signals: KILL of the module's own process id is the kernel's raise(), so
 // it never reaches the host's process; KILL of a process group or of every
 // process (pid 0 or less) fails with EPERM. Other targets are the host's
-// (sys.kill): its own children, and with `processes` any other process. SIGNAL sets a signal's disposition: bit 0
+// (sys.kill): its own children, the instances it descends from, and with
+// `processes` any other process. SIGNAL sets a signal's disposition: bit 0
 // caught (delivered as a WAKE event whose value is the signal), bit 1
 // ignored, neither the default. A signal the host's process receives from
 // outside is handed to the kernel while the module catches or ignores it,

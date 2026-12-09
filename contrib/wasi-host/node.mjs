@@ -791,6 +791,10 @@ export function nodeSystem({ self = null, held = [] } = {}) {
   // pids of children that exited and whose status has not been reported
   // yet: a signal to one is accepted and delivers nothing, as to a zombie.
   const zombies = new Set();
+  // Process ids of the instances this one descends from (their hosts'
+  // processes), nearest last: a signal to one is sent to that instance
+  // over the control streams, never to the process.
+  const ancestors = self?.ancestors ?? [];
   // Sends signal signum to `child`: 0 or -errno.
   const signalChild = (child, signum) => {
     if (signum === 0) return 0;
@@ -981,12 +985,37 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         });
         const c = child.stdio[control];
         c.on('error', () => {});
-        c.end(JSON.stringify({ fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`) }));
+        c.end(JSON.stringify({
+          fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`),
+          ancestors: [...ancestors, process.pid],
+        }));
+        // The child's host writes lines: "kill PID N" for signal N to the
+        // instance whose host is PID (this one or an ancestor), and "signal
+        // N" when the default action of signal N ended it.
         report = new Promise((resolve) => {
           let text = '';
+          let ended = 0;
+          const line = (l) => {
+            let m;
+            if ((m = /^kill (\d+) (\d+)$/.exec(l))) {
+              const pid = Number(m[1]), n = Number(m[2]);
+              if (!(n >= 1 && n <= 31)) return;
+              if (pid === process.pid) kernel.receive(n);
+              else if (ancestors.includes(pid)) self.signalAncestor(pid, n);
+            } else if ((m = /^signal (\d+)$/.exec(l))) {
+              ended = Number(m[1]);
+            }
+          };
           c.setEncoding('utf8');
-          c.on('data', (t) => { text += t; });
-          c.once('close', () => resolve(text));
+          c.on('data', (t) => {
+            text += t;
+            let i;
+            while ((i = text.indexOf('\n')) >= 0) {
+              line(text.slice(0, i));
+              text = text.slice(i + 1);
+            }
+          });
+          c.once('close', () => { if (text !== '') line(text); resolve(ended); });
         });
       }
       if (child.pid !== undefined)
@@ -1015,10 +1044,9 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         // in that instance) says so on its control stream before it exits;
         // the stream closes when it has exited.
         const late = setTimeout(raw, REPORT_GRACE_MS);
-        void report.then((text) => {
+        void report.then((n) => {
           clearTimeout(late);
-          const n = /^signal (\d+)$/.exec(text)?.[1];
-          if (n !== undefined && code === 128 + Number(n)) status(0, Number(n));
+          if (n !== 0 && code === 128 + n) status(0, n);
           else raw();
         });
       });
@@ -1109,8 +1137,8 @@ export function nodeSystem({ self = null, held = [] } = {}) {
     },
 
     // Signals another process: never this host's own process or a group.
-    // A child is signalled through its handle; any other process only when
-    // `foreign`.
+    // A child is signalled through its handle; an ancestor instance through
+    // the control streams. Any other process only when `foreign`.
     kill(pid, signum, foreign) {
       if (pid <= 0 || pid === process.pid) return -E.PERM;
       const name = signum === 0 ? 0 : SIGNALS[signum];
@@ -1119,6 +1147,10 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       if (child) return signalChild(child, signum);
       if (zombies.has(pid)) return 0;
       if (!foreign) return -E.PERM;
+      if (ancestors.includes(pid)) {
+        if (signum === 0) return 0;
+        return self.signalAncestor(pid, signum) ? 0 : -E.SRCH;
+      }
       try { process.kill(pid, name); return 0; } catch (e) { return -errnoOf(e); }
     },
 

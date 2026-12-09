@@ -143,6 +143,11 @@ static void child(kid_t* k, const char* mode, const char* arg, int in, int out) 
   kid_start(k, argv, in, out);
 }
 
+static void child2(kid_t* k, const char* mode, const char* arg, const char* arg2) {
+  char* argv[] = { (char*) self, (char*) mode, (char*) arg, (char*) arg2, NULL };
+  kid_start(k, argv, -1, -1);
+}
+
 /* A child sends itself `sig` (default action): it ends by that signal. */
 static void check_self_default(int sig, const char* name) {
   kid_t k;
@@ -208,6 +213,36 @@ static void test_usr1_to_child(void) {
   CHECK_EQ(k.signal, SIGUSR1);
   check_no_inspector(&k);
   OK("SIGUSR1 to a child instance ends it by SIGUSR1; its host's inspector does not start");
+}
+
+/* An instance that a descendant signals ends by that signal, or catches
+ * it. SIGPIPE is the case: the host's process ignores a real one. */
+static void test_ancestors(void) {
+  kid_t k;
+  char arg[8];
+
+  snprintf(arg, sizeof(arg), "%d", SIGPIPE);
+  child(&k, "parent", arg, -1, -1);
+  run_until_done("child signals its parent");
+  CHECK_EQ(k.signal, SIGPIPE);
+  CHECK_EQ(k.status, 0);
+  CHECK(strstr(k.obuf, "child done") == NULL);
+  OK("an instance whose child sends it SIGPIPE (getppid) ends by SIGPIPE");
+
+  child(&k, "grandparent", arg, -1, -1);
+  run_until_done("grandchild signals its grandparent");
+  CHECK_EQ(k.signal, SIGPIPE);
+  CHECK_EQ(k.status, 0);
+  CHECK(strstr(k.obuf, "child done") == NULL);
+  OK("an instance whose grandchild sends it SIGPIPE ends by SIGPIPE");
+
+  snprintf(arg, sizeof(arg), "%d", SIGUSR2);
+  child(&k, "parent", arg, -1, -1);
+  run_until_done("child signals its parent, which catches it");
+  CHECK_EQ(k.signal, 0);
+  CHECK_EQ(k.status, 0);
+  CHECK(strcmp(k.obuf, "caught 12\nchild done\n") == 0);
+  OK("an instance catches a signal its child sends it");
 }
 
 /* A child that has exited and whose exit the module has not taken yet is a
@@ -315,11 +350,23 @@ static void caught_cb(uv_signal_t* h, int signum) {
 
 static void exit_timer_cb(uv_timer_t* t) { exit(5); }
 
+/* Starts `self mode arg [arg2]` with no output to this module, and waits
+ * for it. */
+static void run_child(const char* mode, const char* arg, const char* arg2) {
+  kid_t k;
+  child2(&k, mode, arg, arg2);
+  run_until_done(mode);
+}
+
+static const char* argv2;
+
 static int child_main(const char* mode, const char* arg) {
   static const char line[] = "y\n";
   char buf[64];
 
   setvbuf(stdout, NULL, _IONBF, 0);
+  if (getenv("PWD") != NULL)
+    CHECK(chdir(getenv("PWD")) == 0);
   if (strcmp(mode, "self") == 0) {
     int r = uv_kill(uv_os_getpid(), atoi(arg));
     printf("survived %d\n", r);
@@ -367,6 +414,35 @@ static int child_main(const char* mode, const char* arg) {
     printf("read %s", buf);
     return 0;
   }
+  if (strcmp(mode, "parent") == 0) {
+    uv_signal_t h;
+    CHECK_EQ(uv_signal_init(loop, &h), 0);
+    if (atoi(arg) == SIGUSR2)
+      CHECK_EQ(uv_signal_start_oneshot(&h, caught_cb, SIGUSR2), 0);
+    run_child("kill", "0", arg);
+    if (!uv_is_closing((uv_handle_t*) &h))
+      uv_close((uv_handle_t*) &h, NULL);
+    uv_run(loop, UV_RUN_DEFAULT);
+    printf("child done\n");
+    return 0;
+  }
+  if (strcmp(mode, "grandparent") == 0) {
+    run_child("middle", arg, NULL);
+    printf("child done\n");
+    return 0;
+  }
+  if (strcmp(mode, "middle") == 0) {
+    snprintf(buf, sizeof(buf), "%d", (int) uv_os_getppid());
+    run_child("kill", buf, arg);
+    return 0;
+  }
+  if (strcmp(mode, "kill") == 0) {
+    /* "kill PID SIG": PID 0 is the parent. */
+    uv_pid_t pid = atoi(arg) == 0 ? uv_os_getppid() : atoi(arg);
+    CHECK_EQ(uv_kill(pid, 0), 0);
+    CHECK_EQ(uv_kill(pid, atoi(argv2)), 0);
+    return 0;
+  }
   if (strcmp(mode, "ownpipe") == 0) {
     uv_os_fd_t fds[2];
     if (arg != NULL)
@@ -390,8 +466,10 @@ static int group(const char* name) {
 int main(int argc, char** argv) {
   self = argv[0];
   loop = uv_default_loop();
-  if (argc >= 2 && strcmp(argv[1], "policy") != 0)
+  if (argc >= 2 && strcmp(argv[1], "policy") != 0) {
+    argv2 = argc >= 4 ? argv[3] : NULL;
     return child_main(argv[1], argc >= 3 ? argv[2] : NULL);
+  }
   test_init();
   if (argc >= 2) {
     test_policy(0);
@@ -402,6 +480,8 @@ int main(int argc, char** argv) {
       test_self_signals();
     if (group("usr1"))
       test_usr1_to_child();
+    if (group("ancestors"))
+      test_ancestors();
     if (group("reaped"))
       test_reaped();
     if (group("pipelines"))

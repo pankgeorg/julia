@@ -214,8 +214,10 @@ export class Kernel {
   }
   // Signal `signum` from another process.
   receive(signum) {
+    if (this.closed || this.stopped) return;
     const action = this.action(signum);
     if (action === 'catch') this.onCaught?.(signum);
+    else if (action === 'interrupt') this.interrupt();
     else if (action === 'terminate') this.onTerminate?.(signum);
   }
   action(signum) {
