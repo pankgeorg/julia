@@ -102,8 +102,10 @@ int main(int argc, char **argv)
             mpz_set_d(z, NAN);
         else if (!strcmp(argv[1], "set-inf"))
             mpz_set_d(z, INFINITY);
-        else if (!strcmp(argv[1], "cmp-nan"))
-            mpz_cmp_d(x, NAN);
+        else if (!strcmp(argv[1], "cmp-nan")) {
+            volatile int result = mpz_cmp_d(x, NAN);
+            (void)result;
+        }
         else if (alloc_overflow) {
             mp_size_t limit = sizeof(mp_size_t) == sizeof(int) ? ULONG_MAX / GMP_NUMB_BITS : INT_MAX;
             mpz_realloc(z, limit + 1);

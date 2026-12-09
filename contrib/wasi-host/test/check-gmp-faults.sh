@@ -20,7 +20,7 @@ make -j4 -C "$build/cli" SHELL=/bin/bash wasm-command \
     WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
 
 run_fault() {
-    timeout --foreground 30 "$NODE" "$here/../run.mjs" "$out/julia.wasm" "$1"
+    (cd "$tree/base" && timeout --foreground 30 "$NODE" "$here/../run.mjs" "$out/julia.wasm" "$1")
 }
 for fault in div rem powm invert-failure sqrt root overflow exception set-nan set-inf cmp-nan alloc-overflow; do
     run_fault "$fault"
@@ -32,7 +32,7 @@ for fault in mpfr-assert mpfr-precision; do
     printf '%s\n' "$output"
     [[ $status == 1 && $output == *"before $fault"* && $output == *"unreachable"* ]]
     case $fault in
-        mpfr-assert) [[ $output == *"Assertion failed"* ]] ;;
+        mpfr-assert) [[ $output == *"MPFR assertion failed"* ]] ;;
         mpfr-precision) [[ $output == *"Maximal precision overflow"* ]] ;;
     esac
     echo "ok $fault"
