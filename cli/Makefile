@@ -88,10 +88,10 @@ all: release debug
 ifeq ($(OS),WASI)
 release julia-release: $(EXE_OBJS)
 debug julia-debug: $(EXE_DOBJS)
-ifneq (,$(filter wasm-command wasm-seed check-wasm-seed,$(MAKECMDGOALS)))
+ifneq (,$(filter wasm-command wasm-seed check-wasm-seed wasm-seed-graph check-wasm-seed-graph,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm.mk
 endif
-ifneq (,$(filter wasm-seed check-wasm-seed,$(MAKECMDGOALS)))
+ifneq (,$(filter wasm-seed check-wasm-seed wasm-seed-graph check-wasm-seed-graph,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm-image.mk
 endif
 ifneq (,$(filter check-wasm-sockets,$(MAKECMDGOALS)))
