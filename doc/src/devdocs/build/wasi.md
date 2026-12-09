@@ -316,6 +316,19 @@ through their process handles. When permitted, signals to ancestor module
 instances travel over the loader's control streams. Signals to a process
 group or to all processes are rejected.
 
+With Julia's signal handlers enabled on WASI, unwatched `SIGUSR1` and
+`SIGUSR2` are ignored. Linux Julia uses `SIGUSR1` for a profile peek
+and `SIGUSR2` for internal thread signalling.
+
+Guest file names and symbolic link targets retain their bytes. Managed
+child instances also receive argument and environment bytes. On Linux,
+child processes can start in directories with arbitrary path bytes.
+Native processes launched through Node require UTF-8 executable names,
+arguments and environment entries. Unix socket paths and recursive watch
+roots also require UTF-8. Node can omit recursive events for names that
+are not UTF-8. A recursive event delivered without a filename reports a
+filename encoding error.
+
 For a browser, serve the module and `contrib/wasi-host/` over HTTP with
 `application/wasm` for the module. Use a browser with the same WebAssembly
 features listed above. Import `boot` from `web-run.mjs` in a page or
