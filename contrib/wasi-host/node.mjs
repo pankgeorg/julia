@@ -39,6 +39,25 @@ export const SIGNALS = [
 const signalNumber = (name) => { const i = SIGNALS.indexOf(name); return i > 0 ? i : 0; };
 
 const u8of = (buf) => new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+
+const pause = new Int32Array(new SharedArrayBuffer(4));
+// Writes u8 from `off` to the non-blocking host descriptor fd, blocking the
+// thread while the descriptor would block, as a blocking write does: {off,
+// err}, the bytes written and 0 or the errno that ended the write.
+function writeWaiting(fd, u8, off = 0) {
+  let ms = 0;
+  while (off < u8.length) {
+    try {
+      off += fs.writeSync(fd, u8, off, u8.length - off, null);
+      ms = 0;
+    } catch (e) {
+      if (e.code !== 'EAGAIN') return { off, err: errnoOf(e) };
+      ms = Math.min(ms + 1, 10);
+      Atomics.wait(pause, 0, 0, ms);
+    }
+  }
+  return { off, err: 0 };
+}
 const familyOf = (address, fam) => {
   if (fam === 'IPv6' || fam === 6) return 'inet6';
   if (fam === 'IPv4' || fam === 4) return 'inet';
@@ -448,8 +467,17 @@ class StreamSocket extends Desc {
     if (!all && this.socket.writableLength >= WRITE_CAPACITY) return -E.AGAIN;
     let off = 0;
     // A pipe from a parent instance is written directly while nothing is
-    // queued, so that a writer that never waits sees its reader go away.
+    // queued, so that a writer that never waits sees its reader go away. A
+    // blocking write waits here until the pipe takes all of it, unless
+    // output of non-blocking writes is still queued ahead of it.
     const fd = this.kind === KIND.PIPE && this.socket.writableLength === 0 ? this.socket._handle?.fd : -1;
+    if (Number.isInteger(fd) && fd >= 0 && all) {
+      const r = writeWaiting(fd, u8);
+      if (r.err === 0) return r.off;
+      this.err = r.err;
+      if (r.off > 0) return r.off;
+      return this.err === E.CONNRESET ? -E.PIPE : -this.err;
+    }
     if (Number.isInteger(fd) && fd >= 0) {
       try { off = fs.writeSync(fd, u8, 0, u8.length, null); } catch (e) {
         if (e.code !== 'EAGAIN') {

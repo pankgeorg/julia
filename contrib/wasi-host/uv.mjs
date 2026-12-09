@@ -28,9 +28,9 @@
 // `processes` any other process. SIGNAL sets a signal's disposition: bit 0
 // caught (delivered as a WAKE event whose value is the signal), bit 1
 // ignored, neither the default. A signal the host's process receives from
-// outside is handed to the kernel while the module catches or ignores it,
-// and SIGUSR1 always, since some hosts have their own action for it (Node
-// opens its inspector).
+// outside is handed to the kernel while the module catches or ignores it
+// (SIGPIPE excepted), and SIGUSR1 always, since some hosts have their own
+// action for it (Node opens its inspector).
 
 import { E, POLL, KIND, SIG, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
 import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
@@ -580,7 +580,10 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     [OP.SIGNAL](req) {
       const signum = mem.i32(req), mode = mem.u32(req + 4);
       if (!(signum >= 1 && signum <= 31)) return -E.INVAL;
-      const listen = (mode & 3) !== 0 || signum === SIG.USR1;
+      // SIGPIPE is not taken from the host's process: the host's own write
+      // to a broken pipe raises one there, and the module already gets the
+      // SIGPIPE of that write (wasi.mjs).
+      const listen = ((mode & 3) !== 0 && signum !== SIG.PIPE) || signum === SIG.USR1;
       const r = sys.signal(signum, listen, receive);
       if (r < 0) return r;
       if (mode & 1) k.caught.add(signum); else k.caught.delete(signum);

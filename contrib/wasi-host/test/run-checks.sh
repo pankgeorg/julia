@@ -201,7 +201,7 @@ for W in 32 64; do
   check "wasm$W t14-suspend: waiting imports from both kinds of entry" \
     oks 20 bash -c "timeout 60 '$NODE' '$HERE/suspend-driver.mjs' '$HERE/..' '$WORK/t14-suspend-$W.wasm' fifo 0<> fifo"
   check "wasm$W t15-sockets" oks 8 "$NODE" "$HOST" "$WORK/t15-sockets-$W.wasm"
-  check "wasm$W t17-signals" oks 18 timeout 240 "$NODE" "$HOST" "$WORK/t17-signals-$W.wasm"
+  check "wasm$W t17-signals" oks 21 timeout 240 "$NODE" "$HOST" "$WORK/t17-signals-$W.wasm"
   check "wasm$W t17-signals, confined" oks 2 \
     timeout 30 "$NODE" "$HOST" --dir="$WORK/cwd$W::/work" "$WORK/t17-signals-$W.wasm" policy
   check "wasm$W t18-output" oks 9 timeout 300 "$NODE" "$HOST" "$WORK/t18-output-$W.wasm"

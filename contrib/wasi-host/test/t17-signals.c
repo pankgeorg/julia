@@ -342,6 +342,37 @@ static void test_pipelines(void) {
   OK("instance | instance: the writer ends by SIGPIPE when the reader exits");
 }
 
+/* The reader exits only after the writer has filled the pipe. */
+static void test_blocking_writer(void) {
+  char* spam[] = { (char*) self, "spam", NULL };
+  char* slowread[] = { (char*) self, "readone", "late", NULL };
+  char* slowhead[] = { "sh", "-c", "head -n 1; sleep 1", NULL };
+  kid_t w, r;
+
+  pipeline(spam, slowhead, &w, &r, "instance | head -n 1 that exits later");
+  CHECK(strcmp(r.obuf, "y\n") == 0);
+  CHECK_EQ(r.status, 0);
+  CHECK_EQ(w.signal, SIGPIPE);
+  OK("a blocking writer that never waits, its pipe full, ends by SIGPIPE when the reader exits");
+
+  pipeline(spam, slowread, &w, &r, "instance | instance that exits later");
+  CHECK(strcmp(r.obuf, "read y\n") == 0);
+  CHECK_EQ(w.signal, SIGPIPE);
+  OK("the same between two instances");
+}
+
+static void test_pipe_count(void) {
+  char* head[] = { "head", "-n", "1", NULL };
+  char* catchpipe[] = { (char*) self, "catchpipe", NULL };
+  kid_t w, r;
+
+  pipeline(catchpipe, head, &w, &r, "instance catching SIGPIPE | head -n 1");
+  printf("   (writer: %s)\n", strtok(w.ebuf, "\n"));
+  CHECK_EQ(w.status, 0);
+  CHECK(strcmp(w.ebuf, "failed 2 caught 2") == 0);
+  OK("a watcher gets one SIGPIPE per failed write");
+}
+
 static void test_own_pipe(void) {
   kid_t k;
 
@@ -374,6 +405,12 @@ static void caught_cb(uv_signal_t* h, int signum) {
 }
 
 static void exit_timer_cb(uv_timer_t* t) { exit(5); }
+
+static int pipes_caught;
+
+static void pipe_caught_cb(uv_signal_t* h, int signum) { pipes_caught++; }
+
+static void stop_timer_cb(uv_timer_t* t) { uv_stop(t->loop); }
 
 /* Starts `self mode arg [arg2]` with no output to this module, and waits
  * for it. */
@@ -437,6 +474,28 @@ static int child_main(const char* mode, const char* arg) {
     if (fgets(buf, sizeof(buf), stdin) == NULL)
       return 1;
     printf("read %s", buf);
+    if (arg != NULL)
+      usleep(1000000);
+    return 0;
+  }
+  if (strcmp(mode, "catchpipe") == 0) {
+    uv_signal_t h;
+    uv_timer_t t;
+    int failed = 0;
+    CHECK_EQ(uv_signal_init(loop, &h), 0);
+    CHECK_EQ(uv_signal_start(&h, pipe_caught_cb, SIGPIPE), 0);
+    /* Waiting between writes, so that each reaches the host's pipe. */
+    while (failed < 2) {
+      if (write(1, line, 2) < 0) {
+        CHECK_EQ(errno, EPIPE);
+        failed++;
+      }
+      usleep(1000);
+    }
+    CHECK_EQ(uv_timer_init(loop, &t), 0);
+    CHECK_EQ(uv_timer_start(&t, stop_timer_cb, 300, 0), 0);
+    uv_run(loop, UV_RUN_DEFAULT);
+    fprintf(stderr, "failed %d caught %d\n", failed, pipes_caught);
     return 0;
   }
   if (strcmp(mode, "parent") == 0) {
@@ -511,6 +570,10 @@ int main(int argc, char** argv) {
       test_reaped();
     if (group("pipelines"))
       test_pipelines();
+    if (group("blocking"))
+      test_blocking_writer();
+    if (group("pipecount"))
+      test_pipe_count();
     if (group("ownpipe"))
       test_own_pipe();
   }
