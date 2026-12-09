@@ -50,7 +50,11 @@ export class ExitStatus extends Error {
 // The module ended by the default action of signal `signal`: its status is
 // 128 + signal, as a shell reports a process a signal ended.
 export class Terminated extends ExitStatus {
-  constructor(signal) { super(128 + signal); this.signal = signal; }
+  constructor(signal, force = false) {
+    super(128 + signal);
+    this.signal = signal;
+    this.force = force;
+  }
 }
 
 // Signal numbers as the module's libc defines them (Linux's), 1 to 31.
@@ -216,15 +220,19 @@ export class Kernel {
     if (action === 'interrupt') { if (!this.closed && !this.stopped) this.deliverInterrupt(); return 0; }
     if (action === 'defer') {
       if (this.requestSignalExit(signum)) return 0;
-      throw new Terminated(signum);
+      throw new Terminated(signum, true);
     }
     if (action === 'terminate') throw new Terminated(signum);
     return action === 'stop' ? -E.NOSYS : 0;
   }
   // Signal `signum` from another process.
   receive(signum) {
-    if (this.closed || this.stopped) return;
+    if (this.closed) return;
     const action = this.action(signum);
+    if (this.stopped) {
+      if (action === 'defer') this.onTerminate?.(signum, true);
+      return;
+    }
     if (action === 'catch') this.onCaught?.(signum);
     else if (action === 'interrupt') this.interrupt();
     else if (action === 'defer') {
@@ -342,10 +350,8 @@ export class Kernel {
     return to;
   }
   // Nothing that waits resumes any more; descriptors stay open, so that
-  // output already written can still drain.
+  // output already written can still drain, within the fatal signal's grace.
   stop() {
-    clearTimeout(this.signalExitTimer);
-    this.signalExitTimer = null;
     this.stopped = true;
     this.interruptPending = false;
   }
@@ -353,6 +359,8 @@ export class Kernel {
   // never resumes.
   closeAll() {
     this.stop();
+    clearTimeout(this.signalExitTimer);
+    this.signalExitTimer = null;
     this.closed = true;
     for (const w of this.waiters) w.cancel?.();
     this.waiters = new Set();

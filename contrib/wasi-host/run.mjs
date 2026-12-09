@@ -256,20 +256,31 @@ async function main(argv) {
   delete env.PWD;
   const pwd = guestPath(preopens, realpathSync(process.cwd()));
   if (pwd !== null) env.PWD = pwd;
-  let done;
+  let done, cancelDrain;
   const finished = new Promise((resolve) => { done = resolve; });
+  const forced = new Promise((resolve) => { cancelDrain = resolve; });
   let inst;
   let signal = 0;
   // The run ends: nothing the module waits for resumes it any more, while
   // what it wrote can still drain.
   const finish = (code, signum = 0) => {
-    signal ||= signum;
+    if (inst?.kernel.stopped) return;
+    signal = signum;
     julia.dispose();
     inst?.kernel.stop();
     done(code);
   };
+  const terminate = (signum, force) => {
+    finish(128 + signum, signum);
+    if (force) {
+      quit = true;
+      signal = signum;
+      cancelDrain();
+    }
+  };
   const failed = (error) => {
-    if (error instanceof ExitStatus) return finish(error.code, error.signal);
+    if (error instanceof ExitStatus)
+      return error.signal ? terminate(error.signal, error.force) : finish(error.code);
     if (isStackExhaustion(error))
       process.stderr.write(`host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`);
     else
@@ -303,10 +314,7 @@ async function main(argv) {
       held: controlFd === null ? [] : [controlFd],
       imageKey,
     });
-    inst.kernel.onTerminate = (signum, force) => {
-      quit ||= force === true;
-      finish(128 + signum, signum);
-    };
+    inst.kernel.onTerminate = terminate;
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
@@ -362,10 +370,10 @@ async function main(argv) {
   const code = await finished;
   process.off('beforeExit', deadlock);
   stopInterrupts();
-  if (!quit) await sys.drainOutput();
+  if (!quit) await Promise.race([sys.drainOutput(), forced]);
   inst.dispose();
   if (signal && controlFd !== null) controlLine(controlFd, `signal ${signal}`);
-  return code;
+  return signal ? 128 + signal : code;
 }
 
 const EXIT_GRACE = 1000;

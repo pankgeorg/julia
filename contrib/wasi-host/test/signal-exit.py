@@ -92,6 +92,58 @@ def matrix():
                     yield sender, state, int(signal.SIGINT), exit_on_int, count
 
 
+def check_drain(command, cwd):
+    failed = []
+    for mode in ("timeout", "external repeat", "self repeat"):
+        count = 2 if mode == "self repeat" else 1
+        read_fd, write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            while True:
+                try:
+                    os.write(write_fd, bytes(4096))
+                except BlockingIOError:
+                    break
+            with subprocess.Popen(
+                [*command, "kill", "drain", str(int(signal.SIGTERM)), "1", str(count)],
+                cwd=cwd, stdout=write_fd, stderr=subprocess.PIPE, start_new_session=True,
+            ) as proc:
+                output = b""
+                ready = None
+                sent = False
+                start = time.monotonic()
+                try:
+                    with selectors.DefaultSelector() as streams:
+                        streams.register(proc.stderr, selectors.EVENT_READ)
+                        while time.monotonic() - start < 8:
+                            if not streams.select(0.1):
+                                continue
+                            data = os.read(proc.stderr.fileno(), 4096)
+                            if not data:
+                                break
+                            output += data
+                            if ready is None and b"ready\n" in output:
+                                ready = time.monotonic()
+                            if mode == "external repeat" and b"draining\n" in output and not sent:
+                                proc.send_signal(signal.SIGTERM)
+                                sent = True
+                    proc.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                elapsed = time.monotonic() - ready if ready is not None else -1
+                within_bound = (0.8 <= elapsed < 1.8) if mode == "timeout" else (0 <= elapsed < 0.8)
+                drained = b"draining\n" in output
+                if (proc.returncode == 143 and within_bound and drained == (count == 1)
+                        and (mode != "external repeat" or sent)):
+                    print("ok unread stdout", mode, f"{elapsed:.3f}s")
+                else:
+                    failed.append((mode, proc.returncode, elapsed, output))
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+    return failed
+
+
 def check(command, julia, cwd):
     cases = [
         ("raise", "wait", int(signal.SIGTERM), 1, 1),
@@ -132,6 +184,7 @@ def check(command, julia, cwd):
         else:
             failed.append(row)
     if not julia:
+        failed.extend(check_drain(command, cwd))
         for sender, count in (("raise", 1), ("external", 2)):
             row = run_case(command, (sender, "held", int(signal.SIGTERM), 1, count), cwd)
             elapsed = row["time_after_ready"]

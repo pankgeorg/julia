@@ -202,6 +202,19 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (!strcmp(argv[2], "drain")) {
+        static char payload[32768];
+        static char diagnostics[BUFSIZ];
+        CHECK_EQ(setvbuf(stderr, diagnostics, _IOFBF, sizeof(diagnostics)), 0);
+        CHECK_EQ(write(1, payload, sizeof(payload)), (ssize_t)sizeof(payload));
+        fputs("ready\n", stderr);
+        CHECK_EQ(fflush(stderr), 0);
+        fputs("draining\n", stderr);
+        for (int i = 0; i < count; i++)
+            self_signal(argv[1], sig);
+        jl_wasm_loop_poll();
+        CHECK(!"fatal signal returned");
+    }
     static char line[BUFSIZ];
     CHECK_EQ(setvbuf(stdout, line, _IOFBF, sizeof(line)), 0);
     if (!strcmp(argv[2], "read"))
