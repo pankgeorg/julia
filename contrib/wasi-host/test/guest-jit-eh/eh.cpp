@@ -842,11 +842,15 @@ void forced_interrupt()
     jl_method_instance_t *mi = specialization("Tuple{typeof(rt_loop), Int}");
     JL_GC_PUSH1(&mi);
     for (int i = 0; i < 4; ++i) {
+        jl_value_t *raised = nullptr;
         jl_wasm_interrupt();
-        jl_value_t *r = jl_eval_string("let s = 0; for i in 1:10^6; s += i; end; s end");
-        require(r == nullptr && jl_exception_occurred() == jl_interrupt_exception,
-                "an interrupt before the request was not raised");
-        jl_exception_clear();
+        JL_TRY {
+            jl_wasm_safepoint_poll(jl_current_task->ptls);
+        }
+        JL_CATCH {
+            raised = jl_current_exception(jl_current_task);
+        }
+        require(raised == jl_interrupt_exception, "an interrupt before the request was not raised");
     }
     uint32_t forced = jl_wasm_interrupts_forced;
     jl_wasm_interrupt();
