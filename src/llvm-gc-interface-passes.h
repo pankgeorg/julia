@@ -13,6 +13,7 @@
 
 #include <llvm/ADT/Statistic.h>
 #include <llvm/ADT/BitVector.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SparseBitVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SetVector.h>
@@ -312,8 +313,9 @@ struct State {
     // The set of values that are kept alive by the callee.
     SmallVector<SmallVector<int, 0>> CalleeRoots;
     // We don't bother doing liveness on Allocas that were not mem2reg'ed.
-    // they just get directly sunk into the root array.
-    DenseMap<AllocaInst *, unsigned> ArrayAllocas;
+    // they just get directly sunk into the root array, in insertion order so
+    // that the frame layout does not depend on addresses.
+    MapVector<AllocaInst *, unsigned> ArrayAllocas;
     DenseMap<AllocaInst *, AllocaInst *> ShadowAllocas;
     SmallVector<std::pair<StoreInst *, unsigned>, 0> TrackedStores;
     State(Function &F) : F(&F), DT(nullptr), MaxPtrNumber(-1), MaxSafepointNumber(-1) {}
