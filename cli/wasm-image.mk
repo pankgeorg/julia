@@ -145,8 +145,8 @@ $(addprefix $(call wasi_stage_dir,0)/.guest/,stage.a stage.ji): private export J
 else
 .PHONY: check-wasm-seed-reproducible
 ifeq ($(JULIACODEGEN),LLVM)
-check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compiler
 ifeq (,$(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS)))))
+check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compiler
 	+@set -eu; \
 	dir=$$(mktemp -d "$(BUILDROOT)/seed-repro.XXXXXX"); \
 	trap 'rm -rf -- "$$dir"' EXIT; \
@@ -165,6 +165,7 @@ ifeq (,$(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS)))))
 	done; \
 	printf '%s\n' 'WASI seed artifacts match byte for byte'
 else
+check-wasm-seed-reproducible:
 	@echo 'Rebuild and compare three fresh WASI seed stages'
 endif
 else
