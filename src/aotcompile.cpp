@@ -59,6 +59,11 @@ using namespace llvm;
 #if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
 #include "wasm-limits.h"
 #endif
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Object/Wasm.h>
+#endif
 #include "processor.h"
 
 #ifdef _OS_WINDOWS_
@@ -903,6 +908,77 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
 }
 
+#ifdef _OS_WASI_
+static std::string wasm_image_signature(jl_method_instance_t *mi)
+{
+    alignas(8) ios_t signature;
+    ios_mem(&signature, 0);
+    jl_static_show((JL_STREAM *)&signature, mi->specTypes);
+    std::string result(signature.buf, signature.size);
+    ios_close(&signature);
+    return result;
+}
+
+static bool wasm_image_method_has_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    auto *mi = jl_get_ci_mi(ci);
+    return ci->owner == jl_nothing && jl_is_method(mi->def.method) &&
+        !mi->def.method->is_for_opaque_closure && mi->def.method->source &&
+        mi->def.method->source != jl_nothing;
+}
+
+static bool wasm_image_method_is_interpretable(jl_method_instance_t *mi) JL_CANSAFEPOINT
+{
+    auto *m = mi->def.method;
+    auto *src = jl_is_code_info(m->source) ? (jl_code_info_t*)m->source : jl_uncompress_ir(m, nullptr, m->source);
+    JL_GC_PUSH1(&src);
+    const bool interpretable = !jl_code_requires_compiler(src, 0);
+    JL_GC_POP();
+    return interpretable;
+}
+
+// Leaves codeinst, just emitted, without code if the image emitter asked for
+// one of its functions by name: a reproducible producer gives every function
+// the same name on every run, so the names of an earlier run identify the
+// method. Both of its entry points go, and every requested name they have is
+// taken from `requested`. Its callers in the image reach it through jl_invoke
+// (aot_link_output), and it runs as dispatch finds it without code: from its
+// method's template if that has code, else interpreted. Returns the omission's
+// record, "symbol<TAB>name<TAB>signature".
+static std::string wasm_image_omit(jl_codegen_output_t &out, jl_code_instance_t *codeinst,
+                                   StringSet<> &requested) JL_CANSAFEPOINT
+{
+    auto it = out.ci_funcs.find(codeinst);
+    if (it == out.ci_funcs.end())
+        return {};
+    SmallSetVector<Function*, 2> emitted;
+    for (Function *F : {it->second.invoke, it->second.specptr})
+        if (F)
+            emitted.insert(F);
+    std::string symbol;
+    for (Function *F : emitted) {
+        if (requested.erase(F->getName()) && symbol.empty())
+            symbol = F->getName().str();
+    }
+    if (symbol.empty())
+        return {};
+    if (!wasm_image_method_has_source(codeinst))
+        jl_errorf("cannot leave %s without code: its method has no source", symbol.c_str());
+    auto *mi = jl_get_ci_mi(codeinst);
+    if (!wasm_image_method_is_interpretable(mi))
+        jl_errorf("cannot leave %s without code: its method requires the compiler", symbol.c_str());
+    out.ci_funcs.erase(it);
+    for (Function *F : emitted)
+        F->deleteBody();
+    for (Function *F : emitted)
+        if (!F->use_empty())
+            jl_errorf("cannot leave %s without code: it is referenced", symbol.c_str());
+    for (Function *F : emitted)
+        F->eraseFromParent();
+    return symbol + "\t" + jl_symbol_name(mi->def.method->name) + "\t" + wasm_image_signature(mi);
+}
+#endif
+
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
                                       const jl_cgparams_t *cgparams,
                                       int external_linkage) JL_CANSAFEPOINT
@@ -921,6 +997,27 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
     bool safepoint_on_entry = out.safepoint_on_entry;
     JL_GC_PUSH3(&out.temporary_roots, &method_roots.list, &method_roots.keyset);
+#ifdef _OS_WASI_
+    // The image emitter's request: one symbol per line in OUTPUT.omissions.
+    StringSet<> omission_request;
+    std::string omission_records;
+    SmallPtrSet<jl_code_instance_t*, 4> omitted;
+    if (out.TargetTriple.isOSWASI() && !external_linkage && jl_options.outputunoptbc) {
+        auto path = Twine(jl_options.outputunoptbc) + ".omissions";
+        auto file = MemoryBuffer::getFile(path.str());
+        if (file) {
+            SmallVector<StringRef, 4> lines;
+            (*file)->getBuffer().split(lines, '\n', -1, false);
+            for (StringRef line : lines)
+                omission_request.insert(line.trim());
+        }
+        else if (file.getError() != std::errc::no_such_file_or_directory) {
+            jl_errorf("cannot read %s: %s", path.str().c_str(), file.getError().message().c_str());
+        }
+    }
+    if (!omission_request.empty() && (jl_options.strip_ir || jl_options.trim))
+        jl_error("cannot leave image methods without code when their source is stripped");
+#endif
     size_t i, l;
     for (i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
         // each item in this list is either a CodeInstance followed by a CodeInfo indicating something
@@ -943,10 +1040,24 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                 out.safepoint_on_entry = false; // ensure we don't block ExpandAtomicModifyPass from inlining this code if applicable
             if (out.ci_funcs.contains(codeinst))
                 continue;       // TODO: make this an error
+#ifdef _OS_WASI_
+            if (omitted.contains(codeinst))
+                continue;
+#endif
             if (!(out.params->force_emit_all) && jl_atomic_load_relaxed(&codeinst->invoke) == jl_fptr_const_return_addr)
                 out.ci_funcs[codeinst] = {JL_INVOKE_CONST};
             else
                 jl_emit_codeinst(out, codeinst, src);
+#ifdef _OS_WASI_
+            if (!omission_request.empty()) {
+                JL_GC_PROMISE_ROOTED(codeinst);
+                auto record = wasm_image_omit(out, codeinst, omission_request);
+                if (!record.empty()) {
+                    omission_records += record + "\n";
+                    omitted.insert(codeinst);
+                }
+            }
+#endif
             out.safepoint_on_entry = safepoint_on_entry;
             JL_GC_PROMISE_ROOTED(codeinst);
             record_method_roots(method_roots, jl_get_ci_mi(codeinst));
@@ -961,11 +1072,37 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
         }
     }
 
+#ifdef _OS_WASI_
+    if (!omission_request.empty()) {
+        std::string names;
+        for (auto &entry : omission_request)
+            names += (names.empty() ? "" : ", ") + entry.getKey().str();
+        jl_errorf("cannot leave without code functions that are no entry point of the image's code instances: %s",
+                  names.c_str());
+    }
+    if (!omission_records.empty())
+        out.get_module().addModuleFlag(Module::Error, jl_wasm_image_omissions_flag,
+                                       MDString::get(out.get_context(), omission_records));
+#endif
+#ifdef _OS_WASI_
+    // An omitted code instance is not emitted again for inlining, so the calls
+    // to it are linked to jl_invoke.
+    emit_always_inline(out, [&](jl_code_instance_t *ci) {
+        return omitted.contains(ci) ? nullptr : ci_infos.lookup(ci);
+    });
+#else
     emit_always_inline(out,
                        [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
+#endif
     emit_llvmcall_modules(out);
     // finally, make sure all referenced methods get fixed up, particularly if the user declined to compile them
     aot_link_output(out);
+#ifdef _OS_WASI_
+    for (jl_code_instance_t *ci : omitted)
+        if (out.ci_funcs.contains(ci))
+            jl_errorf("an image method left without code has code: %s",
+                      jl_symbol_name(jl_get_ci_mi(ci)->def.method->name));
+#endif
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots);
@@ -1625,11 +1762,97 @@ static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
 }
 #endif
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+// The state of a function shrink_wasm_bodies changes: its record, the next
+// alternative to try, and the last applied and the body it was applied to.
+struct WasmShrinkState {
+    size_t index;
+    unsigned next = 0;
+    unsigned last = JL_WASM_SHRINK_COUNT;
+    uint64_t applied_at = 0;
+};
+
+// Applies to each function of M whose body in `obj` is over `bodies.limit`
+// the first alternative of jl_wasm_shrink_function, from the one it reached,
+// that changes it. Outlining and splitting are applied again while the last
+// application made the body smaller, and M changes at most
+// JL_WASM_SHRINK_ROUNDS times. A function outlined from another is recorded
+// with that one. Returns whether M changed.
+static bool shrink_wasm_bodies(Module &M, const object::WasmObjectFile &obj, WasmBodyLimit &bodies,
+                               StringMap<WasmShrinkState> &state)
+{
+    StringMap<std::pair<uint64_t, uint64_t>> measured; // body bytes, locals with parameters
+    for (const auto &fn : obj.functions()) {
+        uint64_t locals = obj.types()[fn.SigIndex].Params.size();
+        for (const auto &l : fn.Locals)
+            locals += l.Count;
+        measured[fn.SymbolName] = {jl_wasm_function_body_size(fn), locals};
+    }
+    for (auto &record : bodies.records) {
+        record.final_size = measured.lookup(record.symbol).first;
+        record.largest_helper = 0;
+        record.locals = 0;
+    }
+    for (auto &[name, st] : state) {
+        auto &record = bodies.records[st.index];
+        auto [size, locals] = measured.lookup(name);
+        if (name != record.symbol)
+            record.largest_helper = std::max(record.largest_helper, size);
+        record.locals = std::max(record.locals, locals);
+    }
+    if (bodies.rounds >= JL_WASM_SHRINK_ROUNDS)
+        return false;
+    bool changed = false;
+    for (const auto &fn : obj.functions()) {
+        uint64_t size = jl_wasm_function_body_size(fn);
+        if (size <= bodies.limit)
+            continue;
+        Function *F = M.getFunction(fn.SymbolName);
+        if (!F || F->isDeclaration())
+            continue;
+        auto [it, inserted] = state.try_emplace(fn.SymbolName, WasmShrinkState{bodies.records.size()});
+        if (inserted) {
+            WasmBodyRecord record;
+            record.symbol = fn.SymbolName.str();
+            record.size = record.final_size = size;
+            bodies.records.push_back(std::move(record));
+        }
+        auto &st = it->second;
+        if (st.last == st.next && st.applied_at && size >= st.applied_at)
+            st.next++;
+        for (; st.next < JL_WASM_SHRINK_COUNT; st.next++) {
+            if (!(bodies.alternatives & (1u << st.next)))
+                continue;
+            SmallVector<Function*, 4> helpers;
+            if (!jl_wasm_shrink_function(*F, st.next, size, bodies.limit, helpers))
+                continue;
+            auto &record = bodies.records[st.index];
+            record.tried.push_back(jl_wasm_shrink_name(st.next));
+            record.helpers += helpers.size();
+            for (Function *G : helpers)
+                state.try_emplace(G->getName(), WasmShrinkState{st.index});
+            st.last = st.next;
+            st.applied_at = size;
+            if (st.next == JL_WASM_SHRINK_MINSIZE)
+                st.next++;
+            changed = true;
+            break;
+        }
+    }
+    bodies.rounds += changed;
+    return changed;
+}
+#endif
+
 // Perform the actual optimization and emission of the output files.
 // Unoptimized bitcode needs no target machine: SourceTM is null when that is the only output.
 static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp, ShardTimers &timers,
         bool unopt, bool opt, bool obj, bool asm_, int optlevel,
-        const OptimizationOptions &options, bool standalone) {
+        const OptimizationOptions &options, bool standalone
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        , WasmBodyLimit *bodies = nullptr
+#endif
+        ) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
     if (unopt) {
@@ -1742,9 +1965,13 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
     if (M.getTargetTriple().isWasm()) {
         timers.obj.startTimer();
         SmallVector<char, 0> sized_obj;
+        StringMap<WasmShrinkState> shrink_state;
+        auto shrink = [&](Module &C, const object::WasmObjectFile &o) {
+            return shrink_wasm_bodies(C, o, *bodies, shrink_state);
+        };
         if (auto error = size_wasm_frames(M, sized_obj, [&](Module &C, SmallVectorImpl<char> &buf) {
                 return emit_native(C, *TM, buf, false, standalone);
-            }))
+            }, nullptr, bodies ? function_ref<bool(Module &, const object::WasmObjectFile &)>(shrink) : nullptr))
             return std::move(error);
         if (obj)
             out.obj = std::move(sized_obj);
@@ -1797,6 +2024,16 @@ Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
     return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
                            OptimizationOptions::defaults(true, true), true);
 }
+
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
+                                    bool bitcode, bool object, bool assembly, WasmBodyLimit &bodies)
+{
+    ShardTimers timers;
+    return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
+                           OptimizationOptions::defaults(true, true), true, &bodies);
+}
+#endif
 
 // serialize module to bitcode
 static auto serializeModule(const Module &M) {
