@@ -845,12 +845,10 @@ static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const
             jl_type_error("ccall", (jl_value_t*)jl_voidpointer_type, target);
         void *f = jl_unbox_voidpointer(target);
         if (f == NULL)
-            jl_error("ccall: null function pointer");
-        *sig = jl_linked_function_signature(f);
+            jl_throw(jl_undefref_exception);
+        *sig = jl_wasm_function_signature(f);
         if (*sig == NULL)
-            *sig = jl_ffi_callback_signature(f);
-        if (*sig == NULL)
-            jl_errorf("ccall in interpreted code: the function pointer %p is not a function of a linked library, so the call cannot be checked", f);
+            jl_errorf("ccall in interpreted code: the function pointer %p is not a function of a linked library, a callback or a @cfunction, so the call cannot be checked", f);
         return f;
     }
     jl_value_t *lib_val = jl_is_tuple(target) && jl_nfields(target) == 2 ? jl_fieldref_noalloc(target, 1) : NULL;
@@ -878,7 +876,7 @@ static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const
     if (info.signature == NULL)
         jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked", name);
     if (info.address == NULL)
-        jl_error("ccall: null function pointer");
+        jl_throw(jl_undefref_exception);
     *sig = info.signature;
     return info.address;
 #else
@@ -908,20 +906,97 @@ JL_DLLEXPORT int jl_wasm_ccall_type_matches(const char *signature, const char *c
     return n == m && strncmp(signature, call, n) == 0;
 }
 
-// Called by code compiled at run time before it calls the function pointer `f`
-// with the wasm type `call`: `f` must be a function of a linked library or a
-// callback of that type, since a call of another type traps.
-JL_DLLEXPORT void jl_wasm_ccall_check(void *f, const char *call)
+// The @cfunction wrappers of generated code, with their wasm types
+// (jl_wasm_register_function). Table slots are never reused, so an entry stays
+// true for the life of the module.
+static htable_t jl_wasm_registered;
+static uv_mutex_t jl_wasm_registered_lock;
+static int jl_wasm_registered_init;
+
+JL_DLLEXPORT void jl_wasm_register_function(void *f, const char *sig) JL_NOTSAFEPOINT
 {
-    if (f == NULL)
-        jl_error("ccall: null function pointer");
+    if (!jl_wasm_registered_init) {
+        uv_mutex_init(&jl_wasm_registered_lock);
+        htable_new(&jl_wasm_registered, 0);
+        jl_wasm_registered_init = 1;
+    }
+    uv_mutex_lock(&jl_wasm_registered_lock);
+    void **bp = ptrhash_bp(&jl_wasm_registered, f);
+    if (*bp == HT_NOTFOUND)
+        *bp = strdup(sig);
+    uv_mutex_unlock(&jl_wasm_registered_lock);
+}
+
+// The wasm type of the function at `f`: a function of a linked library, a
+// callback of the pools or a registered @cfunction wrapper; NULL for another.
+const char *jl_wasm_function_signature(void *f) JL_NOTSAFEPOINT
+{
     const char *sig = jl_linked_function_signature(f);
     if (sig == NULL)
         sig = jl_ffi_callback_signature(f);
+    if (sig == NULL && jl_wasm_registered_init) {
+        uv_mutex_lock(&jl_wasm_registered_lock);
+        void *v = ptrhash_get(&jl_wasm_registered, f);
+        uv_mutex_unlock(&jl_wasm_registered_lock);
+        sig = v == HT_NOTFOUND ? NULL : (const char*)v;
+    }
+    return sig;
+}
+
+// The callees already checked, by callee and call type: a call type is a string
+// of the code that checks it, and the result for the pair does not change.
+#define JL_WASM_CHECKED 256
+static struct { void *f; const char *call; int mode; } jl_wasm_checked[JL_WASM_CHECKED];
+
+// Called before a call of the function `f`, named `name` (NULL for a pointer),
+// with the wasm type `call` (wasm_call_type in src/ccall.cpp): `f` must be a
+// function whose wasm type is known (jl_wasm_function_signature) and the
+// call's, since a call of another type traps. If `drops` (the call has no
+// result) and `f` has the call's parameters and a scalar result, returns the
+// letter of that result, with which the caller calls `f` and drops the result;
+// otherwise 0.
+JL_DLLEXPORT int jl_wasm_ccall_check(void *f, const char *call, int drops, const char *name)
+{
+    if (f == NULL)
+        jl_throw(jl_undefref_exception);
+    uintptr_t h = ((uintptr_t)f * 0x9E3779B1u) ^ ((uintptr_t)call >> 3);
+    size_t slot = (h ^ (h >> 16)) % JL_WASM_CHECKED;
+    if (jl_wasm_checked[slot].f == f && jl_wasm_checked[slot].call == call)
+        return jl_wasm_checked[slot].mode;
+    const char *sig = jl_wasm_function_signature(f);
+    if (sig == NULL && name != NULL) {
+        // As when the code generator finds the name (wasm_ccall_type in
+        // src/ccall.cpp): a function whose wasm type is not recorded is called
+        // as declared.
+        jl_static_symbol_info_t info;
+        if (jl_static_symbol_find(NULL, name, &info) && info.address == f) {
+            if (!info.is_function)
+                jl_errorf("ccall: %s is data, not a function", name);
+            return 0;
+        }
+        jl_errorf("ccall: the wasm type of %s is not known, so the call cannot be checked", name);
+    }
     if (sig == NULL)
-        jl_errorf("ccall: the function pointer %p is not a function of a linked library or a callback, so the call cannot be checked", f);
-    if (!jl_wasm_ccall_type_matches(sig, call))
-        jl_errorf("ccall: the function pointer %p has the wasm type %s, the call has %s", f, sig, call);
+        jl_errorf("ccall: the function pointer %p is not a function of a linked library, a callback or a @cfunction, so the call cannot be checked", f);
+    int mode = 0;
+    if (!jl_wasm_ccall_type_matches(sig, call)) {
+        size_t n = strlen(sig);
+        if (drops && call[0] == 'v' && n > 0 && strchr("ijfd", sig[0]) != NULL && sig[n - 1] != '.') {
+            char *alt = (char*)alloca(n + 1);
+            memcpy(alt, sig, n + 1);
+            alt[0] = 'v';
+            if (jl_wasm_ccall_type_matches(alt, call))
+                mode = sig[0];
+        }
+        if (mode == 0 && name != NULL)
+            jl_errorf("ccall: %s has the wasm type %s, the call has %s", name, sig, call);
+        if (mode == 0)
+            jl_errorf("ccall: the function pointer %p has the wasm type %s, the call has %s", f, sig, call);
+    }
+    jl_wasm_checked[slot].f = f;
+    jl_wasm_checked[slot].call = call;
+    jl_wasm_checked[slot].mode = mode;
+    return mode;
 }
 #endif
 
