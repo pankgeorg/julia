@@ -99,7 +99,7 @@ ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
 # cache, disassembler, optimization pipeline or passes that run after emission.
 CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
 ifeq ($(WASM_RUNTIME_CODEGEN),1)
-CODEGEN_SRCS += wasm-jit wasm-jit-link pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
+CODEGEN_SRCS += wasm-jit wasm-jit-link wasm-frames pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
 	llvm-alloc-opt llvm-alloc-helpers llvm-remove-addrspaces llvm-remove-ni llvm-julia-licm \
 	llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify $(GC_CODEGEN_SRCS)
 endif
@@ -660,7 +660,8 @@ $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BU
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
 ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
 $(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-loop-poll.h
-$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-link.h jitlayers.h aotcompile.h)
+$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-link.h jitlayers.h aotcompile.h wasm-limits.h)
+$(BUILDDIR)/wasm-frames.static.o $(BUILDDIR)/wasm-frames.static.dbg.obj: $(SRCDIR)/aotcompile.h
 $(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-host.h)
 endif
 $(BUILDDIR)/llvm_api.o $(BUILDDIR)/llvm_api.dbg.obj: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc jitlayers.h llvm-codegen-shared.h objcache.h)
