@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -20,9 +20,11 @@ set -u
 LIBUV_TESTS=0
 SPAWN_FDS_ONLY=0
 FS_ONLY=0
+CHILD_OUTPUT_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
 if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
 if [ "${1:-}" = "--fs" ]; then FS_ONLY=1; shift; fi
+if [ "${1:-}" = "--child-output" ]; then CHILD_OUTPUT_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -60,7 +62,7 @@ mapping_exit_conflict() {
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
 
-if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ]; then
+if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ] && [ "$CHILD_OUTPUT_ONLY" = 0 ]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
     oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
 fi
@@ -72,6 +74,16 @@ for W in 32 64; do
   lib=LIBUV$W; lib=${!lib}
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W"
+  if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ]; then
+    t=child-output
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
+        -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+      check "wasm$W $t" oks 49 timeout 150 "$NODE" "$HOST" "$WORK/$t-$W.wasm"
+    else
+      failed+=("build $t-$W")
+    fi
+  fi
+  if [ "$CHILD_OUTPUT_ONLY" = 1 ]; then continue; fi
   if [ "$SPAWN_FDS_ONLY" = 0 ]; then
     tree=$(cd "$HERE/../../.." && pwd)
     rm -f mapping.bin mapping-alias.bin replacement.bin
