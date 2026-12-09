@@ -13,9 +13,9 @@
 
 #include <llvm/ADT/Statistic.h>
 #include <llvm/ADT/BitVector.h>
-#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SparseBitVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SmallSet.h>
