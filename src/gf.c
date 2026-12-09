@@ -4485,6 +4485,25 @@ jl_code_instance_t *jl_method_compiled(jl_method_instance_t *mi, size_t world) J
     return codeinst;
 }
 
+#ifdef _OS_WASI_
+// the entry of `mi` valid in `world` that runs code compiled for it: not one run by the
+// interpreter or waiting for its code
+static jl_code_instance_t *jl_method_compiled_code(jl_method_instance_t *mi, size_t world) JL_NOTSAFEPOINT
+{
+    jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
+    for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
+        if (codeinst->owner != jl_nothing)
+            continue;
+        if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
+            jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
+            if (invoke != NULL && invoke != jl_fptr_interpret_call_addr && invoke != jl_fptr_wait_for_compiled_addr)
+                return codeinst;
+        }
+    }
+    return NULL;
+}
+#endif
+
 jl_mutex_t precomp_statement_out_lock;
 
 _Atomic(uint8_t) jl_force_trace_compile_timing_enabled = 0;
@@ -4845,11 +4864,14 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (compile_option == JL_OPTIONS_COMPILE_OFF ||
             compile_option == JL_OPTIONS_COMPILE_MIN ||
             def->source == jl_nothing) {
+#ifdef _OS_WASI_
             // the code compiled for the compilable specialization of this signature, if
-            // any, as inference finds it when compilation is enabled
+            // any, as inference finds it when compilation is enabled: an image written
+            // without a JIT holds compiled specializations whose dispatch entries were not
+            // recorded (jl_drop_template_dispatch)
             jl_method_instance_t *cmi = jl_normalize_to_compilable_mi(mi);
             if (cmi != mi) {
-                codeinst = jl_method_compiled(cmi, world);
+                codeinst = jl_method_compiled_code(cmi, world);
                 if (codeinst) {
                     if (need_copy_to_mi_cache(mi->sparam_vals, cmi, cause)) {
                         codeinst = copy_to_mi_cache(mi, codeinst);
@@ -4862,6 +4884,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                     return codeinst;
                 }
             }
+#endif
             // copy fptr from the template method definition, if present
             jl_method_instance_t *unspec = jl_atomic_load_relaxed(&def->unspecialized);
             if (unspec) {
