@@ -143,12 +143,16 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_mapping))): fixture_link
 fixture_uv_test_flags := -I$(fixture_uv)/test -w -include $(fixture_src)/libuv-test-wasi.h
 $(fixture_dir)/obj/libuv-tests.o: fixture_flags := $(fixture_uv_test_flags)
 fixture_uv_test_names := $(notdir $(basename $(wildcard $(fixture_uv)/test/test-*.c)))
-wasm-fixture-libuv-test-objects: $(fixture_inputs) $(fixture_uv)/source-patched \
-	$(addprefix $(fixture_dir)/obj/,$(addsuffix .result,$(fixture_uv_test_names)))
+fixture_uv_results := $(addprefix $(fixture_dir)/obj/,$(addsuffix .result,$(fixture_uv_test_names)))
+# An empty result records a compiled test whose object is next to it.
+fixture_uv_lost := $(foreach r,$(wildcard $(fixture_uv_results)),$(if $(file <$r),,$(if $(wildcard $(r:.result=.o)),,$r)))
+$(fixture_uv_lost): wasm-link-config-force
+wasm-fixture-libuv-test-objects: $(fixture_inputs) $(fixture_uv)/source-patched $(fixture_uv_results)
 $(fixture_dir)/obj/test-%.result: $(fixture_uv)/test/test-%.c $(fixture_dir)/config $(fixture_rules) \
-		$(fixture_inputs) $(fixture_src)/libuv-test-wasi.h $(fixture_uv)/source-patched
+		$(fixture_inputs) $(fixture_src)/libuv-test-wasi.h $(wildcard $(fixture_uv)/test/*.h) $(fixture_uv)/source-patched
 	@mkdir -p "$(@D)"
-	@if $(CC) $(fixture_cflags) $(fixture_uv_test_flags) -c "$<" -o "$(@:.result=.o)" 2>"$@.tmp"; then \
+	@if $(CC) $(fixture_cflags) $(fixture_uv_test_flags) -MMD -MP -MF "$(@:.result=.d)" -MT "$@" \
+			-c "$<" -o "$(@:.result=.o)" 2>"$@.tmp"; then \
 		: > "$@"; \
 	else \
 		rm -f "$(@:.result=.o)"; \
