@@ -115,9 +115,12 @@ for mode in "${modes[@]}"; do
             "$node" "${flags[@]}" "$here/host.mjs" "$wasm" stack
         done
     elif [[ $mode == eh* ]]; then
-        # The exceptions fixture (guest-jit-eh) runs on the image with compiled code.
-        echo "== $mode, width $width"
-        "$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
+        # The exceptions fixture (guest-jit-eh) runs on the image with compiled code;
+        # ENGINE_STACK_KIB sets the engine stack it runs with and is told about.
+        kib=${ENGINE_STACK_KIB:-8192}
+        echo "== $mode, width $width, engine stack $kib KiB"
+        ENGINE_STACK_KIB=$kib "$node" --stack-size="$kib" --wasm-stack-switching-stack-size="$kib" \
+            "$here/../guest-jit-eh/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
     elif [[ $mode == image ]]; then
         echo "== $mode, width $width"
         "$node" "${stack[@]}" "$here/host.mjs" "$out/worlds-image-$width.wasm" "$mode"

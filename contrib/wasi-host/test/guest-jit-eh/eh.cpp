@@ -604,6 +604,67 @@ extern "C" __attribute__((export_name("eh_interrupt_armed"))) int32_t eh_interru
     return interrupt_armed;
 }
 
+namespace {
+// The linear stack a call takes, by painting the free part of the running task's stack and
+// finding the lowest word the call changed.
+constexpr uint32_t Paint = 0xa5c3e1f7u;
+
+uintptr_t stack_low()
+{
+    jl_task_t *ct = jl_current_task;
+    require(ct->ctx.stkbuf != nullptr, "the task has no stack buffer");
+    return reinterpret_cast<uintptr_t>(ct->ctx.stkbuf);
+}
+
+__attribute__((noinline)) void paint()
+{
+    uintptr_t low = (stack_low() + 15) & ~uintptr_t(15);
+    auto *p = reinterpret_cast<volatile uint32_t *>(low);
+    auto *end = reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(__stack_pointer) - 1024);
+    while (p < end)
+        *p++ = Paint;
+}
+
+size_t used_since(uintptr_t sp)
+{
+    uintptr_t low = (stack_low() + 15) & ~uintptr_t(15);
+    auto *p = reinterpret_cast<volatile uint32_t *>(low);
+    while (reinterpret_cast<uintptr_t>(p) < sp && *p == Paint)
+        ++p;
+    return sp - reinterpret_cast<uintptr_t>(p);
+}
+
+// The linear stack inference and the rest of the request take, for the largest fixture
+// functions; run with a small engine stack, it finds what the engine stack must hold.
+void stack_use()
+{
+    load();
+    jl_task_t *ct = jl_current_task;
+    uintptr_t sp = reinterpret_cast<uintptr_t>(__stack_pointer);
+    printf("  stack: buffer %zu KiB, %zu KiB above the limit, %zu KiB below the pointer\n", ct->ctx.bufsz / 1024,
+           (size_t)(sp - reinterpret_cast<uintptr_t>(jl_wasm_stack_limit)) / 1024, (size_t)(sp - stack_low()) / 1024);
+    for (const char *f : {"rt_finally_throw", "rt_loop", "rt_raise"}) {
+        jl_method_instance_t *mi = specialization(std::string("Tuple{typeof(") + f + "), Int}");
+        JL_GC_PUSH1(&mi);
+        paint();
+        sp = reinterpret_cast<uintptr_t>(__stack_pointer);
+        uint64_t start = jl_hrtime();
+        jl_code_instance_t *ci = jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0);
+        size_t inference = used_since(sp);
+        uint64_t inferred = jl_hrtime();
+        require(ci != nullptr, "inference failed");
+        paint();
+        Compiled c = request(f, mi);
+        size_t request_bytes = used_since(sp);
+        JL_GC_POP();
+        printf("  %s: inference %zu bytes of linear stack (%.0f ms), request after inference %zu bytes, %s\n", f,
+               inference, (inferred - start) / 1e6, request_bytes, status_message(c.status));
+        require(c.status == Status::Ok, "the request failed");
+    }
+    printf("stack use: measured\n");
+}
+}
+
 extern "C" int check_jit_eh(int argc, char **argv)
 {
     const char *mode = argc > 0 ? argv[0] : "eh";
@@ -613,6 +674,8 @@ extern "C" int check_jit_eh(int argc, char **argv)
         interrupts();
     else if (strcmp(mode, "eh-compiler") == 0)
         compiler_failures();
+    else if (strcmp(mode, "eh-stack-use") == 0)
+        stack_use();
     else
         require(false, "unknown mode");
     puts("guest-jit-eh: ok");
