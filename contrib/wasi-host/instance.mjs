@@ -104,7 +104,7 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     const preopenStart = Math.max(3, inherited.length);
     for (const { host: dir, guest } of preopens)
       kernel.preopen(guest, sys.preopen(kernel, dir), preopenStart);
-    uv = uvHost({ mem, kernel, sys, is64, processes, env, cwd: env.PWD ?? '/' });
+    uv = uvHost({ mem, kernel, sys, is64, processes, env });
     const host = { ...uv.imports };
     if (installCode && WebAssembly.Module.exports(module).some(
       ({ name, kind }) => name === '__indirect_function_table' && kind === 'table')) {

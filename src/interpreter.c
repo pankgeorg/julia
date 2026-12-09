@@ -221,7 +221,7 @@ static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSA
 #if defined(_CPU_WASM_)
 // A ccall type with the static parameters of the running method substituted,
 // as codegen does before it lowers the call.
-static jl_value_t *foreigncall_type_in_env(jl_value_t *t, interpreter_state *s) JL_CANSAFEPOINT
+static jl_value_t *foreigncall_type_in_env(jl_value_t *t, interpreter_state *s, int cfunction) JL_CANSAFEPOINT
 {
     if (s->mi == NULL || !jl_is_method(s->mi->def.method) || s->sparam_vals == NULL ||
             jl_svec_len(s->sparam_vals) == 0)
@@ -229,6 +229,13 @@ static jl_value_t *foreigncall_type_in_env(jl_value_t *t, interpreter_state *s) 
     jl_value_t *sig = s->mi->def.method->sig;
     if (!jl_is_unionall(sig) || !jl_has_typevar_from_unionall(t, (jl_unionall_t*)sig))
         return t;
+    if (cfunction) {
+        jl_unionall_t *env = (jl_unionall_t*)sig;
+        for (size_t i = 0; jl_is_unionall(env); i++, env = (jl_unionall_t*)env->body) {
+            if (jl_sparam_defined_value(jl_svecref(s->sparam_vals, i)) == NULL && jl_has_typevar(t, env->var))
+                jl_undefined_var_error(env->var->name, (jl_value_t*)jl_static_parameter_sym);
+        }
+    }
     return jl_instantiate_type_in_env(t, (jl_unionall_t*)sig, jl_svec_data(s->sparam_vals));
 }
 
@@ -263,7 +270,7 @@ static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter
         target = eval_value(tex, s);
     }
     rt = eval_value(args[1], s);
-    rt = foreigncall_type_in_env(rt, s);
+    rt = foreigncall_type_in_env(rt, s, 0);
     at = eval_value(args[2], s);
     JL_TYPECHK(ccall, simplevector, at);
     size_t ncargs = jl_svec_len((jl_svec_t*)at);
@@ -272,7 +279,7 @@ static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter
     int copied = 0;
     for (size_t i = 0; i < ncargs; i++) {
         jl_value_t *ti = jl_svecref(at, i);
-        jl_value_t *ti_env = foreigncall_type_in_env(ti, s);
+        jl_value_t *ti_env = foreigncall_type_in_env(ti, s, 0);
         if (ti_env != ti) {
             if (!copied) {
                 JL_GC_PUSH1(&ti_env);
@@ -322,12 +329,12 @@ static jl_value_t *eval_cfunction(jl_value_t **args, size_t nargs, interpreter_s
     type = eval_value(args[0], s);
     fobj = eval_value(args[1], s);
     rt = eval_value(args[2], s);
-    rt = foreigncall_type_in_env(rt, s);
+    rt = foreigncall_type_in_env(rt, s, 1);
     at = eval_value(args[3], s);
     JL_TYPECHK(cfunction, simplevector, at);
     at = (jl_value_t*)jl_svec_copy((jl_svec_t*)at);
     for (size_t i = 0; i < jl_svec_len(at); i++) {
-        ti = foreigncall_type_in_env(jl_svecref(at, i), s);
+        ti = foreigncall_type_in_env(jl_svecref(at, i), s, 1);
         jl_svecset(at, i, ti);
     }
     jl_value_t *r = jl_interpret_cfunction(type, fobj, rt, at, jl_quotenode_value(args[4]));
@@ -849,7 +856,8 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                     eval_body(stmts, s, next_ip, toplevel);
                     jl_unreachable();
                 }
-                JL_GC_POP();
+                if (s->continue_at)
+                    JL_GC_POP();
             }
             else {
                 if (!jl_setjmp(__eh.eh_ctx, 0)) {
@@ -867,8 +875,9 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             }
             else { // a real exception
                 jl_eh_restore_state(ct, &__eh);
+                if (!jl_enternode_catch_dest(stmt))
+                    jl_rethrow();
                 ip = catch_ip;
-                assert(jl_enternode_catch_dest(stmt) != 0);
                 continue;
             }
         }
@@ -1043,15 +1052,31 @@ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *mi JL_PROPAGATES
             }
             ret = (jl_value_t*)src;
         }
+        else if (mi->def.method->is_for_opaque_closure) {
+            ret = jl_rettype_inferred_native(mi, world, world);
+            if (ret != jl_nothing) {
+                jl_code_instance_t *ci = (jl_code_instance_t*)ret;
+                jl_value_t *inferred = jl_atomic_load_acquire(&ci->inferred);
+                if (inferred && jl_is_string(inferred)) {
+                    JL_GC_PUSH1(&inferred);
+                    src = jl_uncompress_ir(mi->def.method, ci, inferred);
+                    JL_GC_POP();
+                    ret = (jl_value_t*)src;
+                }
+                else {
+                    src = (jl_code_info_t*)inferred;
+                }
+            }
+        }
         else {
             jl_code_instance_t *cache = jl_atomic_load_relaxed(&mi->cache);
             jl_code_instance_t *uninferred = jl_cached_uninferred(cache, world);
-            if (!uninferred) {
-                assert(mi->def.method->generator);
+            if (!uninferred && mi->def.method->generator) {
                 src = jl_code_for_staged(mi, world, &uninferred);
             }
             ret = (jl_value_t*)uninferred;
-            src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred->inferred);
+            if (uninferred)
+                src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred->inferred);
         }
     }
     else {
@@ -1147,14 +1172,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
         jl_svec_t *specializations = (jl_svec_t*)jl_atomic_load_relaxed(&source->specializations);
         assert(jl_is_method_instance(specializations));
         jl_method_instance_t *mi = (jl_method_instance_t *)specializations;
-        jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
-        jl_value_t *src = jl_atomic_load_relaxed(&ci->inferred);
-        if (!src) {
-            // This can happen if somebody did :new_opaque_closure with broken IR. This is definitely bad
-            // and UB, but let's try to be slightly nicer than segfaulting here for people debugging.
-            jl_error("Internal Error: Opaque closure with no source at all");
-        }
-        code = jl_uncompress_ir(source, ci, src);
+        code = jl_code_for_interpreter(mi, oc->world);
     }
     interpreter_state *s;
     unsigned nroots = jl_source_nslots(code) + jl_source_nssavalues(code) + 2;
