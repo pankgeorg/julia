@@ -167,6 +167,58 @@ static void reopen_before_poll(void) {
   OK("reopening as observer did not turn an intercepted signal fatal");
 }
 
+static int libc_signals;
+
+static void libc_handler(int sig) {
+  CHECK_EQ(sig, SIGWINCH);
+  libc_signals++;
+}
+
+static void check_no_interrupt(void) {
+  JL_TRY {
+    jl_wasm_loop_poll();
+  }
+  JL_CATCH {
+    CHECK(!"ignored SIGINT interrupted Julia");
+  }
+}
+
+static void libc_dispositions(void) {
+  CHECK(signal(SIGHUP, SIG_IGN) == SIG_DFL);
+  CHECK_EQ(watch(SIGHUP, 0), 0);
+  CHECK_EQ(raise(SIGHUP), 0);
+  wait_for_signal(SIGHUP, 1);
+  unwatch(SIGHUP, 0);
+  CHECK_EQ(raise(SIGHUP), 0);
+  CHECK(signal(SIGHUP, SIG_DFL) == SIG_IGN);
+
+  CHECK(signal(SIGWINCH, libc_handler) == SIG_DFL);
+  CHECK_EQ(raise(SIGWINCH), 0);
+  CHECK_EQ(libc_signals, 1);
+  CHECK_EQ(watch(SIGWINCH, 0), 0);
+  CHECK_EQ(raise(SIGWINCH), 0);
+  wait_for_signal(SIGWINCH, 1);
+  CHECK_EQ(libc_signals, 1);
+  unwatch(SIGWINCH, 0);
+  CHECK_EQ(raise(SIGWINCH), 0);
+  CHECK_EQ(libc_signals, 2);
+  CHECK(signal(SIGWINCH, SIG_DFL) == libc_handler);
+
+  CHECK(signal(SIGINT, SIG_IGN) == SIG_DFL);
+  CHECK_EQ(raise(SIGINT), 0);
+  check_no_interrupt();
+  CHECK_EQ(watch(SIGINT, 0), 0);
+  CHECK_EQ(raise(SIGINT), 0);
+  check_no_interrupt();
+  wait_for_signal(SIGINT, 1);
+  unwatch(SIGINT, 0);
+  CHECK_EQ(raise(SIGINT), 0);
+  check_no_interrupt();
+  CHECK(signal(SIGINT, SIG_DFL) == SIG_IGN);
+  self_interrupt();
+  OK("libc dispositions survive observation and last close");
+}
+
 static void raw_signal_cb(uv_signal_t* handle, int sig) {
   (void) handle;
   (void) sig;
@@ -229,6 +281,8 @@ int main(int argc, char** argv) {
     close_before_poll();
   } else if (argc == 2 && !strcmp(argv[1], "reopen-before-poll")) {
     reopen_before_poll();
+  } else if (argc == 2 && !strcmp(argv[1], "libc-dispositions")) {
+    libc_dispositions();
   } else if (argc == 2 && !strcmp(argv[1], "terminal")) {
     terminal_signals();
   } else if (argc == 2 && !strcmp(argv[1], "ancestor")) {

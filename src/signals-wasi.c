@@ -33,6 +33,9 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
     jl_wasm_sigint_open = 0;
 }
 
+static void (*jl_wasi_saved_handlers[NSIG])(int);
+static int jl_wasi_sigint_watched;
+
 // An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
@@ -60,7 +63,8 @@ static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
     int force = 0;
     if (jl_wasm_interrupt_requested) {
         jl_wasm_interrupt_requested = 0;
-        if (!jl_ignore_sigint() && !jl_notify_signal_watchers(SIGINT)) {
+        if (!jl_ignore_sigint() && !jl_notify_signal_watchers(SIGINT) &&
+                jl_wasi_saved_handlers[SIGINT] != SIG_IGN) {
             if (exit_on_sigint)
                 jl_exit(130);
             jl_safepoint_enable_sigint();
@@ -177,8 +181,9 @@ int __wrap_raise(int sig)
         errno = EINVAL;
         return -1;
     }
-    if (sig < NSIG && sig != SIGINT && sig != SIGKILL && sig != SIGSTOP &&
-            jl_wasi_signal_handles[sig] == NULL) {
+    if (sig < NSIG && sig != SIGKILL && sig != SIGSTOP &&
+            jl_wasi_signal_handles[sig] == NULL &&
+            (sig != SIGINT || !jl_wasi_sigint_watched)) {
         // Explicit C handlers still use libc's in-process delivery.
         void (*handler)(int) = signal(sig, SIG_DFL);
         if (handler == SIG_ERR)
@@ -198,7 +203,7 @@ int __wrap_raise(int sig)
 static void jl_wasi_signal_cb(uv_signal_t *handle, int sig)
 {
     (void)handle;
-    if (jl_notify_signal_watchers(sig))
+    if (jl_notify_signal_watchers(sig) || jl_wasi_saved_handlers[sig] == SIG_IGN)
         return;
     int err = uv_wasi_signal_raise_default(sig);
     if (err && err != UV_ENOSYS)
@@ -212,24 +217,37 @@ static void jl_wasi_signal_free(uv_handle_t *handle)
 
 static int jl_signal_watch_install(int sig)
 {
+    if (sig >= NSIG)
+        return UV_EINVAL;
     // SIGINT already notifies watchers at safepoints and compiled loop polls.
+    uv_signal_t *handle = NULL;
+    if (sig != SIGINT) {
+        handle = (uv_signal_t*)malloc(sizeof(uv_signal_t));
+        if (handle == NULL)
+            return UV_ENOMEM;
+        int err = uv_signal_init(jl_io_loop, handle);
+        if (err) {
+            free(handle);
+            return err;
+        }
+        handle->data = NULL;
+        err = uv_signal_start(handle, jl_wasi_signal_cb, sig);
+        if (err) {
+            uv_close((uv_handle_t*)handle, jl_wasi_signal_free);
+            return err;
+        }
+        uv_unref((uv_handle_t*)handle);
+    }
+    // The emulated libc exposes only a handler pointer, with no sigaction.
+    void (*saved)(int) = signal(sig, SIG_DFL);
+    if (saved == SIG_ERR) {
+        if (handle != NULL)
+            uv_close((uv_handle_t*)handle, jl_wasi_signal_free);
+        return -errno;
+    }
     if (sig == SIGINT)
-        return 0;
-    uv_signal_t *handle = (uv_signal_t*)malloc(sizeof(uv_signal_t));
-    if (handle == NULL)
-        return UV_ENOMEM;
-    int err = uv_signal_init(jl_io_loop, handle);
-    if (err) {
-        free(handle);
-        return err;
-    }
-    handle->data = NULL;
-    err = uv_signal_start(handle, jl_wasi_signal_cb, sig);
-    if (err) {
-        uv_close((uv_handle_t*)handle, jl_wasi_signal_free);
-        return err;
-    }
-    uv_unref((uv_handle_t*)handle);
+        jl_wasi_sigint_watched = 1;
+    jl_wasi_saved_handlers[sig] = saved;
     jl_wasi_signal_handles[sig] = handle;
     return 0;
 }
@@ -240,6 +258,11 @@ static void jl_signal_watch_uninstall(int sig)
         uv_close((uv_handle_t*)jl_wasi_signal_handles[sig], jl_wasi_signal_free);
         jl_wasi_signal_handles[sig] = NULL;
     }
+    else {
+        jl_wasi_sigint_watched = 0;
+    }
+    signal(sig, jl_wasi_saved_handlers[sig]);
+    jl_wasi_saved_handlers[sig] = SIG_DFL;
 }
 
 JL_DLLEXPORT int jl_signal_is_reserved(int sig)
