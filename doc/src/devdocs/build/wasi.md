@@ -279,6 +279,9 @@ NODE="$node" "$prefix/bin/julia" -e 'println(1+1)'
     "$prefix/bin/julia.wasm" -e 'println(1+1)'
 ```
 
+An installation using the Compiler seed has the bootstrap script entry
+point. Pass it a Julia file containing `println(1+1)` to check the launcher.
+
 The default Node launcher is for trusted modules. It preopens the host's
 root directory, passes the host environment, and lets the guest start and
 signal processes with the launching user's permissions. TCP, UDP and DNS
@@ -348,8 +351,21 @@ arguments and environment, and any input heap. The temporary output names
 are ignored.
 The seed recipe passes `--reproducible-image` and the stage's source list
 before the module name. This mode takes Julia options followed by
-`-- PROGRAM [args...]` and reads the input files at their build paths.
-Set `WASI_IMAGE_RUNNER_FLAGS` for custom seed runners.
+`-- PROGRAM [args...]`. The source list is a host file containing guest
+paths. The producer stages Base and Compiler under one preopen, starts in
+`/julia/share/julia/base`, and writes the candidate archive and heap under
+`/julia/output`. Its working directory and executable name are guest paths.
+Base and Compiler record filenames relative to the source directory as in
+a native build. The WASI C and C++ compile rules map checkout and build
+paths in file macros and debug information to fixed prefixes. Use fresh
+out-of-tree build directories to apply these compiler flags to dependencies.
+Keep the SDK, LLVM prefix and compiler options fixed when comparing builds
+from independent roots. The three-run target reuses one compiled runtime
+and stages the sources and candidate outputs in fresh host directories.
+
+`WASI_RUNNER` sets the runner command prefix. The recipe appends its
+filesystem mappings and guest environment options. Use
+`WASI_IMAGE_RUNNER_FLAGS` for additional producer options.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,

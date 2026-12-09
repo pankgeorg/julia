@@ -16,7 +16,7 @@
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --reproducible-image use logical clocks and reproducible entropy for image production
-//   --image-sources=FILE hash the newline-separated build inputs listed in FILE
+//   --image-sources=FILE hash the newline-separated guest paths listed in FILE
 //   --trace              log each call of that module to standard error
 //
 // Two configurations. Without --dir the module is trusted: it sees the
@@ -279,7 +279,8 @@ async function main(argv) {
   const julia = juliaHost({ fail: failed });
   try {
     const moduleFile = realpathSync(file);
-    const command = argv0 ?? file;
+    const command = argv0 ?? (reproducibleSeed ? guestPath(preopens, moduleFile) : file);
+    if (command === null) throw new Error('--reproducible-image requires --argv0 for a module outside the preopens');
     const childOptions = [`--argv0=${command}`];
     if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
@@ -295,7 +296,7 @@ async function main(argv) {
     };
     const bytes = readFileSync(moduleFile);
     const args = [command, ...argv.slice(1)];
-    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources) : null;
+    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources, preopens) : null;
     instantiated = true;
     inst = instantiate(bytes, {
       args, env, moduleName, trace, preopens, inherited, self,
