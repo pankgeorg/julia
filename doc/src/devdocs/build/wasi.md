@@ -384,15 +384,24 @@ paths. The producer stages Base and Compiler under one preopen, starts in
 `/julia/share/julia/base`, and writes the candidate archive and heap under
 `/julia/output`. Its working directory and executable name are guest paths.
 Base and Compiler record filenames relative to the source directory as in
-a native build. The WASI C and C++ compile rules map checkout and build
-paths in file macros and debug information to fixed prefixes. Use fresh
-out-of-tree build directories to apply these compiler flags to dependencies.
-Keep the SDK, LLVM prefix and compiler options fixed when comparing builds
-from independent roots. DWARF can still contain the SDK, Clang resource and
-LLVM header paths. Map those prefixes to fixed guest paths to make the
-debug information independent of the toolchain location. Source literals
-from `fallback_malloc.cpp.o` and `private_typeinfo.cpp.o` in the SDK's
-`libc++abi.a` require rebuilding the archive with source prefix maps.
+a native build. The WASI compile rules use fixed prefixes for the checkout,
+build directory, dependency source cache, sysroot, Clang resource directory,
+toolchain binaries and target LLVM prefix in file macros and debug information.
+Use fresh out-of-tree build directories to apply these flags to dependencies.
+
+Comparisons across tool locations use the same tool versions, options and
+archive contents. The pinned SDK recipe also maps paths when it compiles
+wasi-libc, the C++ runtimes and any missing compiler-rt builtins. An external
+SDK, reused compiler-rt archive or prebuilt target LLVM can still contribute
+paths from its own build. For example, an installed `libc++abi.a` can carry
+source literals from `fallback_malloc.cpp.o` and `private_typeinfo.cpp.o`.
+Moving the same archive leaves those literals in place. To change them,
+rebuild the archive with source prefix maps.
+
+The command retains DWARF by default. To produce a smaller copy, keep the
+original and run `llvm-objcopy --strip-debug INPUT.wasm OUTPUT.wasm`.
+Runtime source literals remain in the stripped copy.
+
 The three-run target reuses one compiled runtime and stages the sources
 and candidate outputs in fresh host directories. The third run also adds
 the build directory as a runner preopen.

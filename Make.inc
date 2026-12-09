@@ -830,8 +830,21 @@ WASI_EH_FLAGS := -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllv
 	-fno-optimize-sibling-calls
 WASI_IMAGE_ROOT := /julia
 WASI_IMAGE_SOURCE_ROOT := $(WASI_IMAGE_ROOT)/share/julia
+WASI_VIRTUAL_SYSROOT := $(WASI_IMAGE_ROOT)/sdk/sysroot
+WASI_VIRTUAL_RESOURCE_DIR := $(WASI_IMAGE_ROOT)/sdk/clang-resource
+wasi_file_prefix_map = $(if $(strip $1),-ffile-prefix-map=$(patsubst %/,%,$1)=$2)
+wasi_clang_resource_dir := $(or $(WASI_RESOURCE_DIR),$(shell $(WASI_CC) -print-resource-dir 2>/dev/null))
+wasi_clang_sysroot := $(or $(WASI_SYSROOT),$(patsubst %/lib/$(XC_HOST)/libc.a,%, \
+	$(filter /%/lib/$(XC_HOST)/libc.a,$(shell $(WASI_CC) --target=$(XC_HOST) -print-file-name=libc.a 2>/dev/null))))
+wasi_toolchain_bindir := $(or $(WASI_TOOLCHAIN_BINDIR), \
+	$(dir $(shell command -v $(call shell_escape,$(firstword $(WASI_CC))))))
 WASI_PREFIX_MAP := -ffile-prefix-map=$(JULIAHOME)=$(WASI_IMAGE_SOURCE_ROOT) \
-	-ffile-prefix-map=$(BUILDROOT)=$(WASI_IMAGE_ROOT)/build
+	-ffile-prefix-map=$(BUILDROOT)=$(WASI_IMAGE_ROOT)/build \
+	$(call wasi_file_prefix_map,$(abspath $(SRCCACHE)),$(WASI_IMAGE_ROOT)/deps/src) \
+	$(call wasi_file_prefix_map,$(wasi_toolchain_bindir),$(WASI_IMAGE_ROOT)/sdk/bin) \
+	$(call wasi_file_prefix_map,$(wasi_clang_sysroot),$(WASI_VIRTUAL_SYSROOT)) \
+	$(call wasi_file_prefix_map,$(wasi_clang_resource_dir),$(WASI_VIRTUAL_RESOURCE_DIR)) \
+	$(call wasi_file_prefix_map,$(if $(WASI_LLVM_PREFIX_CHECK),$(wasi_llvm_make_path)),$(WASI_IMAGE_ROOT)/llvm)
 WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
 	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS) $(WASI_PREFIX_MAP)
 ifneq (,$(filter command override,$(origin CC)))

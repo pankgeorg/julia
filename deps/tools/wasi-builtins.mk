@@ -13,8 +13,8 @@ $(archive): $(objects)
 	$(AR) rcs "$@" $^
 
 $(build)/%.o: $(source)/%.c | $(build)
-	$(CC) --target=$(target) --sysroot="$(sysroot)" -O2 -fno-builtin -fvisibility=hidden \
-		-DVISIBILITY_HIDDEN -std=c11 -ffile-prefix-map="$(source)"=compiler-rt/lib/builtins -c "$<" -o "$@"
+	$(CC) --target=$(target) --sysroot="$(sysroot)" -resource-dir="$(resource)" -O2 -fno-builtin -fvisibility=hidden \
+		-DVISIBILITY_HIDDEN -std=c11 $(prefix_map) -ffile-prefix-map="$(source)"=compiler-rt/lib/builtins -c "$<" -o "$@"
 
 $(build):
 	mkdir -p "$@"
