@@ -11,8 +11,9 @@
 #              the backtrace, a deleted loop at once
 #   safety     heap values survive an interrupt, delivering one allocates nothing, and
 #              none is delivered in a GC-safe region or with signals deferred
+#   exit       with exit_on_sigint, an interrupt in a compiled loop exits with 130
 #   cost       prints per-iteration and per-call costs (no check)
-# Default: ir vectorize results interrupt safety. POLL=none|memory|register passes
+# Default: ir vectorize results interrupt safety exit. POLL=none|memory|register passes
 # -julia-wasm-loop-poll to the emitter (default register; empty passes nothing)
 # for comparisons, OPT sets its optimization level (default 2), TIMEOUT bounds
 # the interrupt run in seconds (default 600). CLOSED_FORM=no, implied by OPT=0,
@@ -23,7 +24,7 @@ build=$(realpath "$1")
 out=$(realpath -m "$2")
 shift 2
 modes=("$@")
-[[ ${#modes[@]} -eq 0 ]] && modes=(ir vectorize results interrupt safety)
+[[ ${#modes[@]} -eq 0 ]] && modes=(ir vectorize results interrupt safety exit)
 here=$(realpath "$(dirname "$0")")
 tree=$(realpath "$here/../../../..")
 cli="$build/cli"
@@ -200,6 +201,13 @@ for mode in "${modes[@]}"; do
             expect "$f: delivered once the region is left" "$( [[ -n $ms ]] && (( ms >= 1500 )) && echo yes || echo "no (${ms:-none} ms)")" yes || st=1
         done
         expect "status" "$(tail -n 1 "$main/safety.log")" "status 0" || st=1
+        ;;
+    exit)
+        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+            "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
+            "$main/julia.wasm" --startup-file=no --compile=min "$here/run.jl" exit | tee "$main/exit.log"
+        expect "exit_on_sigint: the interrupted loop exits" "$(grep -c '^END exit' "$main/exit.log")" 0 || st=1
+        expect "exit_on_sigint: status" "$(tail -n 1 "$main/exit.log")" "status 130" || st=1
         ;;
     cost)
         run "$main/julia.wasm" --compile=min "$here/run.jl" cost "${flags[@]}" | tee "$main/cost.log"

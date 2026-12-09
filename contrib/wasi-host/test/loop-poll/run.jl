@@ -7,6 +7,7 @@
 #                  "TRACE name: ..." with the functions in the error's backtrace
 # run.jl safety    interrupts where heap values must survive, where nothing may
 #                  be allocated, and where none may be delivered
+# run.jl exit      with exit_on_sigint, an interrupt in a compiled loop exits
 # With no-closed-form, the cases that end only once the loop is evaluated in
 # closed form are left out.
 using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep, callloop, short_calls,
@@ -183,13 +184,19 @@ end
 
 # Core.ARGS holds the whole command line in the stage-0 world and the script's
 # arguments natively
-const mode, closed_form = let modes = ("results", "cost", "interrupt", "safety"), found = nothing, closed = true
+const mode, closed_form = let modes = ("results", "cost", "interrupt", "safety", "exit"), found = nothing, closed = true
     for i in 1:length(Core.ARGS)
         isassigned(Core.ARGS, i) || continue
         Core.ARGS[i] in modes && (found = Core.ARGS[i])
         Core.ARGS[i] == "no-closed-form" && (closed = false)
     end
-    found === nothing ? error("mode: results, cost, interrupt or safety") : (found, closed)
+    found === nothing ? error("mode: results, cost, interrupt, safety or exit") : (found, closed)
 end
-mode == "results" ? results() : mode == "cost" ? cost() : mode == "interrupt" ? interrupt() : safety()
+function exit_on_interrupt()
+    ccall(:jl_exit_on_sigint, Cvoid, (Cint,), 1)
+    interrupted("exit", () -> mix(10000000000000))
+end
+
+mode == "results" ? results() : mode == "cost" ? cost() : mode == "interrupt" ? interrupt() :
+    mode == "safety" ? safety() : exit_on_interrupt()
 Core.println("loop-poll ", mode, ": done")
