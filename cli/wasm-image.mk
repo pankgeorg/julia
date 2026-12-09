@@ -42,18 +42,19 @@ $(call wasi_stage_signature,$2/guest-config,$(call shell_escape,$(ARCH) $(WASI_R
 	$(call shell_escape,$3 $4 $(wasi_stage_$1_flags) $(wasi_stage_$1_program) $(wasi_stage_$1_args)),$2)
 
 # The guest candidate is visible only to the emitter until verification commits it.
-$2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) \
+$2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) $(wasi_stage_$1_dependencies) \
 		$(wasi_image_rules) $(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) \
 		$2/guest-config $2/sources.list \
 		$(if $(wildcard $2/.image),$(if $(filter 2,$(words $(wildcard $2/stage.a $2/stage.ji))),,wasm-link-config-force)) \
 		| $2/logs/$(ARCH)
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) guest "$2" "$2/logs/$(ARCH)/guest.log" \
-		$(SHELL) -ec $(call shell_escape,exec $(WASI_RUNNER) $(wasi_stage_$1_runner_flags) "$3" $(if $4,-J "$4") \
+		$(SHELL) -ec $(call shell_escape,exec $(WASI_RUNNER) $(wasi_stage_$1_runner_flags) \
+		$(if $(filter --reproducible-image,$(wasi_stage_$1_runner_flags)),--image-sources="$2/sources.list") "$3" $(if $4,-J "$4") \
 		--compile=min -C "native$(COMMA)$(WASI_IMAGE_FEATURES)" --startup-file=no \
 		--compress-sysimage=no --warn-overwrite=yes --depwarn=error -g1 -O1 \
 		$(WASI_IMAGE_GUEST_FLAGS) $(wasi_stage_$1_flags) \
 		--output-unopt-bc "$$$$WASI_STAGE_TMP/stage.a" --output-ji "$$$$WASI_STAGE_TMP/stage.ji" \
-		"$(wasi_stage_$1_program)" $(wasi_stage_$1_args))
+		-- "$(wasi_stage_$1_program)" $(wasi_stage_$1_args))
 
 $(call wasi_stage_signature,$2/emitter-config, \
 	$(call shell_escape,$(ARCH) $(wasi_image_tool) $(WASI_IMAGE_FEATURES) $(WASI_IMAGE_OPTLEVEL)),$2)
@@ -91,7 +92,8 @@ $2/julia.wasm: $2/image.o $2/link-config $2/link.sources $(wasi_stage_$1_link_so
 endef
 
 wasi_stage_0_program := $(JULIAHOME)/base/Base_compiler.jl
-wasi_stage_0_sources := $(wasi_seed_sources) $(JULIAHOME)/VERSION $(build_datarootdir)/julia/Compiler
+wasi_stage_0_sources := $(wasi_seed_sources) $(JULIAHOME)/VERSION
+wasi_stage_0_dependencies := $(build_datarootdir)/julia/Compiler
 wasi_stage_0_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_0_flags := --output-wasm-seed
 wasi_stage_0_args := --dataroot "$(build_datarootdir)/" --compiler-preinfer no

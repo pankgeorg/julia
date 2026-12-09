@@ -1,9 +1,45 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import { createHash } from 'node:crypto';
+import { createReadStream, readFileSync } from 'node:fs';
 
-export function seedInputs(moduleBytes) {
-  const seed = createHash('sha256').update(moduleBytes).digest();
+async function fileDigest(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export async function imageInputKey(moduleBytes, args, env, sourceList) {
+  const separator = args.indexOf('--', 1);
+  const program = separator < 0 ? undefined : args[separator + 1];
+  if (!program) throw new Error('--reproducible-image requires Julia options followed by -- PROGRAM [args...]');
+  const options = [args[0]];
+  let heap;
+  for (let i = 1; i < separator; i++) {
+    const arg = args[i];
+    const option = arg.split('=', 1)[0];
+    if (option === '--output-ji' || option === '--output-unopt-bc') {
+      options.push(option);
+      if (arg === option) i++;
+      continue;
+    }
+    if (arg === '-J' || arg === '--sysimage') heap = args[i + 1];
+    else if (arg.startsWith('-J')) heap = arg.slice(2);
+    else if (option === '--sysimage') heap = arg.slice(option.length + 1);
+    options.push(arg);
+    if (arg === '-J' || arg === '--sysimage') options.push(args[++i]);
+  }
+  const paths = sourceList ? readFileSync(sourceList, 'utf8').split('\n').filter(Boolean) : [];
+  const files = [];
+  for (const path of [...new Set([program, ...paths])].sort()) files.push([path, await fileDigest(path)]);
+  const inputs = [options, args.slice(separator + 1), Object.entries(env).sort(), files,
+    heap === undefined ? null : await fileDigest(heap)];
+  const moduleDigest = createHash('sha256').update(moduleBytes).digest();
+  return createHash('sha256').update('Julia WASI image inputs\0').update(moduleDigest)
+    .update(JSON.stringify(inputs)).digest();
+}
+
+export function seedInputs(seed) {
   const counter = Buffer.alloc(8);
   let block = Buffer.alloc(0);
   let offset = 0;

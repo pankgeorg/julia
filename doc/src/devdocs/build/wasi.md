@@ -318,10 +318,13 @@ checks rejection of mismatched image members.
 seed stages with the same build module and input paths. It compares the
 heap, unoptimized archive, manifest and linked command byte for byte.
 The seed producer uses the standard Node runner with a Unix-epoch wall
-clock, logical monotonic and CPU clocks, and an entropy stream derived
-from the build module. The seed recipe passes the host option
-`--reproducible-image` before the module name. Set
-`WASI_IMAGE_RUNNER_FLAGS` for custom seed runners.
+clock and logical monotonic and CPU clocks. Its entropy stream depends on
+the build module, stage program and source contents, guest arguments and
+environment, and any input heap. The temporary output names are ignored.
+The seed recipe passes `--reproducible-image` and the stage's source list
+before the module name. This mode takes Julia options followed by
+`-- PROGRAM [args...]` and reads the input files at their build paths.
+Set `WASI_IMAGE_RUNNER_FLAGS` for custom seed runners.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,
