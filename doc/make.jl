@@ -471,6 +471,7 @@ DevDocs = [
         "devdocs/build/freebsd.md",
         "devdocs/build/arm.md",
         "devdocs/build/riscv.md",
+        "devdocs/build/wasi.md",
         "devdocs/build/distributing.md",
     ],
     "Contributor's Guide" => [
