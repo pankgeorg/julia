@@ -272,7 +272,8 @@ serve e1-isolated e-1plus1 worker --isolate || fail "e1-isolated: status $?"
 if [ "${WEB_EXTENDED:-0}" = 1 ]; then
   echo "== shared file mappings, file watch refusal, memory pressure and signal dispositions"
   for s in file-mapping file-watch gc-ceiling32 gc-ceiling64 signal-dispositions signal-default-term signal-default-pipe signal-self-int \
-      signal-watch{,-terminal,-close-hup,-close-term,-observe-hup,-observe-term}{32,64}; do
+      signal-watch{,-terminal,-close-hup,-close-term,-observe-hup,-observe-term}{32,64} \
+      signal-watch-{open-exit,close-before-poll,reopen-before-poll,libc-dispositions,callback-close}{32,64}; do
     for where in $(wheres); do
       serve "$s-$where" "$s" "$where" --timeout=150 || fail "$s-$where: status $?"
     done

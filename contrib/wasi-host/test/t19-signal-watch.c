@@ -278,6 +278,51 @@ static void watch_ancestor(const char* launcher) {
   OK("managed child signalled its watching parent");
 }
 
+static void alloc_ready(uv_handle_t* handle, size_t suggested, uv_buf_t* buf) {
+  static char byte;
+  (void) handle;
+  (void) suggested;
+  *buf = uv_buf_init(&byte, 1);
+}
+
+static void child_ready(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
+  if (nread == 0)
+    return;
+  CHECK_EQ(nread, 1);
+  CHECK_EQ(buf->base[0], 'R');
+  CHECK_EQ(uv_process_kill(stream->data, SIGUSR2), 0);
+  uv_close((uv_handle_t*) stream, NULL);
+}
+
+static void watch_child(const char* launcher) {
+  uv_process_t child;
+  uv_pipe_t output;
+  CHECK_EQ(uv_pipe_init(jl_io_loop, &output, 0), 0);
+  output.data = &child;
+  uv_stdio_container_t stdio[] = {
+    { .flags = UV_IGNORE },
+    { .flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE, .data.stream = (uv_stream_t*) &output },
+    { .flags = UV_INHERIT_FD, .data.file = 2 }
+  };
+  char* args[] = { (char*) launcher, "watching-child", NULL };
+  uv_process_options_t options = {
+    .file = launcher, .args = args, .exit_cb = child_exit, .stdio_count = 3, .stdio = stdio
+  };
+  CHECK_EQ(uv_spawn(jl_io_loop, &child, &options), 0);
+  CHECK_EQ(uv_read_start((uv_stream_t*) &output, alloc_ready, child_ready), 0);
+  while (uv_loop_alive(jl_io_loop))
+    jl_process_events();
+  OK("parent signalled its watching managed child");
+}
+
+static void watching_child(void) {
+  CHECK_EQ(watch(SIGUSR2, 1), 0);
+  CHECK_EQ(putchar('R'), 'R');
+  CHECK_EQ(fflush(stdout), 0);
+  wait_for_signal(SIGUSR2, 1);
+  unwatch(SIGUSR2, 1);
+}
+
 int main(int argc, char** argv) {
   test_init();
   libsupport_init();
@@ -304,6 +349,10 @@ int main(int argc, char** argv) {
     terminal_signals();
   } else if (argc == 2 && !strcmp(argv[1], "ancestor")) {
     watch_ancestor(argv[0]);
+  } else if (argc == 2 && !strcmp(argv[1], "managed-child")) {
+    watch_child(argv[0]);
+  } else if (argc == 2 && !strcmp(argv[1], "watching-child")) {
+    watching_child();
   } else if (argc == 2 && !strcmp(argv[1], "signal-parent")) {
     CHECK_EQ(uv_kill(uv_os_getppid(), SIGUSR2), 0);
   } else {
