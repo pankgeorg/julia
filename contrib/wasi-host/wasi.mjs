@@ -345,6 +345,7 @@ function trampoline(params, sync, sp) {
 
 // stackPointer() is the module's exported __stack_pointer global, or null.
 export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, preopenStart = 3 }) {
+  const realtimeNs = sys.realtimeNs ?? (() => BigInt(Date.now()) * 1000000n);
   const k = kernel;
   const n = unsigned;
   const enc = new TextEncoder();
@@ -464,7 +465,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
     clock_res_get(id, out) { mem.setU64(out, id === 0 ? 1000n : 1n); return E.SUCCESS; },
     clock_time_get(id, precision, out) {
       let t;
-      if (id === 0) t = BigInt(Date.now()) * 1000000n;
+      if (id === 0) t = realtimeNs();
       else if (id === 1) t = sys.monotonicNs();
       else t = sys.cpuNs();
       mem.setU64(out, t);
@@ -704,7 +705,8 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
     proc_raise() { return E.NOSYS; },
     random_get(buf, len) {
       const out = mem.bytes(buf, len);
-      for (let off = 0; off < out.length; off += 65536) crypto.getRandomValues(out.subarray(off, off + 65536));
+      if (sys.randomFill) sys.randomFill(out);
+      else for (let off = 0; off < out.length; off += 65536) crypto.getRandomValues(out.subarray(off, off + 65536));
       return E.SUCCESS;
     },
     sched_yield() { return E.SUCCESS; },
@@ -750,7 +752,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       const s = { userdata: mem.u64(p), tag };
       if (tag === 0) {
         const id = mem.u32(p + 16), timeout = mem.u64(p + 24), flags = mem.u16(p + 40);
-        const now = id === 0 ? BigInt(Date.now()) * 1000000n : sys.monotonicNs();
+        const now = id === 0 ? realtimeNs() : sys.monotonicNs();
         const rel = (flags & 1) ? timeout - now : timeout;
         s.deadline = sys.monotonicNs() + (rel > 0n ? rel : 0n);
       } else {
@@ -845,7 +847,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
           const r = p.check();
           if (r.length > 0) return p.emit(r);
           if (k.interrupts !== seen) return E.INTR;
-          await k.until(p.deadline === null ? Infinity : msUntil(p.deadline));
+          await k.untilDeadline(p.deadline, sys);
         }
       })());
     },
@@ -861,7 +863,12 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       if (typeof p === 'number') return p;
       let r = p.check();
       if (r.length > 0) return p.emit(r);
-      if (!p.clocksOnly || typeof sys.sleepSync !== 'function') return MUST_WAIT;
+      if (!p.clocksOnly) return MUST_WAIT;
+      if (sys.advanceClock) {
+        sys.advanceClock(p.deadline);
+        return p.emit(p.check());
+      }
+      if (typeof sys.sleepSync !== 'function') return MUST_WAIT;
       sys.sleepSync(msUntil(p.deadline));
       while ((r = p.check()).length === 0) sys.sleepSync(1);
       return p.emit(r);
