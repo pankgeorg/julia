@@ -844,10 +844,18 @@ void forced_interrupt()
     JL_GC_PUSH1(&mi);
     jl_ptls_t ptls = jl_current_task->ptls;
     JL_SIGATOMIC_BEGIN();
-    for (int i = 0; i < 4; ++i) {
-        jl_wasm_interrupt();
-        jl_wasm_safepoint_poll(ptls);
+    // An interrupt is taken only where a handler can catch it.
+    bool raised = false;
+    JL_TRY {
+        for (int i = 0; i < 4; ++i) {
+            jl_wasm_interrupt();
+            jl_wasm_safepoint_poll(ptls);
+        }
     }
+    JL_CATCH {
+        raised = true;
+    }
+    require(!raised, "an interrupt was raised under the deferral");
     uint32_t forced = jl_wasm_interrupts_forced;
     jl_wasm_interrupt();
     Outcome o = attempt("rt_loop", mi);
