@@ -3,14 +3,14 @@
 /* File modes and ownership through uv_fs_*: permission bits and owners in
  * stat/fstat/lstat, chmod/fchmod, the chown family, access, statfs, the
  * modes mkdir, open, mkdtemp, mkstemp and copyfile give, utime precision,
- * and the status of a pipe. The host's uid, gid and umask come from the
- * environment: TEST_UID, TEST_GID, TEST_UMASK (octal). */
+ * and the status of a pipe. The host's uid and umask come from the
+ * environment: TEST_UID, TEST_UMASK (octal). */
 
 #include "check.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 
-static unsigned uid, gid, mask;
+static unsigned host_uid, mask;
 static char dir[256];
 
 static const char* in_dir(const char* name) {
@@ -58,16 +58,16 @@ static void test_create_modes(void) {
   st = stat_of(dir);
   CHECK(S_ISDIR(st.st_mode));
   CHECK_EQ(perm(st), 0700);
-  CHECK_EQ(st.st_uid, uid);
-  CHECK_EQ(st.st_gid, gid);
+  CHECK_EQ(st.st_uid, UV_WASI_SYNTHETIC_ID);
+  CHECK_EQ(st.st_gid, UV_WASI_SYNTHETIC_ID);
 
   fd = FS(uv_fs_open(NULL, &req_, in_dir("f"), O_CREAT | O_WRONLY, 0640, NULL), NOST);
   CHECK(fd >= 0);
   CHECK_EQ(FS(uv_fs_fstat(NULL, &req_, fd, NULL), &st), 0);
   CHECK(S_ISREG(st.st_mode));
   CHECK_EQ(perm(st), 0640 & ~mask);
-  CHECK_EQ(st.st_uid, uid);
-  CHECK_EQ(st.st_gid, gid);
+  CHECK_EQ(st.st_uid, UV_WASI_SYNTHETIC_ID);
+  CHECK_EQ(st.st_gid, UV_WASI_SYNTHETIC_ID);
   CHECK_EQ(st.st_nlink, 1);
   CHECK_EQ(FS(uv_fs_close(NULL, &req_, fd, NULL), NOST), 0);
 
@@ -118,7 +118,7 @@ static void test_links(void) {
   CHECK_EQ(FS(uv_fs_lstat(NULL, &req_, in_dir("l"), NULL), &st), 0);
   CHECK(S_ISLNK(st.st_mode));
   CHECK_EQ(st.st_size, 1);
-  CHECK_EQ(st.st_uid, uid);
+  CHECK_EQ(st.st_uid, UV_WASI_SYNTHETIC_ID);
   st = stat_of(in_dir("l"));
   CHECK(S_ISREG(st.st_mode));
   CHECK_EQ(perm(st), 0654);
@@ -131,17 +131,17 @@ static void test_links(void) {
 static void test_chown(void) {
   int fd;
 
-  CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("f"), uid, gid, NULL), NOST), 0);
+  CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("f"), UV_WASI_SYNTHETIC_ID, UV_WASI_SYNTHETIC_ID, NULL), NOST), 0);
   CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("f"), -1, -1, NULL), NOST), 0);
-  CHECK_EQ(FS(uv_fs_lchown(NULL, &req_, in_dir("l"), uid, -1, NULL), NOST), 0);
+  CHECK_EQ(FS(uv_fs_lchown(NULL, &req_, in_dir("l"), UV_WASI_SYNTHETIC_ID, -1, NULL), NOST), 0);
   fd = FS(uv_fs_open(NULL, &req_, in_dir("f"), O_RDONLY, 0, NULL), NOST);
   CHECK(fd >= 0);
-  CHECK_EQ(FS(uv_fs_fchown(NULL, &req_, fd, -1, gid, NULL), NOST), 0);
+  CHECK_EQ(FS(uv_fs_fchown(NULL, &req_, fd, -1, UV_WASI_SYNTHETIC_ID, NULL), NOST), 0);
   CHECK_EQ(FS(uv_fs_close(NULL, &req_, fd, NULL), NOST), 0);
-  if (uid != 0)
+  if (host_uid != 0)
     CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("f"), 0, 0, NULL), NOST), UV_EPERM);
-  CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("missing"), uid, gid, NULL), NOST), UV_ENOENT);
-  CHECK_EQ(stat_of(in_dir("f")).st_uid, uid);
+  CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("missing"), UV_WASI_SYNTHETIC_ID, UV_WASI_SYNTHETIC_ID, NULL), NOST), UV_ENOENT);
+  CHECK_EQ(stat_of(in_dir("f")).st_uid, UV_WASI_SYNTHETIC_ID);
   OK("chown, lchown and fchown");
 }
 
@@ -149,7 +149,7 @@ static void test_access(void) {
   CHECK_EQ(FS(uv_fs_chmod(NULL, &req_, in_dir("f"), 0400, NULL), NOST), 0);
   CHECK_EQ(FS(uv_fs_access(NULL, &req_, in_dir("f"), F_OK, NULL), NOST), 0);
   CHECK_EQ(FS(uv_fs_access(NULL, &req_, in_dir("f"), R_OK, NULL), NOST), 0);
-  if (uid != 0) {
+  if (host_uid != 0) {
     CHECK_EQ(FS(uv_fs_access(NULL, &req_, in_dir("f"), W_OK, NULL), NOST), UV_EACCES);
     CHECK_EQ(FS(uv_fs_access(NULL, &req_, in_dir("f"), R_OK | W_OK, NULL), NOST), UV_EACCES);
   }
@@ -219,7 +219,7 @@ static void test_pipe_stat(void) {
   CHECK_EQ(uv_pipe(fds, 0, 0), 0);
   CHECK_EQ(FS(uv_fs_fstat(NULL, &req_, fds[0], NULL), &st), 0);
   CHECK(S_ISFIFO(st.st_mode));
-  CHECK_EQ(st.st_uid, uid);
+  CHECK_EQ(st.st_uid, UV_WASI_SYNTHETIC_ID);
   CHECK_EQ(FS(uv_fs_close(NULL, &req_, fds[0], NULL), NOST), 0);
   CHECK_EQ(FS(uv_fs_close(NULL, &req_, fds[1], NULL), NOST), 0);
   OK("fstat of a pipe");
@@ -231,11 +231,39 @@ static unsigned env_number(const char* name, int base) {
   return (unsigned) strtoul(v, NULL, base);
 }
 
+static void test_home(void) {
+  const char* home;
+  char* startup_home;
+  char* buf;
+  size_t size;
+  uv_passwd_t pwd;
+
+  home = getenv("HOME");
+  startup_home = strdup(home != NULL ? home : "/");
+  CHECK(startup_home != NULL);
+  CHECK_EQ(setenv("HOME", "/modified-home", 1), 0);
+  CHECK_EQ(uv_os_get_passwd(&pwd), 0);
+  CHECK_EQ(pwd.uid, UV_WASI_SYNTHETIC_ID);
+  CHECK_EQ(pwd.gid, UV_WASI_SYNTHETIC_ID);
+  CHECK(strcmp(pwd.username, "wasi") == 0);
+  CHECK(strcmp(pwd.homedir, startup_home) == 0);
+  uv_os_free_passwd(&pwd);
+  CHECK_EQ(unsetenv("HOME"), 0);
+  size = strlen(startup_home) + 1;
+  buf = malloc(size);
+  CHECK(buf != NULL);
+  CHECK_EQ(uv_os_homedir(buf, &size), 0);
+  CHECK(strcmp(buf, startup_home) == 0);
+  free(buf);
+  free(startup_home);
+  OK("passwd home captured at startup");
+}
+
 int main(void) {
   test_init();
-  uid = env_number("TEST_UID", 10);
-  gid = env_number("TEST_GID", 10);
+  host_uid = env_number("TEST_UID", 10);
   mask = env_number("TEST_UMASK", 8);
+  test_home();
   test_create_modes();
   test_chmod();
   test_links();
