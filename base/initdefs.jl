@@ -567,6 +567,9 @@ function _atexit(exitcode::Cint)
             println(stderr)
         end
     end
+    _flush_atexit_buffer(stdout)
+    _flush_atexit_buffer(stderr)
+    return nothing
 end
 
 ## system image setup ##
