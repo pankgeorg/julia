@@ -260,6 +260,8 @@ void trace(jl_method_instance_t *mi, int reason, uint32_t entries, Status status
                    s.link.host_compile_ns / 1e6, s.link.host_instantiate_ns / 1e6, s.link.object_bytes,
                    s.link.module_bytes);
     jl_static_show_func_sig(JL_STDERR, mi->specTypes);
+    if (s.link.symbol[0])
+        jl_safe_printf(" symbol=%s", s.link.symbol);
     jl_safe_printf("\n");
 }
 
