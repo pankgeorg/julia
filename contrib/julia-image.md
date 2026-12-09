@@ -149,7 +149,7 @@ compiler stage. Batches share the inference caches, so the batch size changes ru
 memory but not which code is compiled.
 
 Each stage uses the seed's runner, preopens, guest options and emission. Its candidate is
-published only after verification. A stage rebuilds when its input module or heap, program,
+published only after verification. A stage rebuilds when its input module or heap, program, runner,
 sources, guest command, emitter or link configuration changes. Edits to the rules alone do
 not rebuild it.
 `check-wasm-lowered`, `check-wasm-kernel` and `check-wasm-compiler` boot each stage in a
@@ -158,7 +158,11 @@ signature. The last also infers 32 kernel roots under a new cache owner without 
 any Compiler method. Each check also rejects invalid member sets of the stage's manifest.
 `check-wasm-image-fixture` builds a small image from the seed with the collector's functions
 and checks inferred and boxed calls, a method defined after reload, an exception, a string held
-only by compiled code, and an `Int128` field.
+only by compiled code, and an `Int128` field. It then runs failed guest, emission and verification
+steps on a copy of that stage and checks that each leaves the published generation unchanged.
+`check-wasm-stages-reproducible` builds stages 0 to 3 twice in a fresh directory and compares each
+stage's heap, archive, manifest, member list and linked module byte for byte. When a comparison
+fails it keeps both builds and prints their paths.
 With `JULIACODEGEN=LLVM` these goals need `WASI_LLVM_PREFIX`. They stop before building
 anything when it is empty.
 

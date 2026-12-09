@@ -365,7 +365,8 @@ checks rejection of mismatched image members.
 
 `check-wasm-lowered`, `check-wasm-kernel`, `check-wasm-compiler` and
 `check-wasm-image-fixture` check the bootstrap stages and a small fixture
-image the same way. See `contrib/julia-image.md`.
+image the same way. `check-wasm-stages-reproducible` builds stages 0 to 3
+twice and compares them byte for byte. See `contrib/julia-image.md`.
 
 `make -j4 PYTHON="$python" check-wasm-seed-reproducible` runs three fresh
 seed stages with the same build module and input paths. It compares the
