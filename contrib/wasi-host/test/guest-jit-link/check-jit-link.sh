@@ -110,4 +110,5 @@ done
 "${host[@]}" "$out/lean-$width.wasm" lean legacy
 "${host[@]}" "$out/compiler-$width.wasm" methods legacy
 "${host[@]}" "$out/compiler-$width.wasm" methods run
+"${host[@]}" "$out/compiler-$width.wasm" methods interrupt
 "${host[@]}" "$out/compiler-$width.wasm" methods retry

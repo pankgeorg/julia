@@ -70,6 +70,15 @@ if (mode !== 'control') {
   instance.exports.engine_stack(session.is64 ? 8388608n : 8388608);
   julia.attach(instance, session.module, session.moduleName);
 }
+// One interrupt for each arming of the fixture (methods.cpp), delivered while it waits at a yield.
+let lastArmed = 0;
+const interrupter = action === 'interrupt' ? setInterval(() => {
+  const armed = instance.exports.runtime_interrupt_armed();
+  if (armed !== 0 && armed !== lastArmed) {
+    lastArmed = armed;
+    instance.exports.interrupt();
+  }
+}, 2) : null;
 try {
   try {
     await WebAssembly.promising(instance.exports._start)();
@@ -92,6 +101,7 @@ try {
   console.log(JSON.stringify({mode, action, failed, installs, bindingsToPrevious, reentrant,
     retired: retired.length, elapsed_ms: performance.now() - start}));
 } finally {
+  if (interrupter) clearInterval(interrupter);
   julia.dispose();
   session.kernel.stop();
   await session.sys.drainOutput();
