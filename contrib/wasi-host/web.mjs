@@ -13,8 +13,9 @@
 //                     name fails with EAI_FAIL
 //   getnameinfo       numeric answers; NI_NAMEREQD fails with EAI_NONAME
 //   spawn             ENOSYS
-//   kill              ESRCH: there is no other process (a signal to the
-//                     module's own pid never reaches the host; uv.mjs)
+//   kill              ESRCH: there is no other process (EPERM without
+//                     process authority; a signal to the module's own pid
+//                     never reaches the host; uv.mjs)
 //   watch             ENOSYS
 //   cpuNs             the time since the module started (no CPU time on the
 //                     web platform)
@@ -216,7 +217,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
     },
     socket() { return -E.NOSYS; },
     spawn(kernel, req, started) { queueMicrotask(() => started(-E.NOSYS, 0)); },
-    kill() { return -E.SRCH; },
+    kill(pid, signum, foreign) { return foreign ? -E.SRCH : -E.PERM; },
     getaddrinfo({ node, service, flags, family, socktype }, cb) {
       let port = 0;
       if (service !== null && service !== '') {

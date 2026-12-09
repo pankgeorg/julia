@@ -785,6 +785,27 @@ export function nodeSystem({ self = null, held = [] } = {}) {
   // close-on-exec, so every process it starts would inherit them.
   const adopted = new Set(held);
   const children = new Set();
+  // pid -> child, from its start until it exits: a signal to the child
+  // goes through its process handle, so never to a reused pid.
+  const live = new Map();
+  // pids of children that exited and whose status has not been reported
+  // yet: a signal to one is accepted and delivers nothing, as to a zombie.
+  const zombies = new Set();
+  // Sends signal signum to `child`: 0 or -errno.
+  const signalChild = (child, signum) => {
+    if (signum === 0) return 0;
+    let err = 0;
+    const onError = (e) => { err = errnoOf(e); };
+    child.on('error', onError);
+    try {
+      if (child.kill(SIGNALS[signum])) return 0;
+      return -(err || E.SRCH);
+    } catch (e) {
+      return -errnoOf(e);
+    } finally {
+      child.off('error', onError);
+    }
+  };
   const pipeReaders = new WeakMap();
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   let raw = false;
@@ -973,13 +994,21 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       let spawned = false;
       child.detachedChild = req.detached;
       children.add(child);
-      child.once('spawn', () => { spawned = true; started(0, child.pid); });
+      child.once('spawn', () => { spawned = true; live.set(child.pid, child); started(0, child.pid); });
       child.once('error', (e) => { children.delete(child); if (!spawned) started(-errnoOf(e), 0); });
       child.once('exit', (code, signal) => {
         children.delete(child);
         if (!spawned) return;
+        const pid = child.pid;
+        live.delete(pid);
+        zombies.add(pid);
         let reported = false;
-        const status = (c, n) => { if (!reported) { reported = true; exited(c, n); } };
+        const status = (c, n) => {
+          if (reported) return;
+          reported = true;
+          zombies.delete(pid);
+          exited(c, n);
+        };
         const raw = () => status(code ?? 0, signal ? signalNumber(signal) : 0);
         if (report === null) return raw();
         // Another instance that a signal ended (its default action, taken
@@ -1080,10 +1109,16 @@ export function nodeSystem({ self = null, held = [] } = {}) {
     },
 
     // Signals another process: never this host's own process or a group.
-    kill(pid, signum) {
+    // A child is signalled through its handle; any other process only when
+    // `foreign`.
+    kill(pid, signum, foreign) {
       if (pid <= 0 || pid === process.pid) return -E.PERM;
       const name = signum === 0 ? 0 : SIGNALS[signum];
       if (name !== 0 && !Object.hasOwn(os.constants.signals, name)) return -E.INVAL;
+      const child = live.get(pid);
+      if (child) return signalChild(child, signum);
+      if (zombies.has(pid)) return 0;
+      if (!foreign) return -E.PERM;
       try { process.kill(pid, name); return 0; } catch (e) { return -errnoOf(e); }
     },
 
@@ -1208,6 +1243,8 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         child.unref();
       }
       children.clear();
+      live.clear();
+      zombies.clear();
       sys.resetTerminal();
     },
 

@@ -40,7 +40,7 @@ export const SERVICES = {
   getaddrinfo: 'name resolution (host, service, hints, callback)',
   getnameinfo: 'reverse resolution (address, flags, callback)',
   spawn: 'start a child process (kernel, spec, started, exited); a host without processes answers ENOSYS',
-  kill: 'send a signal to a process',
+  kill: 'send a signal to another process (pid, signum, foreign): one the module did not start only when foreign',
   signal: 'deliver a signal to the module (signum, on, callback)',
   ttyMode: 'set a terminal descriptor to normal or raw mode',
   ttySize: 'a terminal descriptor\'s columns and rows',

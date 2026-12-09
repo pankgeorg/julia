@@ -12,9 +12,10 @@
  *   t17-signals policy     the checks of a module without process authority
  *   t17-signals MODE ...   a child (see child_main)
  *
- * Only signal 0 is sent to processes other than this module and its own
- * children. T17_NO_USR1 set skips the SIGUSR1 cases; T17_GROUPS (a list of
- * policy, self, usr1, pipelines, ownpipe) runs only those groups. */
+ * Only signal 0 is sent to processes other than this module, its own
+ * children and the instances it descends from, and a child is signalled
+ * only while it runs. T17_NO_USR1 set skips the SIGUSR1 cases; T17_GROUPS (a
+ * list of the group names main() checks) runs only those groups. */
 
 #include "check.h"
 
@@ -209,6 +210,24 @@ static void test_usr1_to_child(void) {
   OK("SIGUSR1 to a child instance ends it by SIGUSR1; its host's inspector does not start");
 }
 
+/* A child that has exited and whose exit the module has not taken yet is a
+ * zombie: signal 0 to it succeeds. Nothing else is signalled. */
+static void test_reaped(void) {
+  kid_t k;
+
+  /* The loop does not run while the child starts and exits. */
+  child(&k, "self", "0", -1, -1);
+  usleep(3000000);
+  CHECK_EQ(k.exited, 0);
+  CHECK_EQ(uv_kill(k.proc.pid, 0), 0);
+  run_until_done("reaped child");
+  CHECK_EQ(k.exited, 1);
+  CHECK_EQ(k.status, 0);
+  CHECK_EQ(k.signal, 0);
+  CHECK(strcmp(k.obuf, "survived 0\n") == 0);
+  OK("a child that exited is signalled as a zombie until the module takes its exit");
+}
+
 /* Writer | reader through a pipe this module makes and closes its ends of. */
 static void pipeline(char** writer, char** reader, kid_t* w, kid_t* r, const char* what) {
   uv_os_fd_t fds[2];
@@ -362,6 +381,7 @@ static int child_main(const char* mode, const char* arg) {
   return 2;
 }
 
+
 static int group(const char* name) {
   const char* g = getenv("T17_GROUPS");
   return g == NULL || strstr(g, name) != NULL;
@@ -382,6 +402,8 @@ int main(int argc, char** argv) {
       test_self_signals();
     if (group("usr1"))
       test_usr1_to_child();
+    if (group("reaped"))
+      test_reaped();
     if (group("pipelines"))
       test_pipelines();
     if (group("ownpipe"))
