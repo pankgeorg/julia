@@ -31,13 +31,15 @@ image=$(realpath "$WASI_JULIA_IMAGE")
 image_args=(WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$image")
 "${make_fixture[@]}" WASI_FIXTURE_DIR="$stage" wasm-fixture-jit-methods "${image_args[@]}"
 lean_make=(make -j4 -C "$WASI_JULIA_LEAN_INPUTS/cli" WASI_FIXTURE_ARCH="wasm$width" WASI_NODE="$node")
-"${lean_make[@]}" WASI_FIXTURE_DIR="$stage/lean" wasm-fixture-jit-lean wasm-fixture-jit-baseline \
+"${lean_make[@]}" WASI_FIXTURE_DIR="$stage/lean" wasm-fixture-jit-lean "${image_args[@]}"
+# The module records its file name, so both links write jit-lean.wasm.
+"${lean_make[@]}" WASI_FIXTURE_DIR="$stage/baseline" wasm-fixture-jit-lean \
     WASI_BASELINE_HEADERS="$(realpath "$WASI_BASELINE_HEADERS")" "${image_args[@]}"
 lean=$out/lean-$width.wasm
 compiler=$out/compiler-$width.wasm
 ln -sfn "wasm$width/lean/jit-lean.wasm" "$lean"
 ln -sfn "wasm$width/jit-methods.wasm" "$compiler"
-cmp "$lean" "$stage/lean/jit-baseline.wasm"
+cmp "$lean" "$stage/baseline/jit-lean.wasm"
 for file in "$lean" "$compiler"; do
     printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$file" .wasm)" "$(stat -Lc %s "$file")" \
         "$(gzip -n -6 < "$file" | wc -c)"

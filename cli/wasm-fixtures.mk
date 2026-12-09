@@ -29,7 +29,7 @@ fixture_mapping := file-mapping web-file-mapping
 fixture_libc := t7-module t7-two process-limits
 fixture_core := sockets-core gc-ceiling signal-watch signal-exit task-memory
 fixture_jit := jit-methods jit-worlds
-fixture_image := embed-image jit-lean jit-baseline $(fixture_jit)
+fixture_image := embed-image jit-lean $(fixture_jit)
 fixture_embedding := embed-core $(fixture_image)
 fixture_standalone := $(fixture_io) $(fixture_mapping) $(fixture_libc) libuv-tests
 fixture_names := $(fixture_standalone) $(fixture_core) $(fixture_embedding)
@@ -46,7 +46,6 @@ fixture_source_libuv-tests := $(fixture_src)/libuv-runner.c
 fixture_source_embed-core = $(WASI_FIXTURE_SOURCE)
 fixture_source_embed-image = $(WASI_FIXTURE_SOURCE)
 fixture_source_jit-lean := $(fixture_src)/guest-jit-link/main.c
-fixture_source_jit-baseline := $(fixture_source_jit-lean)
 fixture_source_jit-methods := $(fixture_source_jit-lean)
 fixture_source_jit-worlds := $(fixture_src)/guest-jit-worlds/main.c
 
@@ -78,7 +77,8 @@ $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core core-i
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags = $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL \
 	$(if $(wasi_codegen),-isystem $(WASI_LLVM_INCDIR),-DJL_NO_LLVM)
 $(fixture_dir)/obj/jit-methods.o: fixture_flags += -DCHECK_RUNTIME_CODEGEN
-$(fixture_dir)/obj/jit-baseline.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
+# The baseline headers rebuild the lean main against another tree for comparison.
+$(fixture_dir)/obj/jit-lean.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
 
 fixture_jit_cxxflags := $(JCPPFLAGS) $(JCXXFLAGS) $(CXXFLAGS) $(JL_CXXFLAGS) \
 	$(addprefix -I,$(BUILDROOT)/src $(wasi_src) $(wasi_src)/support $(wasi_src)/flisp $(build_includedir) $(WASI_LLVM_INCDIR)) \
