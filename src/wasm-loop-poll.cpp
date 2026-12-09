@@ -27,6 +27,8 @@
 //   own, so that the loop stays free of calls.
 // - A function that already calls jl_wasm_loop_poll was given its polls
 //   elsewhere and is left as it is.
+// - A function that polls keeps its frame record (codegen.cpp), which names it
+//   in the backtrace of an interrupt raised at a poll.
 
 #include "llvm-version.h"
 #include "wasm-loop-poll.h"
@@ -335,6 +337,66 @@ bool hasPolls(Function &F)
     return false;
 }
 
+// A function compiled from a CodeInstance links a record into the task's
+// chain of frames while it runs (codegen.cpp), which names it in a backtrace.
+// The optimizer removes the record from a function that makes no call; a
+// function that polls gets it back, since an interrupt raised at a poll takes
+// its backtrace from the records. Without calls the function has no GC frame,
+// so the record is linked right after the stack check and unlinked at each
+// return.
+void restoreFrameRecord(Function &F)
+{
+    MDNode *MD = F.getMetadata("julia.wasm_frame_record");
+    if (!MD || MD->getNumOperands() != 3)
+        return;
+    BasicBlock &Entry = F.getEntryBlock();
+    Instruction *At = &*Entry.getFirstNonPHIOrDbgOrAlloca();
+    for (Instruction &I : Entry) {
+        if (I.getMetadata("julia.wasm_frame"))
+            return;
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+            if (CB->getCalledFunction() && CB->getCalledFunction()->getName() == "jl_wasm_stack_check")
+                At = CB->getNextNode();
+        }
+    }
+    Argument *GCStack = nullptr;
+    for (Argument &A : F.args())
+        if (A.hasAttribute("gcstack"))
+            GCStack = &A;
+    auto *Ref = dyn_cast_or_null<ValueAsMetadata>(MD->getOperand(0).get());
+    auto *How = dyn_cast_or_null<MDString>(MD->getOperand(1).get());
+    auto *Tag = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(2));
+    if (!GCStack || !Ref || !How || !Tag)
+        return;
+    for (BasicBlock &BB : F)
+        for (Instruction &I : BB)
+            if (auto *CI = dyn_cast<CallInst>(&I); CI && CI->isMustTailCall())
+                return;
+    LLVMContext &C = F.getContext();
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    Type *T_size = Tag->getType();
+    Type *T_ptr = PointerType::get(C, 0);
+    Align A(DL.getTypeAllocSize(T_size));
+    IRBuilder<> B(&Entry, Entry.begin());
+    AllocaInst *Rec = B.CreateAlloca(ArrayType::get(T_size, 4), DL.getAllocaAddrSpace(), nullptr, "wasm_frame");
+    Rec->setAlignment(A);
+    Rec->setMetadata("julia.wasm_frame", MDNode::get(C, {}));
+    B.SetInsertPoint(At);
+    auto Slot = [&](unsigned i) { return B.CreateConstInBoundsGEP1_32(T_size, Rec, i); };
+    B.CreateAlignedStore(ConstantInt::get(T_size, (1 << 1) | 1), Slot(0), A);
+    B.CreateAlignedStore(Tag, Slot(1), A);
+    Value *Prev = B.CreateAlignedLoad(T_ptr, GCStack, A, "wasm_frame_prev");
+    B.CreateAlignedStore(Prev, Slot(2), A);
+    Value *Code = Ref->getValue();
+    if (How->getString() == "load")
+        Code = B.CreateAlignedLoad(T_ptr, Code, A);
+    B.CreateAlignedStore(Code, Slot(3), A);
+    B.CreateAlignedStore(Slot(1), GCStack, A);
+    for (BasicBlock &BB : F)
+        if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator()))
+            IRBuilder<>(Ret).CreateAlignedStore(Prev, GCStack, A);
+}
+
 } // namespace
 
 PreservedAnalyses WasmLoopPollPass::run(Function &F, FunctionAnalysisManager &AM)
@@ -345,5 +407,6 @@ PreservedAnalyses WasmLoopPollPass::run(Function &F, FunctionAnalysisManager &AM
              AM.getResult<ScalarEvolutionAnalysis>(F), AM.getResult<AssumptionAnalysis>(F));
     if (!P.run())
         return PreservedAnalyses::all();
+    restoreFrameRecord(F);
     return PreservedAnalyses::none();
 }

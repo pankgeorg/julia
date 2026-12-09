@@ -127,6 +127,18 @@ fib(n::Int) = n < 2 ? n : fib(n - 1) + fib(n - 2)
 # overflows the stack.
 deep(n::Int64) = n == 0 ? Int64(0) : deep(n - Int64(1)) * Int64(3) + n
 
+# A loop that calls a function in each iteration.
+@noinline step(h::Int64, i::Int64) = xor(h * Int64(1540483477), i)
+function callloop(n::Int64)
+    i = Int64(0)
+    h = Int64(1)
+    while i < n
+        h = step(h, i)
+        i += Int64(1)
+    end
+    return h
+end
+
 # Heap values only the frames hold.
 mutable struct Sink
     x::Any
@@ -239,6 +251,8 @@ const roots = Any[
     Tuple{typeof(nest_bounded), Int64},
     Tuple{typeof(fib), Int},
     Tuple{typeof(deep), Int64},
+    Tuple{typeof(callloop), Int64},
+    Tuple{typeof(step), Int64, Int64},
     Tuple{typeof(fresh), Int64},
     Tuple{typeof(churn)},
     Tuple{typeof(keep_loop), Int64},

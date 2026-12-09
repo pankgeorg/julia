@@ -9,7 +9,7 @@
 #                  be allocated, and where none may be delivered
 # With no-closed-form, the cases that end only once the loop is evaluated in
 # closed form are left out.
-using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep,
+using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep, callloop,
     keep_loop, keep_entry, interrupt_bytes, in_gc_safe, deferred
 
 now_ns() = ccall(:jl_hrtime, UInt64, ())
@@ -166,6 +166,7 @@ function interrupt()
     interrupted("hsum-vectorizable", () -> hsum(long))
     interrupted("nest", () -> nest(Int64(10000000), Int64(10000000)))
     interrupted("nest-bounded", () -> nest_bounded(long))
+    interrupted("callloop", () -> callloop(long))
     interrupted("fib-recursion", () -> fib(60))
 end
 

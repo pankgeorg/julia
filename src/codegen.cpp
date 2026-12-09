@@ -7764,8 +7764,27 @@ static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
     Type *T_ptr = ctx.builder.getPtrTy();
     ctx.wasm_frame_prev = ctx.builder.CreateAlignedLoad(T_ptr, ctx.pgcstack, align, "wasm_frame_prev");
     ctx.builder.CreateAlignedStore(ctx.wasm_frame_prev, slot(2), align);
-    ctx.builder.CreateAlignedStore(literal_pointer_val(ctx, (jl_value_t*)ci), slot(3), align);
+    Value *code = literal_pointer_val(ctx, (jl_value_t*)ci);
+    ctx.builder.CreateAlignedStore(code, slot(3), align);
     ctx.builder.CreateAlignedStore(slot(1), ctx.pgcstack, align);
+    // How to build the record again where the optimizer removes it
+    // (wasm-loop-poll.cpp): where the CodeInstance is found, and the frame's kind.
+    LLVMContext &C = ctx.builder.getContext();
+    Metadata *ref = nullptr;
+    const char *how = nullptr;
+    auto *load = dyn_cast<LoadInst>(code);
+    if (load && isa<GlobalVariable>(load->getPointerOperand())) {
+        ref = ValueAsMetadata::get(load->getPointerOperand());
+        how = "load";
+    }
+    else if (auto *constant = dyn_cast<Constant>(code)) {
+        ref = ValueAsMetadata::get(constant);
+        how = "value";
+    }
+    if (ref)
+        ctx.f->setMetadata("julia.wasm_frame_record",
+                           MDNode::get(C, {ref, MDString::get(C, how),
+                                           ConstantAsMetadata::get(ConstantInt::get(T_size, (1 << 2) | JL_GCFRAME_INTERP))}));
 }
 
 static void emit_wasm_frame_pc(jl_codectx_t &ctx, size_t pc)

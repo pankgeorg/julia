@@ -7,7 +7,8 @@
 #   ir         in the optimized code: which loops poll, and how
 #   vectorize  with simd128, loops vectorize as they do without polls
 #   results    the fixtures return what the interpreter returns
-#   interrupt  each long computation ends in InterruptException, a deleted loop at once
+#   interrupt  each long computation ends in InterruptException with its function in
+#              the backtrace, a deleted loop at once
 #   safety     heap values survive an interrupt, delivering one allocates nothing, and
 #              none is delivered in a GC-safe region or with signals deferred
 #   cost       prints per-iteration and per-call costs (no check)
@@ -173,9 +174,11 @@ for mode in "${modes[@]}"; do
         [[ ${#flags[@]} -gt 0 ]] ||
         expect "deleted loop returns at once" \
             "$(grep -Eq '^END count-deleted after [0-9] ms: returned (1000000000000000000|Int64\(1000000000000000000\))$' "$main/interrupt.log" && echo yes || echo no)" yes || st=1
-        for f in mix hsum-vectorizable nest nest-bounded fib-recursion; do
-            expect "$f ends in InterruptException" \
-                "$(grep -Eq "^END $f after [0-9]+ ms: InterruptException$" "$main/interrupt.log" && echo yes || echo no)" yes || st=1
+        for f in mix:mix hsum-vectorizable:hsum nest:nest nest-bounded:nest_bounded callloop:callloop fib-recursion:fib; do
+            expect "${f%%:*} ends in InterruptException" \
+                "$(grep -Eq "^END ${f%%:*} after [0-9]+ ms: InterruptException$" "$main/interrupt.log" && echo yes || echo no)" yes || st=1
+            expect "${f%%:*}: ${f#*:} in the backtrace" \
+                "$(grep -Eq "^TRACE ${f%%:*}:( .*)? :?${f#*:}( |$)" "$main/interrupt.log" && echo yes || echo no)" yes || st=1
         done
         expect "status" "$(tail -n 1 "$main/interrupt.log")" "status 0" || st=1
         ;;
