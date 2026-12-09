@@ -475,6 +475,7 @@ export class PipeEnd extends Desc {
     if (!this.canWrite) return -E.BADF;
     const p = this.peer;
     if (this.broken()) return -(p?.sharedInput?.error || E.PIPE);
+    if (all && p.sharedInput) return p.sharedInput.writeBlocking(u8);
     const room = all ? u8.length : PIPE_CAPACITY - p.backlog();
     if (room <= 0) return -E.AGAIN;
     const n = Math.min(room, u8.length);

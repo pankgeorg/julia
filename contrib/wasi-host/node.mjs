@@ -139,25 +139,37 @@ function sharePipeInput(d) {
     fs.closeSync(wfd);
     wfd = undefined;
   };
-  const flush = () => {
+  const fail = (err) => {
+    input.error = err;
+    queued.chunks = [];
+    queued.size = 0;
+    closeWriter();
+  };
+  const flush = (blocking = false) => {
     let written = 0;
     while (queued.size > 0) {
       const head = queued.chunks[0];
       let n;
-      try {
-        n = fs.writeSync(wfd, head, 0, head.length, null);
-      } catch (e) {
-        const err = errnoOf(e);
-        if (err === E.AGAIN) {
-          retry = Math.min(retry + 1, 10);
-          timer = setTimeout(() => { timer = null; flush(); }, retry);
+      if (blocking) {
+        const { off, err } = writeWaiting(wfd, head);
+        n = off;
+        if (err) {
+          fail(err);
           break;
         }
-        input.error = err;
-        queued.chunks = [];
-        queued.size = 0;
-        closeWriter();
-        break;
+      } else {
+        try {
+          n = fs.writeSync(wfd, head, 0, head.length, null);
+        } catch (e) {
+          const err = errnoOf(e);
+          if (err === E.AGAIN) {
+            retry = Math.min(retry + 1, 10);
+            timer = setTimeout(() => { timer = null; flush(); }, retry);
+          } else {
+            fail(err);
+          }
+          break;
+        }
       }
       retry = 0;
       written += n;
@@ -168,6 +180,17 @@ function sharePipeInput(d) {
     if (d.eof && queued.size === 0) closeWriter();
     d.notifyDrain();
     return written;
+  };
+  input.writeBlocking = (chunk) => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (queued.size > 0) flush(true);
+    if (input.error) return -input.error;
+    const { off, err } = writeWaiting(wfd, chunk);
+    if (!err) return off;
+    fail(err);
+    d.notifyDrain();
+    return off || -err;
   };
   d.sharedInput = input;
   d.sink = (chunk) => {
@@ -1143,6 +1166,15 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       if (!own && req.gid !== null) options.gid = req.gid;
       let child;
       let report = null;
+      let spawned = false;
+      let announced = false;
+      let controlSent = true;
+      const announce = () => {
+        if (spawned && controlSent && !announced) {
+          announced = true;
+          started(0, child.pid);
+        }
+      };
       const inputFds = [];
       try {
         for (const [i, d] of inputs) {
@@ -1164,10 +1196,16 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         });
         const c = child.stdio[control];
         c.on('error', () => {});
+        // A blocking parent write may start as soon as spawn returns.
+        // The child's startup record must already have reached EOF.
+        controlSent = inputs.size === 0;
         c.end(JSON.stringify({
           fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`),
           ancestors: [...ancestors, process.pid],
-        }));
+        }), () => {
+          controlSent = true;
+          announce();
+        });
         child.held = [];
         // The child's host writes lines: "ready" once its signal listeners
         // are in place, "kill PID N" for signal N to the instance whose
@@ -1205,15 +1243,16 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       }
       if (child.pid !== undefined)
         for (const d of sockets) d.shared = true;
-      let spawned = false;
       child.detachedChild = req.detached;
       children.add(child);
-      child.once('spawn', () => { spawned = true; live.set(child.pid, child); started(0, child.pid); });
+      child.once('spawn', () => { spawned = true; live.set(child.pid, child); announce(); });
       child.once('error', (e) => { children.delete(child); if (!spawned) started(-errnoOf(e), 0); });
       child.once('exit', (code, signal) => {
         children.delete(child);
         child.held = null;
         if (!spawned) return;
+        controlSent = true;
+        announce();
         const pid = child.pid;
         live.delete(pid);
         zombies.add(pid);

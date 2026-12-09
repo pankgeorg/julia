@@ -6,14 +6,14 @@
 #include <signal.h>
 
 enum { CHUNK = 32768, SMALL_WRITE = 4093, BROKEN = 7 };
-typedef enum { TWO, PARENT, THREE, SHARED, EARLY, EOF_AFTER_EXIT, TWO_READERS } topology_t;
+typedef enum { TWO, PARENT, THREE, SHARED, EARLY, EOF_AFTER_EXIT, TWO_READERS, BLOCKING_PARENT } topology_t;
 typedef enum { PROMPT, SLOW, DELAYED } pace_t;
 typedef enum { ONE, MANY } writes_t;
 typedef enum { DEFAULT, IGNORE, CATCH } disposition_t;
 
 static const size_t sizes[] = {65536, 1000000, 1100000, 16000000};
 static const char* const topologies[] = {
-  "two", "parent", "three", "shared", "early", "eof-after-exit", "two-readers"
+  "two", "parent", "three", "shared", "early", "eof-after-exit", "two-readers", "blocking-parent"
 };
 static const char* const paces[] = {"prompt", "slow", "delayed"};
 static const char* const writes[] = {"one", "many"};
@@ -44,7 +44,7 @@ static void catch_cb(uv_signal_t* handle, int signum) {
   caught++;
 }
 
-static int writer(size_t size, writes_t mode, topology_t topology, disposition_t disposition) {
+static int writer(size_t size, writes_t mode, topology_t topology, disposition_t disposition, int output) {
   size_t capacity = mode == ONE ? size : SMALL_WRITE;
   char* data = malloc(capacity);
   uv_signal_t watcher;
@@ -63,11 +63,11 @@ static int writer(size_t size, writes_t mode, topology_t topology, disposition_t
     CHECK_EQ(uv_signal_init(loop, &watcher), 0);
     CHECK_EQ(uv_signal_start(&watcher, catch_cb, SIGPIPE), 0);
   }
-  for (int fd = 1; fd <= (topology == SHARED ? 2 : 1); fd++) {
+  for (int fd = output; fd <= output + (topology == SHARED); fd++) {
     size_t sent = 0;
     while (sent < size) {
       size_t n = size - sent < capacity ? size - sent : capacity;
-      fill(data, sent + (fd - 1) * size, n);
+      fill(data, sent + (fd - output) * size, n);
       ssize_t written = write(fd, data, n);
       if (topology == EARLY) {
         if (written == -1) {
@@ -244,6 +244,7 @@ static void test_relay(topology_t topology, size_t size, pace_t pace, writes_t m
   child_t* writer_child = &relay.children[0];
   int ack = topology == SHARED;
   int gate = topology == EOF_AFTER_EXIT || topology == TWO_READERS;
+  int parent_writes = topology == PARENT || topology == BLOCKING_PARENT;
 
   snprintf(amount, sizeof(amount), "%zu", size);
   snprintf(label, sizeof(label), "%s %s %s %s %s", topologies[topology],
@@ -260,7 +261,7 @@ static void test_relay(topology_t topology, size_t size, pace_t pace, writes_t m
     spawn(first, "reader", amount, PROMPT, topology, 1, (int[4]) {p[0], -1, 2, -1});
     first->gate = control[1];
   }
-  if (topology != PARENT) {
+  if (!parent_writes) {
     spawn(&relay.children[relay.count++], "writer", amount, mode, topology, disposition,
           (int[4]) {-1, p[1], ack ? p[1] : 2, ack ? control[0] : -1});
     CHECK_EQ(close(p[1]), 0);
@@ -282,7 +283,10 @@ static void test_relay(topology_t topology, size_t size, pace_t pace, writes_t m
   if (ack || gate)
     CHECK_EQ(close(control[ack ? 1 : 0]), 0);
 
-  if (topology == PARENT) {
+  if (topology == BLOCKING_PARENT) {
+    CHECK_EQ(writer(size, mode, topology, disposition, p[1]), 0);
+    CHECK_EQ(close(p[1]), 0);
+  } else if (topology == PARENT) {
     w.size = size;
     w.chunk = mode == ONE ? size : SMALL_WRITE;
     w.data = malloc(w.chunk);
@@ -318,7 +322,7 @@ int main(int argc, char** argv) {
   if (argc == 6) {
     size_t size = strtoul(argv[2], NULL, 10);
     if (strcmp(argv[1], "writer") == 0)
-      return writer(size, atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
+      return writer(size, atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), 1);
     if (strcmp(argv[1], "reader") == 0)
       return reader(size, atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
     CHECK(0);
@@ -338,6 +342,7 @@ int main(int argc, char** argv) {
         test_relay(EARLY, sizes[3], DELAYED, mode, disposition, 20000);
     test_relay(EOF_AFTER_EXIT, 4096, PROMPT, ONE, DEFAULT, 20000);
     test_relay(TWO_READERS, 1100000, PROMPT, ONE, DEFAULT, 20000);
+    test_relay(BLOCKING_PARENT, 16000000, DELAYED, ONE, DEFAULT, 20000);
   }
   CHECK_EQ(uv_loop_close(loop), 0);
   return 0;
