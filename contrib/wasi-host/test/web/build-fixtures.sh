@@ -16,7 +16,9 @@ fi
 make -j4 -C "$2/cli" "${fixtures[@]/#/wasm-fixture-}" WASI_FIXTURE_ARCH="wasm$1" \
     WASI_FIXTURE_DIR="$stage" WASI_NODE="$NODE"
 mkdir -p "$dest"
-install -m 644 "$stage/gc-ceiling.wasm" "$stage/signal-watch.wasm" "$dest/"
+if [[ $stage != "$dest" ]]; then
+    install -m 644 "$stage/gc-ceiling.wasm" "$stage/signal-watch.wasm" "$dest/"
+fi
 if [[ $1 == 64 ]]; then
     install -m 644 "$stage/web-file-mapping.wasm" "$dest/file-mapping.wasm"
     install -m 644 "$stage/fs-event-nowait.wasm" "$dest/file-watch.wasm"

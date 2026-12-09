@@ -28,6 +28,7 @@ while [[ ${1:-} == --* ]]; do
 done
 [[ $# == 1 ]] || usage
 : "${NODE:?Set NODE to a Node executable with JSPI}"
+START=$PWD
 WORK=$(mkdir -p "$1" && cd "$1" && pwd) || exit 1
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -97,7 +98,7 @@ signal_checks() {
 
 for W in "${widths[@]}"; do
   build_var=RUNTIME_BUILD$W
-  build=${!build_var:?"Set $build_var to the configured wasm$W build"}
+  build=$(cd "$START" && cd "${!build_var:?"Set $build_var to the configured wasm$W build"}" && pwd) || exit 1
   modules="$WORK/wasm$W"
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W" || exit 1
