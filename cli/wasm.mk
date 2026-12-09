@@ -230,7 +230,8 @@ endif
 $(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm $(wasi_check_locals) | $(build_bindir)
 	@$(call PRINT_LINK,$(wasi_link) $< -o $@)
 ifeq ($(WASI_MODE),release)
-	$(WASI_PYTHON) $(wasi_check_locals) $@
+	$(WASI_PYTHON) $(wasi_check_locals) --nm=$(wasi_nm) $(addprefix --julia=,$(wasi_image)) \
+		$(addprefix --audited=,$(wasi_runtime) $(call wasi_archives,$(wasi_c_packages))) $@
 endif
 
 -include $(addsuffix .d,$(wasi_header_decls))
