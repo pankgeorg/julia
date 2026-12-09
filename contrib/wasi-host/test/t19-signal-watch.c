@@ -225,7 +225,7 @@ static void raw_signal_cb(uv_signal_t* handle, int sig) {
 }
 
 static void terminating_signal(int sig, int intercept) {
-  uv_signal_t handle;
+  uv_signal_t handle = {0};
   if (!intercept) {
     CHECK_EQ(uv_signal_init(jl_io_loop, &handle), 0);
     CHECK_EQ(uv_signal_start(&handle, raw_signal_cb, sig), 0);

@@ -102,7 +102,7 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..bb20cb0f
+index 00000000..5acec027
 --- /dev/null
 +++ b/include/uv/wasi.h
 @@ -0,0 +1,97 @@
@@ -195,7 +195,7 @@ index 00000000..bb20cb0f
 + * reader. The C library's own signal() is not seen by the host. Returns 0 or
 + * a UV_E* code. */
 +UV_EXTERN int uv_wasi_signal_ignore(int signum, int ignore);
-+UV_EXTERN int uv_wasi_signal_raise_default(int signum);
++UV_EXTERN int uv_wasi_signal_is_ignored(int signum);
 +/* Before changing a signal disposition, take the host's queued signals and
 + * dispatch deliveries already pending for this handle, if it is non-NULL.
 + * The handle must be active and its callback must leave it active. */
@@ -2317,10 +2317,10 @@ index 00000000..a626607f
 +}
 diff --git a/src/unix/wasi-signal.c b/src/unix/wasi-signal.c
 new file mode 100644
-index 00000000..4d630007
+index 00000000..a65cc508
 --- /dev/null
 +++ b/src/unix/wasi-signal.c
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,252 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2396,24 +2396,9 @@ index 00000000..4d630007
 +}
 +
 +
-+int uv_wasi_signal_raise_default(int signum) {
-+  int err;
-+  int restore;
-+
-+  if (signum <= 0 || signum >= UV__WASI_NSIG)
-+    return UV_EINVAL;
-+  if (uv__wasi_signal_ignored[signum])
-+    return 0;
-+  if (uv__wasi_signal_watchers[signum] == 0)
-+    return uv_kill(uv_os_getpid(), signum);
-+
-+  /* The synchronous host calls cannot dispatch another signal in between. */
-+  err = uv__wasi_signal_set(signum, 0);
-+  if (err)
-+    return err;
-+  err = uv_kill(uv_os_getpid(), signum);
-+  restore = uv__wasi_signal_watch(signum);
-+  return restore ? restore : err;
++int uv_wasi_signal_is_ignored(int signum) {
++  return signum > 0 && signum < UV__WASI_NSIG &&
++         uv__wasi_signal_ignored[signum];
 +}
 +
 +

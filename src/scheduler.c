@@ -556,6 +556,14 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         jl_gc_safepoint();
                     }
                     JL_UV_UNLOCK();
+#ifdef _OS_WASI_
+                    if (jl_atomic_load_relaxed(&jl_exit_thread0_pending)) {
+                        if (set_not_sleeping(ptls)) {
+                            JL_PROBE_RT_SLEEP_CHECK_UV_WAKE(ptls);
+                        }
+                        jl_exit_thread0_pending_cb();
+                    }
+#endif
                     if (enter_eventloop && !active) {
                         // The unlock may have run finalizers, and those can take the
                         // iolock (e.g. `uvfinalize`). A thread that armed a handle in

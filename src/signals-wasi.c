@@ -16,6 +16,7 @@ extern JL_DLLEXPORT sig_atomic_t jl_signal_pending;
 // --handle-signals=yes once the runtime is up, until teardown begins. A
 // request made while it is zero stays pending.
 static int jl_wasm_sigint_open = 0;
+static int jl_wasi_signal_exiting;
 
 // Set by the host through the "interrupt" export; read only by the mutator.
 static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
@@ -31,6 +32,7 @@ JL_WASM_HOST_EXPORT("interrupt") void jl_wasm_interrupt(void)
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 {
     jl_wasm_sigint_open = 0;
+    jl_wasi_signal_exiting = 1;
 }
 
 static void (*jl_wasi_saved_handlers[NSIG])(int);
@@ -51,6 +53,13 @@ static int jl_wasi_sigint_watched;
 // frame is never returned to.
 static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
 {
+    if (jl_atomic_load_relaxed(&jl_exit_thread0_pending) &&
+            jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE &&
+            ptls->defer_signal == 0 && ptls->locks.len == 0 &&
+            ptls->finalizers_inhibited == 0 && ptls->in_finalizer == 0 &&
+            !jl_atomic_load_relaxed(&ptls->sleep_check_state))
+        jl_exit_thread0_pending_cb();
+
     if (!jl_wasm_interrupt_requested && !jl_signal_pending)
         return;
     if (!jl_wasm_sigint_open || ptls->tid != 0)
@@ -203,11 +212,17 @@ int __wrap_raise(int sig)
 static void jl_wasi_signal_cb(uv_signal_t *handle, int sig)
 {
     (void)handle;
-    if (jl_notify_signal_watchers(sig) || jl_wasi_saved_handlers[sig] == SIG_IGN)
+    if (jl_notify_signal_watchers(sig) || jl_wasi_saved_handlers[sig] == SIG_IGN ||
+            uv_wasi_signal_is_ignored(sig) || jl_wasi_signal_exiting)
         return;
-    int err = uv_wasi_signal_raise_default(sig);
-    if (err && err != UV_ENOSYS)
-        jl_safe_printf("could not apply the default action for signal %d: %s\n", sig, uv_strerror(err));
+    // The host ignores these defaults and cannot suspend the guest.
+    switch (sig) {
+    case SIGCHLD: case SIGCONT: case SIGURG: case SIGWINCH:
+    case SIGSTOP: case SIGTSTP: case SIGTTIN: case SIGTTOU:
+        return;
+    }
+    if (!jl_atomic_load_relaxed(&jl_exit_thread0_pending))
+        jl_atomic_store_relaxed(&jl_exit_thread0_pending, sig);
 }
 
 static void jl_wasi_signal_free(uv_handle_t *handle)
@@ -294,7 +309,13 @@ void jl_thread_resume(int tid) JL_NOTSAFEPOINT
 
 void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
 {
-    jl_atomic_exchange(&jl_exit_thread0_pending, 0);
+    int sig = jl_atomic_exchange(&jl_exit_thread0_pending, 0);
+    if (sig && !jl_wasi_signal_exiting) {
+        jl_atexit_hook(128 + sig);
+        // The loop has closed the watchers. The host can report the signal
+        // to the parent without temporarily changing its disposition.
+        jl_raise(sig);
+    }
 }
 
 JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks) JL_NOTSAFEPOINT
