@@ -9,6 +9,8 @@
 #include "wasm-jit.h"
 #include "wasm-limits.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/Support/ErrorHandling.h"
+#include <new>
 #include "llvm/IR/Verifier.h"
 #include "llvm/Object/Wasm.h"
 #include "llvm/Support/TargetSelect.h"
@@ -66,6 +68,25 @@ struct Active {
     Active() JL_NOTSAFEPOINT { compiling = true; }
     ~Active() JL_NOTSAFEPOINT { compiling = false; }
 };
+
+// Set only inside the JL_TRY blocks of a request. There a failed allocation of C++ or LLVM
+// raises OutOfMemoryError, which fails the request, as codegen raises its own errors through
+// LLVM's frames; elsewhere it is fatal.
+bool raise_out_of_memory = false;
+
+[[noreturn]] void out_of_memory(const char *prefix, const char *reason)
+{
+    if (raise_out_of_memory)
+        jl_throw(jl_memory_exception);
+    jl_safe_printf("%s: out of memory\n%s\n", prefix, reason);
+    abort();
+}
+
+void llvm_out_of_memory(void *, const char *reason, bool)
+{
+    out_of_memory("LLVM ERROR", reason);
+}
+
 
 bool valid_world(jl_code_instance_t *ci, size_t world) JL_NOTSAFEPOINT
 {
@@ -464,17 +485,47 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     Status status = host_available();
     if (status != Status::Ok)
         return status;
-    static const bool root_scanner = (jl_gc_set_cb_root_scanner(mark_installed, 1), true);
-    (void)root_scanner;
+    static const bool handlers = (jl_gc_set_cb_root_scanner(mark_installed, 1), remove_bad_alloc_error_handler(),
+                                  install_bad_alloc_error_handler(llvm_out_of_memory), true);
+    (void)handlers;
 
-    auto job = std::make_unique<Job>();
-    auto code = std::make_unique<Installed>();
+    std::unique_ptr<Job> job;
+    std::unique_ptr<Installed> code;
+    {
+        JL_TRY {
+            raise_out_of_memory = true;
+            job = std::make_unique<Job>();
+            code = std::make_unique<Installed>();
+            raise_out_of_memory = false;
+        }
+        JL_CATCH {
+            raise_out_of_memory = false;
+            status = Status::OutOfMemory;
+        }
+    }
+    if (status != Status::Ok)
+        return status;
     JL_GC_PUSH1(&job->installed.roots);
     JL_TRY {
+        raise_out_of_memory = true;
         status = infer_and_emit(*job, mi, world, *stats, *entry);
+        raise_out_of_memory = false;
     }
     JL_CATCH {
-        status = Status::Unsupported;
+        raise_out_of_memory = false;
+        jl_value_t *e = jl_current_exception(jl_current_task);
+        status = e == jl_memory_exception ? Status::OutOfMemory : Status::Unsupported;
+        // An interrupt forced through the deferral fails the request and is raised after it.
+        if (e == jl_interrupt_exception)
+            *error = e;
+    }
+    // The LLVM objects an allocation failure interrupted are in a state nothing can rely on,
+    // their destructors included: they are abandoned.
+    if (status == Status::OutOfMemory) {
+        (void)job->context.release();
+        (void)job->module.release();
+        (void)job->output.release();
+        (void)job->target.release();
     }
     if (status != Status::Ok || entry->ci) {
         JL_GC_POP();
@@ -536,10 +587,17 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
         return Status::World;
     jl_value_t *error = nullptr;
     JL_GC_PUSH1(&error);
+    // An interrupt is deferred while the compiler is held and taken once it is released,
+    // after publication or rollback; an error raised there comes first, and the interrupt
+    // stays pending for the next poll.
+    JL_SIGATOMIC_BEGIN();
     Status status = compile_and_publish(mi, world, entry, stats, &error);
-    if (error)
+    if (error) {
+        jl_current_task->ptls->defer_signal--;
         jl_throw(error);
+    }
     JL_GC_POP();
+    JL_SIGATOMIC_END();
     return status;
 }
 
@@ -565,6 +623,61 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_compile_codeinst_impl(jl_code_instance_t 
     auto status = jl_wasm_jit::jl_wasm_compile_method(mi, world, &entry, &stats);
     JL_GC_POP();
     return status == jl_wasm_jit::Status::Ok && jl_is_compiled_codeinst(ci);
+}
+
+// C++ allocation in a build with the run-time compiler: as libc++'s, except that a failure
+// goes through out_of_memory rather than std::bad_alloc, which no Julia handler catches. The
+// nothrow forms, which are noexcept, return null and raise nothing. libc++'s operator delete
+// frees all of them.
+namespace {
+void *checked_allocation(void *p)
+{
+    if (p == nullptr)
+        jl_wasm_jit::out_of_memory("fatal", "C++ allocation failed");
+    return p;
+}
+
+void *aligned_allocation(size_t size, std::align_val_t alignment) noexcept
+{
+    size_t align = static_cast<size_t>(alignment);
+    if (align < sizeof(void *))
+        align = sizeof(void *);
+    void *p = nullptr;
+    return posix_memalign(&p, align, size ? size : 1) == 0 ? p : nullptr;
+}
+}
+
+void *operator new(size_t size)
+{
+    return checked_allocation(malloc(size ? size : 1));
+}
+void *operator new[](size_t size)
+{
+    return checked_allocation(malloc(size ? size : 1));
+}
+void *operator new(size_t size, std::align_val_t alignment)
+{
+    return checked_allocation(aligned_allocation(size, alignment));
+}
+void *operator new[](size_t size, std::align_val_t alignment)
+{
+    return checked_allocation(aligned_allocation(size, alignment));
+}
+void *operator new(size_t size, const std::nothrow_t &) noexcept
+{
+    return malloc(size ? size : 1);
+}
+void *operator new[](size_t size, const std::nothrow_t &) noexcept
+{
+    return malloc(size ? size : 1);
+}
+void *operator new(size_t size, std::align_val_t alignment, const std::nothrow_t &) noexcept
+{
+    return aligned_allocation(size, alignment);
+}
+void *operator new[](size_t size, std::align_val_t alignment, const std::nothrow_t &) noexcept
+{
+    return aligned_allocation(size, alignment);
 }
 
 #endif
