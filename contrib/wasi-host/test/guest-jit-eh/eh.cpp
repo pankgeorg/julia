@@ -402,6 +402,15 @@ void interrupts()
 
 int32_t install_action;
 
+// The linear stack left above the limit when the host installs the module of a request.
+static intptr_t install_headroom = INTPTR_MAX;
+
+static intptr_t headroom()
+{
+    return reinterpret_cast<intptr_t>(__stack_pointer) - reinterpret_cast<intptr_t>(jl_wasm_stack_limit);
+}
+
+
 namespace {
 // A request that failed has left no trace a caller could reach: no CodeInstance of the
 // method has an entry, and the method still runs interpreted.
@@ -594,6 +603,9 @@ void compiler_failures()
 
 extern "C" __attribute__((export_name("eh_install_action"))) int32_t eh_install_action()
 {
+    intptr_t h = headroom();
+    if (h < install_headroom)
+        install_headroom = h;
     int32_t action = install_action;
     install_action = 0;
     return action;
@@ -652,16 +664,81 @@ void stack_use()
         jl_code_instance_t *ci = jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0);
         size_t inference = used_since(sp);
         uint64_t inferred = jl_hrtime();
-        require(ci != nullptr, "inference failed");
         paint();
         Compiled c = request(f, mi);
         size_t request_bytes = used_since(sp);
         JL_GC_POP();
-        printf("  %s: inference %zu bytes of linear stack (%.0f ms), request after inference %zu bytes, %s\n", f,
-               inference, (inferred - start) / 1e6, request_bytes, status_message(c.status));
-        require(c.status == Status::Ok, "the request failed");
+        printf("  %s: inference %zu bytes of linear stack (%.0f ms, %s), request after inference %zu bytes, %s\n",
+               f, inference, (inferred - start) / 1e6, ci ? "inferred" : "failed", request_bytes,
+               status_message(c.status));
+        // With a small engine stack inference may overflow; it fails, and so does the request.
+        require(c.status == Status::Ok || (ci == nullptr && c.status == Status::NoIR), "the request failed");
     }
     printf("stack use: measured\n");
+}
+}
+
+namespace {
+// Requests made with little stack left above the limit, through compilation on first call
+// (the host sets JULIA_WASM_COMPILE_ALL to Main): sd_recur, itself compiled, recurses until a
+// chosen part of the stack is left, then calls a method inferred beforehand, so that what
+// runs there is the part of the compiler that does not meter its stack.
+void stack_deep()
+{
+    load();
+    jl_core_module->compile = JL_OPTIONS_COMPILE_MIN;
+    jl_base_module->compile = JL_OPTIONS_COMPILE_MIN;
+    jl_options.compile_enabled = JL_OPTIONS_COMPILE_ON;
+    ev("EH_TARGET[] = sd_noop");
+    expect("sd_recur(3, 4)", 4);
+    require_code("sd_noop", Code::Runtime);
+    // The deepest recursion that fits, by bisection on StackOverflowError.
+    intptr_t top = headroom();
+    size_t lo = 1, hi = 1 << 22;
+    while (hi - lo > 1) {
+        size_t mid = (lo + hi) / 2;
+        jl_value_t *r = jl_eval_string(("sd_recur(" + std::to_string(mid) + ", 4)").c_str());
+        if (r)
+            lo = mid;
+        else {
+            require(jl_exception_occurred() == jl_stackovf_exception, "the probe raised something else");
+            jl_exception_clear();
+            hi = mid;
+        }
+    }
+    double frame = double(top) / double(lo);
+    printf("  sd_recur: at most %zu frames from %zd bytes above the limit, %.0f bytes each\n", lo, top, frame);
+    // Code generation needs 128 KiB above the limit (wasm-jit.cpp): a request with more is
+    // compiled, one with less stays interpreted, whether inference or the check stops it.
+    const size_t headrooms[] = {512 * 1024, 192 * 1024, 96 * 1024, 32 * 1024, 4 * 1024, 0};
+    int i = 0;
+    for (size_t h : headrooms) {
+        std::string name = "sd_" + std::to_string(++i);
+        jl_method_instance_t *mi = specialization("Tuple{typeof(" + name + "), Int}");
+        require(jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0) != nullptr, "inference failed");
+        size_t n = lo - 1 - size_t(double(h) / frame);
+        ev("EH_TARGET[] = " + name);
+        install_headroom = INTPTR_MAX;
+        jl_value_t *r = jl_eval_string(("sd_recur(" + std::to_string(n) + ", 4)").c_str());
+        if (!r) {
+            printf("  %s at depth %zu (about %zu bytes left): raised ", name.c_str(), n, h);
+            jl_static_show(JL_STDOUT, jl_exception_occurred());
+            printf("\n");
+            jl_exception_clear();
+            continue;
+        }
+        Code code = code_of(name.c_str());
+        printf("  %s at depth %zu (about %zu bytes left): %s, %zd bytes left at installation\n", name.c_str(), n, h,
+               code == Code::Runtime ? "compiled" : "left to the interpreter",
+               install_headroom == INTPTR_MAX ? (intptr_t)-1 : install_headroom);
+        require(jl_unbox_long(r) == 8 + i, "wrong result");
+        require((code == Code::Runtime) == (h >= 192 * 1024), "compiled where it should not be, or the reverse");
+        if (code != Code::Runtime)
+            require_unpublished(name.c_str(), mi);
+        expect(call(name.c_str(), 4), 8 + i);
+    }
+    jl_options.compile_enabled = JL_OPTIONS_COMPILE_MIN;
+    printf("deep requests: the task and the compiler are usable after each\n");
 }
 }
 
@@ -676,6 +753,8 @@ extern "C" int check_jit_eh(int argc, char **argv)
         compiler_failures();
     else if (strcmp(mode, "eh-stack-use") == 0)
         stack_use();
+    else if (strcmp(mode, "eh-stack-deep") == 0)
+        stack_deep();
     else
         require(false, "unknown mode");
     puts("guest-jit-eh: ok");

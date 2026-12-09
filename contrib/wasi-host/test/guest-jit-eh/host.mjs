@@ -46,7 +46,8 @@ hostExtra.io = (...args) => {
 
 const stackKiB = Number(process.env.ENGINE_STACK_KIB ?? 8192);
 session = instantiate(readFileSync(path), {
-  args: [path, '--compile=min', '-g0', '--', mode, ...rest], env: { PWD: '/' }, hostExtra,
+  args: [path, '--compile=min', '-g0', '--', mode, ...rest],
+  env: mode === 'eh-stack-deep' ? { PWD: '/', JULIA_WASM_COMPILE_ALL: 'Main' } : { PWD: '/' }, hostExtra,
   installCode: true, processes: false,
   preopens: [{ host: here, guest: '/eh' }, { host: join(tree, 'base'), guest: '/base' }],
 });

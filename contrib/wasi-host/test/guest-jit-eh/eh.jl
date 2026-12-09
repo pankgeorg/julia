@@ -204,3 +204,18 @@ cf_install(k::Int) = k * 7
 cf_after(k::Int) = k * 11
 cf_last(k::Int) = k * 13
 const CEILING_HOLD = Any[nothing]
+
+# Requests made deep in a recursion (eh-stack-deep), with compilation on first call:
+# sd_recur recurses n frames, then calls EH_TARGET for the first time, which compiles it there.
+const EH_TARGET = Base.RefValue{Any}(nothing)
+@noinline function sd_recur(n::Int, k::Int)
+    n == 0 && return (EH_TARGET[])(k)::Int
+    return sd_recur(n - 1, k) + 0
+end
+sd_noop(k::Int) = k
+sd_1(k::Int) = k * 2 + 1
+sd_2(k::Int) = k * 2 + 2
+sd_3(k::Int) = k * 2 + 3
+sd_4(k::Int) = k * 2 + 4
+sd_5(k::Int) = k * 2 + 5
+sd_6(k::Int) = k * 2 + 6
