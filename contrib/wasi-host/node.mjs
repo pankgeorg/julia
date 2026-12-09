@@ -970,7 +970,7 @@ function interfaces() {
   return out;
 }
 
-export function nodeSystem({ self = null, held = [] } = {}) {
+export function nodeSystem({ self = null, held = [], emptyStdin = false } = {}) {
   const signalListeners = new Map();
   const stdios = [];
   const inherited = [];
@@ -1033,6 +1033,11 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       };
     },
     stdio: (kernel, nfd) => {
+      if (nfd === 0 && emptyStdin) {
+        const d = new Stdio(kernel, fs.openSync(os.devNull, 'r'), { read: true, write: false });
+        d.owned = true;
+        return d;
+      }
       const d = new Stdio(kernel, nfd);
       if (nfd === 0) {
         d.onData = (c) => {
