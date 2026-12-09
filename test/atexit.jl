@@ -3,10 +3,10 @@
 using Test
 
 @testset "atexit.jl" begin
-    function _atexit_tests_gen_cmd_eval(expr::String, flags::Cmd=``)
+    function _atexit_tests_gen_cmd_eval(expr::String, flags::Cmd=``; threads=2)
         # We run the atexit tests with 2 threads, for the parallelism tests at the end.
         cmd_eval = ```
-        $(Base.julia_cmd()) $flags -t2 -e $(expr)
+        $(Base.julia_cmd()) $flags -t$threads -e $(expr)
         ```
         return cmd_eval
     end
@@ -211,6 +211,24 @@ using Test
                 exit(23)
                 """)
             @test read(ignorestatus(wrapped), String) == "wrapped"
+            @test success(_atexit_tests_gen_cmd_eval("""
+                pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+                Base.buffer_writes(pipe.in, 4096)
+                write(pipe.in, "pending")
+                status = pipe.in.status
+                pipe.in.status = Base.StatusClosing
+                Base._flush_atexit_buffer_nonblocking(pipe)
+                @assert bytesavailable(pipe.in.sendbuf) == 7
+                pipe.in.status = status
+                flush(pipe.in)
+                @assert read(pipe.out, 7) == b"pending"
+
+                Base.buffer_writes(pipe.out, 4096)
+                write(pipe.out.sendbuf, "pending")
+                Base._flush_atexit_buffer_nonblocking(pipe.out)
+                @assert bytesavailable(pipe.out.sendbuf) == 7
+                close(pipe)
+                """))
             for close_stdout in ("close(out)", "finalize(out)")
                 err, out = Pipe(), Pipe()
                 run(pipeline(ignorestatus(_atexit_tests_gen_cmd_eval("""
@@ -261,7 +279,7 @@ using Test
         if Sys.isunix() && Sys.KERNEL !== :WASI
             default_sigpipe = _atexit_tests_gen_cmd_eval("""
                 ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGPIPE, C_NULL)
-                """ * buffered * "exit(23)", `--handle-signals=no`)
+                """ * buffered * "exit(23)", `--handle-signals=no`; threads=1)
             for child in (cmd, default_sigpipe)
                 pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
                 close(pipe.out)
