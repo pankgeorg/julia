@@ -174,6 +174,50 @@ using Test
             @test p_script.exitcode == expected_exit_code
         end
     end
+    @testset "buffered stdout at exit" begin
+        # The draining reader observes pending output, while a full pipe must not hold exit open.
+        buffered = """
+            Base.buffer_writes(stdout, 4096)
+            print("buffered")
+            atexit(() -> print("+hook"))
+            """
+        cmd = _atexit_tests_gen_cmd_eval(buffered * "exit(23)")
+        output = read(ignorestatus(cmd), String)
+        if Sys.KERNEL === :WASI
+            @test output == "buffered+hook"
+        else
+            @test_broken output == "buffered+hook"
+        end
+        if !Sys.iswindows()
+            pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+            ready = joinpath(atexit_temp_dir, "buffered-exit-ready")
+            child = _atexit_tests_gen_cmd_eval(buffered * "touch($(repr(ready))); exit(23)")
+            try
+                fd = Base._fd(pipe.in)
+                bytes = zeros(UInt8, 4096)
+                for n in (length(bytes), 1)
+                    while ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), fd, bytes, n) > 0
+                    end
+                    @test Base.Libc.errno() == Base.Libc.EAGAIN
+                end
+                proc = run(pipeline(ignorestatus(child); stdout=pipe.in); wait=false)
+                try
+                    @test timedwait(() -> isfile(ready) || process_exited(proc), 30) == :ok
+                    @test isfile(ready)
+                    @test timedwait(() -> process_exited(proc), 2) == :ok
+                    @test process_exited(proc) && proc.exitcode == 23
+                finally
+                    if process_running(proc)
+                        kill(proc, Base.SIGKILL)
+                    end
+                    wait(proc)
+                end
+            finally
+                close(pipe.in)
+                close(pipe.out)
+            end
+        end
+    end
     @testset "test calling atexit() in parallel with running atexit hooks." begin
         # These tests cover 3 parallelism cases, as described by the following comments.
         julia_expr_list = Dict(

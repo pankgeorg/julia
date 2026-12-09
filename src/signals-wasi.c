@@ -11,6 +11,7 @@
 #include "wasm-host.h"
 
 extern JL_DLLEXPORT sig_atomic_t jl_signal_pending;
+JL_DLLEXPORT void jl_fprint_backtracet(ios_t *s, jl_task_t *t) JL_NOTSAFEPOINT;
 
 // Nonzero from jl_install_sigint_handler, which runs only with
 // --handle-signals=yes once the runtime is up, until teardown begins. A
@@ -20,6 +21,15 @@ static int jl_wasi_signal_exiting;
 
 // Set by the host through the "interrupt" export; read only by the mutator.
 static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
+
+JL_WASM_HOST_EXPORT("request_signal_exit") int jl_wasm_request_signal_exit(int sig)
+{
+    if (jl_wasi_signal_exiting)
+        return 0;
+    if (!jl_atomic_load_relaxed(&jl_exit_thread0_pending))
+        jl_atomic_store_relaxed(&jl_exit_thread0_pending, sig);
+    return 1;
+}
 
 // It also ends a wait of the event loop, after which the scheduler polls.
 JL_WASM_HOST_EXPORT("interrupt") void jl_wasm_interrupt(void)
@@ -38,26 +48,27 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 static void (*jl_wasi_saved_handlers[NSIG])(int);
 static int jl_wasi_sigint_watched;
 
+static int jl_wasm_signal_unblocked(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 &&
+           ptls->in_finalizer == 0 &&
+           jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE;
+}
+
 // An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
 // delivered only where a handler can catch it, and only in the unsafe GC
-// state: leaving a GC-safe region is a safepoint (julia_threads.h). A poll
-// never suspends.
+// state: leaving a GC-safe region is a safepoint (julia_threads.h).
 //
 // `compiled`: at a poll of compiled code (jl_wasm_loop_poll), where the values
 // the code holds may have no roots (wasm-loop-poll.cpp). There the interrupt is
 // raised without allocating (jl_wasm_throw_interrupt); when it cannot be, it
-// stays pending for the next poll. Exiting on an interrupt runs the exit hooks from the poll, as Unix runs
-// them from wherever the main thread was stopped (signals-unix.c): the polling
-// frame is never returned to.
+// stays pending for the next poll. Fatal shutdown discards the old GC frames
+// before running exit hooks, and never returns to the polling frame.
 static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
 {
-    if (jl_atomic_load_relaxed(&jl_exit_thread0_pending) &&
-            jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE &&
-            ptls->defer_signal == 0 && ptls->locks.len == 0 &&
-            ptls->finalizers_inhibited == 0 && ptls->in_finalizer == 0 &&
-            !jl_atomic_load_relaxed(&ptls->sleep_check_state))
+    if (jl_atomic_load_relaxed(&jl_exit_thread0_pending))
         jl_exit_thread0_pending_cb();
 
     if (!jl_wasm_interrupt_requested && !jl_signal_pending)
@@ -74,8 +85,11 @@ static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
         jl_wasm_interrupt_requested = 0;
         if (!jl_ignore_sigint() && !jl_notify_signal_watchers(SIGINT) &&
                 jl_wasi_saved_handlers[SIGINT] != SIG_IGN) {
-            if (exit_on_sigint)
-                jl_exit(130);
+            if (exit_on_sigint) {
+                jl_wasm_request_signal_exit(SIGINT);
+                jl_exit_thread0_pending_cb();
+                return;
+            }
             jl_safepoint_enable_sigint();
             force = jl_check_force_sigint();
         }
@@ -117,10 +131,7 @@ static uint64_t jl_wasm_last_yield;
 
 static int jl_wasm_may_suspend(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
-    return ptls->defer_signal == 0 && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 &&
-           ptls->in_finalizer == 0 &&
-           jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE &&
-           jl_wasm_execution_may_suspend();
+    return jl_wasm_signal_unblocked(ptls) && jl_wasm_execution_may_suspend();
 }
 
 void jl_wasm_yield_point(jl_ptls_t ptls)
@@ -151,10 +162,10 @@ void jl_wasm_io_yield_point(jl_ptls_t ptls)
 // the backward edges of its loops (wasm-loop-poll.cpp), and calls
 // jl_wasm_loop_poll when it goes below zero. The budget adapts so that polls
 // come about every JL_WASM_LOOP_POLL_NS of compiled code, which bounds how
-// long it holds up an interrupt and the host. The poll neither allocates nor
-// collects: it returns, raises InterruptException, or exits on an interrupt
-// (jl_wasm_take_interrupt). While it waits for the host, the host calls nothing
-// but "interrupt" (wasm-host.h).
+// long it holds up an interrupt and the host. The returning and throwing paths
+// do not allocate or collect. Fatal shutdown discards the current GC frames
+// and can allocate in exit hooks. The host can record signal requests while
+// the execution waits (wasm-host.h).
 #define JL_WASM_LOOP_POLL_NS 1000000
 #define JL_WASM_LOOP_BUDGET_MIN (1 << 6)
 #define JL_WASM_LOOP_BUDGET_MAX (1 << 24)
@@ -221,8 +232,7 @@ static void jl_wasi_signal_cb(uv_signal_t *handle, int sig)
     case SIGSTOP: case SIGTSTP: case SIGTTIN: case SIGTTOU:
         return;
     }
-    if (!jl_atomic_load_relaxed(&jl_exit_thread0_pending))
-        jl_atomic_store_relaxed(&jl_exit_thread0_pending, sig);
+    jl_wasm_request_signal_exit(sig);
 }
 
 static void jl_wasi_signal_free(uv_handle_t *handle)
@@ -309,11 +319,16 @@ void jl_thread_resume(int tid) JL_NOTSAFEPOINT
 
 void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
 {
+    jl_ptls_t ptls = jl_current_task->ptls;
+    if (!jl_wasm_may_suspend(ptls) || jl_atomic_load_relaxed(&ptls->sleep_check_state))
+        return;
     int sig = jl_atomic_exchange(&jl_exit_thread0_pending, 0);
     if (sig && !jl_wasi_signal_exiting) {
+        if (sig == SIGQUIT) {
+            jl_safe_printf("\nsignal (%d): %s\n", sig, jl_strsignal(sig));
+            jl_fprint_backtracet(ios_safe_stderr, jl_current_task);
+        }
         jl_atexit_hook(128 + sig);
-        // The loop has closed the watchers. The host can report the signal
-        // to the parent without temporarily changing its disposition.
         jl_raise(sig);
     }
 }
@@ -337,14 +352,18 @@ void restore_signals(void)
 {
 }
 
-// As on Unix, a write to a pipe nobody reads fails with EPIPE instead of
-// ending the process, and SIGTRAP does nothing.
 void jl_install_default_signal_handlers(void)
 {
-    if (uv_wasi_signal_ignore(SIGPIPE, 1) != 0)
-        jl_error("fatal error: Couldn't set SIGPIPE");
-    if (uv_wasi_signal_ignore(SIGTRAP, 1) != 0)
-        jl_error("fatal error: Couldn't set SIGTRAP");
+    const int ignored[] = { SIGPIPE, SIGTRAP, SIGUSR1, SIGUSR2 };
+    const int deferred[] = { SIGQUIT, SIGTERM };
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(*ignored); i++) {
+        if (uv_wasi_signal_ignore(ignored[i], 1) != 0)
+            jl_errorf("could not ignore signal %d", ignored[i]);
+    }
+    for (size_t i = 0; i < sizeof(deferred) / sizeof(*deferred); i++) {
+        if (uv_wasi_signal_defer_default(deferred[i]) != 0)
+            jl_errorf("could not defer default action for signal %d", deferred[i]);
+    }
 }
 
 JL_DLLEXPORT void jl_install_sigint_handler(void)

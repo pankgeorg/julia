@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output | --pipe-relay] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output | --pipe-relay | --signal-exit] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -14,6 +14,11 @@
 #   LIBUV_SRC   libuv source with the WASI backend (for uv.h and its tests)
 #   LIBUV32, LIBUV64       libuv.a built for each width
 #   RUNTIME32, RUNTIME64   runtime sys.static.o built for each width
+# For --signal-exit:
+#   WASI_TOOLCHAIN_BINDIR, WASI_SYSROOT   toolchain used by the runtime builds
+#   RUNTIME_BUILD32, RUNTIME_BUILD64     configured runtime build directories
+#   SIGNAL_EXIT_JULIA    optional stand-in Julia command for the Julia fixture
+#   SIGNAL_EXIT_BASE_OVERLAY  optional source methods missing from the stand-in image
 # WORKDIR receives the modules, a scratch directory and the libuv test results.
 
 set -u
@@ -22,11 +27,13 @@ SPAWN_FDS_ONLY=0
 FS_ONLY=0
 CHILD_OUTPUT_ONLY=0
 PIPE_RELAY_ONLY=0
+SIGNAL_EXIT_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
 if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
 if [ "${1:-}" = "--fs" ]; then FS_ONLY=1; shift; fi
 if [ "${1:-}" = "--child-output" ]; then CHILD_OUTPUT_ONLY=1; shift; fi
 if [ "${1:-}" = "--pipe-relay" ]; then PIPE_RELAY_ONLY=1; shift; fi
+if [ "${1:-}" = "--signal-exit" ]; then SIGNAL_EXIT_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -51,6 +58,29 @@ oks() { # N command...
   [ $s = 0 ] || return $s
   [ "$(printf '%s\n' "$out" | grep -c '^ok ')" -ge "$n" ] || { echo "fewer than $n checks reported ok"; return 1; }
 }
+
+if [ "$SIGNAL_EXIT_ONLY" = 1 ]; then
+  for W in 32 64; do
+    runtime_build=RUNTIME_BUILD$W
+    dir="$WORK/signal-exit-$W"
+    if "$HERE/build-signal-watch.sh" "$W" "${!runtime_build}" "$dir" exit; then
+      check "wasm$W signal exit" oks 16 python3 "$HERE/signal-exit.py" \
+        --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$dir/signal-exit.wasm"
+    else
+      failed+=("build signal-exit-$W")
+    fi
+  done
+  if [ -n "${SIGNAL_EXIT_JULIA:-}" ]; then
+    check "scaffolded Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
+      "$SIGNAL_EXIT_JULIA" --startup-file=no --history-file=no --compile=min \
+      --compiled-modules=existing --pkgimages=existing --threads=1,0 "$HERE/signal-exit.jl"
+  fi
+  if [ "${#failed[@]}" -ne 0 ]; then
+    printf 'FAILED: %s\n' "${failed[@]}"
+    exit 1
+  fi
+  exit 0
+fi
 
 mapping_exit_conflict() {
   local output status

@@ -16,6 +16,7 @@
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --reproducible-image use logical clocks and reproducible entropy for image production
+//   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
 //   --image-sources=FILE hash the newline-separated guest paths listed in FILE
 //   --trace              log each call of that module to standard error
 //
@@ -81,7 +82,7 @@ import { readFileSync, readSync, writeSync, closeSync, realpathSync } from 'node
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
-import { ExitStatus, SIG } from './kernel.mjs';
+import { ExitStatus, SIG, SIGNAL_EXIT_GRACE } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
@@ -175,7 +176,7 @@ function controlLine(fd, line) {
   } catch { return false; }
 }
 
-// Set when the run ends by a second interrupt: exit without waiting.
+// Set when the host forces termination: exit without waiting.
 let quit = false;
 
 // While no instance exists, SIGUSR1 is only recorded; an instance's host
@@ -194,6 +195,7 @@ async function main(argv) {
   let selfOnly = false;
   let reproducibleSeed = false;
   let imageSources;
+  let signalExitGrace = SIGNAL_EXIT_GRACE;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
   const vars = [];
@@ -208,6 +210,14 @@ async function main(argv) {
     else if (a === '--self-spawn') selfOnly = true;
     else if (a === '--reproducible-image') reproducibleSeed = true;
     else if (a.startsWith('--image-sources=')) imageSources = a.slice('--image-sources='.length);
+    else if (a.startsWith('--signal-exit-grace-ms=')) {
+      const ms = a.slice('--signal-exit-grace-ms='.length);
+      signalExitGrace = Number(ms);
+      if (!/^\d+$/.test(ms) || signalExitGrace > 0x7fffffff) {
+        process.stderr.write('host: invalid signal exit grace period\n');
+        return 2;
+      }
+    }
     else if (a.startsWith('--inherit=')) {
       try {
         controlFd = Number(a.slice('--inherit='.length));
@@ -256,20 +266,31 @@ async function main(argv) {
   delete env.PWD;
   const pwd = guestPath(preopens, realpathSync(process.cwd()));
   if (pwd !== null) env.PWD = pwd;
-  let done;
+  let done, cancelDrain;
   const finished = new Promise((resolve) => { done = resolve; });
+  const forced = new Promise((resolve) => { cancelDrain = resolve; });
   let inst;
   let signal = 0;
   // The run ends: nothing the module waits for resumes it any more, while
   // what it wrote can still drain.
   const finish = (code, signum = 0) => {
-    signal ||= signum;
+    if (inst?.kernel.stopped) return;
+    signal = signum;
     julia.dispose();
     inst?.kernel.stop();
     done(code);
   };
+  const terminate = (signum, force) => {
+    finish(128 + signum, signum);
+    if (force) {
+      quit = true;
+      signal = signum;
+      cancelDrain();
+    }
+  };
   const failed = (error) => {
-    if (error instanceof ExitStatus) return finish(error.code, error.signal);
+    if (error instanceof ExitStatus)
+      return error.signal ? terminate(error.signal, error.force) : finish(error.code);
     if (isStackExhaustion(error))
       process.stderr.write(`host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`);
     else
@@ -282,6 +303,7 @@ async function main(argv) {
     const command = argv0 ?? (reproducibleSeed ? guestPath(preopens, moduleFile) : file);
     if (command === null) throw new Error('--reproducible-image requires --argv0 for a module outside the preopens');
     const childOptions = [`--argv0=${command}`];
+    if (signalExitGrace !== SIGNAL_EXIT_GRACE) childOptions.push(`--signal-exit-grace-ms=${signalExitGrace}`);
     if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
@@ -304,7 +326,8 @@ async function main(argv) {
       held: controlFd === null ? [] : [controlFd],
       imageKey,
     });
-    inst.kernel.onTerminate = (signum) => finish(128 + signum, signum);
+    inst.kernel.signalExitGrace = signalExitGrace;
+    inst.kernel.onTerminate = terminate;
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
@@ -360,10 +383,10 @@ async function main(argv) {
   const code = await finished;
   process.off('beforeExit', deadlock);
   stopInterrupts();
-  if (!quit) await sys.drainOutput();
+  if (!quit) await Promise.race([sys.drainOutput(), forced]);
   inst.dispose();
   if (signal && controlFd !== null) controlLine(controlFd, `signal ${signal}`);
-  return code;
+  return signal ? 128 + signal : code;
 }
 
 const EXIT_GRACE = 1000;

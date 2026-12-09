@@ -124,7 +124,18 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
       if (missing.length > 0) throw new Error(`the host does not provide ${name}.${missing.join(`, ${name}.`)}`);
       imports[name] = provided;
     }
-    return { imports, kernel, host: uv, moduleName: name, attach(inst) { instance = inst; }, dispose };
+    const attach = (inst) => {
+      instance = inst;
+      const request = inst.exports.request_signal_exit;
+      if (typeof request === 'function') {
+        kernel.onSignalExit = (signum) => {
+          if (!request(signum)) return false;
+          uv.imports.wake();
+          return true;
+        };
+      }
+    };
+    return { imports, kernel, host: uv, moduleName: name, attach, dispose };
   } catch (e) {
     dispose();
     throw e;
