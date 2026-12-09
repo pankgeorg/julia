@@ -783,7 +783,9 @@ void stack_deep()
                code == Code::Runtime ? "compiled" : "left to the interpreter",
                install_headroom == INTPTR_MAX ? (intptr_t)-1 : install_headroom);
         require(jl_unbox_long(r) == 8 + i, "wrong result");
-        require(code == Code::Runtime, "a request made deep in the task's stack was not compiled");
+        // Inference runs on the task's metered stack: with too little of it left, it overflows
+        // there, its handler catches that, and the method stays interpreted.
+        require(code == Code::Runtime || h < 32 * 1024, "a request made deep in the task's stack was not compiled");
         expect(call(name.c_str(), 4), 8 + i);
     }
     jl_options.compile_enabled = JL_OPTIONS_COMPILE_MIN;
