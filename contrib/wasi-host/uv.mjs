@@ -20,8 +20,19 @@
 // for any process the module did not start. A child gets the module's
 // environment unless SPAWN gives one, and the module's working directory
 // (`cwd`, a name in its file name space) unless SPAWN gives one.
+//
+// Signals: KILL of the module's own process id is the kernel's raise(), so
+// it never reaches the host's process; KILL of a process group or of every
+// process (pid 0 or less) fails with EPERM. Other targets are the host's
+// (sys.kill): its own children, the instances it descends from, and with
+// `processes` any other process. SIGNAL sets a signal's disposition: bit 0
+// caught (delivered as a WAKE event whose value is the signal), bit 1
+// ignored, neither the default. A signal the host's process receives from
+// outside is handed to the kernel while the module catches or ignores it
+// (SIGPIPE excepted), and SIGUSR1 always, since some hosts have their own
+// action for it (Node opens its inspector).
 
-import { E, POLL, KIND, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
+import { E, POLL, KIND, SIG, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
 import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
 
 const OP = {
@@ -113,15 +124,22 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
   const syncDone = new Map();      // token -> terminal event of one of them
   let woken = false;
   let polling = false;             // a loop poll is blocked
-  const children = new Set();      // pids of the children the module started
   k.onClose = (fd) => watches.delete(fd);
+  // pids of children that exited and whose EXIT event the module has not
+  // taken: a signal to one is accepted and delivers nothing, as to a zombie.
+  const unreaped = new Set();
+  let selfPid = null;
+  const isSelf = (pid) => pid === (selfPid ??= sys.sysinfo(is64).pid);
 
-  const emit = (token, kind, status, value) => {
-    const ev = { token, kind, status, value: BigInt(value) };
+  const emit = (token, kind, status, value, pid = 0) => {
+    const ev = { token, kind, status, value: BigInt(value), pid };
     if (kind === EV.DONE && syncOps.delete(token)) syncDone.set(token, ev);
     else queue.push(ev);
     k.notify();
   };
+  k.onCaught = (signum) => emit(0n, EV.WAKE, 0, signum);
+  const receive = (signum) => k.receive(signum);
+  sys.signal(SIG.USR1, true, receive);
   // Starts an operation that completes later; returns its finisher, which
   // does nothing once the operation was cancelled or forgotten.
   const begin = (token) => {
@@ -238,7 +256,11 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
   const collect = (events, cap) => {
     const out = [];
     if (woken && out.length < cap) { woken = false; out.push({ token: 0n, kind: EV.WAKE, status: 0, value: 0n }); }
-    while (out.length < cap && queue.length > 0) out.push(queue.shift());
+    while (out.length < cap && queue.length > 0) {
+      const ev = queue.shift();
+      if (ev.kind === EV.EXIT) unreaped.delete(ev.pid);
+      out.push(ev);
+    }
     for (const ev of ready()) if (out.length < cap) out.push(ev);
     return store(events, out);
   };
@@ -381,6 +403,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       if (typeof d.sendto === 'function') r = d.sendto(addr, data);
       else if (addr.family === null) r = d.write(data);
       else r = -E.ISCONN;
+      if (r === -E.PIPE) k.raise(SIG.PIPE);
       if (r < 0) return r;
       mem.setU64(res, BigInt(r));
       return DONE;
@@ -449,20 +472,26 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       let child = 0;
       sys.spawn(k, spec, (status, pid) => {
         if (status !== 0 && ops.get(exitToken) === exitOp) ops.delete(exitToken);
-        if (status === 0) children.add(child = pid);
+        if (status === 0) child = pid;
         finish(status, pid);
       }, (code, signum) => {
-        children.delete(child);
         if (ops.get(exitToken) !== exitOp) return;
         ops.delete(exitToken);
-        emit(exitToken, EV.EXIT, code, signum);
+        unreaped.add(child);
+        emit(exitToken, EV.EXIT, code, signum, child);
       });
       return PENDING;
     },
     [OP.KILL](req) {
-      const pid = mem.i32(req);
-      if (!processes && !children.has(pid)) return -E.PERM;
-      return sys.kill(pid, mem.i32(req + 4));
+      const pid = mem.i32(req), signum = mem.i32(req + 4);
+      if (isSelf(pid)) {
+        if (signum === 0) return 0;
+        if (!(signum >= 1 && signum <= 31)) return -E.INVAL;
+        return k.raise(signum);
+      }
+      if (pid <= 0) return -E.PERM;
+      if (unreaped.has(pid)) return signum >= 0 && signum <= 31 ? 0 : -E.INVAL;
+      return sys.kill(pid, signum, processes);
     },
     [OP.GETADDRINFO](req, res, token) {
       const p = Number(req);
@@ -558,7 +587,17 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       return DONE;
     },
     [OP.SIGNAL](req) {
-      return sys.signal(mem.i32(req), mem.u32(req + 4) !== 0, (signum) => emit(0n, EV.WAKE, 0, signum));
+      const signum = mem.i32(req), mode = mem.u32(req + 4);
+      if (!(signum >= 1 && signum <= 31)) return -E.INVAL;
+      // SIGPIPE is not taken from the host's process: the host's own write
+      // to a broken pipe raises one there, and the module already gets the
+      // SIGPIPE of that write (wasi.mjs).
+      const listen = ((mode & 3) !== 0 && signum !== SIG.PIPE) || signum === SIG.USR1;
+      const r = sys.signal(signum, listen, receive);
+      if (r < 0) return r;
+      if (mode & 1) k.caught.add(signum); else k.caught.delete(signum);
+      if (mode & 2) k.ignored.add(signum); else k.ignored.delete(signum);
+      return 0;
     },
     // A recursive watch is refused below a preopen narrower than "/": the
     // host's recursive watcher follows links out of it.
@@ -774,7 +813,10 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     const w = watchers.get(token);
     if (w) { watchers.delete(token); w.close(); }
     for (let i = queue.length - 1; i >= 0; i--) {
-      if (queue[i].token === token && queue[i].kind !== EV.READY && queue[i].kind !== EV.WAKE) queue.splice(i, 1);
+      if (queue[i].token === token && queue[i].kind !== EV.READY && queue[i].kind !== EV.WAKE) {
+        if (queue[i].kind === EV.EXIT) unreaped.delete(queue[i].pid);
+        queue.splice(i, 1);
+      }
     }
   }
 
@@ -817,7 +859,11 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     syncDone.clear();
     watches.clear();
     queue.length = 0;
+    unreaped.clear();
     woken = false;
+    k.caught.clear();
+    k.ignored.clear();
+    k.onCaught = null;
   }
 
   return { imports: { wait: k.suspending(wait), wake, io }, watching, watchedForReading, dispose };
