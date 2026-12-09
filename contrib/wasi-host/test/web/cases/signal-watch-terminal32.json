@@ -1,0 +1,61 @@
+{
+ "config": {
+  "module": "/w3-32/signal-watch.wasm",
+  "args": [
+   "signal-watch",
+   "terminal"
+  ],
+  "env": {
+   "PWD": "/base",
+   "HOME": "/"
+  },
+  "dirs": [
+   "/base"
+  ],
+  "files": [
+   {
+    "path": "/base/boot.jl",
+    "url": "/base/boot.jl"
+   },
+   {
+    "path": "/base/optimized_generics.jl",
+    "url": "/base/optimized_generics.jl"
+   }
+  ],
+  "terminal": {
+   "cols": 80,
+   "rows": 24
+  }
+ },
+ "steps": [
+  {
+   "expect": "ready for resize",
+   "timeout": 30
+  },
+  {
+   "resize": [
+    100,
+    30
+   ]
+  },
+  {
+   "expect": "ok terminal resize notified the watcher",
+   "timeout": 30
+  },
+  {
+   "expect": "ready for interrupt",
+   "timeout": 30
+  },
+  {
+   "interrupt": true
+  },
+  {
+   "expect": "ok host interrupt reached the loop poll and notified once",
+   "timeout": 30
+  },
+  {
+   "exit": 0,
+   "timeout": 30
+  }
+ ]
+}
