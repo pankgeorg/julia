@@ -36,12 +36,23 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 // An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
-// delivered only where a handler can catch it. A poll never suspends.
-JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
+// delivered only where a handler can catch it, and only in the unsafe GC
+// state: leaving a GC-safe region is a safepoint (julia_threads.h). A poll
+// never suspends.
+//
+// `compiled`: at a poll of compiled code (jl_wasm_loop_poll), where the values
+// the code holds may have no roots (wasm-loop-poll.cpp). There the interrupt is
+// raised without allocating (jl_wasm_throw_interrupt); when it cannot be, it
+// stays pending for the next poll. Exiting on an interrupt runs the exit hooks from the poll, as Unix runs
+// them from wherever the main thread was stopped (signals-unix.c): the polling
+// frame is never returned to.
+static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
 {
     if (!jl_wasm_interrupt_requested && !jl_signal_pending)
         return;
     if (!jl_wasm_sigint_open || ptls->tid != 0)
+        return;
+    if (jl_atomic_load_relaxed(&ptls->gc_state) != JL_GC_STATE_UNSAFE)
         return;
     jl_task_t *ct = jl_current_task;
     if (ct == NULL || ct->eh == NULL)
@@ -65,8 +76,16 @@ JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
         if (force)
             jl_safe_printf("WARNING: Force throwing a SIGINT\n");
         jl_clear_force_sigint();
-        jl_throw(jl_interrupt_exception);
+        if (!compiled)
+            jl_throw(jl_interrupt_exception);
+        jl_wasm_throw_interrupt(ct);
+        jl_safepoint_enable_sigint();
     }
+}
+
+JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
+{
+    jl_wasm_take_interrupt(ptls, 0);
 }
 
 // The host's event loop runs only while the module waits, so a computation
@@ -115,10 +134,14 @@ void jl_wasm_io_yield_point(jl_ptls_t ptls)
     }
 }
 
-// Compiled loops count jl_wasm_loop_budget down at each backward branch and
-// call jl_wasm_loop_poll when it goes below zero (codegen.cpp). The budget
-// adapts so that polls come about every JL_WASM_LOOP_POLL_NS of looping,
-// which bounds how long a loop holds up an interrupt and the host.
+// Compiled code counts jl_wasm_loop_budget down at each call (task.c) and on
+// the backward edges of its loops (wasm-loop-poll.cpp), and calls
+// jl_wasm_loop_poll when it goes below zero. The budget adapts so that polls
+// come about every JL_WASM_LOOP_POLL_NS of compiled code, which bounds how
+// long it holds up an interrupt and the host. The poll neither allocates nor
+// collects: it returns, raises InterruptException, or exits on an interrupt
+// (jl_wasm_take_interrupt). While it waits for the host, the host calls nothing
+// but "interrupt" (wasm-host.h).
 #define JL_WASM_LOOP_POLL_NS 1000000
 #define JL_WASM_LOOP_BUDGET_MIN (1 << 6)
 #define JL_WASM_LOOP_BUDGET_MAX (1 << 24)
@@ -141,7 +164,7 @@ JL_DLLEXPORT void jl_wasm_loop_poll(void)
         jl_wasm_last_yield = now;
         jl_wasm_yield_to_host();
     }
-    jl_wasm_safepoint_poll(ptls);
+    jl_wasm_take_interrupt(ptls, 1);
 }
 
 static int jl_signal_watch_install(int sig)
