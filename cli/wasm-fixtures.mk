@@ -127,7 +127,8 @@ $(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_flags = \
 $(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_link_roots :=
 $(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_link_adapters :=
 $(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_inputs = \
-	$(filter %.o %.obj %.a,$(filter-out $(wasi_sdk) $(wasi_driver_inputs),$^)) $(wasi_emulated_flags)
+	$(filter %.o %.obj,$(filter-out $(wasi_driver_inputs),$^)) \
+	$(filter %.a,$(filter-out $(wasi_sdk) $(wasi_driver_inputs),$^)) $(wasi_emulated_flags)
 $(fixture_standalone_wasm) $(fixture_control_wasm): $(wasi_sdk) $(wasi_driver_inputs) $(wasi_wrap_response)
 	@$(call PRINT_LINK,$(wasi_link) -o "$@")
 
