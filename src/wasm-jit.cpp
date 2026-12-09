@@ -407,6 +407,16 @@ Status emit(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t world,
     // The backend takes the target of each function from its attributes, as the image
     // emitter sets them: setjmp, which a try lowers to, needs exception handling there.
     const JuliaWasmTargetProfile profile{TargetCPU.str(), TargetFeatures.str()};
+    // A function whose own target attributes differ from the profile (an llvmcall
+    // module may set them) is not compiled: the profile may not be changed per function.
+    for (Function &F : module) {
+        if (F.isDeclaration())
+            continue;
+        for (auto [key, value] : {std::pair{StringRef("target-cpu"), StringRef(profile.cpu)},
+                                 std::pair{StringRef("target-features"), StringRef(profile.features)}})
+            if (F.hasFnAttribute(key) && F.getFnAttribute(key).getValueAsString() != value)
+                return Status::Unsupported;
+    }
     applyJuliaWasmTargetProfile(module, profile);
     if (verifyModule(module, &errs()) || module.getNamedGlobal("llvm.global_ctors"))
         return Status::BadObject;
