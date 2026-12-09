@@ -355,7 +355,7 @@ void restore_signals(void)
 void jl_install_default_signal_handlers(void)
 {
     const int ignored[] = { SIGPIPE, SIGTRAP, SIGUSR1, SIGUSR2 };
-    const int deferred[] = { SIGHUP, SIGQUIT, SIGTERM };
+    const int deferred[] = { SIGQUIT, SIGTERM };
     for (size_t i = 0; i < sizeof(ignored) / sizeof(*ignored); i++) {
         if (uv_wasi_signal_ignore(ignored[i], 1) != 0)
             jl_errorf("could not ignore signal %d", ignored[i]);

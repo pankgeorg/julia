@@ -64,14 +64,14 @@ if [ "$SIGNAL_EXIT_ONLY" = 1 ]; then
     runtime_build=RUNTIME_BUILD$W
     dir="$WORK/signal-exit-$W"
     if "$HERE/build-signal-watch.sh" "$W" "${!runtime_build}" "$dir" exit; then
-      check "wasm$W signal exit" oks 13 python3 "$HERE/signal-exit.py" \
+      check "wasm$W signal exit" oks 15 python3 "$HERE/signal-exit.py" \
         --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$dir/signal-exit.wasm"
     else
       failed+=("build signal-exit-$W")
     fi
   done
   if [ -n "${SIGNAL_EXIT_JULIA:-}" ]; then
-    check "scaffolded Julia signal exit" oks 8 python3 "$HERE/signal-exit.py" --julia -- \
+    check "scaffolded Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
       "$SIGNAL_EXIT_JULIA" --startup-file=no --history-file=no --compile=min \
       --compiled-modules=existing --pkgimages=existing --threads=1,0 "$HERE/signal-exit.jl"
   fi

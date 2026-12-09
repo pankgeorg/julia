@@ -148,6 +148,8 @@ def check(command, julia, cwd):
     cases = [
         ("raise", "wait", int(signal.SIGTERM), 1, 1),
         ("kill", "wait", int(signal.SIGHUP), 1, 1),
+        ("external", "wait", int(signal.SIGHUP), 1, 1),
+        ("managed", "wait", int(signal.SIGHUP), 1, 1),
         ("external", "poll", int(signal.SIGQUIT), 1, 1),
         ("external", "read", int(signal.SIGTERM), 1, 1),
         ("managed", "wait", int(signal.SIGTERM), 1, 1),
@@ -155,16 +157,20 @@ def check(command, julia, cwd):
     ]
     if julia:
         cases.extend([("external", "foreign", int(signal.SIGTERM), 1, 1),
-                      ("external", "locked", int(signal.SIGTERM), 1, 1)])
+                      ("external", "locked", int(signal.SIGTERM), 1, 1),
+                      ("kill", "observed", int(signal.SIGHUP), 1, 1)])
     else:
         cases.append(("kill", "inhibited", int(signal.SIGTERM), 1, 1))
     failed = []
     for case in cases:
         row = run_case(command, case, cwd)
         sig = row["signal"]
-        expected = row["ready"] and not row["timeout"] and row["stdout"]
+        cleanup = sig != signal.SIGHUP or row["state"] == "observed"
+        expected = row["ready"] and not row["timeout"] and row["stdout"] == cleanup
         if row["sender"] == "managed":
             expected &= row["rc"] == 0 and row["child_exitcode"] == 0 and row["child_termsignal"] == sig
+        elif sig == signal.SIGHUP and row["sender"] == "external":
+            expected &= row["rc"] == -sig
         else:
             expected &= row["rc"] == 128 + sig
         if row["state"] == "locked":
@@ -178,7 +184,10 @@ def check(command, julia, cwd):
             if julia:
                 expected &= "loop_without_yield at" in row["stderr"]
         if julia:
-            expected &= row["hook"] == 128 + sig and row["temp_removed"] and row["finalizer"]
+            if cleanup:
+                expected &= row["hook"] == 128 + sig and row["temp_removed"] and row["finalizer"]
+            else:
+                expected &= row["hook"] == "" and not row["temp_removed"] and not row["finalizer"]
         if expected:
             print("ok", case)
         else:

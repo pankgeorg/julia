@@ -23,7 +23,7 @@ function exercise(sender, state, sig, count)
     for _ in 1:count
         send_self(sender, sig)
     end
-    if state == "wait"
+    if state == "wait" || state == "observed"
         sleep(0.45)
     elseif state == "locked"
         sleep(0.25)
@@ -103,6 +103,7 @@ function main(args)
         @assert ccall(:fcntl, Cint, (Cint, Cint, Cint...), 0, 4, 0) == 0
     end
     precompile(exercise, (String, String, Int, Int))
+    state == "observed" && Base.SignalCondition(parse(Int, sig))
     state == "locked" && lock(guard)
     println(stderr, "ready|", path)
     try
