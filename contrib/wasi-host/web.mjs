@@ -13,8 +13,9 @@
 //                     name fails with EAI_FAIL
 //   getnameinfo       numeric answers; NI_NAMEREQD fails with EAI_NONAME
 //   spawn             ENOSYS
-//   kill              signal 0 or a signal the module listens for, to its
-//                     own pid; ESRCH otherwise
+//   kill              ESRCH: there is no other process (EPERM without
+//                     process authority; a signal to the module's own pid
+//                     never reaches the host; uv.mjs)
 //   watch             ENOSYS
 //   cpuNs             the time since the module started (no CPU time on the
 //                     web platform)
@@ -35,7 +36,7 @@ const EAI = { NONAME: -1001, AGAIN: -1002, FAIL: -1003, FAMILY: -1004, SERVICE: 
 const AI = { PASSIVE: 1, CANONNAME: 2, NUMERICHOST: 4, V4MAPPED: 8, ALL: 16, ADDRCONFIG: 32, NUMERICSERV: 64 };
 const NI = { NUMERICHOST: 1, NUMERICSERV: 2, NOFQDN: 4, NAMEREQD: 8, DGRAM: 16 };
 const SOCK = { STREAM: 1, DGRAM: 2 };
-const SIGINT = 2, SIGWINCH = 28;
+const SIGWINCH = 28;
 // Output the embedder has not taken is kept up to this many bytes; a write
 // beyond it is still taken (a write in blocking mode never waits) but the
 // stream reports itself not writable.
@@ -216,14 +217,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
     },
     socket() { return -E.NOSYS; },
     spawn(kernel, req, started) { queueMicrotask(() => started(-E.NOSYS, 0)); },
-    kill(target, signum) {
-      if (target !== pid && target !== 0 && target !== -pid) return -E.SRCH;
-      if (signum === 0) return 0;
-      if (signum === SIGINT && interruptHandler && !signals.has(SIGINT)) { interruptHandler(); return 0; }
-      if (!signals.has(signum)) return -E.PERM;
-      deliver(signum);
-      return 0;
-    },
+    kill(pid, signum, foreign) { return foreign ? -E.SRCH : -E.PERM; },
     getaddrinfo({ node, service, flags, family, socktype }, cb) {
       let port = 0;
       if (service !== null && service !== '') {

@@ -40,7 +40,7 @@ export const SERVICES = {
   getaddrinfo: 'name resolution (host, service, hints, callback)',
   getnameinfo: 'reverse resolution (address, flags, callback)',
   spawn: 'start a child process (kernel, spec, started, exited); a host without processes answers ENOSYS',
-  kill: 'send a signal to a process',
+  kill: 'send a signal to another process (pid, signum, foreign): one the module did not start only when foreign',
   signal: 'deliver a signal to the module (signum, on, callback)',
   ttyMode: 'set a terminal descriptor to normal or raw mode',
   ttySize: 'a terminal descriptor\'s columns and rows',
@@ -182,6 +182,7 @@ export async function isolated(hostDir, called) {
     clearImmediate: (h) => clearImmediate(h),
     sleepSync: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     identity: () => ({ uid: 0, gid: 0 }),
+    signal: () => 0,
     sysinfo: () => ({ pid: 1, ppid: 0, ncpu: 1, pageSize: 65536, total: 1, free: 1, constrained: 1,
       rss: 1, uptimeMs: 1, loadavg: [0, 0, 0], hostname: 'isolated' }),
   });

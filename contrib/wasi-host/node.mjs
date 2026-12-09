@@ -25,6 +25,9 @@ const STDIO_QUEUE = 65536;
 const STDIO_RETRY_MS = [1, 2, 5, 10, 20, 50];
 const PENDING = 1;
 const WASI_ID = 65534;
+// How long after a child instance exited its control stream may still be
+// open (another process holds it) before its status is taken as it is.
+const REPORT_GRACE_MS = 1000;
 
 // Signal numbers as the module's libc defines them (Linux's).
 export const SIGNALS = [
@@ -36,6 +39,25 @@ export const SIGNALS = [
 const signalNumber = (name) => { const i = SIGNALS.indexOf(name); return i > 0 ? i : 0; };
 
 const u8of = (buf) => new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+
+const pause = new Int32Array(new SharedArrayBuffer(4));
+// Writes u8 from `off` to the non-blocking host descriptor fd, blocking the
+// thread while the descriptor would block, as a blocking write does: {off,
+// err}, the bytes written and 0 or the errno that ended the write.
+function writeWaiting(fd, u8, off = 0) {
+  let ms = 0;
+  while (off < u8.length) {
+    try {
+      off += fs.writeSync(fd, u8, off, u8.length - off, null);
+      ms = 0;
+    } catch (e) {
+      if (e.code !== 'EAGAIN') return { off, err: errnoOf(e) };
+      ms = Math.min(ms + 1, 10);
+      Atomics.wait(pause, 0, 0, ms);
+    }
+  }
+  return { off, err: 0 };
+}
 const familyOf = (address, fam) => {
   if (fam === 'IPv6' || fam === 6) return 'inet6';
   if (fam === 'IPv4' || fam === 4) return 'inet';
@@ -190,7 +212,14 @@ export class Stdio extends Desc {
       }
       return off;
     }
-    if (this.outErr) return -this.outErr;
+    // Queued output is written first, as far as the stream takes it now, so
+    // that a writer that never waits still sees its reader go away.
+    if (this.outSize > 0 && this.timer !== null) this.flush();
+    if (this.outErr) {
+      const e = this.outErr;
+      if (e === E.CONNRESET) this.outErr = E.PIPE;
+      return -e;
+    }
     let off = 0;
     if (this.outSize === 0) {
       try { off = fs.writeSync(this.nfd, u8, 0, u8.length, null); } catch (e) {
@@ -431,10 +460,34 @@ class StreamSocket extends Desc {
   write(u8, all = false) {
     if (!this.canWrite) return -E.BADF;
     if (this.state !== 'connected') return this.state === 'failed' ? -E.PIPE : -E.NOTCONN;
-    if (this.err) return -this.err;
+    // A pipe given by a parent instance is a socket pair at the host; a
+    // pipe whose reader is gone fails writes with EPIPE.
+    if (this.err) return this.kind === KIND.PIPE && this.err === E.CONNRESET ? -E.PIPE : -this.err;
     if (this.writeEnded || this.socket.destroyed) return -E.PIPE;
     if (!all && this.socket.writableLength >= WRITE_CAPACITY) return -E.AGAIN;
-    this.socket.write(Buffer.from(u8));
+    let off = 0;
+    // A pipe from a parent instance is written directly while nothing is
+    // queued, so that a writer that never waits sees its reader go away. A
+    // blocking write waits here until the pipe takes all of it, unless
+    // output of non-blocking writes is still queued ahead of it.
+    const fd = this.kind === KIND.PIPE && this.socket.writableLength === 0 ? this.socket._handle?.fd : -1;
+    if (Number.isInteger(fd) && fd >= 0 && all) {
+      const r = writeWaiting(fd, u8);
+      if (r.err === 0) return r.off;
+      this.err = r.err;
+      if (r.off > 0) return r.off;
+      return this.err === E.CONNRESET ? -E.PIPE : -this.err;
+    }
+    if (Number.isInteger(fd) && fd >= 0) {
+      try { off = fs.writeSync(fd, u8, 0, u8.length, null); } catch (e) {
+        if (e.code !== 'EAGAIN') {
+          this.err = errnoOf(e);
+          return this.err === E.CONNRESET ? -E.PIPE : -this.err;
+        }
+      }
+      if (off === u8.length) return off;
+    }
+    this.socket.write(Buffer.from(u8.subarray(off)));
     return u8.length;
   }
   poll(interest = POLL.IN | POLL.OUT) {
@@ -752,14 +805,42 @@ function interfaces() {
   return out;
 }
 
-export function nodeSystem({ self = null } = {}) {
+export function nodeSystem({ self = null, held = [] } = {}) {
   const signalListeners = new Map();
   const stdios = [];
   const inherited = [];
   // Host descriptors above 2 this process was started with: they are not
   // close-on-exec, so every process it starts would inherit them.
-  const adopted = new Set();
+  const adopted = new Set(held);
   const children = new Set();
+  // pid -> child, from its start until it exits: a signal to the child
+  // goes through its process handle, so never to a reused pid.
+  const live = new Map();
+  // pids of children that exited and whose status has not been reported
+  // yet: a signal to one is accepted and delivers nothing, as to a zombie.
+  const zombies = new Set();
+  // Process ids of the instances this one descends from (their hosts'
+  // processes), nearest last: a signal to one is sent to that instance
+  // over the control streams, never to the process.
+  const ancestors = self?.ancestors ?? [];
+  // Sends signal signum to `child`: 0 or -errno. A child instance's signals
+  // wait until its host says it is ready (its signal listeners are in
+  // place), and are dropped if it exits first.
+  const signalChild = (child, signum) => {
+    if (signum === 0) return 0;
+    if (child.held) { child.held.push(signum); return 0; }
+    let err = 0;
+    const onError = (e) => { err = errnoOf(e); };
+    child.on('error', onError);
+    try {
+      if (child.kill(SIGNALS[signum])) return 0;
+      return -(err || E.SRCH);
+    } catch (e) {
+      return -errnoOf(e);
+    } finally {
+      child.off('error', onError);
+    }
+  };
   const pipeReaders = new WeakMap();
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   let raw = false;
@@ -920,6 +1001,7 @@ export function nodeSystem({ self = null } = {}) {
       if (!own && req.uid !== null) options.uid = req.uid;
       if (!own && req.gid !== null) options.gid = req.gid;
       let child;
+      let report = null;
       try {
         const argv = own ? self.arguments(control, req.argv.slice(1)) : req.argv.slice(1);
         child = child_process.spawn(own ? process.execPath : req.file, argv, options);
@@ -934,18 +1016,82 @@ export function nodeSystem({ self = null } = {}) {
         });
         const c = child.stdio[control];
         c.on('error', () => {});
-        c.end(JSON.stringify({ fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`) }));
+        c.end(JSON.stringify({
+          fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`),
+          ancestors: [...ancestors, process.pid],
+        }));
+        child.held = [];
+        // The child's host writes lines: "ready" once its signal listeners
+        // are in place, "kill PID N" for signal N to the instance whose
+        // host is PID (this one or an ancestor), and "signal N" when the
+        // default action of signal N ended it.
+        report = new Promise((resolve) => {
+          let text = '';
+          let ended = 0;
+          const line = (l) => {
+            let m;
+            if (l === 'ready') {
+              const held = child.held ?? [];
+              child.held = null;
+              if (live.has(child.pid)) for (const n of held) signalChild(child, n);
+            } else if ((m = /^kill (\d+) (\d+)$/.exec(l))) {
+              const pid = Number(m[1]), n = Number(m[2]);
+              if (!(n >= 1 && n <= 31)) return;
+              if (pid === process.pid) kernel.receive(n);
+              else if (ancestors.includes(pid)) self.signalAncestor(pid, n);
+            } else if ((m = /^signal (\d+)$/.exec(l))) {
+              ended = Number(m[1]);
+            }
+          };
+          c.setEncoding('utf8');
+          c.on('data', (t) => {
+            text += t;
+            let i;
+            while ((i = text.indexOf('\n')) >= 0) {
+              line(text.slice(0, i));
+              text = text.slice(i + 1);
+            }
+          });
+          c.once('close', () => { if (text !== '') line(text); resolve(ended); });
+        });
       }
       if (child.pid !== undefined)
         for (const d of sockets) d.shared = true;
       let spawned = false;
       child.detachedChild = req.detached;
       children.add(child);
-      child.once('spawn', () => { spawned = true; started(0, child.pid); });
+      child.once('spawn', () => { spawned = true; live.set(child.pid, child); started(0, child.pid); });
       child.once('error', (e) => { children.delete(child); if (!spawned) started(-errnoOf(e), 0); });
       child.once('exit', (code, signal) => {
         children.delete(child);
-        if (spawned) exited(code ?? 0, signal ? signalNumber(signal) : 0);
+        child.held = null;
+        if (!spawned) return;
+        const pid = child.pid;
+        live.delete(pid);
+        zombies.add(pid);
+        let reported = false;
+        const status = (c, n) => {
+          if (reported) return;
+          reported = true;
+          zombies.delete(pid);
+          exited(c, n);
+        };
+        // A signal the module has no number for still reads as a failure.
+        const raw = () => {
+          if (!signal) return status(code ?? 0, 0);
+          const n = signalNumber(signal);
+          status(n ? 0 : 128 + (os.constants.signals[signal] ?? 0), n);
+        };
+        if (report === null) return raw();
+        // Another instance that a signal ended (its default action, taken
+        // in that instance) says so on its control stream before it exits;
+        // the stream closes when it has exited.
+        const late = setTimeout(raw, REPORT_GRACE_MS);
+        void report.then((n) => {
+          clearTimeout(late);
+          if (n >= 1 && n <= 31 && code === 128 + n) status(0, n);
+          else raw();
+        });
       });
       req.stdio.forEach((d, i) => {
         if (!(d instanceof PipeEnd)) return;
@@ -1001,9 +1147,27 @@ export function nodeSystem({ self = null } = {}) {
         if (d.canWrite && i !== 0 && s.readable) {
           open++;
           const reader = d.peer;
-          const resume = () => { if (s.isPaused()) s.resume(); };
-          if (reader && !reader.released) reader.drainListeners.add(resume);
-          s.on('data', (c) => { if (!d.writeAll(u8of(c))) s.pause(); });
+          // Once nothing reads the pipe, the child's stream is closed here
+          // (after what is still owed to it when it also reads through it),
+          // so that its next write fails. The stream is a socket pair: if
+          // bytes it sent were still unread, that write fails with
+          // ECONNRESET and the one after with EPIPE (and SIGPIPE).
+          const breakPipe = () => {
+            if (s.destroyed) return;
+            if (!forwardsInput || s.writableLength === 0) s.destroy();
+            else { s.once('finish', () => s.destroy()); if (!s.writableEnded) s.end(); }
+          };
+          const resume = () => {
+            if (d.broken()) breakPipe();
+            else if (s.isPaused()) s.resume();
+          };
+          if (d.broken()) breakPipe();
+          else reader.drainListeners.add(resume);
+          s.on('data', (c) => {
+            const room = d.writeAll(u8of(c));
+            if (room === null) breakPipe();
+            else if (!room) s.pause();
+          });
           // A one-way pipe gets EOF when its last writer releases it.
           if (forwardsInput) s.on('end', () => d.shutdownWrite());
           s.once('close', () => {
@@ -1015,9 +1179,21 @@ export function nodeSystem({ self = null } = {}) {
       });
     },
 
-    kill(pid, signum) {
+    // Signals another process: never this host's own process or a group.
+    // A child is signalled through its handle; an ancestor instance through
+    // the control streams. Any other process only when `foreign`.
+    kill(pid, signum, foreign) {
+      if (pid <= 0 || pid === process.pid) return -E.PERM;
       const name = signum === 0 ? 0 : SIGNALS[signum];
       if (name !== 0 && !Object.hasOwn(os.constants.signals, name)) return -E.INVAL;
+      const child = live.get(pid);
+      if (child) return signalChild(child, signum);
+      if (zombies.has(pid)) return 0;
+      if (!foreign) return -E.PERM;
+      if (ancestors.includes(pid)) {
+        if (signum === 0) return 0;
+        return self.signalAncestor(pid, signum) ? 0 : -E.SRCH;
+      }
       try { process.kill(pid, name); return 0; } catch (e) { return -errnoOf(e); }
     },
 
@@ -1142,6 +1318,8 @@ export function nodeSystem({ self = null } = {}) {
         child.unref();
       }
       children.clear();
+      live.clear();
+      zombies.clear();
       sys.resetTerminal();
     },
 

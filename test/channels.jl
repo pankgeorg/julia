@@ -133,10 +133,12 @@ end
     @test taskref[].sticky == false
     @test collect(c) == [0]
 end
-let cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no channel_threadpool.jl`
-    new_env = copy(ENV)
-    new_env["JULIA_NUM_THREADS"] = "1,1"
-    run(pipeline(setenv(cmd, new_env), stdout = stdout, stderr = stderr))
+if Sys.KERNEL !== :WASI
+    let cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no channel_threadpool.jl`
+        new_env = copy(ENV)
+        new_env["JULIA_NUM_THREADS"] = "1,1"
+        run(pipeline(setenv(cmd, new_env), stdout = stdout, stderr = stderr))
+    end
 end
 
 @testset "multiple concurrent put!/take! on a channel for different sizes" begin
@@ -744,7 +746,7 @@ end
             @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`, stderr=stderr))
         end
     end
-    if !Sys.iswindows()
+    if !Sys.iswindows() && Sys.KERNEL !== :WASI
         # SIGTERM goes through the runtime's signal thread, SIGHUP through a handler.
         @testset "intercepting $name" for (name, sig) in (("SIGTERM", Base.SIGTERM), ("SIGHUP", Base.SIGHUP))
             script = """
@@ -845,6 +847,9 @@ end
             end
         end
 
+    end
+
+    if !Sys.iswindows()
         @testset "exit from the callback" begin
             script = """
                 Base.SignalCondition(_ -> exit(3), Base.SIGTERM; intercept=true)

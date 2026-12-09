@@ -89,7 +89,8 @@ $(wasi_work)/config $(wasi_work)/ffi-config $(wasi_work)/image-config: wasm-link
 	@printf '%s\n' $(foreach v,$(wasi_config_vars),$(call shell_escape,$($v))) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
-wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc $(wasi_work)/ffi-config
+wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc \
+	$(wasi_contrib)/wasi-link-flags.rsp $(wasi_work)/ffi-config
 wasi_functions := $(addprefix $(wasi_work)/,$(addsuffix .functions,$(wasi_libraries)))
 wasi_wanted := $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_libraries)))
 wasi_referenced_data := $(addprefix $(wasi_work)/,$(addsuffix .data,libc $(wasi_c_packages)))

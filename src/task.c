@@ -811,6 +811,35 @@ JL_DLLEXPORT JL_NORETURN void JL_NO_SAFEPOINT_ANALYSIS jl_no_exc_handler(jl_valu
 #define pop_timings_stack() /* Nothing */
 #endif
 
+#if defined(_OS_WASI_) && defined(JL_TASK_SWITCH_WASM)
+// Nonzero while an emergency exception that found the exception stack's reserve full grows the
+// stack by allocating; an emergency exception raised by that growth has nowhere to go.
+static int wasi_emergency_growth;
+
+// Pushes OutOfMemoryError or StackOverflowError, which must not need an allocation to be raised.
+// Returns 0, pushing nothing, for any other exception.
+static int wasi_push_emergency(jl_task_t *ct, jl_value_t *exception) JL_CANSAFEPOINT
+{
+    jl_ptls_t ptls = ct->ptls;
+    if (exception != jl_memory_exception && exception != jl_stackovf_exception)
+        return 0;
+    if (jl_wasi_push_emergency_exception(ct, exception, ptls->bt_data, ptls->bt_size))
+        return 1;
+    if (wasi_emergency_growth) {
+        static const char message[] =
+            "fatal: exception stack reserve exhausted while raising OutOfMemoryError or StackOverflowError\n";
+        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        _exit(1);
+    }
+    wasi_emergency_growth = 1;
+    ptls->finalizers_inhibited++;
+    jl_push_excstack(ct, &ct->excstack, exception, ptls->bt_data, ptls->bt_size);
+    ptls->finalizers_inhibited--;
+    wasi_emergency_growth = 0;
+    return 1;
+}
+#endif
+
 static void JL_NORETURN throw_internal(jl_task_t *ct, jl_value_t *exception JL_MAYBE_UNROOTED) JL_CANSAFEPOINT_ENTER
 {
     JL_GC_PUSH1(&exception);
@@ -821,6 +850,9 @@ static void JL_NORETURN throw_internal(jl_task_t *ct, jl_value_t *exception JL_M
         /* The temporary ptls->bt_data is rooted by special purpose code in the\
            GC. This exists only for the purpose of preserving bt_data until we
            set ptls->bt_size=0 below. */
+#if defined(_OS_WASI_) && defined(JL_TASK_SWITCH_WASM)
+        if (!wasi_push_emergency(ct, exception))
+#endif
         jl_push_excstack(ct, &ct->excstack, exception,
                          ptls->bt_data, ptls->bt_size);
         ptls->bt_size = 0;
@@ -1118,11 +1150,15 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
         if (ssize < MINSTKSZ)
             ssize = MINSTKSZ;
         t->ctx.bufsz = ssize;
+#ifdef _OS_WASI_
+        t->ctx.stkbuf = NULL;
+#else
         t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
         if (t->ctx.stkbuf == NULL) {
             t->ctx.bufsz = 0;
             jl_throw(jl_memory_exception);
         }
+#endif
     }
     t->next = jl_nothing;
     t->queue = jl_nothing;
@@ -1164,6 +1200,15 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
 #endif
 #ifdef _COMPILER_ASAN_ENABLED_
     t->ctx.asan_fake_stack = NULL;
+#endif
+#ifdef _OS_WASI_
+    if (ssize != 0) {
+        JL_GC_PUSH1(&t);
+        t->ctx.stkbuf = jl_malloc_stack(&t->ctx.bufsz, t);
+        if (t->ctx.stkbuf == NULL)
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
 #endif
     // Last, since it can allocate (and thus run GC): `t` must be fully
     // initialized before this call.
@@ -1698,9 +1743,7 @@ JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_
 // The exception stack keeps room for StackOverflowError and the innermost
 // part of its backtrace (rtutils.c), so that raising it at a failed check
 // neither allocates nor reaches a safepoint, and so runs no collection,
-// finalizer or other Julia code on the stack that has run out. Only an
-// overflow raised while two others are being handled finds no room, and is
-// thrown as any other error.
+// finalizer or other Julia code on the stack that has run out.
 JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void)
 {
     jl_task_t *ct = jl_current_task;
@@ -1708,10 +1751,14 @@ JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void)
         jl_throw(jl_stackovf_exception);
     jl_ptls_t ptls = ct->ptls;
     record_backtrace(ptls, 1);
+#ifdef _OS_WASI_
+    throw_internal(ct, jl_stackovf_exception);
+#else
     if (!jl_wasm_push_stack_overflow(ct, ptls->bt_data, ptls->bt_size))
         throw_internal(ct, jl_stackovf_exception);
     ptls->bt_size = 0;
     throw_internal(ct, NULL);
+#endif
 }
 
 // Compiled code calls jl_wasm_stack_check before it writes to its linear frame

@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests | --spawn-fds] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -12,14 +12,17 @@
 #   LDFLAGS     link flags;  LIBS: libraries after libuv
 #   NODE        Node 24 or later (JSPI)
 #   LIBUV_SRC   libuv source with the WASI backend (for uv.h and its tests)
-#   LIBUV32, LIBUV64   libuv.a built for each width
+#   LIBUV32, LIBUV64       libuv.a built for each width
+#   RUNTIME32, RUNTIME64   runtime sys.static.o built for each width
 # WORKDIR receives the modules, a scratch directory and the libuv test results.
 
 set -u
 LIBUV_TESTS=0
 SPAWN_FDS_ONLY=0
+FS_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
 if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
+if [ "${1:-}" = "--fs" ]; then FS_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -45,10 +48,19 @@ oks() { # N command...
   [ "$(printf '%s\n' "$out" | grep -c '^ok ')" -ge "$n" ] || { echo "fewer than $n checks reported ok"; return 1; }
 }
 
+mapping_exit_conflict() {
+  local output status
+  output=$(timeout 30 "$NODE" "$HOST" "$1" exit-conflict 2>&1)
+  status=$?
+  printf '%s\n' "$output"
+  [ "$status" = 1 ] && [[ $output == *"mmap write-back at exit:"* ]] &&
+    [ "$(cat mapping.bin)" = F ]
+}
+
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
 
-if [ "$SPAWN_FDS_ONLY" = 0 ]; then
+if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
     oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
 fi
@@ -60,6 +72,29 @@ for W in 32 64; do
   lib=LIBUV$W; lib=${!lib}
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W"
+  if [ "$SPAWN_FDS_ONLY" = 0 ]; then
+    tree=$(cd "$HERE/../../.." && pwd)
+    rm -f mapping.bin mapping-alias.bin replacement.bin
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" \
+        "$HERE/file-mapping.c" "$tree/src/wasi-mmap.c" -o "$WORK/file-mapping-$W.wasm" \
+        "$lib" $LDFLAGS "-Wl,@$tree/contrib/wasi-link-flags.rsp" \
+        -Wl,--export=__stack_pointer,--max-memory=67108864 $LIBS; then
+      check "wasm$W file mapping" oks 4 timeout 30 "$NODE" "$HOST" "$WORK/file-mapping-$W.wasm"
+      check "wasm$W file mapping exit" timeout 30 "$NODE" "$HOST" "$WORK/file-mapping-$W.wasm" exit
+      check "wasm$W file mapping exit contents" oks 1 timeout 30 "$NODE" "$HOST" "$WORK/file-mapping-$W.wasm" verify-exit
+      check "wasm$W file mapping exit conflict" mapping_exit_conflict "$WORK/file-mapping-$W.wasm"
+    else
+      failed+=("build file-mapping-$W")
+    fi
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "${HOSTINC[@]}" "$HERE/fs-event-nowait.c" \
+        -o "$WORK/fs-event-nowait-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+      rm -f watch-before watch-after
+      check "wasm$W file watch nowait" oks 2 timeout 30 "$NODE" "$HOST" "$WORK/fs-event-nowait-$W.wasm"
+    else
+      failed+=("build fs-event-nowait-$W")
+    fi
+  fi
+  if [ "$FS_ONLY" = 1 ]; then continue; fi
   t=t16-spawn-fds
   if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
       -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
@@ -69,10 +104,19 @@ for W in 32 64; do
     failed+=("build $t-$W")
   fi
   if [ "$SPAWN_FDS_ONLY" = 1 ]; then continue; fi
+  runtime=RUNTIME$W; runtime=${!runtime}
+  if $CC --target=wasm$W-wasip1 $CFLAGS "$HERE/process-limits.c" "$runtime" \
+      -o "$WORK/process-limits-$W.wasm" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+    check "wasm$W process-limits" oks 1 "$NODE" "$HOST" "$WORK/process-limits-$W.wasm"
+  else
+    failed+=("build process-limits-$W")
+  fi
   for t in t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-paths t11-teardown \
-           t12-interrupt t13-exepath t14-suspend t15-sockets; do
+           t12-interrupt t13-exepath t14-suspend t15-sockets t17-signals t18-output; do
+    table=()
+    if [ "$t" = t8-modes ]; then table=(-Wl,--export-table); fi
     $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "${HOSTINC[@]}" "$HERE/$t.c" \
-      -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS || failed+=("build $t-$W")
+      -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer "${table[@]}" $LIBS || failed+=("build $t-$W")
   done
   $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/t6-abi.c" -o "$WORK/t6-abi-$W.wasm" \
     "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS || failed+=("build t6-abi-$W")
@@ -104,7 +148,11 @@ for W in 32 64; do
     "! '$NODE' '$HOST' '$WORK/t7-two-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
   check "wasm$W t7-module: --module-name must match the module" bash -c \
     "! '$NODE' '$HOST' --module-name=$MODULE '$WORK/t7-module-$W.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
-  check "wasm$W t8-modes" oks 8 "$NODE" "$HOST" "$WORK/t8-modes-$W.wasm"
+  check "wasm$W t8-modes with startup HOME" oks 9 "$NODE" "$HOST" \
+    --dir="$PWD" --env=HOME=/startup-homedir --env=TEST_UID --env=TEST_UMASK "$WORK/t8-modes-$W.wasm"
+  check "wasm$W t8-modes without startup HOME" oks 9 "$NODE" "$HOST" \
+    --dir="$PWD" --env=TEST_UID --env=TEST_UMASK "$WORK/t8-modes-$W.wasm"
+  check "wasm$W ownership round trip" oks 2 timeout 30 "$NODE" "$HERE/ownership-check.mjs" "$W"
   check "wasm$W t9-dup" oks 6 "$NODE" "$HOST" "$WORK/t9-dup-$W.wasm" < /dev/null
   rm -rf "$WORK/conf$W"; mkdir -p "$WORK/conf$W/box" "$WORK/conf$W/outside" "$WORK/conf$W/pbox"
   echo secret > "$WORK/conf$W/outside/secret"
@@ -167,6 +215,13 @@ for W in 32 64; do
   check "wasm$W t14-suspend: waiting imports from both kinds of entry" \
     oks 20 bash -c "timeout 60 '$NODE' '$HERE/suspend-driver.mjs' '$HERE/..' '$WORK/t14-suspend-$W.wasm' fifo 0<> fifo"
   check "wasm$W t15-sockets" oks 8 "$NODE" "$HOST" "$WORK/t15-sockets-$W.wasm"
+  check "wasm$W t17-signals" oks 21 timeout 240 "$NODE" "$HOST" "$WORK/t17-signals-$W.wasm"
+  check "wasm$W t17-signals, confined" oks 2 \
+    timeout 30 "$NODE" "$HOST" --dir="$WORK/cwd$W::/work" "$WORK/t17-signals-$W.wasm" policy
+  check "wasm$W t18-output" oks 9 timeout 300 "$NODE" "$HOST" "$WORK/t18-output-$W.wasm"
+  check "wasm$W t17-signals: the module's stdout read by head -n 1" timeout 30 bash -c \
+    "'$NODE' '$HOST' '$WORK/t17-signals-$W.wasm' spam | head -n 1 > out.txt; s=\"\${PIPESTATUS[*]}\";
+     cat out.txt; echo \"status \$s\"; [ \"\$s\" = '141 0' ] && [ \"\$(cat out.txt)\" = y ]"
   if [ $LIBUV_TESTS = 1 ]; then
     check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" $W "$LIBUV_SRC" "$lib" "$WORK/libuv-tests-$W"
   fi

@@ -419,7 +419,8 @@ static void test_processes_refused(void) {
   o.args = args;
   CHECK_EQ(uv_spawn(loop, &proc, &o), UV_EPERM);
   CHECK_EQ(uv_kill(1, 0), UV_EPERM);
-  CHECK_EQ(uv_kill(uv_os_getpid(), 0), UV_EPERM);
+  /* A signal to itself stays in the module. */
+  CHECK_EQ(uv_kill(uv_os_getpid(), 0), 0);
   CHECK(getenv("HOME") == NULL);
   CHECK(getenv("PATH") == NULL);
   OK("processes and the host's environment are refused");
