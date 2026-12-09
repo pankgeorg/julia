@@ -116,13 +116,60 @@ source tree, the module directory and the candidate output directory. The guest
 sees these at fixed paths and starts in the staged `base` directory.
 The boot fixture uses the same runner with an identity preopen of `/`.
 A custom runner must accept the same host options before the module name.
+Make tracks the runner's first word and the in-tree host scripts; list any other file
+the runner reads, such as a script passed to an interpreter, in
+`WASI_RUNNER_DEPENDENCIES` so that editing it rebuilds the stage images.
 
 `WASI_IMAGE_FEATURES` selects features for the guest and host emission. The guest's
 `native` CPU maps to LLVM's `generic` WASI target.
 `WASI_IMAGE_GUEST_FLAGS` adds Julia options, such as a heap-size hint.
 `WASI_IMAGE_OPTLEVEL` sets the host emission optimization level.
 
-The seed is a bootstrap image with a partial Base. A full command installation
+## Building the WASI bootstrap stages
+
+Three optional goals build stage images in turn, each with the linked producer of the previous
+stage:
+
+| Goal | Directory | Program | Compiled code |
+|---|---|---|---|
+| `julia-wasm-lowered` | `stage1` | `collect.jl lowered` | a boxed entry for each method |
+| `julia-wasm-kernel` | `stage2` | `collect.jl kernel kernel-roots.jl` | also the inferred closure of the kernel roots |
+| `julia-wasm-compiler` | `stage3` | `collect.jl compiler 500` | also the inferred closure of every non-macro method |
+
+The program and its library `collector.jl` are in `contrib/wasm-image`. Each stage loads the
+previous stage's heap with `-J`, runs the program and installs a collector that the runtime
+calls when it writes the image. A boxed entry is compiled from a method's lowered source for its
+unspecialized method instance at the generic calling convention. Inferred entries come from
+`Compiler.typeinf_ext_toplevel`, called with every specialization that the image holds of the
+selected methods. Stages 2 and 3 keep the inferred source of the code they compile. Every stage
+image keeps the seed's collector and Compiler world, so each stage runs the same steps.
+`kernel-roots.jl` names its methods by module, function, file and line. When an edit moves a
+method that shares its name and file with others, the stage fails and lists the candidates'
+lines.
+
+`WASI_IMAGE_COMPILER_BATCH` sets the number of roots in each `typeinf_ext_toplevel` call of the
+compiler stage. Batches share the inference caches, so the batch size changes run time and peak
+memory but not which code is compiled.
+
+Each stage uses the seed's runner, preopens, guest options and emission. Its candidate is
+published only after verification. A stage rebuilds when its input module or heap, program, runner,
+sources, guest command, emitter or link configuration changes. Edits to the rules alone do
+not rebuild it.
+`check-wasm-lowered`, `check-wasm-kernel` and `check-wasm-compiler` boot each stage in a
+compiler-free command, run a full collection and check a boxed and a selected inferred
+signature. The last also infers 32 kernel roots under a new cache owner without interpreting
+any Compiler method. Each check also rejects invalid member sets of the stage's manifest.
+`check-wasm-image-fixture` builds a small image from the seed with the collector's functions
+and checks inferred and boxed calls, a method defined after reload, an exception, a string held
+only by compiled code, and an `Int128` field. It then runs failed guest, emission and verification
+steps on a copy of that stage and checks that each leaves the published generation unchanged.
+`check-wasm-stages-reproducible` builds stages 0 to 3 twice in a fresh directory and compares each
+stage's heap, archive, manifest, member list and linked module byte for byte. When a comparison
+fails it keeps both builds and prints their paths.
+With `JULIACODEGEN=LLVM` these goals need `WASI_LLVM_PREFIX`. They stop before building
+anything when it is empty.
+
+The seed and the stages are bootstrap images with a partial Base. A full command installation
 requires the final system image. The compiler-free WASI link and install rules
 accept a manifest via `WASI_IMAGE_MANIFEST` in a separate `JULIACODEGEN=none` build.
 
