@@ -303,6 +303,7 @@ int jl_wasm_execution_may_suspend(void) JL_NOTSAFEPOINT;
 #endif
 #if defined(_OS_WASI_)
 void jl_wasm_yield_point(jl_ptls_t ptls);
+void jl_wasm_io_yield_point(jl_ptls_t ptls);
 #endif
 
 //--------------------------------------------------
@@ -829,7 +830,13 @@ jl_svec_t *jl_perm_symsvec(size_t n, ...);
 #define GC_MALLOCD_ALIGNED 1 // allocated with `jl_malloc_aligned`
 #define GC_MALLOCD_OFFSET  2 // data starts past the allocation, within its first page
 #define GC_MALLOCD_FLAGS   (GC_MALLOCD_ALIGNED | GC_MALLOCD_OFFSET)
+#ifdef _OS_WASI_
+int jl_gc_try_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
+int mtarraylist_try_reserve(small_arraylist_t *a, size_t newlen) JL_NOTSAFEPOINT;
+void jl_gc_wasi_discard_memory(char *data, int flags) JL_NOTSAFEPOINT;
+#else
 void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
+#endif
 size_t jl_genericmemory_nbytes(jl_genericmemory_t *a) JL_NOTSAFEPOINT;
 size_t memory_block_usable_size(void *mem, int isaligned) JL_NOTSAFEPOINT;
 // Counted allocators behind `jl_malloc` and friends; with `usable` set they count the usable
@@ -1132,6 +1139,8 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
                                      jl_value_t *cc, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
 jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_value_t *at,
                                    jl_value_t *cc) JL_CANSAFEPOINT;
+jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_svec_t *at,
+                                     jl_unionall_t *env, jl_svec_t *sparams) JL_CANSAFEPOINT;
 #endif
 void jl_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 void jl_cache_type_if_absent(jl_datatype_t *type) JL_CANSAFEPOINT;
@@ -1657,7 +1666,12 @@ extern void *__attribute__((address_space(1))) __stack_pointer;
 // StackOverflowError without allocating (rtutils.c).
 #define JL_WASM_OVERFLOW_EXCSTACK 256
 void jl_wasm_reserve_excstack(jl_task_t *ct);
+#ifdef _OS_WASI_
+int jl_wasi_push_emergency_exception(jl_task_t *ct, jl_value_t *exception,
+                                     struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+#else
 int jl_wasm_push_stack_overflow(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+#endif
 // Raises StackOverflowError where a stack check fails (task.c).
 JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void);
 // At the recursive C entry points (interpreter, flisp, inference, subtyping), before a
@@ -2615,6 +2629,7 @@ void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 #define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) \
     do { if (!jl_wasm_orphan_task(t, stkbuf, bufsz)) _jl_free_stack(ptls, stkbuf, bufsz); } while (0)
+void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t) JL_NOTSAFEPOINT;
 #endif
 JL_DLLEXPORT int jl_id_start_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 JL_DLLEXPORT int jl_id_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h

@@ -132,10 +132,14 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
         )
     end
 
-    jit_triple = let _jit = ccall(:JLJITGetJuliaOJIT, Ptr{Cvoid}, ())
-        unsafe_string(ccall(:JLJITGetTripleString, Cstring, (Ptr{Cvoid},), _jit))
+    jit_triple = @static if Sys.KERNEL === :WASI
+        Sys.MACHINE
+    else
+        let _jit = ccall(:JLJITGetJuliaOJIT, Ptr{Cvoid}, ())
+            unsafe_string(ccall(:JLJITGetTripleString, Cstring, (Ptr{Cvoid},), _jit))
+        end
     end
-    jit_cpu = first(Base.current_image_targets()).name
+    jit_cpu = @static Sys.KERNEL === :WASI ? nothing : first(Base.current_image_targets()).name
 
     println(io, "Platform Info:")
     println(io, "  OS: ", Sys.iswindows() ? "Windows" : Sys.isapple() ?
@@ -152,7 +156,7 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
         if !isempty(lsb)
             println(io, "      ", lsb)
         end
-        if Sys.isunix()
+        if Sys.isunix() && Sys.KERNEL !== :WASI
             println(io, "  uname: ", readchomp(`uname -mprsv`))
         end
     end
@@ -178,11 +182,17 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
         println(io, "  Memory: $(Base.format_bytes(Sys.total_memory())) ($(Base.format_bytes(Sys.free_memory())) free)")
         try println(io, "  Uptime: $(Sys.uptime()) sec"); catch; end
         print(io, "  Load Avg: ")
-        Base.print_matrix(io, Sys.loadavg()')
+        @static if Sys.KERNEL === :WASI
+            Base.print_matrix(io, reshape(Sys.loadavg(), 1, :))
+        else
+            Base.print_matrix(io, Sys.loadavg()')
+        end
         println(io)
     end
     println(io, "  WORD_SIZE: ", Sys.WORD_SIZE)
-    println(io, "  LLVM: libLLVM-", Base.libllvm_version, " (", Sys.JIT, ", ", jit_cpu, ")")
+    @static if Sys.KERNEL !== :WASI
+        println(io, "  LLVM: libLLVM-", Base.libllvm_version, " (", Sys.JIT, ", ", jit_cpu, ")")
+    end
     virtual_cores = Sys.EFFECTIVE_CPU_THREADS != Sys.CPU_THREADS ?
         "$(Sys.CPU_THREADS) virtual cores; $(Sys.EFFECTIVE_CPU_THREADS) effective" :
         "$(Sys.CPU_THREADS) virtual cores"

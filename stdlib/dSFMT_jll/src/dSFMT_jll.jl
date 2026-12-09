@@ -16,7 +16,9 @@ artifact_dir::String = ""
 
 libdSFMT_path::String = ""
 const libdSFMT = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libdSFMT"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libdSFMT.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libdSFMT.dylib")
@@ -35,6 +37,7 @@ get_libdSFMT_path() = libdSFMT_path
 
 function __init__()
     global libdSFMT_path = string(libdSFMT.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libdSFMT_path)
     push!(LIBPATH_list, LIBPATH[])

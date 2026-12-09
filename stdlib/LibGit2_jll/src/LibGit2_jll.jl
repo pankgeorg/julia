@@ -3,12 +3,15 @@
 ## dummy stub for https://github.com/JuliaBinaryWrappers/LibGit2_jll.jl
 
 baremodule LibGit2_jll
-using Base, Libdl, LibSSH2_jll, PCRE2_jll, Zlib_jll
-if !(Sys.iswindows() || Sys.isapple())
-    using OpenSSL_jll
-end
-if Sys.iswindows() && Sys.WORD_SIZE == 32
-    using CompilerSupportLibraries_jll
+using Base, Libdl
+if Sys.KERNEL !== :WASI
+    using LibSSH2_jll, PCRE2_jll, Zlib_jll
+    if !(Sys.iswindows() || Sys.isapple())
+        using OpenSSL_jll
+    end
+    if Sys.iswindows() && Sys.WORD_SIZE == 32
+        using CompilerSupportLibraries_jll
+    end
 end
 
 export libgit2
@@ -21,7 +24,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libgit2_path::String = ""
-const libgit2 = LazyLibrary(
+const libgit2 = Sys.KERNEL === :WASI ? LazyLibrary("libgit2") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libgit2.dll")
     elseif Sys.isapple()
@@ -45,6 +48,7 @@ const libgit2 = LazyLibrary(
 )
 
 function eager_mode()
+    Sys.KERNEL === :WASI && return dlopen(libgit2)
     LibSSH2_jll.eager_mode()
     @static if @isdefined OpenSSL_jll
         OpenSSL_jll.eager_mode()
@@ -54,13 +58,14 @@ function eager_mode()
     end
     dlopen(libgit2)
 end
-is_available() = true
+is_available() = Sys.KERNEL !== :WASI
 
 # JLLWrappers path compatibility accessor
 get_libgit2_path() = libgit2_path
 
 function __init__()
     global libgit2_path = string(libgit2.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libgit2_path)
     push!(LIBPATH_list, LIBPATH[])

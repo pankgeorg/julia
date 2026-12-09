@@ -75,7 +75,7 @@ export function guestPath(preopens, path) {
 
 // The imports of `module` (a WebAssembly.Module whose memory is 64-bit if
 // `is64`) over the services `sys`. `preopens` ([{host, guest}]) are opened
-// in order from descriptor 3. `processes`: whether the module may start
+// in order after the inherited slots. `processes`: whether the module may start
 // processes and signal those it did not start. `hostExtra` adds functions
 // to the host import module (for example the runtime's task switch);
 // `extra` adds other import modules. `trace`, if given, is called with a
@@ -85,7 +85,7 @@ export function guestPath(preopens, path) {
 // at the host. If linking fails, what it had opened is released before it
 // throws.
 export function link(module, { is64, sys, args, env, moduleName = null, hostExtra = {}, extra = {},
-  trace = null, installCode = false, preopens = [{ host: '/', guest: '/' }], processes = true }) {
+  trace = null, installCode = false, preopens = [{ host: '/', guest: '/' }], processes = true, inherited = [] }) {
   const name = hostModuleName(module, moduleName);
   let instance = null;
   const mem = new Memory(is64, () => instance.exports.memory);
@@ -97,8 +97,13 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     sys.dispose();
   };
   try {
-    for (let fd = 0; fd < 3; fd++) kernel.set(fd, sys.stdio(kernel, fd));
-    for (const { host: dir, guest } of preopens) kernel.preopen(guest, sys.preopen(kernel, dir));
+    for (let fd = 0; fd < 3; fd++)
+      kernel.set(fd, inherited[fd] ? sys.inherit(kernel, fd, inherited[fd]) : sys.stdio(kernel, fd));
+    for (let fd = 3; fd < inherited.length; fd++)
+      if (inherited[fd]) kernel.set(fd, sys.inherit(kernel, fd, inherited[fd]));
+    const preopenStart = Math.max(3, inherited.length);
+    for (const { host: dir, guest } of preopens)
+      kernel.preopen(guest, sys.preopen(kernel, dir), preopenStart);
     uv = uvHost({ mem, kernel, sys, is64, processes, env, cwd: env.PWD ?? '/' });
     const host = { ...uv.imports };
     if (installCode && WebAssembly.Module.exports(module).some(
@@ -111,7 +116,7 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     }
     if (trace) traceHost(host, trace);
     const stackPointer = () => instance?.exports.__stack_pointer ?? null;
-    const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env, stackPointer })(module) };
+    const imports = { ...extra, [PREVIEW1]: wasi({ mem, kernel, sys, args, env, stackPointer, preopenStart })(module) };
     if (name !== null) {
       const provided = { ...host, ...hostExtra };
       const missing = WebAssembly.Module.imports(module)

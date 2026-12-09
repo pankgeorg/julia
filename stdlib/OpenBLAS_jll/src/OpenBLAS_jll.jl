@@ -3,7 +3,9 @@
 ## dummy stub for https://github.com/JuliaBinaryWrappers/OpenBLAS_jll.jl
 baremodule OpenBLAS_jll
 using Base, Libdl
-using CompilerSupportLibraries_jll
+if Sys.KERNEL !== :WASI
+    using CompilerSupportLibraries_jll
+end
 
 export libopenblas
 
@@ -15,14 +17,16 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 
-if Base.USE_BLAS64
+if Sys.KERNEL === :WASI
+    const libsuffix = ""
+elseif Base.USE_BLAS64
     const libsuffix = "64_"
 else
     const libsuffix = ""
 end
 
 libopenblas_path::String = ""
-const libopenblas = LazyLibrary(
+const libopenblas = Sys.KERNEL === :WASI ? LazyLibrary("libopenblas") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath(string("libopenblas", libsuffix, ".dll"))
     elseif Sys.isapple()
@@ -48,15 +52,20 @@ const libopenblas = LazyLibrary(
 
 # Conform to LazyJLLWrappers API
 function eager_mode()
+    Sys.KERNEL === :WASI && return dlopen(libopenblas)
     CompilerSupportLibraries_jll.eager_mode()
     dlopen(libopenblas_path)
 end
-is_available() = true
+is_available() = Sys.KERNEL !== :WASI
 
 # JLLWrappers path compatibility accessor
 get_libopenblas_path() = libopenblas_path
 
 function __init__()
+    if Sys.KERNEL === :WASI
+        global libopenblas_path = string(libopenblas.path)
+        return nothing
+    end
     global libopenblas_path = string(libopenblas.path)
     # make sure OpenBLAS does not set CPU affinity (#1070, #9639)
     if !(haskey(ENV, "OPENBLAS_MAIN_FREE"))
