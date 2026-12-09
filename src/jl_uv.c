@@ -18,10 +18,10 @@
 #include "errno.h"
 #include <unistd.h>
 #include <sys/socket.h>
-#ifndef _OS_WASI_
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
+#ifndef _OS_WASI_
+#include <poll.h>
 #endif
 #endif
 
@@ -768,7 +768,7 @@ JL_DLLEXPORT int jl_uv_write(uv_stream_t *stream, const char *data, size_t n,
     return err;
 }
 
-#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
+#ifndef _OS_WINDOWS_
 // The caller holds the I/O lock. Leave any unsent bytes with the caller.
 JL_DLLEXPORT size_t jl_uv_write_at_exit(uv_stream_t *stream, const char *data, size_t n,
                                        size_t max_write) JL_NOTSAFEPOINT
@@ -782,13 +782,20 @@ JL_DLLEXPORT size_t jl_uv_write_at_exit(uv_stream_t *stream, const char *data, s
     if (flags == -1 || !(flags & O_NONBLOCK))
         return 0;
     if (stream->type != UV_TTY) {
-        struct sigaction action;
         // A best-effort write must not run a SIGPIPE handler or terminate the process.
+#ifdef _OS_WASI_
+        if (uv_wasi_signal_is_ignored(SIGPIPE) != 1)
+            return 0;
+#else
+        struct sigaction action;
         if (sigaction(SIGPIPE, NULL, &action) != 0 || action.sa_handler != SIG_IGN)
             return 0;
+#endif
     }
 
+#ifndef _OS_WASI_
     uint64_t start = uv_hrtime();
+#endif
     size_t written = 0;
     while (written < n) {
         size_t remaining = n - written;
@@ -799,6 +806,7 @@ JL_DLLEXPORT size_t jl_uv_write_at_exit(uv_stream_t *stream, const char *data, s
             written += count;
             continue;
         }
+#ifndef _OS_WASI_
         if (count == UV_EAGAIN && stream->type != UV_TTY) {
             const uint64_t budget = 100000000; // ns
             uint64_t elapsed = uv_hrtime() - start;
@@ -809,6 +817,7 @@ JL_DLLEXPORT size_t jl_uv_write_at_exit(uv_stream_t *stream, const char *data, s
                     continue;
             }
         }
+#endif
         break;
     }
     return written;

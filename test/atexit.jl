@@ -189,7 +189,7 @@ using Test
         else
             @test output == "buffered+hook"
         end
-        if Sys.isunix() && Sys.KERNEL !== :WASI
+        if Sys.isunix()
             err = Pipe()
             run(pipeline(ignorestatus(_atexit_tests_gen_cmd_eval("""
                 Base.buffer_writes(stderr isa IOContext ? stderr.io : stderr, 4096)
@@ -217,7 +217,7 @@ using Test
                 write(pipe.in, "pending")
                 status = pipe.in.status
                 pipe.in.status = Base.StatusClosing
-                Base._flush_atexit_buffer_nonblocking(pipe)
+                Base._flush_atexit_buffer(pipe)
                 @assert bytesavailable(pipe.in.sendbuf) == 7
                 pipe.in.status = status
                 flush(pipe.in)
@@ -225,7 +225,7 @@ using Test
 
                 Base.buffer_writes(pipe.out, 4096)
                 write(pipe.out.sendbuf, "pending")
-                Base._flush_atexit_buffer_nonblocking(pipe.out)
+                Base._flush_atexit_buffer(pipe.out)
                 @assert bytesavailable(pipe.out.sendbuf) == 7
                 close(pipe)
                 """))
@@ -276,11 +276,15 @@ using Test
                 close(pipe.out)
             end
         end
-        if Sys.isunix() && Sys.KERNEL !== :WASI
-            default_sigpipe = _atexit_tests_gen_cmd_eval("""
-                ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGPIPE, C_NULL)
-                """ * buffered * "exit(23)", `--handle-signals=no`; threads=1)
-            for child in (cmd, default_sigpipe)
+        if Sys.isunix()
+            commands = (cmd,)
+            if Sys.KERNEL !== :WASI
+                default_sigpipe = _atexit_tests_gen_cmd_eval("""
+                    ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGPIPE, C_NULL)
+                    """ * buffered * "exit(23)", `--handle-signals=no`; threads=1)
+                commands = (cmd, default_sigpipe)
+            end
+            for child in commands
                 pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
                 close(pipe.out)
                 try

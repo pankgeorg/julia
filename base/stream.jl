@@ -1207,35 +1207,8 @@ function buffer_writes(s::LibuvStream, bufsize)
     return s
 end
 
-@static if Sys.KERNEL === :WASI
+@static if Sys.isunix()
     function _flush_atexit_buffer(io::IO)
-        while io isa IOContext
-            io = io.io
-        end
-        io isa LibuvStream && io.sendbuf !== nothing || return nothing
-        iolock_begin()
-        request = C_NULL
-        local data
-        try
-            buf = io.sendbuf
-            if buf !== nothing && bytesavailable(buf) > 0 && isopen(io)
-                data = take!(buf)
-                GC.@preserve data request = uv_write_async(io, pointer(data), UInt(length(data)))
-            end
-        catch ex
-            ex isa IOError || rethrow()
-        finally
-            request == C_NULL && iolock_end()
-        end
-        if request != C_NULL
-            GC.@preserve data uv_write_wait(request)
-        end
-        return nothing
-    end
-end
-
-@static if Sys.isunix() && Sys.KERNEL !== :WASI
-    function _flush_atexit_buffer_nonblocking(io::IO)
         while io isa Union{IOContext,AbstractPipe}
             io = (io isa IOContext ? io.io : pipe_writer(io))::IO
         end
