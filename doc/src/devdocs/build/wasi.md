@@ -34,11 +34,19 @@ module for task switching and asynchronous libuv operations (`task_switch`,
 
 ### WASI SDK
 
-Provision the SDK separately before configuring Julia. The sysroot supplies
-the command CRT, libc, libm, `libsetjmp`, `libdl`, the WASI signal, mmap,
-process-clock and getpid emulation archives, and the static C++ runtime. A
-sysroot can contain both target widths in separate `include/<triple>` and
-`lib/<triple>` directories.
+By default (`USE_SYSTEM_WASI_SDK=1`), use an installed SDK and set
+`WASI_SYSROOT` if Clang needs an explicit sysroot path. To build the SDK
+from the tree's pinned sources, put `USE_SYSTEM_WASI_SDK := 0` in
+`Make.user` in place of the `WASI_SYSROOT` line below. This needs Git and
+Ninja in addition to CMake and the Clang/LLVM tools above. The Julia build
+installs the selected width's SDK before compiling target dependencies.
+To build the SDK alone, run `make -j4 -C "$build/deps" install-wasi-sdk`
+after configuring the build directory.
+
+The sysroot supplies the command CRT, libc, libm, `libsetjmp`, `libdl`,
+the WASI signal, mmap, process-clock and getpid emulation archives, and the
+static C++ runtime. A separately installed sysroot can contain both widths
+in separate `include/<triple>` and `lib/<triple>` directories.
 
 * The wasm32 SDK uses `WebAssembly/wasi-libc` at wasi-sdk 34 (revision
   `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`), built statically with setjmp
@@ -63,10 +71,17 @@ sysroot can contain both target widths in separate `include/<triple>` and
   in `libc++abi.a`. A libc++ patch restricts the z/OS locale fallback in
   `libcxx/include/__locale_dir/locale_base_api.h` to `__MVS__`.
 
-The Julia tree does not yet carry these libc and libc++ patches or build the
-SDK. Use compiler-rt builtins from the same LLVM revision. Clang looks for
-`libclang_rt.builtins.a` under `lib/<target>` in its resource directory.
-Check that it finds a readable archive for each width in the SDK you intend
+The recipe carries the libc and libc++ patches in `deps/patches/` and
+stages the SDK at `$build/deps/wasi-sdk/<triple>/sysroot`. It builds
+compiler-rt builtins from the pinned LLVM revision if Clang's resource
+directory lacks them. The build uses a resource directory at
+`$sysroot/lib/clang-resource` inside the generated sysroot. Pass
+`-resource-dir="$sysroot/lib/clang-resource"` along with
+`--sysroot="$sysroot"` to Clang when using this SDK outside Julia's Makefiles.
+
+For an installed SDK, use compiler-rt builtins from the same LLVM revision.
+Clang looks for `libclang_rt.builtins.a` under `lib/<target>` in its resource
+directory. Check that it finds a readable archive for each width you intend
 to use.
 
 ```sh
