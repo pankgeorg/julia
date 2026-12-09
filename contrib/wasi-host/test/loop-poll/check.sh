@@ -8,8 +8,10 @@
 #   vectorize  with simd128, loops vectorize as they do without polls
 #   results    the fixtures return what the interpreter returns
 #   interrupt  each long computation ends in InterruptException, a deleted loop at once
+#   safety     heap values survive an interrupt, delivering one allocates nothing, and
+#              none is delivered in a GC-safe region or with signals deferred
 #   cost       prints per-iteration and per-call costs (no check)
-# Default: ir vectorize results interrupt. POLL=none|memory|register passes
+# Default: ir vectorize results interrupt safety. POLL=none|memory|register passes
 # -julia-wasm-loop-poll to the emitter (default register; empty passes nothing)
 # for comparisons, OPT sets its optimization level (default 2), TIMEOUT bounds
 # the interrupt run in seconds (default 600). CLOSED_FORM=no, implied by OPT=0,
@@ -20,7 +22,7 @@ build=$(realpath "$1")
 out=$(realpath -m "$2")
 shift 2
 modes=("$@")
-[[ ${#modes[@]} -eq 0 ]] && modes=(ir vectorize results interrupt)
+[[ ${#modes[@]} -eq 0 ]] && modes=(ir vectorize results interrupt safety)
 here=$(realpath "$(dirname "$0")")
 tree=$(realpath "$here/../../../..")
 cli="$build/cli"
@@ -176,6 +178,25 @@ for mode in "${modes[@]}"; do
                 "$(grep -Eq "^END $f after [0-9]+ ms: InterruptException$" "$main/interrupt.log" && echo yes || echo no)" yes || st=1
         done
         expect "status" "$(tail -n 1 "$main/interrupt.log")" "status 0" || st=1
+        ;;
+    safety)
+        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+            "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
+            "$main/julia.wasm" --startup-file=no --compile=min "$here/run.jl" safety | tee "$main/safety.log"
+        returned() {
+            sed -nE "s/^END $1 after [0-9]+ ms: returned (Int64\()?(-?[0-9]+)\)?$/\2/p" "$main/safety.log"
+        }
+        after_ms() {
+            sed -nE "s/^END $1 after ([0-9]+) ms: InterruptException$/\1/p" "$main/safety.log"
+        }
+        expect "interrupt delivery allocates nothing: bytes" "$(returned interrupt-bytes)" 0 || st=1
+        expect "keep-loop: heap values intact after a collection in the handler" "$(returned keep-loop)" 40000000000022 || st=1
+        expect "keep-entry: heap value intact after a collection in the handler" "$(returned keep-entry)" 11 || st=1
+        for f in gc-safe-self deferred-self; do
+            ms=$(after_ms $f)
+            expect "$f: delivered once the region is left" "$( [[ -n $ms ]] && (( ms >= 1500 )) && echo yes || echo "no (${ms:-none} ms)")" yes || st=1
+        done
+        expect "status" "$(tail -n 1 "$main/safety.log")" "status 0" || st=1
         ;;
     cost)
         run "$main/julia.wasm" --compile=min "$here/run.jl" cost "${flags[@]}" | tee "$main/cost.log"

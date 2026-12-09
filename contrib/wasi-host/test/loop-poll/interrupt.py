@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 # Runs a command and, each time it prints "START name", sends it SIGINT DELAY
-# seconds later, unless the name ends in "-deleted"; for each "END name" it
+# seconds later, unless the name ends in "-deleted" or in "-self" (a case that
+# raises its own interrupt); for each "END name" it
 # prints the milliseconds from that SIGINT to the line:
 #
 #   python3 interrupt.py DELAY TIMEOUT command [args...]
@@ -39,7 +40,7 @@ while time.monotonic() < deadline:
         text = line.decode(errors="replace")
         print(text, flush=True)
         words = text.split()
-        if len(words) >= 2 and words[0] == "START" and not words[1].endswith("-deleted"):
+        if len(words) >= 2 and words[0] == "START" and not words[1].endswith(("-deleted", "-self")):
             send_at = time.monotonic() + delay
         elif len(words) >= 2 and words[0] == "END" and sent_at is not None:
             print("latency %s: %.1f ms from SIGINT" % (words[1], (time.monotonic() - sent_at) * 1000), flush=True)

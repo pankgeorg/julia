@@ -1761,6 +1761,25 @@ JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void)
 #endif
 }
 
+#ifdef _OS_WASI_
+// Raises InterruptException at a poll of compiled code, where the values the
+// code holds may have no roots (wasm-loop-poll.cpp): the exception and the
+// innermost part of its backtrace go into the exception stack's reserve
+// (rtutils.c), so that raising it neither allocates nor reaches a safepoint.
+// Returns, raising nothing, when the reserve has no room for it.
+void jl_wasm_throw_interrupt(jl_task_t *ct)
+{
+    if (ct->eh == NULL || jl_get_safe_restore())
+        return;
+    jl_ptls_t ptls = ct->ptls;
+    record_backtrace(ptls, 1);
+    int pushed = jl_wasi_push_emergency_exception(ct, jl_interrupt_exception, ptls->bt_data, ptls->bt_size);
+    ptls->bt_size = 0;
+    if (pushed)
+        throw_internal(ct, NULL);
+}
+#endif
+
 // Compiled code calls jl_wasm_stack_check before it writes to its linear frame
 // (codegen.cpp). Neither it nor jl_wasm_stack_overflow has a linear frame, so
 // __stack_pointer is the bottom of the caller's whole frame, which may lie

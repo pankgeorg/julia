@@ -3,10 +3,14 @@
 # run.jl results   the fixtures' results, which the check compares
 # run.jl cost      per-iteration and per-call costs, best of five
 # run.jl interrupt each long computation prints "START name" and is interrupted
-#                  by interrupt.py; "END name ..." follows with how it ended
+#                  by interrupt.py; "END name ..." follows with how it ended, and
+#                  "TRACE name: ..." with the functions in the error's backtrace
+# run.jl safety    interrupts where heap values must survive, where nothing may
+#                  be allocated, and where none may be delivered
 # With no-closed-form, the cases that end only once the loop is evaluated in
 # closed form are left out.
-using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep
+using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep,
+    keep_loop, keep_entry, interrupt_bytes, in_gc_safe, deferred
 
 now_ns() = ccall(:jl_hrtime, UInt64, ())
 ms_since(t0) = Int(div(now_ns() - t0, UInt64(1000000)))
@@ -95,6 +99,43 @@ function cost()
     show_cost("fib per call", best(() -> fib(30), calls))
 end
 
+# The function a backtrace entry of compiled or interpreted code names.
+function frame_name(code)
+    code isa Core.CodeInstance && (code = code.def)
+    code isa Core.ABIOverride && (code = code.def)
+    code isa Core.MethodInstance || return :unknown
+    m = code.def
+    return m isa Method ? m.name : :toplevel
+end
+
+# The functions in the backtrace of the exception being handled, innermost first.
+function trace_names()
+    bt, bt2 = ccall(:jl_get_backtrace, Ref{Core.SimpleVector}, ())
+    bt = bt::Vector{Ptr{Cvoid}}
+    bt2 = bt2::Vector{Any}
+    names = Symbol[]
+    i, j = 1, 1
+    while i <= length(bt)
+        ip = bt[i]
+        if reinterpret(UInt, ip) == typemax(UInt)
+            meta = reinterpret(UInt, bt[i + 1])
+            njlvalues = Int(meta & 0x7)
+            if njlvalues > 0
+                push!(names, frame_name(bt2[j]))
+            end
+            j += njlvalues
+            i += 2 + njlvalues + Int((meta >> 3) & 0x7)
+        else
+            frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ip, 0)::Core.SimpleVector
+            for f in frames
+                push!(names, (f::Core.SimpleVector)[1]::Symbol)
+            end
+            i += 1
+        end
+    end
+    return names
+end
+
 function interrupted(name, f)
     Core.println("START ", name)
     t0 = now_ns()
@@ -104,6 +145,11 @@ function interrupted(name, f)
     catch err
         Core.println("END ", name, " after ", ms_since(t0), " ms: ",
                      err isa InterruptException ? "InterruptException" : typeof(err))
+        Core.print("TRACE ", name, ":")
+        for n in trace_names()
+            Core.print(" ", n)
+        end
+        Core.println()
     end
 end
 
@@ -123,15 +169,25 @@ function interrupt()
     interrupted("fib-recursion", () -> fib(60))
 end
 
+function safety()
+    long = 10000000000000
+    # first, while the exception stack has not grown yet
+    interrupted("interrupt-bytes", () -> interrupt_bytes(long))
+    interrupted("keep-loop", () -> keep_loop(long))
+    interrupted("keep-entry", () -> keep_entry(Int64(60)))
+    interrupted("gc-safe-self", () -> in_gc_safe(Int64(1500)))
+    interrupted("deferred-self", () -> deferred(Int64(1500)))
+end
+
 # Core.ARGS holds the whole command line in the stage-0 world and the script's
 # arguments natively
-const mode, closed_form = let modes = ("results", "cost", "interrupt"), found = nothing, closed = true
+const mode, closed_form = let modes = ("results", "cost", "interrupt", "safety"), found = nothing, closed = true
     for i in 1:length(Core.ARGS)
         isassigned(Core.ARGS, i) || continue
         Core.ARGS[i] in modes && (found = Core.ARGS[i])
         Core.ARGS[i] == "no-closed-form" && (closed = false)
     end
-    found === nothing ? error("mode: results, cost or interrupt") : (found, closed)
+    found === nothing ? error("mode: results, cost, interrupt or safety") : (found, closed)
 end
-mode == "results" ? results() : mode == "cost" ? cost() : interrupt()
+mode == "results" ? results() : mode == "cost" ? cost() : mode == "interrupt" ? interrupt() : safety()
 Core.println("loop-poll ", mode, ": done")
