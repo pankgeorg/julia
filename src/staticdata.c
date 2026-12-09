@@ -1490,6 +1490,7 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
     size_t line_end = offsetof(jl_module_t, line) + sizeof(newm->line);
     size_t flags_end = offsetof(jl_module_t, has_reexports) + sizeof(newm->has_reexports);
     size_t lock_count_end = offsetof(jl_module_t, lock.count) + sizeof(newm->lock.count);
+    // These ranges must contain only alignment padding in jl_module_t and jl_mutex_t.
     memset((char*)newm + line_end, 0, offsetof(jl_module_t, usings_backedges) - line_end);
     memset((char*)newm + flags_end, 0, offsetof(jl_module_t, lock) - flags_end);
     memset((char*)newm + lock_count_end, 0, offsetof(jl_module_t, hash) - lock_count_end);
