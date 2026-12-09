@@ -139,6 +139,10 @@ check-wasm-gc-ceiling:
 	@echo "$@ requires a built WASI runtime with JULIACODEGEN=none" >&2; exit 1
 endif
 endif
+.PHONY: check-wasm-locals
+check-wasm-locals:
+	CC="$(CC)" NM="$(WASI_TOOLCHAIN_PREFIX)llvm-nm" AR="$(WASI_TOOLCHAIN_PREFIX)llvm-ar" PYTHON="$(WASI_PYTHON)" \
+		$(JULIAHOME)/contrib/wasi-host/test/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
 else
 release debug :  % : julia-% libjulia-%
 endif
