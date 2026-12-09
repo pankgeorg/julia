@@ -63,21 +63,42 @@ left_in() {
 }
 reap_all() {
   local f
-  for f in "$WORK"/pids/*; do [ -f "$f" ] && kill -KILL -- "-$(cat "$f")" 2> /dev/null; done
+  for f in "${1:-$WORK}"/pids/*; do [ -f "$f" ] && kill -KILL -- "-$(cat "$f")" 2> /dev/null; done
   return 0
 }
 current=
+nested=
+starting=0
+pending_signal=()
 on_signal() {
-  trap - INT TERM
+  # A child must be recorded before its parent starts cleanup.
+  if [ "$starting" -eq 1 ]; then
+    pending_signal=("$@")
+    return
+  fi
+  trap '' INT TERM
   echo "run-web-checks: $1: ending the running check"
-  [ -n "$current" ] && kill -TERM "$current" 2> /dev/null && wait "$current"
+  if [ -n "$current" ]; then
+    kill -TERM "$current" 2> /dev/null
+    wait "$current"
+  fi
   reap_all
+  if [ -n "$nested" ]; then reap_all "$nested"; fi
   sleep 0.5
-  echo "run-web-checks: browser processes left: $(left_in)"
+  local left
+  left=$(left_in)
+  if [ -n "$nested" ]; then left=$((left + $(left_in "$nested"))); fi
+  echo "run-web-checks: browser processes left: $left"
   exit "$2"
 }
 trap 'on_signal SIGINT 130' INT
 trap 'on_signal SIGTERM 143' TERM
+
+track_check() {
+  current=$1
+  starting=0
+  if [ "${#pending_signal[@]}" -ne 0 ]; then on_signal "${pending_signal[@]}"; fi
+}
 
 # server NAME [serve.mjs options...] PAGE: runs serve.mjs with a fresh
 # profile; log in $WORK/NAME.log; returns its status, or 126 when processes
@@ -85,9 +106,10 @@ trap 'on_signal SIGTERM 143' TERM
 server() {
   local n=$1; shift
   rm -rf "$WORK/profiles/$n" "$WORK/profiles/$n.browser.log" "$WORK/pids/$n"
+  starting=1
   (cd "$here" && exec $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/$n" \
     --pidfile="$WORK/pids/$n" "$@") > "$WORK/$n.log" 2>&1 &
-  current=$!
+  track_check "$!"
   wait "$current"
   local rc=$?
   current=
@@ -267,8 +289,9 @@ for sig in INT TERM; do
   nested=$WORK/interrupted-$sig
   rm -rf "$nested"
   set -m
+  starting=1
   WORK=$nested "$0" --case hang worker > "$WORK/interrupted-$sig.log" 2>&1 &
-  runner=$!
+  track_check "$!"
   set +m
   g=
   for i in $(seq 150); do
@@ -278,15 +301,17 @@ for sig in INT TERM; do
   done
   had=0; [ -n "$g" ] && had=$(pgrep -g "$g" | wc -l)
   sleep 1
-  if [ $sig = INT ]; then kill -INT -- "-$runner"; else kill -TERM "$runner"; fi
-  wait "$runner"
+  if [ $sig = INT ]; then kill -INT -- "-$current"; else kill -TERM "$current"; fi
+  wait "$current"
   rc=$?
+  current=
   sleep 0.5
   left=$(left_in "$nested")
   echo "  runner interrupted by SIG$sig: status $rc; its browser had $had processes, $left left"
   [ "$had" -ge 3 ] || fail "interrupted-$sig: the browser did not start"
   [ "$left" -eq 0 ] || fail "interrupted-$sig: $left browser processes left"
   [ $rc -eq "$([ $sig = INT ] && echo 130 || echo 143)" ] || fail "interrupted-$sig: status $rc"
+  nested=
 done
 
 [ "$(left_in)" -eq 0 ] || fail "browser processes are still running"
