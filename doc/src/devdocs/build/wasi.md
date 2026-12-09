@@ -264,12 +264,24 @@ and either the TableGen setting for a source build or a compatible
 `WASI_LLVM_PREFIX` with the WebAssembly backend.
 `make -j4 PYTHON="$python" julia-wasm` links `usr/bin/julia.wasm`, still
 requiring a target image, and exports a growable function table. The Node host
-supplies the service that installs generated code. Only C++ test fixtures
-call `jl_wasm_compile_method`. Ordinary Julia dispatch does not use this
-compiler. The browser loader leaves code installation disabled.
+supplies the service that installs generated code. The browser loader leaves
+code installation disabled.
 
-The `guest-jit-link/check-jit-link.sh` and
-`guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`
+In such a command, `--compile` selects when dispatch asks the compiler for
+code. `--compile=no` never asks. `--compile=min` asks only for bodies the
+interpreter cannot run, such as `llvmcall`. `--compile=yes`, the default,
+interprets a method first and compiles it after 30 interpreter entries. A
+method that has a loop and is not in the image is compiled on its first call.
+`--compile=all` compiles every method on its first call. Top-level code is
+always interpreted. A module's `@compiler_options compile=` setting applies to
+its methods in the same way. `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`,
+`_MAX_STATEMENTS`, `_BUDGET_MS`, `_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK` and
+`_TRACE` adjust the automatic policy. They are described in
+`src/wasm-jit-tier.h`.
+
+The `guest-jit-link/check-jit-link.sh`,
+`guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-tier/check-jit-tier.sh`
+drivers under `contrib/wasi-host/test/`
 take the width and use `WASI_JULIA_INPUTS` to locate the configured build.
 The standalone linker controls need the LLVM configuration and both SDK
 widths to produce a wrong-width input. The image fixtures need the

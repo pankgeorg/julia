@@ -15,7 +15,29 @@
 
 using namespace jl_wasm_jit;
 
-extern "C" int tier_entry_cost(int argc, char **argv);
+// The cost of entering the interpreter: a method that returns its argument, called through
+// dispatch from C, timed over many calls.
+static int tier_entry_cost(int argc, char **argv)
+{
+    long calls = argc > 1 ? atol(argv[1]) : 200000;
+    jl_eval_string("cost_identity(x) = x");
+    jl_value_t *f = jl_eval_string("cost_identity");
+    jl_value_t *arg = jl_box_long(7);
+    JL_GC_PUSH2(&f, &arg);
+    double best = 1e300;
+    for (int round = 0; round < 7; ++round) {
+        uint64_t start = jl_hrtime();
+        for (long i = 0; i < calls; ++i)
+            jl_call1(f, arg);
+        double ns = double(jl_hrtime() - start) / calls;
+        printf("entry cost round %d: %.1f ns per call\n", round, ns);
+        if (round > 0 && ns < best)
+            best = ns;
+    }
+    JL_GC_POP();
+    printf("entry cost: best %.1f ns per call over %ld calls (rounds 1-6)\n", best, calls);
+    return 0;
+}
 
 // jl_static_show into a C string, so that it is ordered with printf's output.
 static std::string shown(jl_value_t *v)
