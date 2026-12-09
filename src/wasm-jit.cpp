@@ -17,6 +17,7 @@
 #include "llvm/Target/TargetMachine.h"
 
 #include <cstdlib>
+#include <optional>
 #include <string>
 
 using namespace llvm;
@@ -554,7 +555,10 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     // The CodeInstance and the callees it calls directly must still be valid in the compile
     // world, and it must have no entry: a CodeInstance invalidated while this ran keeps its
     // validity up to the world it was invalidated in, so the code is published for those
-    // worlds only.
+    // worlds only. Linking parses and copies the object, and installation reserves slots
+    // and keeps the host's reply: an allocation failure in either ends the process, as one
+    // while generating code does.
+    std::optional<FatalAllocation> fatal(std::in_place, "WASI runtime linking and installation");
     status = link(job->object, job->symbols, ArrayRef(names).take_front(job->invoke ? 2 : 1),
                   pending.code, stats->link, [&] {
                       for (auto *callee : job->bound)
@@ -582,6 +586,7 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     jl_set_stack_limit(ct->ptls, ct);
     publish(ci, installed->entry);
     *entry = installed->entry;
+    fatal.reset();
     JL_GC_POP();
     {
         JL_TRY {
