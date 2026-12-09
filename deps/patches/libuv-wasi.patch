@@ -2311,10 +2311,10 @@ index 00000000..a626607f
 +}
 diff --git a/src/unix/wasi-signal.c b/src/unix/wasi-signal.c
 new file mode 100644
-index 00000000..7cf39839
+index 00000000..3812e9b4
 --- /dev/null
 +++ b/src/unix/wasi-signal.c
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,241 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2479,23 +2479,27 @@ index 00000000..7cf39839
 +}
 +
 +
-+int uv_signal_stop(uv_signal_t* handle) {
-+  assert(!uv__is_closing(handle));
-+
++static void uv__signal_stop(uv_signal_t* handle) {
 +  if (handle->signum == 0)
-+    return 0;
++    return;
 +
 +  uv__queue_remove((struct uv__queue*) &handle->tree_entry);
 +  if (--uv__wasi_signal_watchers[handle->signum] == 0)
 +    uv__wasi_signal_watch(handle->signum);
 +  handle->signum = 0;
 +  uv__handle_stop(handle);
++}
++
++
++int uv_signal_stop(uv_signal_t* handle) {
++  assert(!uv__is_closing(handle));
++  uv__signal_stop(handle);
 +  return 0;
 +}
 +
 +
 +void uv__signal_close(uv_signal_t* handle) {
-+  uv_signal_stop(handle);
++  uv__signal_stop(handle);
 +}
 +
 +
