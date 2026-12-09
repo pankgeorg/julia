@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
   jl_options.compile_enabled = JL_OPTIONS_COMPILE_MIN;
   jl_options.handle_signals = JL_OPTIONS_HANDLE_SIGNALS_ON;
   jl_init_((jl_image_buf_t){ JL_IMAGE_KIND_NONE });
+  jl_wasm_set_root_suspendable(1);
   jl_install_sigint_handler();
   jl_exit_on_sigint(0);
   if (argc == 1) {
