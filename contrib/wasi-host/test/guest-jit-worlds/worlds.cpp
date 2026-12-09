@@ -281,7 +281,7 @@ static void many_locals(const char *count)
 
 static void compile_all()
 {
-    define("all_leaf(x::Int) = x * 3 + 1\nall_caller(x::Int) = all_leaf(x) + 1");
+    define("@noinline all_leaf(x::Int) = x * 3 + 1\nall_caller(x::Int) = all_leaf(x) + 1");
     // Dispatch reaches the compiler only where compilation is enabled; Core and Base, and
     // with them the interpreted Compiler, stay interpreted without being inferred first.
     jl_core_module->compile = JL_OPTIONS_COMPILE_MIN;
