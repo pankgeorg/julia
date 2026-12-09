@@ -16,12 +16,6 @@ void jl_signal_watch_stop(int sig, int intercept);
 int jl_signal_take_pending(void);
 void jl_wasm_loop_poll(void);
 
-void *jl_image_pointers[6];
-void *jl_image_unpack;
-uint32_t jl_system_image_checksum;
-const char jl_system_image_data[1];
-size_t jl_system_image_size;
-
 static int deliveries[NSIG];
 static int close_on_delivery;
 

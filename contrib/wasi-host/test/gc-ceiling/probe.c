@@ -26,12 +26,6 @@ void jl_init_(jl_image_buf_t);
 void jl_exit_on_sigint(int);
 void jl_install_sigint_handler(void);
 
-void *jl_image_pointers[6];
-void *jl_image_unpack;
-uint32_t jl_system_image_checksum;
-const char jl_system_image_data[1];
-size_t jl_system_image_size;
-
 #define BLOCK_BYTES (4 * 1024 * 1024)
 #define ROOTS 4096
 #define ROUNDS 6
