@@ -90,56 +90,14 @@ release julia-release: $(EXE_OBJS)
 debug julia-debug: $(EXE_DOBJS)
 wasi_image_goals := wasm-seed% check-wasm-seed% wasm-lowered% wasm-kernel% wasm-compiler% wasm-image-fixture% \
 	check-wasm-lowered% check-wasm-kernel% check-wasm-compiler% check-wasm-image-fixture% wasm-image-stages
-ifneq (,$(filter wasm-command wasm-runtime-layout $(wasi_image_goals),$(MAKECMDGOALS)))
+ifneq (,$(filter wasm-command wasm-runtime-layout $(wasi_image_goals) wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm.mk
 endif
 ifneq (,$(filter $(wasi_image_goals),$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm-image.mk
 endif
-ifneq (,$(filter check-wasm-sockets,$(MAKECMDGOALS)))
-wasi_sockets_host := $(JULIAHOME)/contrib/wasi-host
-wasi_sockets_stage := $(abspath $(BUILDDIR)/wasm-sockets-$(JULIA_BUILD_MODE))
-.PHONY: check-wasm-sockets
-ifeq ($(JULIACODEGEN),none)
-check-wasm-sockets: $(wasi_sockets_stage)/sockets-core.o
-	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR="$(wasi_sockets_stage)" \
-		WASI_COMMAND_OBJECT="$<" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
-	cp "$(wasi_sockets_host)/launcher.sh" "$(wasi_sockets_stage)/julia"
-	cd "$(JULIAHOME)/base" && NODE="$(WASI_NODE)" WASM_HOST="$(wasi_sockets_host)/run.mjs" \
-		"$(wasi_sockets_stage)/julia"
-
-$(wasi_sockets_stage)/sockets-core.o: $(wasi_sockets_host)/test/sockets-core.c \
-		$(wasi_sockets_host)/test/check.h $(JULIAHOME)/src/julia.h $(HEADERS) $(SRCDIR)/Makefile
-	mkdir -p "$(@D)"
-	@$(call PRINT_CC,$(CC) $(LOADER_CFLAGS) -O2 -Wno-nullability-completeness -DJL_LIBRARY_EXPORTS_INTERNAL -c $< -o $@)
-else
-check-wasm-sockets:
-	@echo "$@ requires a built WASI runtime with JULIACODEGEN=none" >&2; exit 1
-endif
-endif
-ifneq (,$(filter check-wasm-gc-ceiling,$(MAKECMDGOALS)))
-wasi_gc_ceiling_host := $(JULIAHOME)/contrib/wasi-host
-wasi_gc_ceiling_stage := $(abspath $(BUILDDIR)/wasm-gc-ceiling-$(JULIA_BUILD_MODE))
-.PHONY: check-wasm-gc-ceiling
-ifeq ($(JULIACODEGEN),none)
-check-wasm-gc-ceiling: $(wasi_gc_ceiling_stage)/probe.o
-	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR="$(wasi_gc_ceiling_stage)" \
-		WASI_COMMAND_OBJECT="$<" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
-	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm"
-	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" queue
-	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" registration
-	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" emergency
-	cd "$(JULIAHOME)/base" && { "$(WASI_NODE)" "$(wasi_gc_ceiling_host)/run.mjs" "$(wasi_gc_ceiling_stage)/julia.wasm" emergency-fatal 2>&1 || true; } | \
-		grep -q "fatal: exception stack reserve exhausted"
-
-$(wasi_gc_ceiling_stage)/probe.o: $(wasi_gc_ceiling_host)/test/gc-ceiling/probe.c \
-		$(JULIAHOME)/src/julia.h $(JULIAHOME)/src/julia_internal.h $(HEADERS) $(SRCDIR)/Makefile
-	mkdir -p "$(@D)"
-	@$(call PRINT_CC,$(CC) $(LOADER_CFLAGS) -O2 -Wno-nullability-completeness -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_NO_LLVM -DJL_DISABLE_LIBUNWIND -c $< -o $@)
-else
-check-wasm-gc-ceiling:
-	@echo "$@ requires a built WASI runtime with JULIACODEGEN=none" >&2; exit 1
-endif
+ifneq (,$(filter wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling,$(MAKECMDGOALS)))
+include $(SRCDIR)/wasm-fixtures.mk
 endif
 .PHONY: check-wasm-locals
 check-wasm-locals:
@@ -290,7 +248,7 @@ endif
 clean: | $(CLEAN_TARGETS)
 	rm -rf $(BUILDDIR)/*.lto
 ifeq ($(OS),WASI)
-	rm -rf $(BUILDDIR)/wasm-release $(BUILDDIR)/wasm-debug
+	rm -rf $(BUILDDIR)/wasm-release $(BUILDDIR)/wasm-debug $(BUILDDIR)/wasm-fixtures-*
 endif
 	rm -f $(BUILDDIR)/*.o $(BUILDDIR)/*.dbg.obj
 	rm -f $(build_bindir)/julia*
