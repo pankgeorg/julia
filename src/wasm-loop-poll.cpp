@@ -10,10 +10,10 @@
 // keep no loop from being deleted, evaluated in closed form, unrolled or
 // vectorized; on wasm that is after the GC intrinsics are lowered
 // (pipeline.cpp), so the values live across a poll have no roots there.
-// jl_wasm_loop_poll may be called there because it neither allocates nor
-// collects (signals-wasi.c). It returns; or raises InterruptException, after
-// which the function runs again only in a handler, whose values are rooted
-// where the handler is entered; or exits, never returning to the function.
+// The poll's returning and throwing paths neither allocate nor collect.
+// After InterruptException, the function runs again only in a handler, whose
+// values are rooted at its entry. Fatal shutdown discards the current GC
+// frames before running exit hooks and never returns to the function.
 //
 // Invariants:
 // - Every cycle of a function's control flow has a backward edge that polls,

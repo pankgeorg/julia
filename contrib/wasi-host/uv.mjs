@@ -27,12 +27,12 @@
 // (sys.kill): its own children, the instances it descends from, and with
 // `processes` any other process. SIGNAL sets a signal's disposition: bit 0
 // caught (delivered as a WAKE event whose value is the signal), bit 1
-// ignored, neither the default. A signal the host's process receives from
-// outside is handed to the kernel while the module catches or ignores it
-// (SIGPIPE excepted), and SIGUSR1 always, since some hosts have their own
-// action for it (Node opens its inspector).
+// ignored, bit 2 defers the fatal default to the module. Mode 8 ends the
+// module by signal without consulting those dispositions. The host listens
+// while any disposition bit is set (except for SIGPIPE), and for SIGUSR1
+// because Node has its own action for it.
 
-import { E, POLL, KIND, SIG, PipeEnd, unsigned, errnoOf } from './kernel.mjs';
+import { E, POLL, KIND, SIG, PipeEnd, Terminated, unsigned, errnoOf } from './kernel.mjs';
 import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
 
 const OP = {
@@ -53,6 +53,7 @@ const S_IFIFO = 0o010000, S_IFSOCK = 0o140000;
 const EV = { WAKE: 0, READY: 1, DONE: 2, EXIT: 3, FS: 4 };
 const DONE = 0, PENDING = 1;
 const IO_SYNC = 0x80000000;
+const SIGNAL_MODE = { WATCHED: 1, IGNORED: 2, DEFER_DEFAULT: 4, TERMINATE: 8 };
 const FOREVER = 0xffffffffffffffffn;
 const EVENT_SIZE = 24;
 const ADDR_SIZE = 144;
@@ -583,14 +584,18 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     [OP.SIGNAL](req) {
       const signum = mem.i32(req), mode = mem.u32(req + 4);
       if (!(signum >= 1 && signum <= 31)) return -E.INVAL;
+      if (mode === SIGNAL_MODE.TERMINATE) throw new Terminated(signum);
       // SIGPIPE is not taken from the host's process: the host's own write
       // to a broken pipe raises one there, and the module already gets the
       // SIGPIPE of that write (wasi.mjs).
-      const listen = ((mode & 3) !== 0 && signum !== SIG.PIPE) || signum === SIG.USR1;
+      const { WATCHED, IGNORED, DEFER_DEFAULT } = SIGNAL_MODE;
+      const listen = ((mode & (WATCHED | IGNORED | DEFER_DEFAULT)) !== 0 && signum !== SIG.PIPE) ||
+        signum === SIG.USR1;
       const r = sys.signal(signum, listen, receive);
       if (r < 0) return r;
-      if (mode & 1) k.caught.add(signum); else k.caught.delete(signum);
-      if (mode & 2) k.ignored.add(signum); else k.ignored.delete(signum);
+      if (mode & WATCHED) k.caught.add(signum); else k.caught.delete(signum);
+      if (mode & IGNORED) k.ignored.add(signum); else k.ignored.delete(signum);
+      if (mode & DEFER_DEFAULT) k.deferredSignals.add(signum); else k.deferredSignals.delete(signum);
       return 0;
     },
     // A recursive watch is refused below a preopen narrower than "/": the

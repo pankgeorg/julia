@@ -145,6 +145,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
     throw e;
   }
   const { kernel, host } = linked;
+  kernel.onTerminate = (signum) => finish(128 + signum);
   stopInterrupts = deliverInterrupts({ instance, kernel, sys, host }, (code) => finish(code));
   const instantiated = performance.now();
   const run = WebAssembly.promising(instance.exports._start);
