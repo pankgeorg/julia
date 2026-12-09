@@ -36,13 +36,14 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 // An interrupt is handled as SIGINT is by the signal-listener thread on Unix,
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
-// delivered only where a handler can catch it. A poll never suspends.
+// delivered only where a handler can catch it, and only in the unsafe GC
+// state: leaving a GC-safe region is a safepoint (julia_threads.h). A poll
+// never suspends.
 //
 // `compiled`: at a poll of compiled code (jl_wasm_loop_poll), where the values
 // the code holds may have no roots (wasm-loop-poll.cpp). There the interrupt is
-// taken only in the unsafe GC state and raised without allocating
-// (jl_wasm_throw_interrupt); when it cannot be, it stays pending for the next
-// poll. Exiting on an interrupt runs the exit hooks from the poll, as Unix runs
+// raised without allocating (jl_wasm_throw_interrupt); when it cannot be, it
+// stays pending for the next poll. Exiting on an interrupt runs the exit hooks from the poll, as Unix runs
 // them from wherever the main thread was stopped (signals-unix.c): the polling
 // frame is never returned to.
 static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
@@ -51,7 +52,7 @@ static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
         return;
     if (!jl_wasm_sigint_open || ptls->tid != 0)
         return;
-    if (compiled && jl_atomic_load_relaxed(&ptls->gc_state) != JL_GC_STATE_UNSAFE)
+    if (jl_atomic_load_relaxed(&ptls->gc_state) != JL_GC_STATE_UNSAFE)
         return;
     jl_task_t *ct = jl_current_task;
     if (ct == NULL || ct->eh == NULL)
