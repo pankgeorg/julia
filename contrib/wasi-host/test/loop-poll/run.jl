@@ -9,7 +9,7 @@
 #                  be allocated, and where none may be delivered
 # With no-closed-form, the cases that end only once the loop is evaluated in
 # closed form are left out.
-using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep, callloop,
+using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep, callloop, short_calls,
     keep_loop, keep_entry, interrupt_bytes, in_gc_safe, deferred
 
 now_ns() = ccall(:jl_hrtime, UInt64, ())
@@ -97,6 +97,7 @@ function cost()
     show_cost("nest per inner iteration", best(() -> nest(Int64(1000), Int64(100000)), 100000000))
     calls = 2 * fib(31) - 1  # calls fib(30) makes
     show_cost("fib per call", best(() -> fib(30), calls))
+    show_cost("short(16) per call", best(() -> short_calls(Int64(10000000), Int64(16)), 10000000))
 end
 
 # The function a backtrace entry of compiled or interpreted code names.

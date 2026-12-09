@@ -139,6 +139,25 @@ function callloop(n::Int64)
     return h
 end
 
+# A short loop that polls, called many times: what it costs per call.
+@noinline function short(n::Int64)
+    i = Int64(0)
+    h = Int64(1)
+    while i < n
+        h = xor(h * Int64(1540483477), i)
+        i += Int64(1)
+    end
+    return h
+end
+function short_calls(k::Int64, n::Int64)
+    h = Int64(0)
+    while k > Int64(0)
+        h += short(n)
+        k -= Int64(1)
+    end
+    return h
+end
+
 # Heap values only the frames hold.
 mutable struct Sink
     x::Any
@@ -254,6 +273,8 @@ const roots = Any[
     Tuple{typeof(callloop), Int64},
     Tuple{typeof(step), Int64, Int64},
     Tuple{typeof(fresh), Int64},
+    Tuple{typeof(short), Int64},
+    Tuple{typeof(short_calls), Int64, Int64},
     Tuple{typeof(churn)},
     Tuple{typeof(keep_loop), Int64},
     Tuple{typeof(kfib), Int64, Vector{Int64}},
