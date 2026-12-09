@@ -79,7 +79,7 @@ let
     # Run with the `--exclude-jlls` option to filter out all JLL packages
     if isdefined(Base.BuildSettings, :INCLUDE_STDLIBS)
         # e.g. INCLUDE_STDLIBS = "FileWatching,Libdl,Artifacts,SHA,Sockets,LinearAlgebra,Random"
-        stdlibs = Symbol.(split(Base.BuildSettings.INCLUDE_STDLIBS, ","))
+        stdlibs = Symbol.(split(Base.BuildSettings.INCLUDE_STDLIBS, ","; keepempty=false))
     else
         # TODO: this is included for compatibility with PackageCompiler, which looks for it.
         # This should eventually be removed so we only use `BuildSettings`.
