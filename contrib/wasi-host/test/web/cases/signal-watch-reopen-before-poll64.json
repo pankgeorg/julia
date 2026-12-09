@@ -1,0 +1,16 @@
+{
+ "config": {
+  "module": "/w3-64/signal-watch.wasm",
+  "args": ["signal-watch", "reopen-before-poll"],
+  "env": {"PWD": "/base", "HOME": "/"},
+  "dirs": ["/base"],
+  "files": [
+   {"path": "/base/boot.jl", "url": "/base/boot.jl"},
+   {"path": "/base/optimized_generics.jl", "url": "/base/optimized_generics.jl"}
+  ]
+ },
+ "steps": [
+  {"expect": "ok reopening as observer did not turn an intercepted signal fatal", "timeout": 30},
+  {"exit": 0, "timeout": 30}
+ ]
+}

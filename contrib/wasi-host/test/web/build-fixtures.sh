@@ -44,3 +44,5 @@ make -j4 -C "$build/cli" SHELL=/bin/bash wasm-command \
     WASI_COMMAND_OBJECT="$stage/probe.o" WASI_IMAGE_STAGE_DIR="$stage" WASI_NODE="$NODE" \
     WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
 cp "$stage/julia.wasm" "$dest/gc-ceiling.wasm"
+bash "$web/../build-signal-watch.sh" "$width" "$build" "$stage/signal-watch"
+cp "$stage/signal-watch/signal-watch.wasm" "$dest/signal-watch.wasm"

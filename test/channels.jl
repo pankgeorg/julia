@@ -686,6 +686,7 @@ end
 end
 
 @testset "SignalCondition" begin
+    wasi = Sys.KERNEL === :WASI
     @test_throws ArgumentError Base.SignalCondition(Base.SIGKILL)
     Sys.iswindows() || @test_throws ArgumentError Base.SignalCondition(Base.SIGCHLD)
     @test_throws ArgumentError Base.SignalCondition(0)
@@ -746,7 +747,7 @@ end
             @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`, stderr=stderr))
         end
     end
-    if !Sys.iswindows() && Sys.KERNEL !== :WASI
+    if !Sys.iswindows()
         # SIGTERM goes through the runtime's signal thread, SIGHUP through a handler.
         @testset "intercepting $name" for (name, sig) in (("SIGTERM", Base.SIGTERM), ("SIGHUP", Base.SIGHUP))
             script = """
@@ -761,19 +762,24 @@ end
                 end
                 close(s)
                 sleep(0.1)
-                set = zeros(UInt8, 128)
-                ccall(:sigpending, Cint, (Ptr{UInt8},), set)
-                pending = ccall(:sigismember, Cint, (Ptr{UInt8}, Cint), set, $sig)
-                # The next signal is fatal, and a fatal SIGTERM runs the exit on the main thread
-                # wherever it stopped (#64410). Report and wait without taking any lock.
-                function report_and_block(msg)
-                    ccall(:usleep, Cint, (Cuint,), 0) # resolve the symbol before reporting
-                    ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), 1, msg, sizeof(msg))
-                    while true
-                        ccall(:usleep, Cint, (Cuint,), 100_000)
+                if $wasi
+                    println("closed")
+                    sleep(600)
+                else
+                    set = zeros(UInt8, 128)
+                    ccall(:sigpending, Cint, (Ptr{UInt8},), set)
+                    pending = ccall(:sigismember, Cint, (Ptr{UInt8}, Cint), set, $sig)
+                    # A fatal SIGTERM runs the exit on the main thread wherever it stopped (#64410).
+                    # Report and wait without taking any lock.
+                    function report_and_block(msg)
+                        ccall(:usleep, Cint, (Cuint,), 0) # resolve the symbol before reporting
+                        ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), 1, msg, sizeof(msg))
+                        while true
+                            ccall(:usleep, Cint, (Cuint,), 100_000)
+                        end
                     end
+                    report_and_block("closed, pending: \$pending\\n")
                 end
-                report_and_block("closed, pending: \$pending\\n")
                 """
             errfile = tempname()
             p = open(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`, stderr=errfile), "r")
@@ -786,8 +792,9 @@ end
                 @test readline(p) == "got 1"
                 kill(p, sig)
                 @test readline(p) == "got 2"
-                # A pending signal would skip exit cleanup.
-                @test readline(p) == "closed, pending: 0"
+                # WASI reports progress after close. Unix also checks for a pending
+                # signal, which would skip exit cleanup.
+                @test readline(p) == (wasi ? "closed" : "closed, pending: 0")
                 # With the condition closed, the signal has its usual effect again.
                 kill(p, sig)
                 wait(p)
@@ -822,7 +829,8 @@ end
                 $after_interrupt
                 """
             errfile = tempname()
-            p = open(pipeline(`$(Base.julia_cmd()) --startup-file=no --threads=1,1 -e $script`, stderr=errfile), "r")
+            threads = wasi ? "--threads=1" : "--threads=1,1"
+            p = open(pipeline(`$(Base.julia_cmd()) --startup-file=no $threads -e $script`, stderr=errfile), "r")
             watchdog = Timer(300) do _
                 kill(p, Base.SIGKILL)
             end
@@ -876,7 +884,11 @@ end
 
         @testset "an ignored signal stays ignored" begin
             script = """
-                ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGHUP, Ptr{Cvoid}(1)) # SIG_IGN
+                if $wasi
+                    @assert ccall(:uv_wasi_signal_ignore, Cint, (Cint, Cint), Base.SIGHUP, 1) == 0
+                else
+                    ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGHUP, Ptr{Cvoid}(1)) # SIG_IGN
+                end
                 s = Base.SignalCondition(Base.SIGHUP)
                 t = @async wait(s)
                 ccall(:raise, Cint, (Cint,), Base.SIGHUP)
