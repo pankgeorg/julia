@@ -150,17 +150,30 @@ NODE="$node" "$prefix/bin/julia" -e 'println(1+1)'
 
 The default Node launcher is for trusted modules. It preopens the host's
 root directory, passes the host environment, and lets the guest start and
-signal processes with the launching user's permissions. With an explicit
-`--dir=HOST[::GUEST]` the guest sees the specified preopens and receives no
-inherited environment or permission to launch arbitrary processes by
-default. Use an absolute guest path for each preopen. Use
-`--env=NAME[=VALUE]` or `--host-env` to pass environment values, or
-`--allow-processes` to allow host processes. A native child runs with the
-launching user's permissions outside the preopens. Use `--self-spawn` to
-limit spawning to new instances of the same command. With explicit preopens,
-process creation still requires `--allow-processes`. The installed launcher
-forwards loader options from `WASM_HOST_OPTIONS`. The Node host also
-provides TCP and UDP sockets and DNS through libuv.
+signal processes with the launching user's permissions. TCP, UDP and DNS
+are available through libuv, including with explicit preopens or
+`--self-spawn`. The installed launcher forwards loader options from
+`WASM_HOST_OPTIONS`.
+
+* `--dir=HOST[::GUEST]` replaces the default root preopen with the specified
+  directories. Repeat it for each directory and use an absolute guest path.
+  Explicit preopens disable environment inheritance and spawning by default
+  and permit the guest to signal only itself and its own children. Use
+  `--env=NAME[=VALUE]` or `--host-env` to pass selected values or the whole
+  host environment. The loader sets `PWD` to the guest path of the host
+  working directory when a preopen contains it.
+* `--allow-processes` restores permission to start processes and to signal
+  other processes the launching user can signal. A native child runs with
+  the launching user's permissions outside the guest's preopens.
+* `--self-spawn` limits an already permitted spawn to the guest's `argv[0]`,
+  which starts another instance of the same module. With explicit preopens,
+  spawning still requires `--allow-processes`. This filter applies only to
+  the executable.
+
+Self-signals are handled within the module, and children are signalled
+through their process handles. When permitted, signals to ancestor module
+instances travel over the loader's control streams. Signals to a process
+group or to all processes are rejected.
 
 For a browser, serve the module and `contrib/wasi-host/` over HTTP with
 `application/wasm` for the module. Use a browser with the same WebAssembly
