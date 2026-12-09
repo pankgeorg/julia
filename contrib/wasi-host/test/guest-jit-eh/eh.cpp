@@ -831,16 +831,21 @@ void compiler_stack_overrun()
     require(false, "an overrun of the compiler's stack did not trap");
 }
 
-// Interrupts requested at every collection while inference runs inside a request (inference
-// allocates throughout) are forced through its deferral; inference's handler catches the one
-// raised, and the request raises it when it returns. The method stays interpreted, and the
-// compiler is usable next.
+// Interrupts requested at every collection while inference runs inside a request are forced
+// through its deferral once they come close together, which a memory target below the heap
+// makes the collector do (gc-stock.c); inference's handler catches the one raised, and the
+// request raises it when it returns. The compiler is usable next. No host can interrupt
+// during a request: the guest does not yield to it while signals are deferred
+// (signals-wasi.c).
 bool interrupt_at_collection;
+unsigned collections;
 
 void request_interrupt(int)
 {
-    if (interrupt_at_collection)
+    if (interrupt_at_collection) {
+        ++collections;
         jl_wasm_interrupt();
+    }
 }
 
 void forced_interrupt()
@@ -849,13 +854,16 @@ void forced_interrupt()
     jl_method_instance_t *mi = specialization("Tuple{typeof(rt_loop), Int}");
     JL_GC_PUSH1(&mi);
     uint32_t forced = jl_wasm_interrupts_forced;
+    uint64_t max_memory = jl_gc_get_max_memory();
     jl_gc_set_cb_pre_gc(request_interrupt, 1);
+    jl_gc_set_max_memory(1);
     interrupt_at_collection = true;
     Outcome o = attempt("rt_loop", mi);
     interrupt_at_collection = false;
+    jl_gc_set_max_memory(max_memory);
     jl_gc_set_cb_pre_gc(request_interrupt, 0);
-    printf("  rt_loop: %s, %u interrupts forced\n", status_message(o.compiled.status),
-           jl_wasm_interrupts_forced - forced);
+    printf("  rt_loop: %s, %u collections, %u interrupts forced\n", status_message(o.compiled.status),
+           collections, jl_wasm_interrupts_forced - forced);
     require(jl_wasm_interrupts_forced != forced, "no interrupt was forced");
     require(o.raised == jl_interrupt_exception, "the forced interrupt was not raised by the request");
     // Interrupts still pending are taken by a loop that catches them.
