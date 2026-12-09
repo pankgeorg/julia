@@ -1,9 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 ifdef wasi_output
-# The runner receives a module followed by Julia's arguments, from base/.
+# The runner receives host options, a module and Julia's arguments, from base/.
 WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
 	$(wasi_contrib)/wasi-host/run.mjs --dir=/ --env=JULIA_NUM_THREADS=1
+WASI_IMAGE_RUNNER_FLAGS ?= --reproducible-image
 WASI_IMAGE_FEATURES ?= +exception-handling,+tail-call
 WASI_IMAGE_OPTLEVEL ?= 2
 WASI_IMAGE_GUEST_FLAGS ?=
@@ -37,22 +38,23 @@ $2 $2/logs/$(ARCH):
 	mkdir -p "$$@"
 
 $(call wasi_stage_signature,$2/sources.list,$(sort $(wasi_stage_$1_sources)),$2)
-$(call wasi_stage_signature,$2/guest-config,$(call shell_escape,$(ARCH) $(WASI_RUNNER) $(WASI_IMAGE_FEATURES) $(WASI_IMAGE_GUEST_FLAGS)) \
+$(call wasi_stage_signature,$2/guest-config,$(call shell_escape,$(ARCH) $(WASI_RUNNER) $(wasi_stage_$1_runner_flags) $(WASI_IMAGE_FEATURES) $(WASI_IMAGE_GUEST_FLAGS)) \
 	$(call shell_escape,$3 $4 $(wasi_stage_$1_flags) $(wasi_stage_$1_program) $(wasi_stage_$1_args)),$2)
 
 # The guest candidate is visible only to the emitter until verification commits it.
-$2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) \
+$2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) $(wasi_stage_$1_dependencies) \
 		$(wasi_image_rules) $(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) \
 		$2/guest-config $2/sources.list \
 		$(if $(wildcard $2/.image),$(if $(filter 2,$(words $(wildcard $2/stage.a $2/stage.ji))),,wasm-link-config-force)) \
 		| $2/logs/$(ARCH)
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) guest "$2" "$2/logs/$(ARCH)/guest.log" \
-		$(SHELL) -ec $(call shell_escape,exec $(WASI_RUNNER) "$3" $(if $4,-J "$4") \
+		$(SHELL) -ec $(call shell_escape,exec $(WASI_RUNNER) $(wasi_stage_$1_runner_flags) \
+		$(if $(filter --reproducible-image,$(wasi_stage_$1_runner_flags)),--image-sources="$2/sources.list") "$3" $(if $4,-J "$4") \
 		--compile=min -C "native$(COMMA)$(WASI_IMAGE_FEATURES)" --startup-file=no \
 		--compress-sysimage=no --warn-overwrite=yes --depwarn=error -g1 -O1 \
 		$(WASI_IMAGE_GUEST_FLAGS) $(wasi_stage_$1_flags) \
 		--output-unopt-bc "$$$$WASI_STAGE_TMP/stage.a" --output-ji "$$$$WASI_STAGE_TMP/stage.ji" \
-		"$(wasi_stage_$1_program)" $(wasi_stage_$1_args))
+		-- "$(wasi_stage_$1_program)" $(wasi_stage_$1_args))
 
 $(call wasi_stage_signature,$2/emitter-config, \
 	$(call shell_escape,$(ARCH) $(wasi_image_tool) $(WASI_IMAGE_FEATURES) $(WASI_IMAGE_OPTLEVEL)),$2)
@@ -90,7 +92,9 @@ $2/julia.wasm: $2/image.o $2/link-config $2/link.sources $(wasi_stage_$1_link_so
 endef
 
 wasi_stage_0_program := $(JULIAHOME)/base/Base_compiler.jl
-wasi_stage_0_sources := $(wasi_seed_sources) $(JULIAHOME)/VERSION $(build_datarootdir)/julia/Compiler
+wasi_stage_0_sources := $(wasi_seed_sources) $(JULIAHOME)/VERSION
+wasi_stage_0_dependencies := $(build_datarootdir)/julia/Compiler
+wasi_stage_0_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_0_flags := --output-wasm-seed
 wasi_stage_0_args := --dataroot "$(build_datarootdir)/" --compiler-preinfer no
 
@@ -121,6 +125,8 @@ check-wasm-seed-graph: $(wasi_seed_check_module)
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$(wasi_seed_dir)" "$(wasi_seed_logs)/boot.log" \
 		$(SHELL) -ec $(call shell_escape,$(WASI_RUNNER) "$(wasi_seed_check_module)" \
 		--compile=min "$(wasi_contrib)/wasi-host/test/seed.jl"; \
+		JULIA_WASI_REPRODUCIBLE_SEED=1 $(WASI_RUNNER) "$(wasi_seed_check_module)" \
+		--compile=min -- "$(wasi_contrib)/wasi-host/test/seed-arguments.jl" --output-wasm-seed --reproducible-image; \
 		"$(WASI_NODE)" "$(wasi_contrib)/wasi-host/test/seed-manifest.mjs" \
 		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_seed_manifest)")
 	cat "$(wasi_seed_logs)/boot.log"
@@ -136,6 +142,38 @@ check-wasm-seed: julia-wasm-seed
 		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
 else
 julia-wasm-seed check-wasm-seed:
+	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
+endif
+endif
+
+ifndef wasi_output
+.PHONY: check-wasm-seed-reproducible
+ifeq ($(JULIACODEGEN),LLVM)
+ifeq (,$(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS)))))
+check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compiler
+	+@set -eu; \
+	dir=$$(mktemp -d "$(BUILDROOT)/seed-repro.XXXXXX"); \
+	trap 'rm -rf -- "$$dir"' EXIT; \
+	for run in 1 2 3; do \
+		printf 'Building WASI seed %s of 3\n' "$$run"; \
+		$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-seed WASI_MODE=$(JULIA_BUILD_MODE) \
+			WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= "wasi_stage_dir=$$dir/stage"; \
+		if [ "$$run" = 1 ]; then \
+			mv "$$dir/stage" "$$dir/first"; \
+		else \
+			for file in stage.ji stage.a emitted/manifest.json julia.wasm; do \
+				cmp "$$dir/first/$$file" "$$dir/stage/$$file"; \
+			done; \
+			rm -rf -- "$$dir/stage"; \
+		fi; \
+	done; \
+	printf '%s\n' 'WASI seed artifacts match byte for byte'
+else
+check-wasm-seed-reproducible:
+	@echo 'Rebuild and compare three fresh WASI seed stages'
+endif
+else
+check-wasm-seed-reproducible:
 	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
 endif
 endif
