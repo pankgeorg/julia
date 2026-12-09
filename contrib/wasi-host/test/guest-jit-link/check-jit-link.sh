@@ -39,8 +39,8 @@ ln -sfn "wasm$width/lean/jit-lean.wasm" "$lean"
 ln -sfn "wasm$width/jit-methods.wasm" "$compiler"
 cmp "$lean" "$stage/lean/jit-baseline.wasm"
 for file in "$lean" "$compiler"; do
-    printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$file" .wasm)" "$(stat -c %s "$file")" \
-        "$(gzip -n -6 -c "$file" | wc -c)"
+    printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$file" .wasm)" "$(stat -Lc %s "$file")" \
+        "$(gzip -n -6 < "$file" | wc -c)"
 done
 "$node" "$here/lean.mjs" "$lean" "$compiler"
 "${host[@]}" "$lean" lean legacy
