@@ -25,7 +25,7 @@
  },
  "steps": [
   {
-   "expect": "ceiling full 1 pages=262144",
+   "expect": "(?:^|\\n)ceiling full 1 pages=262144\\r?\\n",
    "timeout": 60
   },
   {
