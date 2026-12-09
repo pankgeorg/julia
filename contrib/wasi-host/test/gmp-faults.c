@@ -4,14 +4,18 @@
 #include "julia_internal.h"
 #include <assert.h>
 #include <gmp.h>
+#include <limits.h>
+#include <math.h>
 #include <mpfr.h>
 #include <string.h>
 
 void libsupport_init(void);
 void jl_init_(jl_image_buf_t);
+void jl_throw_out_of_memory_error(void);
 void __gmp_overflow_in_mpz(void);
 void __gmp_exception(int);
 void mpfr_assert_fail(const char *, int, const char *);
+void mpfr_abort_prec_max(void);
 
 void *jl_image_pointers[6];
 void *jl_image_unpack;
@@ -51,16 +55,27 @@ int main(int argc, char **argv)
     assert(jl_diverror_exception);
     fprintf(stderr, "before %s\n", argv[1]);
     mp_set_memory_functions(counted_alloc, counted_realloc, counted_free);
+    mp_set_alloc_overflow_function(jl_throw_out_of_memory_error);
     mpz_t x, divisor, z;
     mpz_init_set_si(x, -1);
     mpz_init(divisor);
-    mpz_init(z);
+    mpz_init_set_ui(z, 17);
     int invert_failure = !strcmp(argv[1], "invert-failure");
     if (invert_failure) {
         mpz_set_ui(x, 2);
         mpz_setbit(divisor, 8 * 0x8000);
     }
     size_t before = live_bytes;
+    gmp_errno = 0;
+    int expected_errno = 0;
+    if (!strcmp(argv[1], "sqrt") || !strcmp(argv[1], "root"))
+        expected_errno = GMP_ERROR_SQRT_OF_NEGATIVE;
+    else if (!strcmp(argv[1], "overflow"))
+        expected_errno = GMP_ERROR_MPZ_OVERFLOW;
+    else if (!strcmp(argv[1], "exception"))
+        expected_errno = GMP_ERROR_INVALID_ARGUMENT;
+    int alloc_overflow = !strcmp(argv[1], "alloc-overflow");
+    jl_value_t *expected = alloc_overflow ? jl_memory_exception : jl_diverror_exception;
     int caught = 0;
     JL_TRY {
         if (!strcmp(argv[1], "div"))
@@ -77,22 +92,39 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[1], "sqrt"))
             mpz_sqrt(z, x);
+        else if (!strcmp(argv[1], "root"))
+            mpz_root(z, x, 2);
         else if (!strcmp(argv[1], "overflow"))
             __gmp_overflow_in_mpz();
         else if (!strcmp(argv[1], "exception"))
             __gmp_exception(GMP_ERROR_INVALID_ARGUMENT);
+        else if (!strcmp(argv[1], "set-nan"))
+            mpz_set_d(z, NAN);
+        else if (!strcmp(argv[1], "set-inf"))
+            mpz_set_d(z, INFINITY);
+        else if (!strcmp(argv[1], "cmp-nan"))
+            mpz_cmp_d(x, NAN);
+        else if (alloc_overflow) {
+            mp_size_t limit = sizeof(mp_size_t) == sizeof(int) ? ULONG_MAX / GMP_NUMB_BITS : INT_MAX;
+            mpz_realloc(z, limit + 1);
+        }
         else if (!strcmp(argv[1], "mpfr-assert"))
             mpfr_assert_fail(__FILE__, __LINE__, "fixture");
+        else if (!strcmp(argv[1], "mpfr-precision"))
+            mpfr_abort_prec_max();
         else
             abort();
     }
     JL_CATCH {
-        caught = jl_current_exception(jl_current_task) == jl_diverror_exception;
+        caught = jl_current_exception(jl_current_task) == expected;
     }
     size_t after = live_bytes;
+    int state_ok = gmp_errno == expected_errno && mpz_cmp_ui(z, 17) == 0;
+    mpz_add_ui(z, z, 25);
+    int result_ok = mpz_cmp_ui(z, 42) == 0;
     mpz_clears(x, divisor, z, NULL);
-    printf("DivideError=%d\n", caught);
-    if (invert_failure)
-        printf("GMP live bytes before=%zu after=%zu after_clear=%zu\n", before, after, live_bytes);
-    return caught && (!invert_failure || (before == after && live_bytes == 0)) ? 0 : 1;
+    printf("%s=%d state_ok=%d next_ok=%d GMP live bytes before=%zu after=%zu after_clear=%zu\n",
+           alloc_overflow ? "OutOfMemoryError" : "DivideError", caught, state_ok, result_ok,
+           before, after, live_bytes);
+    return caught && before == after && live_bytes == 0 && state_ok && result_ok ? 0 : 1;
 }

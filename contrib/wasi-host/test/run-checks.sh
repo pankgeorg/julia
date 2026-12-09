@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output | --pipe-relay | --signal-exit] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output | --pipe-relay | --signal-exit | --gmp-faults] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -14,7 +14,7 @@
 #   LIBUV_SRC   libuv source with the WASI backend (for uv.h and its tests)
 #   LIBUV32, LIBUV64       libuv.a built for each width
 #   RUNTIME32, RUNTIME64   runtime sys.static.o built for each width
-# For --signal-exit:
+# For --signal-exit and --gmp-faults:
 #   WASI_TOOLCHAIN_BINDIR, WASI_SYSROOT   toolchain used by the runtime builds
 #   RUNTIME_BUILD32, RUNTIME_BUILD64     configured runtime build directories
 #   SIGNAL_EXIT_JULIA    optional stand-in Julia command for the Julia fixture
@@ -28,12 +28,14 @@ FS_ONLY=0
 CHILD_OUTPUT_ONLY=0
 PIPE_RELAY_ONLY=0
 SIGNAL_EXIT_ONLY=0
+GMP_FAULTS_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
 if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
 if [ "${1:-}" = "--fs" ]; then FS_ONLY=1; shift; fi
 if [ "${1:-}" = "--child-output" ]; then CHILD_OUTPUT_ONLY=1; shift; fi
 if [ "${1:-}" = "--pipe-relay" ]; then PIPE_RELAY_ONLY=1; shift; fi
 if [ "${1:-}" = "--signal-exit" ]; then SIGNAL_EXIT_ONLY=1; shift; fi
+if [ "${1:-}" = "--gmp-faults" ]; then GMP_FAULTS_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -80,6 +82,14 @@ if [ "$SIGNAL_EXIT_ONLY" = 1 ]; then
     exit 1
   fi
   exit 0
+fi
+
+if [ "$GMP_FAULTS_ONLY" = 1 ]; then
+  for W in 32 64; do
+    runtime_build=RUNTIME_BUILD$W
+    check "wasm$W GMP faults" oks 14 "$HERE/check-gmp-faults.sh" "$W" "${!runtime_build}" "$WORK/gmp-faults-$W"
+  done
+  exit "${#failed[@]}"
 fi
 
 mapping_exit_conflict() {
