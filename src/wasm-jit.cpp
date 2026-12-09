@@ -31,6 +31,12 @@ constexpr StringLiteral SpecName("jl_runtime_spec");
 constexpr StringLiteral InvokeName("jl_runtime_invoke");
 constexpr StringLiteral TargetCPU("generic");
 constexpr StringLiteral TargetFeatures("+exception-handling,+tail-call");
+// The stack, above the task's limit, that a request must have left when it starts to
+// generate code. Inference meters its stack as compiled code does; code generation, the
+// pipeline and emission do not, and take up to 46 KiB of linear stack for the largest
+// test functions at wasm32 and 64 KiB at wasm64, and engine stack within what that
+// headroom and the reserve below the limit leave (julia_internal.h).
+constexpr size_t EmitHeadroom = 128 * 1024;
 
 // An installed object. Its table slots, data and roots are kept for the life of
 // the process: a frame or a paused task of an older world may still run its code
@@ -386,7 +392,12 @@ Status infer_and_emit(Job &job, jl_method_instance_t *mi, size_t world, CompileS
     }
     stats.inference_ns = jl_hrtime() - start;
     Status status = Status::NoIR;
-    if (src) {
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(__stack_pointer);
+    const uintptr_t limit = reinterpret_cast<uintptr_t>(jl_wasm_stack_limit);
+    if (src && limit != 0 && (sp < limit || sp - limit < EmitHeadroom)) {
+        status = Status::Stack;
+    }
+    else if (src) {
         job.installed.entry.ci = ci;
         status = emit(job, ci, src, world, stats);
     }
