@@ -25,6 +25,31 @@ using namespace llvm;
 extern "C" void jl_check_runtime_layout(uint64_t expected) JL_NOTSAFEPOINT;
 extern "C" JL_DLLEXPORT const char *jl_wasm_allocation_failure_fatal;
 extern "C" JL_DLLEXPORT uint32_t jl_wasm_interrupts_forced;
+extern "C" char __stack_low[], __data_end[];
+
+// The stack that code generation, linking and installation run on: the lowest part of the
+// linear stack, which the root task's leaves out (init.c). Inference runs on the task's own
+// stack and meters it as compiled code does; this part is not metered. The linker places the
+// linear stack before all data, at address 0, so a frame that overruns this one leaves
+// linear memory and traps (on wasm32, while the memory is below 4 GiB). Requests made for
+// the test functions took at most 64 KiB of it.
+extern "C" JL_DLLEXPORT const size_t jl_wasm_compiler_stack_size = 512 * 1024;
+
+// Runs `fn` on the compiler's stack, with the stack limit of compiled code at its reserve. A
+// throw out of `fn` leaves the stack pointer to the handler; the handler resets the limit
+// (jl_set_stack_limit).
+extern "C" JL_DLLEXPORT NOINLINE void jl_wasm_on_compiler_stack(void (*fn)(void *), void *arg)
+{
+    jl_ptls_t ptls = jl_current_task->ptls;
+    char *lo = __stack_low + 16;
+    char *limit = ptls->stack_limit;
+    void *sp = __stack_pointer;
+    ptls->stack_limit = jl_wasm_stack_limit = lo + JL_STACK_LIMIT_RESERVE;
+    __stack_pointer = lo + jl_wasm_compiler_stack_size;
+    fn(arg);
+    __stack_pointer = sp;
+    ptls->stack_limit = jl_wasm_stack_limit = limit;
+}
 extern "C" JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_NOTSAFEPOINT;
 
 namespace jl_wasm_jit {
@@ -34,13 +59,12 @@ constexpr StringLiteral SpecName("jl_runtime_spec");
 constexpr StringLiteral InvokeName("jl_runtime_invoke");
 constexpr StringLiteral TargetCPU("generic");
 constexpr StringLiteral TargetFeatures("+exception-handling,+tail-call");
-// The stack, above the task's limit, that a request must have left when it starts to
-// generate code. Inference meters its stack as compiled code does; code generation, the
-// pipeline and emission do not: they take up to 45 KiB of linear stack for the largest
-// test functions at wasm32 and 64 KiB at wasm64, and engine stack within what that
-// headroom and the reserve below the limit leave (julia_internal.h).
-constexpr size_t EmitHeadroom = 128 * 1024;
 
+// The linear stack is below all data only if the linker placed it first.
+bool compiler_stack_contained() JL_NOTSAFEPOINT
+{
+    return reinterpret_cast<uintptr_t>(__stack_low) < reinterpret_cast<uintptr_t>(__data_end);
+}
 // An installed object. Its table slots, data and roots are kept for the life of
 // the process: a frame or a paused task of an older world may still run its code
 // after its CodeInstance stops being valid, and nothing tracks when none can.
@@ -393,12 +417,13 @@ jl_code_info_t *compile_source(jl_code_instance_t *ci)
     return jl_is_code_info(inferred) ? reinterpret_cast<jl_code_info_t *>(inferred) : nullptr;
 }
 
-Status infer_and_emit(Job &job, jl_method_instance_t *mi, size_t world, CompileStats &stats,
-                      Entry &entry)
+// Infers `mi`. Ok with `src` set when there is code to generate; Ok with `entry` set when the
+// CodeInstance already has an entry.
+Status infer(Job &job, jl_method_instance_t *mi, size_t world, CompileStats &stats, Entry &entry,
+             jl_code_info_t *&src)
 {
     jl_code_instance_t *ci = nullptr;
-    jl_code_info_t *src = nullptr;
-    JL_GC_PUSH2(&ci, &src);
+    JL_GC_PUSH1(&ci);
     const uint64_t start = jl_hrtime();
     ci = jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
     if (ci && valid_world(ci, world)) {
@@ -410,18 +435,9 @@ Status infer_and_emit(Job &job, jl_method_instance_t *mi, size_t world, CompileS
     }
     stats.inference_ns = jl_hrtime() - start;
     Status status = Status::NoIR;
-    const uintptr_t sp = reinterpret_cast<uintptr_t>(__stack_pointer);
-    const uintptr_t limit = reinterpret_cast<uintptr_t>(jl_wasm_stack_limit);
-    if (src && limit != 0 && (sp < limit || sp - limit < EmitHeadroom)) {
-        status = Status::Stack;
-    }
-    else if (src && !memory_available()) {
-        status = Status::OutOfMemory;
-    }
-    else if (src) {
+    if (src) {
         job.installed.entry.ci = ci;
-        FatalAllocation fatal("WASI runtime code generation");
-        status = emit(job, ci, src, world, stats);
+        status = Status::Ok;
     }
     else if (ci && !valid_world(ci, world)) {
         status = Status::World;
@@ -507,6 +523,48 @@ const Entry *lookup(jl_code_instance_t *ci, size_t world)
 }
 
 namespace {
+struct Generation {
+    Job &job;
+    jl_code_info_t *src;
+    size_t world;
+    CompileStats &stats;
+    Status status;
+};
+
+// On the compiler's stack: generates code and links and installs it. Each step builds state
+// that a throw cannot unwind, so an allocation failure in it ends the process; a request
+// that could not allocate the headroom first is refused before it starts.
+void generate(void *arg)
+{
+    auto &g = *static_cast<Generation *>(arg);
+    auto &job = g.job;
+    if (!memory_available()) {
+        g.status = Status::OutOfMemory;
+        return;
+    }
+    jl_code_instance_t *ci = job.installed.entry.ci;
+    {
+        FatalAllocation fatal("WASI runtime code generation");
+        g.status = emit(job, ci, g.src, g.world, g.stats);
+    }
+    if (g.status != Status::Ok)
+        return;
+    // The CodeInstance and the callees it calls directly must still be valid in the compile
+    // world, and it must have no entry: a CodeInstance invalidated while this ran keeps its
+    // validity up to the world it was invalidated in, so the code is published for those
+    // worlds only.
+    const StringRef names[] = {SpecName, InvokeName};
+    const size_t world = g.world;
+    FatalAllocation fatal("WASI runtime linking and installation");
+    g.status = link(job.object, job.symbols, ArrayRef(names).take_front(job.invoke ? 2 : 1),
+                    job.installed.code, g.stats.link, [&] {
+                        for (auto *callee : job.bound)
+                            if (!valid_world(callee, world))
+                                return false;
+                        return valid_world(ci, world) && jl_atomic_load_acquire(&ci->specptr.fptr) == nullptr;
+                    });
+}
+
 // Compiles and publishes. An error raised after publication is returned in `error`, to be
 // raised once the compiler and this request's state are released.
 Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry, CompileStats *stats,
@@ -518,21 +576,31 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     Status status = host_available();
     if (status != Status::Ok)
         return status;
+    if (!compiler_stack_contained())
+        return Status::Stack;
     static const bool handlers = (jl_gc_set_cb_root_scanner(mark_installed, 1), remove_bad_alloc_error_handler(),
                                   install_bad_alloc_error_handler(llvm_out_of_memory), true);
     (void)handlers;
 
     auto job = std::make_unique<Job>();
     auto code = std::make_unique<Installed>();
+    jl_code_info_t *src = nullptr;
+    jl_task_t *ct = jl_current_task;
     bool thrown = false;
-    JL_GC_PUSH1(&job->installed.roots);
+    JL_GC_PUSH2(&job->installed.roots, &src);
     JL_TRY {
-        status = infer_and_emit(*job, mi, world, *stats, *entry);
+        status = infer(*job, mi, world, *stats, *entry, src);
+        if (status == Status::Ok && src) {
+            Generation g{*job, src, world, *stats, Status::Ok};
+            jl_wasm_on_compiler_stack(generate, &g);
+            status = g.status;
+        }
     }
     JL_CATCH {
         thrown = true;
         jl_wasm_allocation_failure_fatal = nullptr;
-        jl_value_t *e = jl_current_exception(jl_current_task);
+        jl_set_stack_limit(ct->ptls, ct);
+        jl_value_t *e = jl_current_exception(ct);
         status = e == jl_memory_exception ? Status::OutOfMemory : Status::Unsupported;
         // An interrupt forced through the deferral fails the request and is raised after it.
         if (e == jl_interrupt_exception)
@@ -550,27 +618,8 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
         JL_GC_POP();
         return status;
     }
-    const StringRef names[] = {SpecName, InvokeName};
     auto &pending = job->installed;
     jl_code_instance_t *ci = pending.entry.ci;
-    // The CodeInstance and the callees it calls directly must still be valid in the compile
-    // world, and it must have no entry: a CodeInstance invalidated while this ran keeps its
-    // validity up to the world it was invalidated in, so the code is published for those
-    // worlds only. Linking parses and copies the object, and installation reserves slots
-    // and keeps the host's reply: an allocation failure in either ends the process, as one
-    // while generating code does.
-    std::optional<FatalAllocation> fatal(std::in_place, "WASI runtime linking and installation");
-    status = link(job->object, job->symbols, ArrayRef(names).take_front(job->invoke ? 2 : 1),
-                  pending.code, stats->link, [&] {
-                      for (auto *callee : job->bound)
-                          if (!valid_world(callee, world))
-                              return false;
-                      return valid_world(ci, world) && jl_atomic_load_acquire(&ci->specptr.fptr) == nullptr;
-                  });
-    if (status != Status::Ok) {
-        JL_GC_POP();
-        return status;
-    }
 
     // Nothing from the installed host reply to the published entry can run Julia code or
     // collect: the object's roots, steps and slots are owned before its entry is visible.
@@ -583,11 +632,9 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     jl_wasm_register_engine_step(job->steps.step, job->steps.step_out);
     // A task's limit is set from the reserve when it starts or is switched to; the
     // running task enters the new code with the reserve that includes it.
-    jl_task_t *ct = jl_current_task;
     jl_set_stack_limit(ct->ptls, ct);
     publish(ci, installed->entry);
     *entry = installed->entry;
-    fatal.reset();
     JL_GC_POP();
     {
         JL_TRY {

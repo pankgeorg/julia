@@ -751,7 +751,7 @@ const char *status_message(Status status)
     case Status::Unsupported: return "unsupported WASI runtime compilation input";
     case Status::World: return "WASI runtime compile world is outside the CodeInstance validity interval";
     case Status::Busy: return "WASI runtime compiler is already active";
-    case Status::Stack: return "too little stack left for WASI runtime compilation";
+    case Status::Stack: return "no contained stack for WASI runtime compilation";
     }
     return "unknown WASI runtime compilation status";
 }
