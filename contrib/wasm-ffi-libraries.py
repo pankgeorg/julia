@@ -229,7 +229,7 @@ def write_link_flags(args):
         names.update(line.split()[0] for line in Path(path).read_text().splitlines() if line)
     for path in args.numeric_sources:
         names.update(numeric_references(path, symbols))
-    for name in sorted(names & symbols):
+    for name in sorted((names & symbols) | set(args.require_symbol)):
         print(f'--undefined={name}')
 
 
@@ -277,9 +277,9 @@ def write_descriptor(args):
         elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
             signatures[name] = actual[:-1] + '.'
     check_variadic_calls(args.module, variadic_calls, libraries, signatures)
-    missing = roots - signatures.keys()
+    missing = roots.difference(signatures, *data.values())
     if missing:
-        print('WASM FFI: rooted ccall functions without usable types:', file=sys.stderr)
+        print('WASM FFI: rooted symbols without usable descriptor entries:', file=sys.stderr)
         for name in sorted(missing):
             actual = functions_by_name.get(name, 'not linked')
             declared = ', '.join(sorted(declarations.get(name, ()))) or 'none'
@@ -340,6 +340,7 @@ def main():
     flags.add_argument('symbols', nargs='+')
     flags.add_argument('--sources', required=True)
     flags.add_argument('--root-declarations', action='append', default=[])
+    flags.add_argument('--require-symbol', action='append', default=[])
     flags.add_argument('--numeric-sources', nargs='+', default=[])
     flags.set_defaults(run=write_link_flags)
     descriptor = commands.add_parser('descriptor')

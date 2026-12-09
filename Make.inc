@@ -587,6 +587,7 @@ override USE_BINARYBUILDER_LLVM := 0
 WASI_NODE ?= node
 # The linked-library descriptor generator requires Python 3.8 or newer.
 WASI_PYTHON ?= python3
+wasi_default_image_tool := $(if $(filter undefined,$(origin WASI_JULIA_IMAGE)),1)
 # Build the native tool with `make julia-image` in a separate build directory.
 WASI_JULIA_IMAGE ?= julia-image
 # Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
@@ -648,11 +649,12 @@ host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUM
 	CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX \
 	PKG_CONFIG PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH \
 	WASI_SYSROOT WASI_TOOLCHAIN_BINDIR MAKEOVERRIDES GNUMAKEFLAGS
-host_make = env $(addprefix -u ,$(host_make_unset)) \
+host_make_env = env $(addprefix -u ,$(host_make_unset)) \
 	$(strip $(foreach v,$(filter-out $(host_make_unset),$(.VARIABLES)),\
 		$(if $(filter command,$(origin $(v))),-u $(call shell_escape,$(v))))) \
 	$(addprefix -u ,$(filter USE_BINARYBUILDER USE_BINARYBUILDER_%,$(.VARIABLES))) \
-	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
+	MAKEFLAGS="$${MAKEFLAGS%% -- *}"
+host_make = $(host_make_env) $(MAKE)
 else
 JULIACODEGEN := LLVM
 endif

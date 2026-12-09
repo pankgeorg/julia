@@ -61,11 +61,16 @@ ifeq ($(OS),WASI)
 # a number, and an open flag as an integer expression of literals, shifts and
 # bitwise operators with casts to typedef names; both are evaluated. An errno
 # constant defined as another errno name is not taken.
-$(BUILDDIR)/errno_h.jl:
-	@$(call PRINT_PERL, { printf "%s\n" '#include <errno.h>'; printf "%s\n" '#include <errno.h>' | $(CPP) -dM - | perl -nle 'print "jl_errno \"$$1\" $$1" if /^#define\s+(E\w+)\s+(\d+|__\w+)\s*$$/'; } | $(CPP_STDOUT) - | perl -nle 'print "const $$1 = Int32($$2)" if /^jl_errno\s+"(E\w+)"\s+[(\s]*(\d+)[)\s]*$$/' | LC_ALL=C sort > $@)
+wasi_base_depflags = -MD -MP -MF $@.d -MT $@
+$(BUILDDIR)/errno_h.jl: $(SRCDIR)/Makefile
+	@$(call PRINT_PERL, { printf "%s\n" '#include <errno.h>'; printf "%s\n" '#include <errno.h>' | $(CPP) -dM - | perl -nle 'print "jl_errno \"$$1\" $$1" if /^#define\s+(E\w+)\s+(\d+|__\w+)\s*$$/'; } | $(CPP_STDOUT) $(wasi_base_depflags) - | perl -nle 'print "const $$1 = Int32($$2)" if /^jl_errno\s+"(E\w+)"\s+[(\s]*(\d+)[)\s]*$$/' | LC_ALL=C sort > $@.tmp)
+	@test -s $@.tmp && mv $@.tmp $@
 
-$(BUILDDIR)/file_constants.jl: $(SRCDIR)/../src/file_constants.h
-	@$(call PRINT_PERL, $(CPP_STDOUT) -DJULIA $< | perl -nle 'if (/^(\s*const\s+[A-z_]+\s+=)\s+(0[0-9]*)\s*$$/) { print "$$1 0o$$2" } elsif (/^\s*(const\s+[A-z_]+\s+=\s+([1-9]|0x)[0-9A-z]*)\s*$$/) { print "$$1" } elsif (/^\s*(const\s+[A-z_]+\s+=)\s+(.*\S)\s*$$/) { my ($$c, $$e) = ($$1, $$2); $$e =~ s/\x28\s*[A-Za-z_]\w*\s*\x29(?=\s*\x28)//g; printf("%s 0x%04x\n", $$c, eval($$e)) if $$e =~ /^[\s()0-9A-Fa-fx|&~<>]+$$/ }' > $@)
+$(BUILDDIR)/file_constants.jl: $(SRCDIR)/../src/file_constants.h $(SRCDIR)/Makefile
+	@$(call PRINT_PERL, $(CPP_STDOUT) $(wasi_base_depflags) -DJULIA $< | perl -nle 'if (/^(\s*const\s+[A-z_]+\s+=)\s+(0[0-9]*)\s*$$/) { print "$$1 0o$$2" } elsif (/^\s*(const\s+[A-z_]+\s+=\s+([1-9]|0x)[0-9A-z]*)\s*$$/) { print "$$1" } elsif (/^\s*(const\s+[A-z_]+\s+=)\s+(.*\S)\s*$$/) { my ($$c, $$e) = ($$1, $$2); $$e =~ s/\x28\s*[A-Za-z_]\w*\s*\x29(?=\s*\x28)//g; printf("%s 0x%04x\n", $$c, eval($$e)) if $$e =~ /^[\s()0-9A-Fa-fx|&~<>]+$$/ }' > $@.tmp)
+	@test -s $@.tmp && mv $@.tmp $@
+
+-include $(BUILDDIR)/errno_h.jl.d $(BUILDDIR)/file_constants.jl.d
 else
 $(BUILDDIR)/errno_h.jl:
 	@$(call PRINT_PERL, printf "%s\n" '#include <errno.h>' | $(CPP) -dM - | perl -nle 'print "const $$1 = Int32($$2)" if /^#define\s+(E\w+)\s+(\d+)\s*$$/' | LC_ALL=C sort > $@)
@@ -372,6 +377,7 @@ endif
 # libunwind
 endif # WINNT
 
+ifneq ($(OS),WASI)
 symlink_libLLVM: $(build_private_libdir)/libLLVM.$(SHLIB_EXT)
 ifneq ($(USE_SYSTEM_LLVM),0)
 LLVM_CONFIG_HOST_LIBS := $(shell $(LLVM_CONFIG_HOST) --libfiles)
@@ -392,6 +398,7 @@ ifneq ($(USE_LLVM_SHLIB),0)
 SYMLINK_SYSTEM_LIBRARIES += symlink_libLLVM
 endif
 endif
+endif
 
 symlink_system_libraries: $(SYMLINK_SYSTEM_LIBRARIES)
 
@@ -409,3 +416,6 @@ clean:
 	-rm -f $(BUILDDIR)/version_git.jl.phony
 	-rm -f $(BUILDDIR)/version_git_dirty
 	-rm -f $(build_private_libdir)/lib*.$(SHLIB_EXT)*
+ifeq ($(OS),WASI)
+	-rm -f $(addprefix $(BUILDDIR)/,errno_h.jl.d errno_h.jl.tmp file_constants.jl.d file_constants.jl.tmp)
+endif

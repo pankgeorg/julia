@@ -237,6 +237,24 @@ Set `WASI_JULIA_IMAGE` in `Make.user` to the native emitter, then run
 See `contrib/julia-image.md` for the seed and the host emitter inputs. The
 seed contains a partial Base.
 
+From a WASI build directory, `make -j4 wasm-image-inputs` prepares an
+IR-only producer under `wasm-bootstrap/<arch>/<mode>/producer`. It also
+builds the native `julia-image` in the sibling `host` directory if
+`WASI_JULIA_IMAGE` is unset. To build just the native tool, run
+`make -j4 wasm-image-host-tool`. Set `HOSTCC` and `HOSTCXX` in the calling
+build as needed. Put other native settings in the host build's
+`Make.wasi-image-host.user` to, for example, select a system host LLVM
+with the WebAssembly backend. The producer uses the caller's target SDK
+and `WASI_LLVM_PREFIX`. The two builds use separate build directories and
+configuration files.
+
+`make -j4 wasm-image-base-files` stages the producer's generated Base
+files and the Compiler, JuliaSyntax and JuliaLowering source links.
+Their input list is `producer/base/wasm-image-inputs.list`.
+`make -j4 wasm-image-layout` writes the calling build's runtime fingerprint
+to `cli/wasm-<mode>/runtime-layout.txt`. The producer's fingerprint is at
+the same relative path inside its build directory.
+
 To build the experimental runtime compiler and linker into the command
 module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
 and either the TableGen setting for a source build or a compatible

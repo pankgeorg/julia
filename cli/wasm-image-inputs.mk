@@ -1,0 +1,99 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+wasi_bootstrap := $(BUILDROOT)/wasm-bootstrap/$(ARCH)/$(JULIA_BUILD_MODE)
+wasi_producer := $(wasi_bootstrap)/producer
+wasi_image_host := $(wasi_bootstrap)/host
+wasi_host_user := Make.wasi-image-host.user
+wasi_producer_user := Make.wasi-image-producer.user
+wasi_isolated_env = env -u BUILDROOT -u WASI_LLVM_PREFIX $(host_make_env)
+wasi_input_dry_run = $(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS))))
+# A dry configure prints the Makefile recipes without creating the submake directory.
+wasi_unconfigured_dry_run = $(if $(wasi_input_dry_run),$(if $(wildcard $1/Makefile),,true))
+wasi_native_options = MAKE_USER_FNAME=$(wasi_host_user) XC_HOST= JULIACODEGEN=LLVM \
+	CC=$(call shell_escape,$(HOSTCC)) CXX=$(call shell_escape,$(HOSTCXX)) VERBOSE=$(VERBOSE)
+wasi_producer_vars := XC_HOST HOSTCC HOSTCXX USE_SYSTEM_WASI_SDK WASI_TOOLCHAIN_BINDIR \
+	WASI_LLVM_PREFIX LLVM_HOST_TABLEGEN LLVM_ASSERTIONS USE_SYSTEM_LLVM WASI_EH_FLAGS \
+	AR LD RANLIB OBJCOPY READELF \
+	WASI_NODE WASI_PYTHON PYTHON WASI_RUNNER WASI_IMAGE_FEATURES WASI_IMAGE_OPTLEVEL WASI_IMAGE_GUEST_FLAGS \
+	WASI_STACK_SIZE WASI_INITIAL_MEMORY WASI_MAX_MEMORY WASI_EXPORTS JULIA_BUILD_MODE \
+	MARCH MCPU MTUNE JULIA_CPU_TARGET USE_BINARYBUILDER $(filter USE_BINARYBUILDER_%,$(.VARIABLES)) \
+	JL_CFLAGS JL_CXXFLAGS JL_CPPFLAGS JL_LDFLAGS VERBOSE
+ifeq ($(USE_SYSTEM_WASI_SDK),1)
+wasi_producer_vars += WASI_SYSROOT WASI_RESOURCE_DIR
+endif
+# Dependency Makefiles get their configured compiler and flags before environment defaults.
+wasi_target_env = $(foreach v,CPPFLAGS CFLAGS CXXFLAGS LDFLAGS,\
+	$(if $(filter-out undefined,$(origin $v)),$(call shell_escape,$v=$($v))))
+wasi_producer_make = env -u WASI_COMMAND_OBJECT -u WASI_RUNTIME_ARCHIVE \
+	$(wasi_isolated_env) $(wasi_target_env) $(MAKE)
+wasi_producer_options = MAKE_USER_FNAME=$(wasi_producer_user) JULIACODEGEN=LLVM WASM_RUNTIME_CODEGEN=0 \
+	WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= WASI_IMAGE_STAGE_DIR= WASI_FFI_SOURCE_LIST= \
+	WASI_CC=$(call shell_escape,$(WASI_CC)) WASI_CXX=$(call shell_escape,$(WASI_CXX)) \
+	$(foreach v,$(wasi_producer_vars),$(if $(filter-out undefined,$(origin $v)),$(call shell_escape,$v=$($v))))
+
+wasi_managed_emitter = $(WASI_JULIA_IMAGE)
+ifeq ($(wasi_default_image_tool),1)
+wasi_managed_emitter = $(wasi_image_host)/usr/bin/julia-image$(BUILD_EXE)
+wasm-image-inputs: | wasm-image-host-tool
+endif
+
+wasi_input_goals := wasm-image-host-tool wasm-image-inputs wasm-image-base-files
+.PHONY: $(wasi_input_goals) $(addsuffix -locked,$(wasi_input_goals)) wasm-image-layout \
+	wasm-image-producer-inputs wasm-image-producer-base-files
+
+$(wasi_image_host)/Makefile:
+	+$(wasi_isolated_env) $(MAKE) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_image_host) $(wasi_native_options) configure-y
+
+$(wasi_producer)/Makefile:
+	+$(wasi_producer_make) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_producer) $(wasi_producer_options) configure-y
+
+wasm-image-host-tool-locked: | $(wasi_image_host)/Makefile
+	+$(call wasi_unconfigured_dry_run,$(wasi_image_host)) $(wasi_isolated_env) $(MAKE) $(QUIET_MAKE) \
+		-C $(wasi_image_host) $(wasi_native_options) julia-image
+
+ifneq (,$(filter wasm-image-host-tool,$(MAKECMDGOALS)))
+wasm-image-inputs: | wasm-image-host-tool
+endif
+ifneq (,$(filter wasm-image-inputs,$(MAKECMDGOALS)))
+wasm-image-base-files: | wasm-image-inputs
+else ifneq (,$(filter wasm-image-host-tool,$(MAKECMDGOALS)))
+wasm-image-base-files: | wasm-image-host-tool
+endif
+
+$(wasi_input_goals):
+	+$(if $(wasi_input_dry_run),, \
+		$(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-image-stage.py lock $(wasi_bootstrap)) \
+		$(MAKE) $(QUIET_MAKE) $@-locked
+
+wasm-image-inputs-locked wasm-image-base-files-locked: | $(wasi_producer)/Makefile
+	+$(call wasi_unconfigured_dry_run,$(wasi_producer)) $(wasi_producer_make) $(QUIET_MAKE) \
+		-C $(wasi_producer) $(wasi_producer_options) \
+		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter)) $(@:wasm-image-%-locked=wasm-image-producer-%)
+
+wasm-image-producer-inputs: julia-wasm-build $(build_datarootdir)/julia/Compiler
+	@tool=$$(command -v $(call shell_escape,$(WASI_JULIA_IMAGE))); \
+		if [ ! -x "$$tool" ]; then \
+			printf '%s\n' $(call shell_escape,WASI_JULIA_IMAGE is not executable: $(WASI_JULIA_IMAGE)) >&2; exit 1; \
+		fi
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-runtime-layout WASI_MODE=$(JULIA_BUILD_MODE)
+
+wasi_generated_base := $(addprefix $(BUILDROOT)/base/, \
+	build_h.jl version_git.jl pcre_h.jl errno_h.jl features_h.jl file_constants.jl uv_constants.jl)
+wasi_cpu_tables := $(addprefix $(build_includedir)/cpufeatures/target_tables_,x86_64.h aarch64.h riscv64.h)
+wasi_base_inventory := $(BUILDROOT)/base/wasm-image-inputs.list
+
+wasm-image-producer-base-files: julia-base $(TOP_LEVEL_PKG_LINK_TARGETS)
+	@set -e; \
+		for f in $(wasi_generated_base) $(wasi_cpu_tables); do test -s "$$f"; done; \
+		grep -Fx 'const MACHINE = "$(XC_HOST)"' $(BUILDROOT)/base/build_h.jl; \
+		grep -E '^const BUILD_TRIPLET = "$(ARCH)-.*wasi' $(BUILDROOT)/base/build_h.jl; \
+		{ printf '%s\n' $(wasi_generated_base) $(wasi_cpu_tables); \
+		  find $(JULIAHOME)/base -type f -name '*.jl' && \
+		  find -L $(TOP_LEVEL_PKG_LINK_TARGETS) -type f \( -name '*.jl' -o -name Project.toml \); \
+		} > $(wasi_base_inventory).tmp; \
+		LC_ALL=C sort -u -o $(wasi_base_inventory).tmp $(wasi_base_inventory).tmp; \
+		cmp -s $(wasi_base_inventory).tmp $(wasi_base_inventory) && rm -f $(wasi_base_inventory).tmp || \
+			mv $(wasi_base_inventory).tmp $(wasi_base_inventory)
+
+wasm-image-layout: julia-src-$(JULIA_BUILD_MODE)
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-runtime-layout WASI_MODE=$(JULIA_BUILD_MODE)

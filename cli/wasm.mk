@@ -52,17 +52,21 @@ wasi_llvm_deps := $(wildcard $(wasi_llvm))
 endif
 wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
+ifneq ($(filter-out wasm-runtime-layout,$(MAKECMDGOALS)),)
 $(error $(wasi_image_error))
+endif
 endif
 # Direct input is one object the caller already relocated. A manifest verifies every member before relocation.
 wasi_image := $(abspath $(WASI_IMAGE_OBJECTS))
 wasi_image_tool := $(shell command -v "$(WASI_JULIA_IMAGE)" 2>/dev/null)
 wasi_image_tools := $(foreach tool,$(AR) $(LD) $(WASI_NODE),$(shell command -v "$(tool)" 2>/dev/null))
 wasi_layout := $(wasi_work)/runtime-layout.txt
+.PHONY: wasm-runtime-layout
+wasm-runtime-layout: $(wasi_layout)
 $(wasi_layout): $(WASI_RUNTIME_ARCHIVE) $(wasi_contrib)/wasm-runtime-layout.sh \
 		$(wasi_work)/image-config $(wasi_image_tools)
 	$(wasi_contrib)/wasm-runtime-layout.sh "$(AR)" "$(LD)" "$(WASI_NODE)" $(ARCH) $< $(WASI_MODE) > $@.tmp
-	mv $@.tmp $@
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 ifneq ($(strip $(WASI_IMAGE_MANIFEST)),)
 wasi_image := $(wasi_work)/image.o
 wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
@@ -109,6 +113,7 @@ wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc \
 wasi_functions := $(addprefix $(wasi_work)/,$(addsuffix .functions,$(wasi_libraries)))
 wasi_wanted := $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_libraries)))
 wasi_referenced_data := $(addprefix $(wasi_work)/,$(addsuffix .data,libc $(wasi_c_packages)))
+wasi_public_data_libc := environ
 wasi_public_data_gmp := __gmp_bits_per_limb __gmp_errno __gmp_version
 wasi_public_data_dSFMT := dsfmt_global_data dsfmt_global_mexp
 wasi_public_data_utf8proc := utf8proc_utf8class
@@ -137,7 +142,8 @@ $(wasi_work)/roots.sources: wasm-link-config-force $(wildcard $(WASI_FFI_SOURCE_
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 # Julia source edits only reach the link when they change its generated FFI inputs.
 $(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
-	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@.tmp
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources \
+		$(addprefix --public-data=,$(wasi_public_data_libc)) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
@@ -152,8 +158,13 @@ wasi_root_decl := $(wasi_libc_root_decl) $(addprefix $(wasi_work)/, \
 $(wasi_work)/mpfr-api.decl: $(wasi_work)/mpfr.decl $(wasi_rules)
 	awk '$$1 !~ /^mpfr_.*_ld(_|$$)/' $< > $@
 wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
+# These entry points must survive even when the link scans a stage-local source list.
+wasi_required_roots := jl_cpufeatures_nbytes jl_cpufeatures_host jl_cpufeatures_cross_nbytes \
+	jl_cpufeatures_cross_lookup jl_cpufeatures_cross_num_features jl_cpufeatures_cross_feature_name \
+	jl_cpufeatures_cross_feature_bit gethostname dsfmt_get_min_array_size $(wasi_public_data_libc)
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_numeric_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
+		$(addprefix --require-symbol=,$(wasi_required_roots)) \
 		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(wasi_numeric_sources) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
@@ -199,6 +210,7 @@ wasi_mode_flags := $(if $(wasi_debug_suffix),DEBUGFLAGS,SHIPFLAGS DISABLE_ASSERT
 wasi_cxx_mode_flags := $(if $(wasi_debug_suffix),DEBUGFLAGS,SHIPFLAGS CXX_DISABLE_ASSERTION)
 $(wasi_work)/julia.decl: $(wasi_work)/julia.functions $(wasi_declare) $(wasi_src)/Makefile \
 		$(wasi_src)/flisp/Makefile $(wasi_src)/support/Makefile $(wasi_rt_headers) | $(WASI_LLVM_PREFIX_CHECK)
+ifeq (,$(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS)))))
 	@set -e; \
 	cd $(wasi_src_build); \
 	flags=$$($(MAKE) -s --no-print-directory $(addprefix print-,LLVM_CFLAGS JCPPFLAGS JCFLAGS $(wasi_mode_flags)) | sed 's/^[^=]*=//' | paste -sd ' '); \
@@ -233,6 +245,9 @@ $(wasi_work)/julia.decl: $(wasi_work)/julia.functions $(wasi_declare) $(wasi_src
 		(cd $(wasi_src_build)/$$dir && $(wasi_declarations) "$$@") >> $@.tmp; \
 	done; \
 	LC_ALL=C sort -u $@.tmp > $@; rm -f $@.tmp
+else
+	@printf '%s\n' 'Scan target runtime declarations in $(wasi_src_build) for $@'
+endif
 
 $(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_runtime) \
 		$(call wasi_archives,$(wasi_packages)) $(wasi_sdk) $(wasi_contrib)/wasm-ffi-adapters.mjs $(wasi_rules) $(wasi_work)/config
