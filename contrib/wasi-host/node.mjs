@@ -1076,7 +1076,12 @@ export function nodeSystem({ self = null, held = [] } = {}) {
           zombies.delete(pid);
           exited(c, n);
         };
-        const raw = () => status(code ?? 0, signal ? signalNumber(signal) : 0);
+        // A signal the module has no number for still reads as a failure.
+        const raw = () => {
+          if (!signal) return status(code ?? 0, 0);
+          const n = signalNumber(signal);
+          status(n ? 0 : 128 + (os.constants.signals[signal] ?? 0), n);
+        };
         if (report === null) return raw();
         // Another instance that a signal ended (its default action, taken
         // in that instance) says so on its control stream before it exits;
@@ -1084,7 +1089,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         const late = setTimeout(raw, REPORT_GRACE_MS);
         void report.then((n) => {
           clearTimeout(late);
-          if (n !== 0 && code === 128 + n) status(0, n);
+          if (n >= 1 && n <= 31 && code === 128 + n) status(0, n);
           else raw();
         });
       });

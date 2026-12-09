@@ -272,8 +272,10 @@ static void test_shared_output(const char* node, int close_early) {
   CHECK_EQ(c.closed, 2);
   CHECK_EQ(c.exited, 1);
   if (close_early) {
-    /* As with a pipe whose reader is gone: the writer's next write fails. */
-    CHECK(c.status != 0 || c.signal != 0);
+    /* As with a pipe whose reader is gone: the writer's next write fails,
+     * and Node, which ignores SIGPIPE, exits 1 on the unhandled EPIPE. */
+    CHECK_EQ(c.signal, 0);
+    CHECK_EQ(c.status, 1);
     OK("child's writes fail, and it exits, when the shared output reader closes early");
   } else {
     CHECK_EQ(c.status, 0);
