@@ -9,6 +9,7 @@
 //   {"send": TEXT}                    standard input
 //   {"eof": true}                     end of standard input
 //   {"interrupt": true}               an interrupt request (as SIGINT)
+//   {"resize": [COLS, ROWS]}           a terminal resize (SIGWINCH)
 //   {"sleep": S}
 //   {"exit": CODE, "timeout": S}      the module ends with CODE
 // The page reports status 0 if every step passed. A worker whose module
@@ -91,6 +92,7 @@ const exited = new Promise((resolve) => {
       input: (bytes) => w.postMessage({ type: 'input', bytes }),
       endInput: () => w.postMessage({ type: 'eof' }),
       interrupt: () => w.postMessage({ type: 'interrupt' }),
+      resize: (cols, rows) => w.postMessage({ type: 'resize', cols, rows }),
     };
     w.onmessage = (e) => {
       const m = e.data;
@@ -137,6 +139,9 @@ for (let i = 0; i < steps.length && ok; i++) {
   } else if ('interrupt' in step) {
     sendControl('interrupt');
     await log(`STEP ${i} interrupt (t=${secs()}s)`);
+  } else if ('resize' in step) {
+    sendControl('resize', ...step.resize);
+    await log(`STEP ${i} resize ${step.resize.join('x')} (t=${secs()}s)`);
   } else if ('sleep' in step) {
     await sleep(step.sleep);
   } else if ('exit' in step) {
