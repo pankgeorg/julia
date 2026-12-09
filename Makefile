@@ -157,11 +157,14 @@ julia-sysbase-release julia-sysbase-debug : julia-sysbase-% : julia-src-% $(TOP_
 .PHONY: julia-debug julia-release
 ifeq ($(OS),WASI)
 .PHONY: julia-wasm-build julia-wasm wasi-image-error
-wasi-image-error:
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+julia-deps: | $(WASI_LLVM_PREFIX_CHECK)
+endif
+wasi-image-error: | $(WASI_LLVM_PREFIX_CHECK)
 	@echo "$(wasi_image_error)" >&2; exit 1
 ifeq ($(WASM_RUNTIME_CODEGEN),1)
 julia-wasm: julia-$(JULIA_BUILD_MODE)
-julia-wasm-build:
+julia-wasm-build: | $(WASI_LLVM_PREFIX_CHECK)
 	@echo "julia-wasm-build requires the IR-only WASI configuration" >&2; exit 1
 else ifeq ($(JULIACODEGEN),LLVM)
 julia-wasm-build: julia-$(JULIA_BUILD_MODE)
