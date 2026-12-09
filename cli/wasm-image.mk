@@ -179,7 +179,13 @@ check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compil
 			mv "$$dir/stage" "$$dir/first"; \
 		else \
 			for file in stage.ji stage.a emitted/manifest.json julia.wasm; do \
-				cmp "$$dir/first/$$file" "$$dir/stage/$$file"; \
+				if cmp "$$dir/first/$$file" "$$dir/stage/$$file"; then :; else \
+					status=$$?; \
+					trap - EXIT; \
+					printf 'WASI seed comparison failed on run %s. Stages retained at:\n  %s\n  %s\n' \
+						"$$run" "$$dir/first" "$$dir/stage" >&2; \
+					exit "$$status"; \
+				fi; \
 			done; \
 			rm -rf -- "$$dir/stage"; \
 		fi; \
