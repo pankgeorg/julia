@@ -1050,15 +1050,31 @@ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *mi JL_PROPAGATES
             }
             ret = (jl_value_t*)src;
         }
+        else if (mi->def.method->is_for_opaque_closure) {
+            ret = jl_rettype_inferred_native(mi, world, world);
+            if (ret != jl_nothing) {
+                jl_code_instance_t *ci = (jl_code_instance_t*)ret;
+                jl_value_t *inferred = jl_atomic_load_acquire(&ci->inferred);
+                if (inferred && jl_is_string(inferred)) {
+                    JL_GC_PUSH1(&inferred);
+                    src = jl_uncompress_ir(mi->def.method, ci, inferred);
+                    JL_GC_POP();
+                    ret = (jl_value_t*)src;
+                }
+                else {
+                    src = (jl_code_info_t*)inferred;
+                }
+            }
+        }
         else {
             jl_code_instance_t *cache = jl_atomic_load_relaxed(&mi->cache);
             jl_code_instance_t *uninferred = jl_cached_uninferred(cache, world);
-            if (!uninferred) {
-                assert(mi->def.method->generator);
+            if (!uninferred && mi->def.method->generator) {
                 src = jl_code_for_staged(mi, world, &uninferred);
             }
             ret = (jl_value_t*)uninferred;
-            src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred->inferred);
+            if (uninferred)
+                src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred->inferred);
         }
     }
     else {
@@ -1154,14 +1170,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
         jl_svec_t *specializations = (jl_svec_t*)jl_atomic_load_relaxed(&source->specializations);
         assert(jl_is_method_instance(specializations));
         jl_method_instance_t *mi = (jl_method_instance_t *)specializations;
-        jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
-        jl_value_t *src = jl_atomic_load_relaxed(&ci->inferred);
-        if (!src) {
-            // This can happen if somebody did :new_opaque_closure with broken IR. This is definitely bad
-            // and UB, but let's try to be slightly nicer than segfaulting here for people debugging.
-            jl_error("Internal Error: Opaque closure with no source at all");
-        }
-        code = jl_uncompress_ir(source, ci, src);
+        code = jl_code_for_interpreter(mi, oc->world);
     }
     interpreter_state *s;
     unsigned nroots = jl_source_nslots(code) + jl_source_nssavalues(code) + 2;
