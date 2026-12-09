@@ -236,6 +236,11 @@ Set `WASI_JULIA_IMAGE` in `Make.user` to the native emitter, then run
 `make -j4 PYTHON="$python" julia-wasm-seed` to build the Compiler seed.
 See `contrib/julia-image.md` for the seed and the host emitter inputs. The
 seed contains a partial Base.
+`make -j4 PYTHON="$python" julia-wasm-lowered`, `julia-wasm-kernel` and
+`julia-wasm-compiler` build bootstrap stages 1 to 3, each with the linked
+producer of the stage before it. The default goal does not build them. These
+goals need `WASI_LLVM_PREFIX`. The compiler stage, whose image compiles
+Compiler's inferred code, takes about an hour at either width.
 
 From a WASI build directory, `make -j4 wasm-image-inputs` prepares an
 IR-only producer under `wasm-bootstrap/<arch>/<mode>/producer`. It also
@@ -357,6 +362,10 @@ make -j4 -C "$build/cli" check-wasm-gc-ceiling
 Julia build directory with `WASI_JULIA_IMAGE` set as above. Run it at each
 target width when checking a reused LLVM prefix. It loads the seed image and
 checks rejection of mismatched image members.
+
+`check-wasm-lowered`, `check-wasm-kernel`, `check-wasm-compiler` and
+`check-wasm-image-fixture` check the bootstrap stages and a small fixture
+image the same way. See `contrib/julia-image.md`.
 
 `make -j4 PYTHON="$python" check-wasm-seed-reproducible` runs three fresh
 seed stages with the same build module and input paths. It compares the
