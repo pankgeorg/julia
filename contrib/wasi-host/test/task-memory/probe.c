@@ -19,12 +19,6 @@ void jl_wasm_set_root_suspendable(int);
 uint32_t jl_get_num_stack_mappings(void);
 int64_t jl_gc_live_bytes(void);
 
-void *jl_image_pointers[6];
-void *jl_image_unpack;
-uint32_t jl_system_image_checksum;
-const char jl_system_image_data[1];
-size_t jl_system_image_size;
-
 static jl_task_t *root;
 static jl_array_t *next_on_done;
 
