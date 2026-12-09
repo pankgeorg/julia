@@ -4677,6 +4677,12 @@ void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_c
     }
 }
 
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+// Where a run-time compiler is linked (wasm-jit-tier.cpp): whether a method whose compile
+// setting is `option` starts in the interpreter.
+extern int jl_wasm_tier_interprets_first(int option) __attribute__((weak));
+#endif
+
 JL_DLLEXPORT jl_method_instance_t *jl_normalize_to_compilable_mi(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *srcs)
@@ -4862,6 +4868,12 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (mod_setting == JL_OPTIONS_COMPILE_OFF ||
             mod_setting == JL_OPTIONS_COMPILE_MIN)
             compile_option = mod_setting;
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+        // a run-time compiler that tiers (wasm-jit-tier.cpp) runs an interpretable method
+        // in the interpreter first, which counts its entries
+        if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(compile_option))
+            compile_option = JL_OPTIONS_COMPILE_MIN;
+#endif
     }
 
     // if compilation is disabled or source is unavailable, try calling unspecialized version

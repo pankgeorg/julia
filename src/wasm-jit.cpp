@@ -7,6 +7,7 @@
 #include "llvm-runtime-layout.h"
 #include "passes.h"
 #include "wasm-jit.h"
+#include "wasm-jit-tier.h"
 #include "wasm-limits.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -501,19 +502,11 @@ void end_shadowing(jl_code_instance_t *ci)
     JL_GC_POP();
 }
 
-// JULIA_WASM_COMPILE_ALL: "1" for every method, or the name of the one module whose
-// methods are compiled on their first call.
-// The value is read once, on the first eligible call.
-bool compile_on_first_call(jl_method_t *m)
-{
-    static const std::string value = [] {
-        const char *v = getenv("JULIA_WASM_COMPILE_ALL");
-        return std::string(v ? v : "");
-    }();
-    if (value.empty())
-        return false;
-    return value == "1" || value == jl_symbol_name(m->module->name);
 }
+
+bool compiler_busy()
+{
+    return compiling;
 }
 
 const Entry *lookup(jl_code_instance_t *ci, size_t world)
@@ -603,6 +596,7 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
         jl_set_stack_limit(ct->ptls, ct);
         jl_value_t *e = jl_current_exception(ct);
         status = e == jl_memory_exception ? Status::OutOfMemory : Status::Unsupported;
+        stats->task_stack = e == jl_stackovf_exception;
         // An interrupt forced through the deferral fails the request and is raised after it.
         if (e == jl_interrupt_exception)
             *error = e;
@@ -679,26 +673,11 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
 
 }
 
-// With JULIA_WASM_COMPILE_ALL set, a CodeInstance that dispatch would otherwise leave to
-// the interpreter is compiled when it is first called (with --compile=yes), for testing.
-// Otherwise, as without a compiler, nothing is compiled here.
+// Whether a CodeInstance that dispatch or an explicit request would compile is compiled
+// here is the tiering policy's decision (wasm-jit-tier.cpp).
 extern "C" JL_DLLEXPORT_CODEGEN int jl_compile_codeinst_impl(jl_code_instance_t *ci)
 {
-    if (jl_wasm_jit::compiling || ci->owner != jl_nothing || jl_is_compiled_codeinst(ci))
-        return 0;
-    jl_method_instance_t *mi = jl_get_ci_mi(ci);
-    if (!jl_is_method(mi->def.method) || !jl_wasm_jit::compile_on_first_call(mi->def.method))
-        return 0;
-    size_t world = jl_atomic_load_relaxed(&ci->max_world);
-    size_t current = jl_get_world_counter();
-    if (world > current)
-        world = current;
-    jl_wasm_jit::Entry entry;
-    jl_wasm_jit::CompileStats stats;
-    JL_GC_PUSH1(&ci);
-    auto status = jl_wasm_jit::jl_wasm_compile_method(mi, world, &entry, &stats);
-    JL_GC_POP();
-    return status == jl_wasm_jit::Status::Ok && jl_is_compiled_codeinst(ci);
+    return jl_wasm_tier_compile_codeinst(ci);
 }
 
 // C++ allocation in a build with the run-time compiler: as libc++'s, except that a failure

@@ -264,9 +264,31 @@ and either the TableGen setting for a source build or a compatible
 `WASI_LLVM_PREFIX` with the WebAssembly backend.
 `make -j4 PYTHON="$python" julia-wasm` links `usr/bin/julia.wasm`, still
 requiring a target image, and exports a growable function table. The Node host
-supplies the service that installs generated code. Only C++ test fixtures
-call `jl_wasm_compile_method`. Ordinary Julia dispatch does not use this
-compiler. The browser loader leaves code installation disabled.
+supplies the service that installs generated code. The browser loader leaves
+code installation disabled.
+
+In such a command, `--compile` selects when the compiler is asked for code.
+`--compile=no` never asks, whatever a module sets. `--compile=min` asks only
+for bodies the interpreter cannot run, such as `llvmcall`, and on explicit
+requests for a code instance's code (`jl_compile_codeinst`, as `invoke` with a
+code instance makes); so do `yes` and `all`. `--compile=yes`, the default,
+also interprets a method first and asks for it on its 30th interpreter entry. A method that has a loop or a
+force-compile marker, and is not in the image, is asked for on its first call.
+`--compile=all` asks for every method on its first call. These differ from a
+native build, where `yes` and `all` compile through inference at dispatch: here
+both go through the interpreter's entry, which also reuses code already
+compiled for the specialization or its template. Top-level code, opaque
+closures and a method's unspecialized template stay interpreted under every
+setting; a template whose body the interpreter cannot run leads to a request
+for the specialization of the call. Code that runs while a request or inference
+runs is not counted. Nothing is asked for while an image is being produced. A
+module's `Base.Experimental.@compiler_options compile=min`, the only value the
+macro accepts, applies `min` to its methods and those of its submodules.
+`JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
+`_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK`, `_MAX_COUNTERS` and `_TRACE` adjust
+the automatic policy. They are described in `src/wasm-jit-tier.h`.
+`contrib/wasi-host/test/guest-jit-tier/check-jit-tier.sh` checks these
+policies; it takes the width and inputs as the drivers below do.
 
 The `guest-jit-link/check-jit-link.sh` and
 `guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`

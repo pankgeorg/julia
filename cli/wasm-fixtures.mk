@@ -28,7 +28,7 @@ fixture_io := $(fixture_uv_mains) t6-abi t16-spawn-fds child-output pipe-relay
 fixture_mapping := file-mapping web-file-mapping
 fixture_libc := t7-module t7-two process-limits
 fixture_core := sockets-core gc-ceiling signal-watch signal-exit task-memory
-fixture_jit := jit-methods jit-worlds
+fixture_jit := jit-methods jit-worlds jit-tier
 fixture_image := embed-image jit-lean $(fixture_jit)
 fixture_embedding := embed-core $(fixture_image)
 fixture_standalone := $(fixture_io) $(fixture_mapping) $(fixture_libc) libuv-tests
@@ -45,6 +45,7 @@ fixture_source_web-file-mapping := $(fixture_src)/web/file-mapping.c
 fixture_source_libuv-tests := $(fixture_src)/libuv-runner.c
 fixture_source_embed-core = $(WASI_FIXTURE_SOURCE)
 fixture_source_embed-image = $(WASI_FIXTURE_SOURCE)
+fixture_source_jit-tier := $(fixture_src)/guest-jit-tier/main.c
 fixture_source_jit-lean := $(fixture_src)/guest-jit-link/main.c
 fixture_source_jit-methods := $(fixture_source_jit-lean)
 fixture_source_jit-worlds := $(fixture_src)/guest-jit-worlds/main.c
@@ -83,6 +84,9 @@ $(fixture_dir)/obj/jit-lean.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_H
 fixture_jit_cxxflags := $(JCPPFLAGS) $(JCXXFLAGS) $(CXXFLAGS) $(JL_CXXFLAGS) \
 	$(addprefix -I,$(BUILDROOT)/src $(wasi_src) $(wasi_src)/support $(wasi_src)/flisp $(build_includedir) $(WASI_LLVM_INCDIR)) \
 	$(fixture_julia_flags) -Wno-return-type-c-linkage -DJL_LIBRARY_EXPORTS_CODEGEN -DJL_NO_JIT -std=c++17 -O2
+$(fixture_dir)/obj/tier.o: $(fixture_src)/guest-jit-tier/tier.cpp $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
+	@mkdir -p "$(@D)"
+	@$(call PRINT_CC,$(CXX) $(fixture_jit_cxxflags) -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
 $(fixture_dir)/obj/methods.o: $(fixture_src)/guest-jit-link/methods.cpp
 $(fixture_dir)/obj/worlds.o: $(fixture_src)/guest-jit-worlds/worlds.cpp
 $(fixture_dir)/obj/eh.o: $(fixture_src)/guest-jit-eh/eh.cpp
@@ -177,6 +181,7 @@ endif
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): fixture_image_args := \
 	WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): $(fixture_dir)/obj/core-image.o
+$(fixture_dir)/jit-tier.wasm: $(fixture_dir)/obj/tier.o
 $(fixture_dir)/jit-methods.wasm: $(fixture_dir)/obj/methods.o
 $(fixture_dir)/jit-worlds.wasm: $(fixture_dir)/obj/worlds.o $(fixture_dir)/obj/eh.o
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embedding))): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o wasm-link-config-force
