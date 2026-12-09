@@ -998,38 +998,40 @@ end
     end
 end
 
-import LibGit2
-@testset "method show: url for a file in a git repository" begin
-    mktempdir() do dir
-        dir = realpath(dir)
-        repodir = joinpath(dir, "repö")
-        file = joinpath(repodir, "src", "UrlTest.jl")
-        mkpath(dirname(file))
-        write(file, "module UrlTest\n\nf() = 1\nend\n")
-        commit = LibGit2.with(LibGit2.init(repodir)) do repo
-            LibGit2.with(LibGit2.GitConfig(repo)) do cfg
-                LibGit2.set!(cfg, "remote.origin.url", "https://github.com/JuliaLang/Example.jl.git")
+if Sys.KERNEL !== :WASI
+    import LibGit2
+    @testset "method show: url for a file in a git repository" begin
+        mktempdir() do dir
+            dir = realpath(dir)
+            repodir = joinpath(dir, "repö")
+            file = joinpath(repodir, "src", "UrlTest.jl")
+            mkpath(dirname(file))
+            write(file, "module UrlTest\n\nf() = 1\nend\n")
+            commit = LibGit2.with(LibGit2.init(repodir)) do repo
+                LibGit2.with(LibGit2.GitConfig(repo)) do cfg
+                    LibGit2.set!(cfg, "remote.origin.url", "https://github.com/JuliaLang/Example.jl.git")
+                end
+                LibGit2.add!(repo, "src/UrlTest.jl")
+                sig = LibGit2.Signature("Test", "test@example.com")
+                string(LibGit2.commit(repo, "msg"; author=sig, committer=sig))
             end
-            LibGit2.add!(repo, "src/UrlTest.jl")
-            sig = LibGit2.Signature("Test", "test@example.com")
-            string(LibGit2.commit(repo, "msg"; author=sig, committer=sig))
-        end
-        expected = "https://github.com/JuliaLang/Example.jl/tree/$commit/src/UrlTest.jl#L3"
-        mod = Base.include(Module(), file)
-        @test Base.url(only(methods(@invokelatest mod.f))) == expected
-        if !Sys.iswindows()
-            # the repository is found through a symlink whose path has a different length
-            symlink(repodir, joinpath(dir, "symlinked"))
-            mod = Base.include(Module(), joinpath(dir, "symlinked", "src", "UrlTest.jl"))
+            expected = "https://github.com/JuliaLang/Example.jl/tree/$commit/src/UrlTest.jl#L3"
+            mod = Base.include(Module(), file)
             @test Base.url(only(methods(@invokelatest mod.f))) == expected
+            if !Sys.iswindows()
+                # the repository is found through a symlink whose path has a different length
+                symlink(repodir, joinpath(dir, "symlinked"))
+                mod = Base.include(Module(), joinpath(dir, "symlinked", "src", "UrlTest.jl"))
+                @test Base.url(only(methods(@invokelatest mod.f))) == expected
+            end
+            # the temporary directory may be inside a git checkout, so use a repository with no remote
+            file = joinpath(dir, "nonremote", "UrlTest.jl")
+            mkpath(dirname(file))
+            write(file, "module UrlTest\nf() = 1\nend\n")
+            close(LibGit2.init(dirname(file)))
+            mod = Base.include(Module(), file)
+            @test Base.url(only(methods(@invokelatest mod.f))) == "file://" * replace(file, '\\' => '/')
         end
-        # the temporary directory may be inside a git checkout, so use a repository with no remote
-        file = joinpath(dir, "nonremote", "UrlTest.jl")
-        mkpath(dirname(file))
-        write(file, "module UrlTest\nf() = 1\nend\n")
-        close(LibGit2.init(dirname(file)))
-        mod = Base.include(Module(), file)
-        @test Base.url(only(methods(@invokelatest mod.f))) == "file://" * replace(file, '\\' => '/')
     end
 end
 
