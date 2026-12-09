@@ -3,10 +3,10 @@
 using Test
 
 @testset "atexit.jl" begin
-    function _atexit_tests_gen_cmd_eval(expr::String)
+    function _atexit_tests_gen_cmd_eval(expr::String, flags::Cmd=``)
         # We run the atexit tests with 2 threads, for the parallelism tests at the end.
         cmd_eval = ```
-        $(Base.julia_cmd()) -t2 -e $(expr)
+        $(Base.julia_cmd()) $flags -t2 -e $(expr)
         ```
         return cmd_eval
     end
@@ -259,21 +259,26 @@ using Test
             end
         end
         if Sys.isunix() && Sys.KERNEL !== :WASI
-            pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
-            close(pipe.out)
-            try
-                proc = run(pipeline(ignorestatus(cmd); stdout=pipe.in); wait=false)
+            default_sigpipe = _atexit_tests_gen_cmd_eval("""
+                ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGPIPE, C_NULL)
+                """ * buffered * "exit(23)", `--handle-signals=no`)
+            for child in (cmd, default_sigpipe)
+                pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+                close(pipe.out)
                 try
-                    @test timedwait(() -> process_exited(proc), 30) == :ok
-                    @test process_exited(proc) && proc.exitcode == 23
-                finally
-                    if process_running(proc)
-                        kill(proc, Base.SIGKILL)
+                    proc = run(pipeline(ignorestatus(child); stdout=pipe.in); wait=false)
+                    try
+                        @test timedwait(() -> process_exited(proc), 30) == :ok
+                        @test process_exited(proc) && proc.exitcode == 23
+                    finally
+                        if process_running(proc)
+                            kill(proc, Base.SIGKILL)
+                        end
+                        wait(proc)
                     end
-                    wait(proc)
+                finally
+                    close(pipe.in)
                 end
-            finally
-                close(pipe.in)
             end
         end
     end
