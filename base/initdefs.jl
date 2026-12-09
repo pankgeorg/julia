@@ -567,9 +567,10 @@ function _atexit(exitcode::Cint)
             println(stderr)
         end
     end
-    _flush_atexit_buffer(stdout)
-    _flush_atexit_buffer(stderr)
-    return nothing
+    @static if Sys.KERNEL === :WASI
+        _flush_atexit_buffer(stdout)
+        _flush_atexit_buffer(stderr)
+    end
 end
 
 ## system image setup ##
