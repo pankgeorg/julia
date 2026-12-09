@@ -81,23 +81,27 @@ extern "C" __attribute__((export_name("runtime_reentrant_compile"))) int32_t run
     return int32_t(status);
 }
 
+// Specialized entries take the image's calling convention (the task's GC stack first), so
+// the check enters them as Julia does, through their boxed entries.
+static jl_value_t *call(const char *name, const Entry &entry, intptr_t x)
+{
+    jl_value_t *f = jl_get_global(jl_main_module, jl_symbol(name));
+    jl_value_t *argument = jl_box_long(x);
+    JL_GC_PUSH1(&argument);
+    jl_value_t *result = reinterpret_cast<jl_callptr_t>(entry.invoke)(f, &argument, 1, entry.ci);
+    JL_GC_POP();
+    return result;
+}
+
 static void check(const Entry &literal, const Entry &callee, const Entry &caller)
 {
-    using StringEntry = jl_value_t *(*)(intptr_t);
-    using IntEntry = intptr_t (*)(intptr_t);
-    auto text = reinterpret_cast<StringEntry>(literal.specptr);
-    auto leaf = reinterpret_cast<IntEntry>(callee.specptr);
-    auto parent = reinterpret_cast<IntEntry>(caller.specptr);
     const uint64_t start = jl_hrtime();
-    require(strcmp(jl_string_ptr(text(0)), "runtime literal") == 0, "wrong literal");
-    require(strcmp(jl_string_ptr(text(1)), "second literal") == 0, "wrong second literal");
-    require(leaf(40) == 41 && parent(40) == 42 && parent(-4) == -2, "wrong direct call");
-    jl_value_t *argument = jl_box_long(1000);
-    JL_GC_PUSH1(&argument);
-    auto boxed_leaf = reinterpret_cast<jl_callptr_t>(callee.invoke);
-    auto result = boxed_leaf(jl_get_global(jl_main_module, jl_symbol("runtime_callee")), &argument, 1, callee.ci);
-    require(jl_unbox_long(result) == 1001, "wrong result through boxed runtime call");
-    JL_GC_POP();
+    require(strcmp(jl_string_ptr(call("runtime_literal", literal, 0)), "runtime literal") == 0, "wrong literal");
+    require(strcmp(jl_string_ptr(call("runtime_literal", literal, 1)), "second literal") == 0, "wrong second literal");
+    require(jl_unbox_long(call("runtime_callee", callee, 40)) == 41 &&
+            jl_unbox_long(call("runtime_caller", caller, 40)) == 42 &&
+            jl_unbox_long(call("runtime_caller", caller, -4)) == -2, "wrong direct call");
+    require(jl_unbox_long(call("runtime_callee", callee, 1000)) == 1001, "wrong result through boxed runtime call");
     printf("call_ns=%" PRIu64 "\n", jl_hrtime() - start);
 }
 
