@@ -8,12 +8,6 @@ void libsupport_init(void);
 void jl_switchto(jl_task_t **);
 void jl_wasm_set_root_suspendable(int);
 
-void *jl_image_pointers[6];
-void *jl_image_unpack;
-uint32_t jl_system_image_checksum;
-const char jl_system_image_data[1];
-size_t jl_system_image_size;
-
 static uv_loop_t *loop;
 static uv_tcp_t server, peer, client;
 static uv_connect_t connection;

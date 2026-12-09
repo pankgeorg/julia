@@ -63,18 +63,18 @@ $(fixture_dir)/config: wasm-link-config-force
 	@printf '%s\n' $(foreach v,$(fixture_config_vars),$(call shell_escape,$($v))) > "$@.tmp"
 	@cmp -s "$@.tmp" "$@" && rm -f "$@.tmp" || mv "$@.tmp" "$@"
 
-fixture_mains := $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_names)))
+fixture_mains := $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_names) core-image))
 .SECONDEXPANSION:
 $(fixture_mains): $(fixture_dir)/obj/%.o: $$(call fixture_source,$$*) $(fixture_rules) $(fixture_dir)/config
 	@mkdir -p "$(@D)"
 	@$(call PRINT_CC,$(CC) $(fixture_cflags) $(fixture_flags) -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
 -include $(wildcard $(fixture_dir)/obj/*.d)
 
-$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_io) $(fixture_mapping) $(fixture_core) $(fixture_embedding) libuv-tests)): $(fixture_inputs)
+$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_io) $(fixture_mapping) $(fixture_core) $(fixture_embedding) libuv-tests core-image)): $(fixture_inputs)
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_uv_mains))): $(fixture_uv_host) $(JULIAHOME)/src/wasm-host.h
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_uv_mains))): fixture_flags = $(fixture_uv_flags)
 $(fixture_dir)/obj/t7-two.o: fixture_flags := -DSECOND_MODULE='"third_host"'
-$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core)): fixture_flags := $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_NO_LLVM
+$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core core-image)): fixture_flags := $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_NO_LLVM
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags = $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL $(if $(wasi_codegen),,-DJL_NO_LLVM)
 $(fixture_dir)/obj/jit-methods.o: fixture_flags += -DCHECK_RUNTIME_CODEGEN
 $(fixture_dir)/obj/jit-baseline.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
@@ -166,10 +166,11 @@ $(error Set WASI_FIXTURE_SOURCE to the C fixture main)
 endif
 endif
 
-# Core fixtures supply their empty image symbols. Image fixtures use the
+# Core fixtures start with no serialized image. Image fixtures use the
 # command's manifest verification or its relocated-object input.
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): fixture_image_args := \
 	WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
+$(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): $(fixture_dir)/obj/core-image.o
 $(fixture_dir)/jit-methods.wasm: $(fixture_dir)/obj/methods.o
 $(fixture_dir)/jit-worlds.wasm: $(fixture_dir)/obj/worlds.o
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embedding))): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o wasm-link-config-force
