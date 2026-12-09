@@ -222,11 +222,10 @@ JL_DLLEXPORT void jl_raise(int signo)
     TerminateProcess(GetCurrentProcess(), 3); // aka _exit
     abort(); // prior call does not return, because we passed GetCurrentProcess()
 #elif defined(_OS_WASI_)
-    // WASI has no signal masks; a signal is only ever raised in-process
-    signal(signo, SIG_DFL);
-    raise(signo);
-    if (signo == SIGABRT)
-        abort();
+    // the host ends the module by signo's default action unless a
+    // uv_signal_t watches signo
+    uv_wasi_signal_ignore(signo, 0);
+    uv_kill(uv_os_getpid(), signo);
     _exit(128 + signo);
 #else
     signal(signo, SIG_DFL);

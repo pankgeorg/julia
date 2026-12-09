@@ -148,6 +148,10 @@ static uv_mutex_t shared_free_stacks_lock;
 void jl_init_shared_free_stacks(void) JL_NOTSAFEPOINT
 {
     uv_mutex_init(&shared_free_stacks_lock);
+#ifdef _OS_WASI_
+    for (int p = 0; p < JL_N_STACK_POOLS; p++)
+        small_arraylist_new(&shared_free_stacks[p], MAX_LOCAL_STACKS_PER_POOL);
+#endif
 }
 
 // `stkbuf` may still be the stack this thread is running on (see
@@ -180,8 +184,16 @@ void gc_share_free_stacks(small_arraylist_t *al, unsigned pool_id, size_t n) JL_
     uv_mutex_lock(&shared_free_stacks_lock);
     small_arraylist_t *shared = &shared_free_stacks[pool_id];
     size_t len = shared->len;
+#ifdef _OS_WASI_
+    size_t keep = n < shared->max - len ? n : shared->max - len;
+    memcpy(shared->items + len, al->items, keep * sizeof(void*));
+    shared->len += keep;
+    for (size_t i = keep; i < n; i++)
+        free_stack(al->items[i], pool_sizes[pool_id]);
+#else
     small_arraylist_grow(shared, n);
     memcpy(shared->items + len, al->items, n * sizeof(void*));
+#endif
     uv_mutex_unlock(&shared_free_stacks_lock);
     memmove(al->items, al->items + n, (al->len - n) * sizeof(void*));
     al->len -= n;
@@ -259,6 +271,20 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
 {
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
+#ifdef _OS_WASI_
+    small_arraylist_t *live_tasks = &ptls->gc_tls_common.heap.live_tasks;
+    if (owner && !mtarraylist_try_reserve(live_tasks, mtarraylist_length(live_tasks) + 1)) {
+        if (jl_atomic_load_relaxed(&ct->_state) == JL_TASK_STATE_RUNNABLE) {
+            JL_GC_PUSH1(&owner);
+            jl_gc_collect(JL_GC_FULL);
+            JL_GC_POP();
+        }
+        if (!mtarraylist_try_reserve(live_tasks, mtarraylist_length(live_tasks) + 1)) {
+            errno = ENOMEM;
+            return NULL;
+        }
+    }
+#endif
     size_t ssize = *bufsz;
     void *stk = NULL;
     if (ssize <= pool_sizes[JL_N_STACK_POOLS - 1]) {
