@@ -116,23 +116,26 @@ $(fixture_dir)/obj/control.o $(fixture_dir)/obj/wasm-jit-link.o: $(fixture_dir)/
 # Standalone commands have no Julia foreign calls and use libc's own signal
 # handling. Only the mapping checks exercise the runtime's wrapped file I/O.
 fixture_wrap_flag := -Wl,@$(wasi_wrap_response)
-fixture_link_flags = $(filter-out $(fixture_wrap_flag),$(wasi_command_flags))
-$(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_standalone))): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o
+fixture_standalone_wasm := $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_standalone)))
+$(fixture_standalone_wasm): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o
 $(fixture_control_wasm): $(fixture_dir)/obj/control.o $(fixture_dir)/obj/wasm-jit-link.o $(wasi_llvm_deps) | $(WASI_LLVM_PREFIX_CHECK)
 # Both controls expose the table. The fixed control exercises table exhaustion.
 $(fixture_dir)/jit-control.wasm: fixture_link_extra := -Wl,--export-table,--growable-table
 $(fixture_dir)/jit-control-fixed.wasm: fixture_link_extra := -Wl,--export-table
-$(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_standalone))) $(fixture_control_wasm): \
-		$(wasi_sdk) $(wasi_driver_inputs) $(wasi_wrap_response)
-	@$(call PRINT_LINK,$(CXX) $(fixture_link_flags) $(fixture_link_extra) $(filter %.o %.obj %.a,$(filter-out $(wasi_sdk) $(wasi_driver_inputs),$^)) $(wasi_emulated_flags) -o "$@")
+$(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_flags = \
+	$(filter-out $(fixture_wrap_flag),$(wasi_command_flags)) $(fixture_link_extra)
+$(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_link_roots :=
+$(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_link_adapters :=
+$(fixture_standalone_wasm) $(fixture_control_wasm): private wasi_inputs = \
+	$(filter %.o %.obj %.a,$(filter-out $(wasi_sdk) $(wasi_driver_inputs),$^)) $(wasi_emulated_flags)
+$(fixture_standalone_wasm) $(fixture_control_wasm): $(wasi_sdk) $(wasi_driver_inputs) $(wasi_wrap_response)
+	@$(call PRINT_LINK,$(wasi_link) -o "$@")
 
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_io) $(fixture_mapping) libuv-tests)): $(fixture_libuv)
 $(fixture_dir)/process-limits.wasm: $(BUILDROOT)/src/sys.static$(if $(wasi_debug_suffix),.dbg.obj,.o)
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_mapping))): $(BUILDROOT)/src/wasi-mmap.static$(if $(wasi_debug_suffix),.dbg.obj,.o)
 # An anonymous mapping of 128 MiB must fail inside the mapping fixture.
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_mapping))): fixture_link_extra := $(fixture_wrap_flag) -Wl,--max-memory=67108864
-# The modes driver calls a guest function from the table.
-$(fixture_dir)/t8-modes.wasm: fixture_link_extra := -Wl,--export-table
 
 # The upstream libuv suite discovers tests that cannot compile or link on WASI.
 fixture_uv_test_flags := -I$(fixture_uv)/test -w -include $(fixture_src)/libuv-test-wasi.h

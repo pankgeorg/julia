@@ -92,7 +92,9 @@ endif
 wasi_inputs := $(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) \
 	-Wl,--whole-archive $(wasi_runtime) -Wl,--no-whole-archive \
 	$(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_emulated_flags)
-wasi_link = $(CXX) $(wasi_flags) -Wl,@$(wasi_work)/roots.rsp $(wasi_inputs) $(wasi_work)/adapters.o
+wasi_link_roots := -Wl,@$(wasi_work)/roots.rsp
+wasi_link_adapters := $(wasi_work)/adapters.o
+wasi_link = $(CXX) $(wasi_flags) $(wasi_link_roots) $(wasi_inputs) $(wasi_link_adapters)
 wasi_generator_flags := $(JCPPFLAGS) $(JCFLAGS) $(CFLAGS) $(JL_CFLAGS) -O2
 
 .PHONY: wasm-command wasm-link-config-force
