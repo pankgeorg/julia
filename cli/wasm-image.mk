@@ -237,10 +237,10 @@ wasi_stage_top := $(addprefix julia-,$(filter wasm-%,$(wasi_image_stage_goals)))
 	$(filter check-%,$(wasi_image_stage_goals))
 .PHONY: $(wasi_stage_top) julia-wasm-image-stages
 ifeq ($(JULIACODEGEN),LLVM)
-# A target LLVM built from source here restarts whenever its configuration inputs change.
+# Without WASI_LLVM_PREFIX the producer's dependencies include a source build of target LLVM.
 ifneq (,$(and $(filter $(wasi_stage_top),$(MAKECMDGOALS)),$(if $(strip $(WASI_LLVM_PREFIX)),,1)))
-$(error The WASI image stages need WASI_LLVM_PREFIX, an IR-only LLVM installation for $(XC_HOST). \
-	To use LLVM built by this tree, run `make -C deps install-llvm` and set WASI_LLVM_PREFIX=$(build_prefix))
+$(error The WASI image stages need WASI_LLVM_PREFIX set to an LLVM installation for $(XC_HOST); \
+	see doc/src/devdocs/build/wasi.md)
 endif
 $(wasi_stage_top): julia-wasm-image-stages
 julia-wasm-image-stages: julia-wasm-build $(build_datarootdir)/julia/Compiler
