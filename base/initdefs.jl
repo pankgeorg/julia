@@ -570,6 +570,9 @@ function _atexit(exitcode::Cint)
     @static if Sys.KERNEL === :WASI
         _flush_atexit_buffer(stdout)
         _flush_atexit_buffer(stderr)
+    elseif Sys.isunix()
+        _flush_atexit_buffer_nonblocking(stdout)
+        _flush_atexit_buffer_nonblocking(stderr)
     end
 end
 

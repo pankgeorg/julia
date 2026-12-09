@@ -177,16 +177,57 @@ using Test
     @testset "buffered stdout at exit" begin
         # The draining reader observes pending output, while a full pipe must not hold exit open.
         buffered = """
-            Base.buffer_writes(stdout, 4096)
+            Base.buffer_writes(stdout isa IOContext ? stdout.io : stdout, 4096)
             print("buffered")
             atexit(() -> print("+hook"))
             """
         cmd = _atexit_tests_gen_cmd_eval(buffered * "exit(23)")
         output = read(ignorestatus(cmd), String)
-        if Sys.KERNEL === :WASI
-            @test output == "buffered+hook"
-        else
+        if Sys.iswindows()
+            # A bounded flush of Windows console and pipe handles is unverified.
             @test_broken output == "buffered+hook"
+        else
+            @test output == "buffered+hook"
+        end
+        if Sys.isunix() && Sys.KERNEL !== :WASI
+            err = Pipe()
+            run(pipeline(ignorestatus(_atexit_tests_gen_cmd_eval("""
+                Base.buffer_writes(stderr isa IOContext ? stderr.io : stderr, 4096)
+                write(stderr, "buffered")
+                atexit(() -> println(stderr, "+hook"))
+                exit(23)
+                """)); stderr=err))
+            close(err.in)
+            @test read(err, String) == "buffered+hook\n"
+            close(err)
+            wrapped = _atexit_tests_gen_cmd_eval("""
+                struct PipeWriter <: Base.AbstractPipe
+                    sink::IO
+                end
+                Base.pipe_writer(io::PipeWriter) = io.sink
+                redirect_stdout(PipeWriter(stdout isa IOContext ? stdout.io : stdout))
+                Base.buffer_writes(stdout, 4096)
+                print("wrapped")
+                exit(23)
+                """)
+            @test read(ignorestatus(wrapped), String) == "wrapped"
+            for close_stdout in ("close(out)", "finalize(out)")
+                err, out = Pipe(), Pipe()
+                run(pipeline(ignorestatus(_atexit_tests_gen_cmd_eval("""
+                    out = stdout isa IOContext ? stdout.io : stdout
+                    Base.buffer_writes(out, 4096)
+                    print("buffered")
+                    $close_stdout
+                    Base.buffer_writes(stderr isa IOContext ? stderr.io : stderr, 4096)
+                    print(stderr, "stderr")
+                    exit(23)
+                    """)); stderr=err, stdout=out))
+                close(out.in)
+                close(out)
+                close(err.in)
+                @test read(err, String) == "stderr"
+                close(err)
+            end
         end
         if !Sys.iswindows()
             pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
@@ -215,6 +256,24 @@ using Test
             finally
                 close(pipe.in)
                 close(pipe.out)
+            end
+        end
+        if Sys.isunix() && Sys.KERNEL !== :WASI
+            pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+            close(pipe.out)
+            try
+                proc = run(pipeline(ignorestatus(cmd); stdout=pipe.in); wait=false)
+                try
+                    @test timedwait(() -> process_exited(proc), 30) == :ok
+                    @test process_exited(proc) && proc.exitcode == 23
+                finally
+                    if process_running(proc)
+                        kill(proc, Base.SIGKILL)
+                    end
+                    wait(proc)
+                end
+            finally
+                close(pipe.in)
             end
         end
     end

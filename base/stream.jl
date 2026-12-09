@@ -1234,6 +1234,34 @@ end
     end
 end
 
+@static if Sys.isunix() && Sys.KERNEL !== :WASI
+    function _flush_atexit_buffer_nonblocking(io::IO)
+        while io isa Union{IOContext,AbstractPipe}
+            io = (io isa IOContext ? io.io : pipe_writer(io))::IO
+        end
+        io isa LibuvStream && hasfield(typeof(io), :sendbuf) || return nothing
+        iolock_begin()
+        try
+            handle = io.handle
+            status = io.status
+            if handle != C_NULL && (status == StatusOpen || status == StatusActive ||
+                                   status == StatusEOF || status == StatusPaused)
+                buf = io.sendbuf
+                if buf !== nothing && bytesavailable(buf) > 0
+                    data = buf.data
+                    written = GC.@preserve io data ccall(:jl_uv_write_at_exit, Csize_t,
+                        (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Csize_t),
+                        handle, pointer(data, buf.ptr), bytesavailable(buf), MAX_OS_WRITE)
+                    skip(buf, Int(written))
+                end
+            end
+        finally
+            iolock_end()
+        end
+        return nothing
+    end
+end
+
 ## low-level calls to libuv ##
 
 function write(s::LibuvStream, b::UInt8)
