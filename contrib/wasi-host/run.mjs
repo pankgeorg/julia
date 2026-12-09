@@ -108,7 +108,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const sys = nodeSystem({ self, held });
-  if (imageKey !== null) Object.assign(sys, seedInputs(imageKey));
+  if (imageKey !== null) Object.assign(sys, seedInputs(imageKey, env.SOURCE_DATE_EPOCH));
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
   const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode,
     inherited, is64, sys, trace: log });

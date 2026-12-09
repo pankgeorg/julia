@@ -847,7 +847,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
           const r = p.check();
           if (r.length > 0) return p.emit(r);
           if (k.interrupts !== seen) return E.INTR;
-          await k.until(p.deadline === null ? Infinity : msUntil(p.deadline));
+          await k.untilDeadline(p.deadline, sys);
         }
       })());
     },
@@ -863,7 +863,12 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       if (typeof p === 'number') return p;
       let r = p.check();
       if (r.length > 0) return p.emit(r);
-      if (!p.clocksOnly || typeof sys.sleepSync !== 'function') return MUST_WAIT;
+      if (!p.clocksOnly) return MUST_WAIT;
+      if (sys.advanceClock) {
+        sys.advanceClock(p.deadline);
+        return p.emit(p.check());
+      }
+      if (typeof sys.sleepSync !== 'function') return MUST_WAIT;
       sys.sleepSync(msUntil(p.deadline));
       while ((r = p.check()).length === 0) sys.sleepSync(1);
       return p.emit(r);

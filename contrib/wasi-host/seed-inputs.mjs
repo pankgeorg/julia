@@ -39,18 +39,27 @@ export async function imageInputKey(moduleBytes, args, env, sourceList) {
     .update(JSON.stringify(inputs)).digest();
 }
 
-export function seedInputs(seed) {
+export function seedInputs(seed, epochSeconds = '0') {
+  if (!/^\d+$/.test(epochSeconds)) throw new Error('SOURCE_DATE_EPOCH must be a nonnegative integer');
+  const epoch = BigInt(epochSeconds) * 1000000000n;
   const counter = Buffer.alloc(8);
   let block = Buffer.alloc(0);
   let offset = 0;
   let elapsed = 0n;
+  let cpu = 0n;
 
   // A logical microsecond elapses per observation, independently of host load.
-  const tick = () => (elapsed += 1000n);
+  const tick = () => {
+    cpu += 1000n;
+    return (elapsed += 1000n);
+  };
   return {
-    realtimeNs: () => 0n,
+    realtimeNs: () => epoch + tick(),
     monotonicNs: tick,
-    cpuNs: tick,
+    cpuNs: () => { tick(); return cpu; },
+    advanceClock(deadline) {
+      if (elapsed < deadline) elapsed = deadline;
+    },
     randomFill(out) {
       let written = 0;
       while (written < out.length) {

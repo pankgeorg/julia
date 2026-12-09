@@ -317,10 +317,14 @@ checks rejection of mismatched image members.
 `make -j4 PYTHON="$python" check-wasm-seed-reproducible` runs three fresh
 seed stages with the same build module and input paths. It compares the
 heap, unoptimized archive, manifest and linked command byte for byte.
-The seed producer uses the standard Node runner with a Unix-epoch wall
-clock and logical monotonic and CPU clocks. Its entropy stream depends on
-the build module, stage program and source contents, guest arguments and
-environment, and any input heap. The temporary output names are ignored.
+The seed producer uses the standard Node runner with logical wall,
+monotonic and CPU clocks. The wall clock starts at the Unix epoch or
+at `SOURCE_DATE_EPOCH` if passed in the guest environment. A timed wait
+advances the wall and monotonic clocks to the deadline on timeout.
+These clocks are independent of host file timestamps. The entropy stream
+depends on the build module, stage program and source contents, guest
+arguments and environment, and any input heap. The temporary output names
+are ignored.
 The seed recipe passes `--reproducible-image` and the stage's source list
 before the module name. This mode takes Julia options followed by
 `-- PROGRAM [args...]` and reads the input files at their build paths.

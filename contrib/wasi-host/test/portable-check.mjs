@@ -31,6 +31,7 @@ export const SERVICES = {
   realtimeNs: 'optional wall clock, BigInt nanoseconds; defaults to Date.now',
   monotonicNs: 'monotonic clock, BigInt nanoseconds',
   cpuNs: 'process CPU time, BigInt nanoseconds',
+  advanceClock: 'optional advance of the logical clock to a monotonic deadline, BigInt nanoseconds',
   randomFill: 'optional in-place byte fill; defaults to crypto.getRandomValues',
   setImmediate: 'run a callback after pending host events',
   clearImmediate: 'cancel a callback setImmediate scheduled',
@@ -234,6 +235,11 @@ export async function isolated(hostDir, called) {
     const t0 = performance.now();
     expect('poll_oneoff (clock)', w.poll_oneoff(512, 600, 1, 44), 0);
     expect('slept', performance.now() - t0 >= 4, true);
+    let logical = 0n;
+    const logicalSys = { monotonicNs: () => logical, advanceClock: (to) => { logical = to; } };
+    const logicalWasi = wasi({ mem, kernel: k, sys: logicalSys, args: [], env: {} })(module);
+    expect('poll_oneoff (logical clock)', logicalWasi.poll_oneoff(512, 600, 1, 44), 0);
+    expect('logical clock reached the deadline', logical, 5000000n);
     // A read that must wait, from a plain call: JSPI refuses to suspend.
     mem.setU32(16, 1024); mem.setU32(20, 8);
     let r;
