@@ -33,13 +33,20 @@ ln -sfn "wasm$width/jit-worlds.wasm" "$wasm"
 
 # A small image with compiled code (image.jl), written by the seed module's Julia and
 # emitted as its stages are (cli/wasm-image.mk).
-if [[ " ${modes[*]} " == *" image "* ]]; then
+image_modes=" ${modes[*]} "
+if [[ $image_modes == *" image "* || $image_modes == *" eh"* ]]; then
     : "${WASI_JULIA_SEED_MODULE:?Set WASI_JULIA_SEED_MODULE to the seed stage module, for the image mode}"
     : "${WASI_JULIA_SEED_HEAP:?Set WASI_JULIA_SEED_HEAP to the seed stage heap (stage.ji), for the image mode}"
     : "${WASI_JULIA_IMAGE_TOOL:?Set WASI_JULIA_IMAGE_TOOL to the native julia-image, for the image mode}"
     : "${WASI_RUNTIME_LAYOUT:?Set WASI_RUNTIME_LAYOUT to the runtime layout of the IR build, for the image mode}"
     stage=$out/image-stage-$width
     features=+exception-handling,+tail-call
+fi
+# The image is built again only when its program, the seed or the tool changed.
+manifest=${stage:+$stage/emitted/manifest.json}
+if [[ -n ${stage:-} && ( ! -f $manifest || $here/image.jl -nt $manifest ||
+      $WASI_JULIA_SEED_MODULE -nt $manifest || $WASI_JULIA_SEED_HEAP -nt $manifest ||
+      $WASI_JULIA_IMAGE_TOOL -nt $manifest ) ]]; then
     rm -rf "$stage"
     mkdir -p "$stage"
     (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
@@ -48,6 +55,8 @@ if [[ " ${modes[*]} " == *" image "* ]]; then
         --output-unopt-bc "$stage/stage.a" --output-ji "$stage/stage.ji" "$here/image.jl")
     "$WASI_JULIA_IMAGE_TOOL" emit --runtime-layout "$WASI_RUNTIME_LAYOUT" --heap "$stage/stage.ji" \
         "wasm$width-unknown-wasip1" generic "$features" 2 0 "$stage/stage.a" "$stage/emitted" object
+fi
+if [[ -n ${stage:-} ]]; then
     link_fixture "$out/wasm$width/image" WASI_IMAGE_OBJECTS= WASI_IMAGE_MANIFEST="$stage/emitted/manifest.json" \
         WASI_JULIA_IMAGE="$WASI_JULIA_IMAGE_TOOL"
     ln -sfn "wasm$width/image/jit-worlds.wasm" "$out/worlds-image-$width.wasm"
@@ -62,6 +71,48 @@ for mode in "${modes[@]}"; do
             echo "== $mode, width $width, tier $tier"
             "$node" "${flags[@]}" "$here/host.mjs" "$wasm" stack
         done
+    elif [[ $mode == eh-fatal ]]; then
+        # Each run fails one C++ allocation of the first request while it generates, links
+        # or installs code: the process must end with the message, until a request makes
+        # fewer allocations than that.
+        for at in 1 10 100 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 20000 50000 100000 1000000; do
+            echo "== $mode, width $width, allocation $at"
+            set +e
+            output=$(EH_FAIL_AT=$at "$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" \
+                "$out/worlds-image-$width.wasm" "$mode" 2>&1)
+            status=$?
+            set -e
+            if [[ $status == 0 ]] && grep -q "eh-fatal: the request made fewer" <<< "$output"; then
+                grep "eh-fatal:" <<< "$output"
+                break
+            fi
+            if [[ $status == 0 ]] || ! grep -q "fatal: C++: out of memory during WASI runtime" <<< "$output"; then
+                printf '%s\n' "$output" | tail -20
+                echo "eh-fatal: allocation $at did not end the process with the message" >&2
+                exit 1
+            fi
+            grep "fatal: C++" <<< "$output"
+        done
+    elif [[ $mode == eh-overrun ]]; then
+        echo "== $mode, width $width"
+        set +e
+        output=$("$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" "$out/worlds-image-$width.wasm" "$mode" 2>&1)
+        status=$?
+        set -e
+        grep "eh-overrun:" <<< "$output" || true
+        if [[ $status == 0 ]] || ! grep -q "RuntimeError: memory access out of bounds" <<< "$output"; then
+            printf '%s\n' "$output" | tail -20
+            echo "eh-overrun: the overrun did not trap" >&2
+            exit 1
+        fi
+        echo "eh-overrun: trapped: $(grep -m1 -o 'RuntimeError: memory access out of bounds' <<< "$output")"
+    elif [[ $mode == eh* ]]; then
+        # The exceptions fixture (guest-jit-eh) runs on the image with compiled code;
+        # ENGINE_STACK_KIB sets the engine stack it runs with and is told about.
+        kib=${ENGINE_STACK_KIB:-8192}
+        echo "== $mode, width $width, engine stack $kib KiB"
+        ENGINE_STACK_KIB=$kib "$node" --stack-size="$kib" --wasm-stack-switching-stack-size="$kib" \
+            "$here/../guest-jit-eh/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
     elif [[ $mode == image ]]; then
         echo "== $mode, width $width"
         "$node" "${stack[@]}" "$here/host.mjs" "$out/worlds-image-$width.wasm" "$mode"

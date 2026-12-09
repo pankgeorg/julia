@@ -160,6 +160,8 @@ static void expect_not_dispatch(const char *call_tuple, size_t w, const Compiled
     require(ci != c.entry.ci, "dispatch chose an entry outside its worlds");
 }
 
+extern "C" JL_DLLEXPORT const char *jl_wasm_allocation_failure_fatal;
+
 static jl_code_instance_t *pending_ci;
 static const char *redefine_during_install;
 static jl_code_instance_t *cap_during_install;
@@ -242,7 +244,12 @@ extern "C" __attribute__((export_name("worlds_install_hook"))) int32_t worlds_in
         // the host holds of the request and the reply.
         size_t pages = __builtin_wasm_memory_size(0);
         fill_during_install = false;
+        // Filling runs out of Julia memory on purpose, which the compiler's own steps may not
+        // (wasm-jit.cpp): it is done outside them.
+        const char *work = jl_wasm_allocation_failure_fatal;
+        jl_wasm_allocation_failure_fatal = nullptr;
         ceiling_libc = fill_memory();
+        jl_wasm_allocation_failure_fatal = work;
         if (ceiling_libc == nullptr)
             return 3;
         if (__builtin_wasm_memory_size(0) != pages)
@@ -806,6 +813,8 @@ static void worlds()
     printf("worlds: %d installation hooks, no entry visible before installation\n", install_hooks);
 }
 
+extern "C" int check_jit_eh(int argc, char **argv);
+
 extern "C" int check_jit_worlds(int argc, char **argv)
 {
     require(jl_typeinf_func != nullptr, "inference was not initialized");
@@ -827,6 +836,8 @@ extern "C" int check_jit_worlds(int argc, char **argv)
         list_image();
     else if (strcmp(mode, "timings") == 0)
         timings();
+    else if (strncmp(mode, "eh", 2) == 0)
+        return check_jit_eh(argc, argv);
     else {
         worlds();
         stack_overflow(false);

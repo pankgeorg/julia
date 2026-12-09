@@ -840,8 +840,20 @@ static int wasi_push_emergency(jl_task_t *ct, jl_value_t *exception) JL_CANSAFEP
 }
 #endif
 
+#if defined(_CPU_WASM_)
+// Names the work under way while state that a throw cannot unwind is being built
+// (wasm-jit.cpp); an allocation failure then ends the process instead.
+JL_DLLEXPORT const char *jl_wasm_allocation_failure_fatal;
+#endif
+
 static void JL_NORETURN throw_internal(jl_task_t *ct, jl_value_t *exception JL_MAYBE_UNROOTED) JL_CANSAFEPOINT_ENTER
 {
+#if defined(_CPU_WASM_)
+    if (exception == jl_memory_exception && jl_wasm_allocation_failure_fatal) {
+        jl_safe_printf("fatal: out of memory during %s\n", jl_wasm_allocation_failure_fatal);
+        abort();
+    }
+#endif
     JL_GC_PUSH1(&exception);
     jl_ptls_t ptls = ct->ptls;
     ptls->io_wait = 0;

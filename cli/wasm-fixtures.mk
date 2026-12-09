@@ -85,7 +85,8 @@ fixture_jit_cxxflags := $(JCPPFLAGS) $(JCXXFLAGS) $(CXXFLAGS) $(JL_CXXFLAGS) \
 	$(fixture_julia_flags) -Wno-return-type-c-linkage -DJL_LIBRARY_EXPORTS_CODEGEN -DJL_NO_JIT -std=c++17 -O2
 $(fixture_dir)/obj/methods.o: $(fixture_src)/guest-jit-link/methods.cpp
 $(fixture_dir)/obj/worlds.o: $(fixture_src)/guest-jit-worlds/worlds.cpp
-$(addprefix $(fixture_dir)/obj/,methods.o worlds.o): $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
+$(fixture_dir)/obj/eh.o: $(fixture_src)/guest-jit-eh/eh.cpp
+$(addprefix $(fixture_dir)/obj/,methods.o worlds.o eh.o): $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
 	@mkdir -p "$(@D)"
 	@$(call PRINT_CC,$(CXX) $(fixture_jit_cxxflags) -MMD -MP -MF "$(@:.o=.d)" -c "$(firstword $(filter %.cpp,$^))" -o "$@")
 
@@ -177,7 +178,7 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): fixt
 	WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): $(fixture_dir)/obj/core-image.o
 $(fixture_dir)/jit-methods.wasm: $(fixture_dir)/obj/methods.o
-$(fixture_dir)/jit-worlds.wasm: $(fixture_dir)/obj/worlds.o
+$(fixture_dir)/jit-worlds.wasm: $(fixture_dir)/obj/worlds.o $(fixture_dir)/obj/eh.o
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embedding))): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o wasm-link-config-force
 	$(if $(filter $(fixture_image),$*),$(if $(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),,$(error $* requires an image manifest or object)))
 	$(if $(filter-out $(fixture_image),$*),$(if $(filter none,$(JULIACODEGEN)),,$(error $* requires JULIACODEGEN=none)))
