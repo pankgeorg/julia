@@ -367,9 +367,14 @@ a native build. The WASI C and C++ compile rules map checkout and build
 paths in file macros and debug information to fixed prefixes. Use fresh
 out-of-tree build directories to apply these compiler flags to dependencies.
 Keep the SDK, LLVM prefix and compiler options fixed when comparing builds
-from independent roots. The three-run target reuses one compiled runtime
-and stages the sources and candidate outputs in fresh host directories.
-The third run also adds the build directory as a runner preopen.
+from independent roots. DWARF can still contain the SDK, Clang resource and
+LLVM header paths. Map those prefixes to fixed guest paths to make the
+debug information independent of the toolchain location. Source literals
+from `fallback_malloc.cpp.o` and `private_typeinfo.cpp.o` in the SDK's
+`libc++abi.a` require rebuilding the archive with source prefix maps.
+The three-run target reuses one compiled runtime and stages the sources
+and candidate outputs in fresh host directories. The third run also adds
+the build directory as a runner preopen.
 
 `WASI_RUNNER` sets the runner command prefix. The recipe appends its
 filesystem mappings with `--image-dir` and passes guest environment options.
