@@ -703,9 +703,18 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_compile_codeinst_impl(jl_code_instance_t 
 // C++ allocation in a build with the run-time compiler: as libc++'s, except that a failure
 // ends the process with a message (out_of_memory) rather than raising std::bad_alloc, which
 // nothing catches. The nothrow forms return null. libc++'s operator delete frees all of them.
+// For tests: when nonzero, counts down the C++ allocations made while code is generated,
+// linked and installed, and fails the one that brings it to zero.
+extern "C" JL_DLLEXPORT size_t jl_wasm_jit_failing_allocation = 0;
+
 namespace {
 void *checked_allocation(void *p)
 {
+    if (p != nullptr && jl_wasm_jit_failing_allocation && jl_wasm_allocation_failure_fatal &&
+        --jl_wasm_jit_failing_allocation == 0) {
+        free(p);
+        p = nullptr;
+    }
     if (p == nullptr)
         jl_wasm_jit::out_of_memory("C++", "an allocation failed");
     return p;

@@ -4,7 +4,7 @@
 // eh.jl and frames.jl from /eh and Base's sources from /base. While it installs code, the
 // host asks the guest what to do (eh_install_action): 0 install, 1 refuse the module,
 // 2 deliver an interrupt and install. It interrupts once for each new value of
-// eh_interrupt_armed, delivered while the guest yields. ENGINE_STACK_KIB sets the engine
+// eh_interrupt_armed, delivered while the guest yields, and at every tick while it is -1. ENGINE_STACK_KIB sets the engine
 // stack size the guest is told (Node's own sizes are given on its command line).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -47,7 +47,12 @@ hostExtra.io = (...args) => {
 const stackKiB = Number(process.env.ENGINE_STACK_KIB ?? 8192);
 session = instantiate(readFileSync(path), {
   args: [path, '--compile=min', '-g0', '--', mode, ...rest],
-  env: mode === 'eh-stack-deep' ? { PWD: '/', JULIA_WASM_COMPILE_ALL: 'Main' } : { PWD: '/' }, hostExtra,
+  env: {
+    PWD: '/',
+    ...(mode === 'eh-stack-deep' ? { JULIA_WASM_COMPILE_ALL: 'Main' } : {}),
+    ...(process.env.EH_FAIL_AT ? { EH_FAIL_AT: process.env.EH_FAIL_AT } : {}),
+  },
+  hostExtra,
   installCode: true, processes: false,
   preopens: [{ host: here, guest: '/eh' }, { host: join(tree, 'base'), guest: '/base' }],
 });
@@ -57,7 +62,9 @@ julia.attach(instance, session.module, session.moduleName);
 let lastArmed = 0;
 const interrupter = setInterval(() => {
   const armed = instance.exports.eh_interrupt_armed();
-  if (armed !== 0 && armed !== lastArmed) {
+  if (armed === -1) {
+    instance.exports.interrupt();
+  } else if (armed !== 0 && armed !== lastArmed) {
     lastArmed = armed;
     instance.exports.interrupt();
   }

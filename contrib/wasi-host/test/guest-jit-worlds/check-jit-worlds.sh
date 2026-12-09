@@ -114,6 +114,41 @@ for mode in "${modes[@]}"; do
             echo "== $mode, width $width, tier $tier"
             "$node" "${flags[@]}" "$here/host.mjs" "$wasm" stack
         done
+    elif [[ $mode == eh-fatal ]]; then
+        # Each run fails one C++ allocation of the first request while it generates, links
+        # or installs code: the process must end with the message, until a request makes
+        # fewer allocations than that.
+        for at in 1 2 10 100 1000 3000 10000 30000 100000 300000 1000000; do
+            echo "== $mode, width $width, allocation $at"
+            set +e
+            output=$(EH_FAIL_AT=$at "$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" \
+                "$out/worlds-image-$width.wasm" "$mode" 2>&1)
+            status=$?
+            set -e
+            if [[ $status == 0 ]] && grep -q "eh-fatal: the request made fewer" <<< "$output"; then
+                grep "eh-fatal:" <<< "$output"
+                break
+            fi
+            if [[ $status == 0 ]] || ! grep -q "fatal: C++: out of memory during WASI runtime compilation" <<< "$output"; then
+                printf '%s\n' "$output" | tail -20
+                echo "eh-fatal: allocation $at did not end the process with the message" >&2
+                exit 1
+            fi
+            grep "fatal: C++" <<< "$output"
+        done
+    elif [[ $mode == eh-overrun ]]; then
+        echo "== $mode, width $width"
+        set +e
+        output=$("$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" "$out/worlds-image-$width.wasm" "$mode" 2>&1)
+        status=$?
+        set -e
+        grep "eh-overrun:" <<< "$output" || true
+        if [[ $status == 0 ]] || ! grep -q "RuntimeError: memory access out of bounds" <<< "$output"; then
+            printf '%s\n' "$output" | tail -20
+            echo "eh-overrun: the overrun did not trap" >&2
+            exit 1
+        fi
+        echo "eh-overrun: trapped: $(grep -m1 -o 'RuntimeError: memory access out of bounds' <<< "$output")"
     elif [[ $mode == eh* ]]; then
         # The exceptions fixture (guest-jit-eh) runs on the image with compiled code;
         # ENGINE_STACK_KIB sets the engine stack it runs with and is told about.

@@ -15,6 +15,11 @@ using namespace jl_wasm_jit;
 extern "C" void jl_wasm_interrupt(void);
 extern "C" JL_DLLEXPORT uint64_t jl_wasm_host_yield_count(void) JL_NOTSAFEPOINT;
 extern "C" JL_DLLEXPORT jl_value_t *jl_get_excstack(jl_task_t *task, int include_bt, int max_entries);
+extern "C" JL_DLLEXPORT size_t jl_wasm_jit_failing_allocation;
+extern "C" JL_DLLEXPORT uint32_t jl_wasm_interrupts_forced;
+extern "C" JL_DLLEXPORT const size_t jl_wasm_compiler_stack_size;
+extern "C" JL_DLLEXPORT void jl_wasm_on_compiler_stack(void (*fn)(void *), void *arg);
+extern "C" char __stack_low[], __data_end[];
 
 namespace {
 
@@ -508,6 +513,63 @@ size_t fill_pools()
 void compiler_failures()
 {
     load();
+    // Allocation failures, starting with the process's first request, before the backend is
+    // initialized: with the memory full but for a margin, a request fails in inference, which
+    // is recoverable, or is refused before it generates code (wasm-jit.cpp, MemoryHeadroom),
+    // until the margin is enough. cf_oom is inferred inside the request; cf_oom_emit is
+    // inferred first. After each failure, with the memory released, a method that was never
+    // compiled compiles, and the failed one still runs interpreted.
+    unsigned known_good = 0;
+    for (const char *f : {"cf_oom", "cf_oom_emit"}) {
+        jl_method_instance_t *mi = specialization(std::string("Tuple{typeof(") + f + "), Int}");
+        if (strcmp(f, "cf_oom_emit") == 0)
+            require(jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0) != nullptr, "cf_oom_emit was not inferred");
+        unsigned failures = 0;
+        bool compiled = false;
+        for (size_t margin_bytes = 64 * 1024; !compiled && margin_bytes <= 64 * 1024 * 1024;
+             margin_bytes += margin_bytes / 2) {
+            jl_gc_collect(JL_GC_FULL);
+            // Volatile, so that the compiler keeps the allocation it would otherwise elide.
+            void *volatile margin = malloc(margin_bytes);
+            require(margin != nullptr, "no room for the margin");
+            void **libc = fill_libc();
+            size_t cells = fill_pools();
+            free(margin);
+            Outcome o = attempt(f, mi);
+            jl_array_ptr_set(reinterpret_cast<jl_array_t *>(jl_get_global(jl_main_module, jl_symbol("CEILING_HOLD"))),
+                             0, jl_nothing);
+            free_libc(libc);
+            jl_gc_collect(JL_GC_FULL);
+            const CompileStats &st = o.compiled.stats;
+            const char *stage = o.compiled.status == Status::NoIR ? "in inference"
+                              : o.compiled.status == Status::OutOfMemory && !st.ir_ns ? "before code generation"
+                              : st.emission_ns ? "after emission" : "in code generation";
+            printf("  %s: %zu KiB free, %zu pool cells taken: %s, %s\n", f, margin_bytes / 1024, cells,
+                   o.raised ? "raised" : status_message(o.compiled.status), stage);
+            require(!o.raised, "an allocation failure escaped the request");
+            compiled = o.compiled.status == Status::Ok;
+            if (!compiled) {
+                require(o.compiled.status == Status::NoIR ||
+                        (o.compiled.status == Status::OutOfMemory && !st.ir_ns),
+                        "a request failed after it started to generate code");
+                ++failures;
+                require_unpublished(f, mi);
+                std::string good = "cf_good_" + std::to_string(++known_good);
+                ev(good + "(k::Int) = k + " + std::to_string(known_good));
+                compile(good.c_str());
+                expect(call(good.c_str(), 4), 4 + known_good);
+                expect(call(f, 4), 45);
+            }
+        }
+        require(failures >= 1, "no allocation failure");
+        if (!compiled)
+            compile(f);
+        require_code(f, Code::Runtime);
+        expect(call(f, 4), 45);
+        printf("allocation failure: %u requests for %s failed before generating code, nothing published, "
+               "a new method compiled after each, the same method compiled next\n", failures, f);
+    }
+
     // An unsupported form: the llvmcall.
     jl_method_instance_t *mi = specialization("Tuple{typeof(cf_unsupported), Int}");
     Outcome o = attempt("cf_unsupported", mi);
@@ -549,54 +611,6 @@ void compiler_failures()
     compile("cf_last");
     expect("cf_last(4)", 52);
     printf("interrupt during a request: raised when it returns, after publication\n");
-    // Allocation failures: with the memory full but for a margin, the request fails wherever
-    // the margin runs out, until one is enough. cf_oom is inferred inside the request, so
-    // its failures come in inference; cf_oom_emit is inferred first, so its come in IR
-    // generation and LLVM.
-    for (const char *f : {"cf_oom", "cf_oom_emit"}) {
-        mi = specialization(std::string("Tuple{typeof(") + f + "), Int}");
-        if (strcmp(f, "cf_oom_emit") == 0)
-            require(jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0) != nullptr, "cf_oom_emit was not inferred");
-        unsigned failures = 0;
-        bool compiled = false;
-        for (size_t margin_bytes = 64 * 1024; !compiled && margin_bytes <= 64 * 1024 * 1024;
-             margin_bytes += margin_bytes / 2) {
-            jl_gc_collect(JL_GC_FULL);
-            // Volatile, so that the compiler keeps the allocation it would otherwise elide.
-            void *volatile margin = malloc(margin_bytes);
-            require(margin != nullptr, "no room for the margin");
-            void **libc = fill_libc();
-            size_t cells = fill_pools();
-            free(margin);
-            o = attempt(f, mi);
-            jl_array_ptr_set(reinterpret_cast<jl_array_t *>(jl_get_global(jl_main_module, jl_symbol("CEILING_HOLD"))),
-                             0, jl_nothing);
-            free_libc(libc);
-            jl_gc_collect(JL_GC_FULL);
-            const CompileStats &st = o.compiled.stats;
-            const char *stage = o.compiled.status == Status::NoIR ? "in inference"
-                              : st.emission_ns ? "after emission" : st.passes_ns ? "in emission"
-                              : st.ir_ns ? "in the pipeline" : st.inference_ns ? "in IR generation"
-                              : "before inference";
-            printf("  %s: %zu KiB free, %zu pool cells taken: %s, %s\n", f, margin_bytes / 1024, cells,
-                   o.raised ? "raised" : status_message(o.compiled.status), stage);
-            require(!o.raised, "an allocation failure escaped the request");
-            compiled = o.compiled.status == Status::Ok;
-            if (!compiled) {
-                ++failures;
-                require_unpublished(f, mi);
-                expect(call(f, 4), 45);
-            }
-        }
-        require(failures >= 1, "no allocation failure");
-        if (!compiled)
-            compile(f);
-        require_code(f, Code::Runtime);
-        expect(call(f, 4), 45);
-        printf("allocation failure: %u requests for %s failed, nothing published, the same method compiled next\n",
-               failures, f);
-    }
-
     expect_true("length(current_exceptions()) == 0");
 }
 }
@@ -646,6 +660,32 @@ size_t used_since(uintptr_t sp)
     return sp - reinterpret_cast<uintptr_t>(p);
 }
 
+// The compiler's stack (wasm-jit.cpp), which nothing uses between requests.
+uintptr_t compiler_stack_low()
+{
+    return reinterpret_cast<uintptr_t>(__stack_low) + 16;
+}
+
+uintptr_t compiler_stack_top()
+{
+    return compiler_stack_low() + jl_wasm_compiler_stack_size;
+}
+
+void paint_compiler_stack()
+{
+    auto *p = reinterpret_cast<volatile uint32_t *>(compiler_stack_low());
+    while (reinterpret_cast<uintptr_t>(p) < compiler_stack_top())
+        *p++ = Paint;
+}
+
+size_t compiler_stack_used()
+{
+    auto *p = reinterpret_cast<volatile uint32_t *>(compiler_stack_low());
+    while (reinterpret_cast<uintptr_t>(p) < compiler_stack_top() && *p == Paint)
+        ++p;
+    return compiler_stack_top() - reinterpret_cast<uintptr_t>(p);
+}
+
 // The linear stack inference and the rest of the request take, for the largest fixture
 // functions; run with a small engine stack, it finds what the engine stack must hold.
 void stack_use()
@@ -653,6 +693,9 @@ void stack_use()
     load();
     jl_task_t *ct = jl_current_task;
     uintptr_t sp = reinterpret_cast<uintptr_t>(__stack_pointer);
+    printf("  layout: linear stack from %zu, data ends at %zu; compiler's stack %zu KiB\n", (size_t)__stack_low,
+           (size_t)__data_end, jl_wasm_compiler_stack_size / 1024);
+    require((uintptr_t)__stack_low < (uintptr_t)__data_end, "the linear stack is not below the data");
     printf("  stack: buffer %zu KiB, %zu KiB above the limit, %zu KiB below the pointer\n", ct->ctx.bufsz / 1024,
            (size_t)(sp - reinterpret_cast<uintptr_t>(jl_wasm_stack_limit)) / 1024, (size_t)(sp - stack_low()) / 1024);
     for (const char *f : {"rt_finally_throw", "rt_loop", "rt_raise"}) {
@@ -665,12 +708,16 @@ void stack_use()
         size_t inference = used_since(sp);
         uint64_t inferred = jl_hrtime();
         paint();
+        paint_compiler_stack();
         Compiled c = request(f, mi);
         size_t request_bytes = used_since(sp);
+        size_t compiler_bytes = compiler_stack_used();
         JL_GC_POP();
-        printf("  %s: inference %zu bytes of linear stack (%.0f ms, %s), request after inference %zu bytes, %s\n",
-               f, inference, (inferred - start) / 1e6, ci ? "inferred" : "failed", request_bytes,
+        printf("  %s: inference %zu bytes of linear stack (%.0f ms, %s), request after inference %zu bytes of the"
+               " task's stack and %zu of the compiler's, %s\n",
+               f, inference, (inferred - start) / 1e6, ci ? "inferred" : "failed", request_bytes, compiler_bytes,
                status_message(c.status));
+        require(compiler_bytes < jl_wasm_compiler_stack_size / 2, "the compiler's stack is less than twice the use");
         // With a small engine stack inference may overflow; it fails, and so does the request.
         require(c.status == Status::Ok || (ci == nullptr && c.status == Status::NoIR), "the request failed");
     }
@@ -682,7 +729,8 @@ namespace {
 // Requests made with little stack left above the limit, through compilation on first call
 // (the host sets JULIA_WASM_COMPILE_ALL to Main): sd_recur, itself compiled, recurses until a
 // chosen part of the stack is left, then calls a method inferred beforehand, so that what
-// runs there is the part of the compiler that does not meter its stack.
+// runs there is the part of the compiler that does not meter its stack. That part runs on the
+// compiler's own stack, so the depth of the task does not matter to it.
 void stack_deep()
 {
     load();
@@ -708,8 +756,6 @@ void stack_deep()
     }
     double frame = double(top) / double(lo);
     printf("  sd_recur: at most %zu frames from %zd bytes above the limit, %.0f bytes each\n", lo, top, frame);
-    // Code generation needs 128 KiB above the limit (wasm-jit.cpp): a request with more is
-    // compiled, one with less stays interpreted, whether inference or the check stops it.
     const size_t headrooms[] = {512 * 1024, 192 * 1024, 96 * 1024, 32 * 1024, 4 * 1024, 0};
     int i = 0;
     for (size_t h : headrooms) {
@@ -732,17 +778,89 @@ void stack_deep()
             continue;
         }
         Code code = code_of(name.c_str());
-        printf("  %s at depth %zu (about %zu bytes left): %s, %zd bytes left at installation\n", name.c_str(), n, h,
+        printf("  %s at depth %zu (about %zu bytes left): %s, %zd bytes of the compiler's stack left at installation\n",
+               name.c_str(), n, h,
                code == Code::Runtime ? "compiled" : "left to the interpreter",
                install_headroom == INTPTR_MAX ? (intptr_t)-1 : install_headroom);
         require(jl_unbox_long(r) == 8 + i, "wrong result");
-        require((code == Code::Runtime) == (h >= 192 * 1024), "compiled where it should not be, or the reverse");
-        if (code != Code::Runtime)
-            require_unpublished(name.c_str(), mi);
+        require(code == Code::Runtime, "a request made deep in the task's stack was not compiled");
         expect(call(name.c_str(), 4), 8 + i);
     }
     jl_options.compile_enabled = JL_OPTIONS_COMPILE_MIN;
     printf("deep requests: the task and the compiler are usable after each\n");
+}
+}
+
+namespace {
+// The N-th C++ allocation of the process's first request fails, while it generates, links or
+// installs code (EH_FAIL_AT=N): the process ends with a message (check-jit-worlds.sh checks it).
+// If the request makes fewer allocations it compiles, and the mode says so.
+void fatal_allocation()
+{
+    load();
+    const char *at = getenv("EH_FAIL_AT");
+    require(at != nullptr, "EH_FAIL_AT is not set");
+    jl_wasm_jit_failing_allocation = strtoull(at, nullptr, 10);
+    jl_method_instance_t *mi = specialization("Tuple{typeof(cf_after), Int}");
+    Compiled c = request("cf_after", mi);
+    require(c.status == Status::Ok, "the request failed without ending the process");
+    printf("eh-fatal: the request made fewer than %s allocations\n", at);
+}
+
+// A frame that overruns the compiler's stack leaves linear memory and traps
+// (check-jit-worlds.sh checks the trap); it never reaches what lies below the stack.
+__attribute__((noinline)) void overrun(void *depth)
+{
+    volatile char frame[4096];
+    for (size_t i = 0; i < sizeof(frame); i += 64)
+        frame[i] = 1;
+    size_t &n = *static_cast<size_t *>(depth);
+    if (++n < 1u << 20)
+        overrun(depth);
+    frame[0] = 2;
+}
+
+void compiler_stack_overrun()
+{
+    size_t depth = 0;
+    printf("eh-overrun: from %zu bytes of stack above address %zu\n", jl_wasm_compiler_stack_size,
+           (size_t)__stack_low);
+    fflush(stdout);
+    jl_wasm_on_compiler_stack(overrun, &depth);
+    require(false, "an overrun of the compiler's stack did not trap");
+}
+
+// Interrupts delivered continuously while inference runs inside a request are forced through
+// its deferral; inference's handler catches the one raised, and the request raises it when it
+// returns. The method stays interpreted, and the compiler is usable next.
+void forced_interrupt()
+{
+    load();
+    jl_method_instance_t *mi = specialization("Tuple{typeof(rt_loop), Int}");
+    JL_GC_PUSH1(&mi);
+    uint32_t forced = jl_wasm_interrupts_forced;
+    interrupt_armed = -1;
+    Outcome o = attempt("rt_loop", mi);
+    interrupt_armed = 0;
+    printf("  rt_loop: %s, %u interrupts forced\n", status_message(o.compiled.status),
+           jl_wasm_interrupts_forced - forced);
+    require(jl_wasm_interrupts_forced != forced, "no interrupt was forced");
+    require(o.raised == jl_interrupt_exception, "the forced interrupt was not raised by the request");
+    // Interrupts still pending are taken by a loop that catches them.
+    for (int i = 0; i < 4; ++i) {
+        JL_TRY {
+            jl_eval_string("let s = 0; for i in 1:10^6; s += i; end; s end");
+            jl_exception_clear();
+        }
+        JL_CATCH {
+        }
+    }
+    JL_GC_POP();
+    if (o.compiled.status != Status::Ok)
+        require_unpublished("rt_loop", mi);
+    compile("cf_after");
+    expect("cf_after(4)", 44);
+    printf("forced interrupt during inference: raised by the request, the compiler usable next\n");
 }
 }
 
@@ -759,6 +877,12 @@ extern "C" int check_jit_eh(int argc, char **argv)
         stack_use();
     else if (strcmp(mode, "eh-stack-deep") == 0)
         stack_deep();
+    else if (strcmp(mode, "eh-fatal") == 0)
+        fatal_allocation();
+    else if (strcmp(mode, "eh-overrun") == 0)
+        compiler_stack_overrun();
+    else if (strcmp(mode, "eh-force") == 0)
+        forced_interrupt();
     else
         require(false, "unknown mode");
     puts("guest-jit-eh: ok");
