@@ -102,10 +102,10 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..5acec027
+index 00000000..cf8fbfbf
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -196,6 +196,8 @@ index 00000000..5acec027
 + * a UV_E* code. */
 +UV_EXTERN int uv_wasi_signal_ignore(int signum, int ignore);
 +UV_EXTERN int uv_wasi_signal_is_ignored(int signum);
++UV_EXTERN int uv_wasi_signal_defer_default(int signum);
++UV_EXTERN int uv_wasi_signal_terminate(int signum);
 +/* Before changing a signal disposition, take the host's queued signals and
 + * dispatch deliveries already pending for this handle, if it is non-NULL.
 + * The handle must be active and its callback must leave it active. */
@@ -2317,10 +2319,10 @@ index 00000000..a626607f
 +}
 diff --git a/src/unix/wasi-signal.c b/src/unix/wasi-signal.c
 new file mode 100644
-index 00000000..a65cc508
+index 00000000..02c600ae
 --- /dev/null
 +++ b/src/unix/wasi-signal.c
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,274 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2345,7 +2347,7 @@ index 00000000..a65cc508
 +/* Signals are the host's: while a handle watches signal N, the host reports
 + * each delivery of N to the process as a WAKE event with value N. A signal
 + * that no handle watches is ignored or has its default action, as the host
-+ * was last told (uv_wasi_signal_ignore). Numbers are Linux's at both ends.
++ * was last told. Numbers are Linux's at both ends.
 + */
 +
 +#include "uv.h"
@@ -2361,44 +2363,66 @@ index 00000000..a65cc508
 +  &uv__wasi_signal_handles
 +};
 +static unsigned int uv__wasi_signal_watchers[UV__WASI_NSIG];
-+static unsigned char uv__wasi_signal_ignored[UV__WASI_NSIG];
++static unsigned char uv__wasi_signal_modes[UV__WASI_NSIG];
++enum {
++  UV__WASI_SIGNAL_WATCHED = 1,
++  UV__WASI_SIGNAL_IGNORED = 2,
++  UV__WASI_SIGNAL_DEFER_DEFAULT = 4,
++  UV__WASI_SIGNAL_TERMINATE = 8
++};
 +static int uv__wasi_signal_pending;
 +
 +
-+/* Tells the host signum's disposition: bit 0 watched, bit 1 ignored. */
-+static int uv__wasi_signal_set(int signum, int watched) {
++static int uv__wasi_signal_set(int signum, unsigned int mode) {
 +  struct { int32_t signum; uint32_t mode; } req;
 +
 +  req.signum = signum;
-+  req.mode = (watched ? 1 : 0) |
-+             (uv__wasi_signal_ignored[signum] ? 2 : 0);
++  req.mode = mode;
 +  return uv__wasi_host_io(UV__WASI_OP_SIGNAL, &req, sizeof(req), NULL, 0, 0);
 +}
 +
 +
 +static int uv__wasi_signal_watch(int signum) {
-+  return uv__wasi_signal_set(signum, uv__wasi_signal_watchers[signum] != 0);
++  return uv__wasi_signal_set(signum, uv__wasi_signal_modes[signum] |
++      (uv__wasi_signal_watchers[signum] ? UV__WASI_SIGNAL_WATCHED : 0));
 +}
 +
 +
-+int uv_wasi_signal_ignore(int signum, int ignore) {
++static int uv__wasi_signal_mode(int signum, unsigned int bit, int enabled) {
 +  unsigned char old;
 +  int err;
 +
 +  if (signum <= 0 || signum >= UV__WASI_NSIG)
 +    return UV_EINVAL;
-+  old = uv__wasi_signal_ignored[signum];
-+  uv__wasi_signal_ignored[signum] = ignore != 0;
++  old = uv__wasi_signal_modes[signum];
++  uv__wasi_signal_modes[signum] = enabled ? old | bit : old & ~bit;
 +  err = uv__wasi_signal_watch(signum);
 +  if (err)
-+    uv__wasi_signal_ignored[signum] = old;
++    uv__wasi_signal_modes[signum] = old;
 +  return err;
++}
++
++
++int uv_wasi_signal_ignore(int signum, int ignore) {
++  return uv__wasi_signal_mode(signum, UV__WASI_SIGNAL_IGNORED, ignore);
 +}
 +
 +
 +int uv_wasi_signal_is_ignored(int signum) {
 +  return signum > 0 && signum < UV__WASI_NSIG &&
-+         uv__wasi_signal_ignored[signum];
++         (uv__wasi_signal_modes[signum] & UV__WASI_SIGNAL_IGNORED) != 0;
++}
++
++
++int uv_wasi_signal_defer_default(int signum) {
++  return uv__wasi_signal_mode(signum, UV__WASI_SIGNAL_DEFER_DEFAULT, 1);
++}
++
++
++int uv_wasi_signal_terminate(int signum) {
++  if (signum <= 0 || signum >= UV__WASI_NSIG)
++    return UV_EINVAL;
++  return uv__wasi_signal_set(signum, UV__WASI_SIGNAL_TERMINATE);
 +}
 +
 +

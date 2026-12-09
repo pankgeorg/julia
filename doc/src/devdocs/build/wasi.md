@@ -300,6 +300,13 @@ are available through libuv, including with explicit preopens or
   which starts another instance of the same module. With explicit preopens,
   spawning still requires `--allow-processes`. This filter applies only to
   the executable.
+* `--signal-exit-grace-ms=N` sets the time Node allows for deferred fatal
+  signal handling, including output drain, after it accepts the signal.
+  The default is 1000 milliseconds and child instances inherit the setting.
+  A timeout ends the run with status 128 plus the original signal number.
+  A second deferred fatal signal ends the run with status 128 plus the
+  second signal number. A managed parent sees the corresponding signal.
+  Node must get an event-loop turn to deliver a signal or act on a timeout.
 
 Self-signals are handled within the module, and children are signalled
 through their process handles. When permitted, signals to ancestor module
