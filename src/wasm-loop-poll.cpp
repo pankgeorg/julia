@@ -25,8 +25,13 @@
 //   reloaded after a poll, and stored at each exit. Nothing else changes the
 //   budget while such a loop runs. Its poll is in an enclosing cycle of its
 //   own, so that the loop stays free of calls.
-// - A function that already calls jl_wasm_loop_poll was given its polls
-//   elsewhere and is left as it is.
+// - A loop whose own blocks already call jl_wasm_loop_poll was given its polls
+//   elsewhere and is left as it is; the other loops of its function are not.
+// - A poll on a backward edge that can be split goes on a block of its own on
+//   the edge. When the edge leaves an invoke, the poll is an invoke that
+//   unwinds where that one does. A poll on an edge that cannot be split goes
+//   at the head of its destination, once for all such edges into it; an edge
+//   into a funclet pad, which Julia's code does not have, gets none.
 // - A function that polls keeps its frame record (codegen.cpp), which names it
 //   in the backtrace of an interrupt raised at a poll.
 
@@ -101,6 +106,12 @@ struct LoopFacts {
     bool inRegister = false;
 };
 
+// A poll: before `At`, as an invoke unwinding as `Like` does if that is set.
+struct PollPoint {
+    Instruction *At;
+    InvokeInst *Like;
+};
+
 struct Poller {
     Function &F;
     DominatorTree &DT;
@@ -111,12 +122,14 @@ struct Poller {
     Type *T_int32;
     GlobalVariable *Budget = nullptr;
     FunctionCallee Poll;
+    const Function *Existing;
     MDNode *Unlikely = nullptr;
     DenseMap<const Loop*, LoopFacts> Facts;
 
     Poller(Function &F, DominatorTree &DT, LoopInfo &LI, ScalarEvolution &SE, AssumptionCache &AC)
         : F(F), DT(DT), LI(LI), SE(SE), AC(AC), DTU(DT, DomTreeUpdater::UpdateStrategy::Eager),
-          T_int32(Type::getInt32Ty(F.getContext()))
+          T_int32(Type::getInt32Ty(F.getContext())),
+          Existing(F.getParent()->getFunction("jl_wasm_loop_poll"))
     {
     }
 
@@ -138,12 +151,15 @@ struct Poller {
         LoopFacts facts;
         facts.calls = irregular.count(L) != 0;
         uint64_t body = 0;
+        bool polled = false;
         for (const BasicBlock *BB : L->blocks()) {
             if (LI.getLoopFor(BB) != L)
                 continue;
             for (const Instruction &I : *BB) {
                 body++;
                 facts.calls |= isCall(I);
+                if (auto *CB = dyn_cast<CallBase>(&I))
+                    polled |= Existing && CB->getCalledOperand() == Existing;
             }
         }
         bool inner_polls = false;
@@ -155,36 +171,71 @@ struct Poller {
         }
         unsigned trips = SE.getSmallConstantMaxTripCount(const_cast<Loop*>(L));
         facts.work = facts.calls || trips == 0 ? Unbounded : mulSat(trips, body);
-        facts.polls = facts.work > PollFreeWork;
+        facts.polls = !polled && facts.work > PollFreeWork;
         facts.inRegister = facts.polls && !facts.calls && !inner_polls &&
                            PollFormOption == PollForm::Register;
         Facts[L] = facts;
         return facts;
     }
 
-    // Where a poll on the edge From -> To goes: a block of its own on the edge
-    // where the edge can be split, else the end of From.
-    Instruction *pollPoint(BasicBlock *From, BasicBlock *To)
+    // Whether the edge From -> To can be given a block of its own.
+    static bool splittable(BasicBlock *From, BasicBlock *To)
     {
         Instruction *T = From->getTerminator();
-        if (isa<UncondBrInst, CondBrInst, SwitchInst>(T)) {
-            BasicBlock *Edge = SplitEdge(From, To, &DT, &LI);
-            return Edge->getTerminator();
+        if (isa<UncondBrInst, CondBrInst, SwitchInst>(T))
+            return true;
+        auto *II = dyn_cast<InvokeInst>(T);
+        return II && II->getNormalDest() == To && II->getUnwindDest() != To;
+    }
+
+    // The points where the backward edges `Edges` poll. Every edge is split
+    // before any poll is put in, so that no poll moves a terminator whose
+    // edges are still to be split.
+    SmallVector<PollPoint, 8> pollPoints(ArrayRef<std::pair<BasicBlock*, BasicBlock*>> Edges)
+    {
+        SmallVector<PollPoint, 8> Points;
+        SmallPtrSet<BasicBlock*, 4> Heads;
+        for (auto &E : Edges) {
+            BasicBlock *From = E.first, *To = E.second;
+            if (splittable(From, To)) {
+                auto *Like = dyn_cast<InvokeInst>(From->getTerminator());
+                BasicBlock *Edge = SplitEdge(From, To, &DT, &LI);
+                Points.push_back({Edge->getTerminator(), Like});
+            }
+            else if (Heads.insert(To).second && (!To->isEHPad() || To->isLandingPad())) {
+                Points.push_back({&*To->getFirstInsertionPt(), nullptr});
+            }
         }
-        return T;
+        return Points;
     }
 
     // `budget -= 1; if (budget < 0) jl_wasm_loop_poll()` before `At`.
-    void pollInMemory(Instruction *At)
+    void pollInMemory(PollPoint P)
     {
+        Instruction *At = P.At;
         IRBuilder<> B(At);
         Value *Left = B.CreateAlignedLoad(T_int32, Budget, Align(4), "loop_budget");
         Left = B.CreateSub(Left, ConstantInt::get(T_int32, 1));
         B.CreateAlignedStore(Left, Budget, Align(4));
         Value *Out = B.CreateICmpSLT(Left, ConstantInt::get(T_int32, 0));
         Instruction *Then = SplitBlockAndInsertIfThen(Out, At, false, Unlikely, &DTU, &LI);
-        IRBuilder<> P(Then);
-        P.CreateCall(Poll)->setDebugLoc(At->getDebugLoc());
+        if (!P.Like) {
+            IRBuilder<> C(Then);
+            C.CreateCall(Poll)->setDebugLoc(At->getDebugLoc());
+            return;
+        }
+        BasicBlock *ThenBB = Then->getParent(), *Tail = Then->getSuccessor(0);
+        BasicBlock *Unwind = P.Like->getUnwindDest();
+        SmallVector<OperandBundleDef, 1> Bundles;
+        if (auto Funclet = P.Like->getOperandBundle(LLVMContext::OB_funclet))
+            Bundles.emplace_back(*Funclet);
+        InvokeInst *II = InvokeInst::Create(Poll, Tail, Unwind, {}, Bundles, "", Then->getIterator());
+        II->setDebugLoc(At->getDebugLoc());
+        Then->eraseFromParent();
+        BasicBlock *Origin = P.Like->getParent();
+        for (PHINode &Phi : Unwind->phis())
+            Phi.addIncoming(Phi.getIncomingValueForBlock(Origin), ThenBB);
+        DTU.applyUpdates({{DominatorTree::Insert, ThenBB, Unwind}});
     }
 
     struct InRegister {
@@ -212,7 +263,7 @@ struct Poller {
         }
         L->getUniqueExitBlocks(R.Exits);
         for (BasicBlock *Latch : Latches)
-            R.Points.push_back(pollPoint(Latch, R.Header));
+            R.Points.push_back(SplitEdge(Latch, R.Header, &DT, &LI)->getTerminator());
         return true;
     }
 
@@ -316,26 +367,13 @@ struct Poller {
             for (BasicBlock *Latch : Latches)
                 InMemory.push_back({Latch, L->getHeader()});
         }
-        for (auto &E : InMemory)
-            pollInMemory(pollPoint(E.first, E.second));
+        for (PollPoint P : pollPoints(InMemory))
+            pollInMemory(P);
         for (InRegister &R : Registers)
             pollInRegister(R);
         return true;
     }
 };
-
-bool hasPolls(Function &F)
-{
-    Function *P = F.getParent()->getFunction("jl_wasm_loop_poll");
-    if (!P)
-        return false;
-    for (User *U : P->users()) {
-        if (auto *I = dyn_cast<Instruction>(U))
-            if (I->getFunction() == &F)
-                return true;
-    }
-    return false;
-}
 
 // A function compiled from a CodeInstance links a record into the task's
 // chain of frames while it runs (codegen.cpp), which names it in a backtrace.
@@ -401,7 +439,7 @@ void restoreFrameRecord(Function &F)
 
 PreservedAnalyses WasmLoopPollPass::run(Function &F, FunctionAnalysisManager &AM)
 {
-    if (F.isDeclaration() || PollFormOption == PollForm::None || hasPolls(F))
+    if (F.isDeclaration() || PollFormOption == PollForm::None)
         return PreservedAnalyses::all();
     Poller P(F, AM.getResult<DominatorTreeAnalysis>(F), AM.getResult<LoopAnalysis>(F),
              AM.getResult<ScalarEvolutionAnalysis>(F), AM.getResult<AssumptionAnalysis>(F));
