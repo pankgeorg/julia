@@ -38,6 +38,7 @@ wasi_emulated += wasi-emulated-pthread
 endif
 wasi_emulated_flags := $(addprefix -l,$(wasi_emulated))
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
+wasi_printscan := $(wasi_sdk_dir)libc-printscan-long-double.a
 
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
@@ -51,7 +52,7 @@ ifneq ($(WASI_LLVM_PREFIX_CHECK),)
 # The prefix checker diagnoses missing archives. Track existing archives for relinks.
 wasi_llvm_deps := $(wildcard $(wasi_llvm))
 endif
-wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_driver_inputs)
+wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_printscan) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
 ifneq ($(filter wasm-command wasm-seed check-wasm-seed wasm-seed-graph check-wasm-seed-graph,$(MAKECMDGOALS)),)
 $(error $(wasi_image_error))
@@ -91,7 +92,7 @@ wasi_flags += -Wl,--export-table,--growable-table,--export=__c_longjmp,--undefin
 endif
 wasi_inputs := $(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) \
 	-Wl,--whole-archive $(wasi_runtime) -Wl,--no-whole-archive \
-	$(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_emulated_flags)
+	$(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_emulated_flags) $(wasi_printscan)
 wasi_link_roots := -Wl,@$(wasi_work)/roots.rsp
 wasi_link_adapters := $(wasi_work)/adapters.o
 wasi_link = $(CXX) $(wasi_flags) $(wasi_link_roots) $(wasi_inputs) $(wasi_link_adapters)
