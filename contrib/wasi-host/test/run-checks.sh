@@ -90,7 +90,7 @@ for W in 32 64; do
     t=pipe-relay
     if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
         -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
-      check "wasm$W $t" oks 105 timeout --foreground -k 4 180 "$NODE" "$HOST" "$WORK/$t-$W.wasm"
+      check "wasm$W $t" oks 111 timeout --foreground -k 4 180 "$NODE" "$HOST" "$WORK/$t-$W.wasm"
     else
       failed+=("build $t-$W")
     fi
