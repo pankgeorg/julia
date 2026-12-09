@@ -393,7 +393,8 @@ during image production. Use `WASI_IMAGE_RUNNER_FLAGS` for additional
 producer options.
 
 `contrib/wasi-host/test/run-checks.sh` builds and runs Node host and libuv
-fixtures. It takes an output directory, an optional `--width 32|64`, and
+fixtures using Bash and `timeout`. The signal group also uses `setsid`.
+It takes an output directory, an optional `--width 32|64`, and
 one of `--fs`, `--libuv-tests`, `--spawn-fds`, `--child-output`,
 `--pipe-relay`, `--paths`, `--signals`, or `--signal-exit`. Without
 `--width` it runs both widths, starting with wasm32. Set `NODE` to the
@@ -417,7 +418,8 @@ fixtures use the command's runtime archives and generated FFI tables.
 To link an embedding fixture, use `wasm-fixture-embed-core` with a
 compiler-free build or `wasm-fixture-embed-image` with
 `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` as for the normal command.
-Set `WASI_FIXTURE_SOURCE` to the absolute path of the C main.
+Set `WASI_FIXTURE_SOURCE` to the absolute path of the C main. Core fixtures
+link an empty image ABI object and initialize Julia in Core-only mode.
 `WASI_FIXTURE_OBJECTS` accepts additional objects for the fixture and
 `WASI_FIXTURE_WRAP` accepts the names of symbols they wrap.
 `WASI_FIXTURE_DIR` selects the output directory and defaults to
