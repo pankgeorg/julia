@@ -15,9 +15,105 @@ function img_loop(n::Int)
     return s
 end
 
+# Exceptions across frames (guest-jit-eh/eh.cpp). The img_* methods get code; interp_raise,
+# interp_bt_mid, rt_raise, rt_spin and rt_suspend are inferred but get none, so image code
+# reaches them through jl_invoke: interp_* stay interpreted and rt_* are compiled at run time.
+# The three throwers have the same body, one line per kind of exception.
+struct EhErr <: Exception
+    x::Int
+end
+const EH_VEC = [1, 2, 3]
+const EH_DYN = Base.RefValue{Any}("not an Int")
+@noinline eh_dyn(x::Int) = x
+eh_kind(@nospecialize e) = e isa ErrorException ? 1 : e isa EhErr ? 2 : e isa BoundsError ? 3 :
+    e isa MethodError ? 4 : e isa DivideError ? 5 : e isa InterruptException ? 6 :
+    e isa StackOverflowError ? 7 : 0
+@noinline function interp_raise(k::Int)
+    k == 1 && error("raised")
+    k == 2 && throw(EhErr(k))
+    k == 3 && return EH_VEC[k + 1]
+    k == 4 && return eh_dyn(EH_DYN[])
+    k == 5 && return div(k, k - 5)
+    return k
+end
+@noinline function img_raise(k::Int)
+    k == 1 && error("raised")
+    k == 2 && throw(EhErr(k))
+    k == 3 && return EH_VEC[k + 1]
+    k == 4 && return eh_dyn(EH_DYN[])
+    k == 5 && return div(k, k - 5)
+    return k
+end
+@noinline function rt_raise(k::Int)
+    k == 1 && error("raised")
+    k == 2 && throw(EhErr(k))
+    k == 3 && return EH_VEC[k + 1]
+    k == 4 && return eh_dyn(EH_DYN[])
+    k == 5 && return div(k, k - 5)
+    return k
+end
+function img_catch_interp(k::Int)
+    try
+        return -interp_raise(k)
+    catch e
+        return eh_kind(e)
+    end
+end
+function img_catch_img(k::Int)
+    try
+        return -img_raise(k)
+    catch e
+        return eh_kind(e)
+    end
+end
+function img_catch_rt(k::Int)
+    try
+        return -rt_raise(k)
+    catch e
+        return eh_kind(e)
+    end
+end
+# A backtrace through every kind of frame: run-time, image, interpreted, run-time.
+@noinline interp_bt_mid(k::Int) = rt_raise(k) + 1
+@noinline img_bt_mid(k::Int) = interp_bt_mid(k) + 1
+# A throw inlined into its caller.
+@inline eh_inl(k::Int) = k == 2 ? throw(EhErr(k)) : k
+@noinline img_inl_outer(k::Int) = eh_inl(k) + 1
+# A task suspended inside a try of run-time code called from image code: it switches to
+# EH_ROOT, takes EH_MAILBOX when resumed, then spins long enough for a host suspension.
+const EH_ROOT = Base.RefValue{Any}(nothing)
+const EH_MAILBOX = Base.RefValue{Int}(0)
+eh_switch(@nospecialize t) = (ccall(:jl_set_next_task, Cvoid, (Any,), t); ccall(:jl_switch, Cvoid, ()); nothing)
+@noinline function rt_spin(ms::Int)
+    t0 = ccall(:jl_hrtime, UInt64, ())
+    n = 0
+    while ccall(:jl_hrtime, UInt64, ()) - t0 < UInt64(ms) * 0x00000000000f4240
+        n += 1
+    end
+    return n
+end
+@noinline function rt_suspend(k::Int)
+    r = 0
+    try
+        eh_switch(EH_ROOT[])
+        v = EH_MAILBOX[]
+        rt_spin(40)
+        k >= 2 && throw(EhErr(v))
+        r = v
+    catch e
+        k == 3 && rethrow()
+        r = -1000 * eh_kind(e) - (e isa EhErr ? e.x : 0)
+    end
+    return r
+end
+@noinline img_suspend_mid(k::Int) = rt_suspend(k) + 1
+
 # The image collector (jl_set_collect_and_infer_func): the compiler's for the listed
 # signatures, keeping code for them alone.
-const compile_list = Any[Tuple{typeof(img_leaf), Int}, Tuple{typeof(img_loop), Int}]
+const compile_list = Any[Tuple{typeof(img_leaf), Int}, Tuple{typeof(img_loop), Int},
+    Tuple{typeof(eh_kind), Any}, Tuple{typeof(img_raise), Int}, Tuple{typeof(img_catch_interp), Int},
+    Tuple{typeof(img_catch_img), Int}, Tuple{typeof(img_catch_rt), Int}, Tuple{typeof(img_bt_mid), Int},
+    Tuple{typeof(img_inl_outer), Int}, Tuple{typeof(img_suspend_mid), Int}]
 function collect_listed(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool,
                         newmodules, mod_array, all::Bool, init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
     mis = Any[]

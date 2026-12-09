@@ -806,6 +806,8 @@ static void worlds()
     printf("worlds: %d installation hooks, no entry visible before installation\n", install_hooks);
 }
 
+extern "C" int check_jit_eh(int argc, char **argv);
+
 extern "C" int check_jit_worlds(int argc, char **argv)
 {
     require(jl_typeinf_func != nullptr, "inference was not initialized");
@@ -827,6 +829,8 @@ extern "C" int check_jit_worlds(int argc, char **argv)
         list_image();
     else if (strcmp(mode, "timings") == 0)
         timings();
+    else if (strncmp(mode, "eh", 2) == 0)
+        return check_jit_eh(argc, argv);
     else {
         worlds();
         stack_overflow(false);

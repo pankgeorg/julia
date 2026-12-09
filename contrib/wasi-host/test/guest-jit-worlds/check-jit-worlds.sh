@@ -53,6 +53,7 @@ passes=(pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces llvm-alloc-op
 printf '%s\0' "${passes[@]}" |
     xargs -0 -P4 -I @ "$sdk/clang++" "${cpp[@]}" -c "$tree/src/@.cpp" -o "$obj/@.o"
 "$sdk/clang++" "${cpp[@]}" -c "$here/worlds.cpp" -o "$obj/worlds.o"
+"$sdk/clang++" "${cpp[@]}" -c "$here/../guest-jit-eh/eh.cpp" -o "$obj/eh.o"
 "$sdk/clang" "${c[@]}" -c "$here/main.c" -o "$obj/main.o"
 
 link+=("-Wl,@$tree/contrib/wasi-link-flags.rsp")
@@ -63,7 +64,7 @@ pass_objects=()
 for pass in "${passes[@]}"; do pass_objects+=("$obj/$pass.o"); done
 # link_fixture IMAGE.o OUTPUT.wasm
 link_fixture() {
-    "$sdk/clang++" "${target[@]}" -o "$2" "$obj/main.o" "$obj/worlds.o" \
+    "$sdk/clang++" "${target[@]}" -o "$2" "$obj/main.o" "$obj/worlds.o" "$obj/eh.o" \
         "$1" "$WASI_JULIA_DESCRIPTOR".{adapters,libs}.o "${pass_objects[@]}" \
         -Wl,--whole-archive "$inputs/usr/lib/libjulia-codegen.a" -Wl,--no-whole-archive \
         "${libs[@]}" "$llvm/lib/"libLLVM*.a -Wl,--export-table -Wl,--growable-table \
@@ -76,13 +77,19 @@ link_fixture "$WASI_JULIA_IMAGE" "$wasm"
 
 # A small image with compiled code (image.jl), written by the seed module's Julia and
 # emitted as its stages are (cli/wasm-image.mk).
-if [[ " ${modes[*]} " == *" image "* ]]; then
+image_modes=" ${modes[*]} "
+if [[ $image_modes == *" image "* || $image_modes == *" eh"* ]]; then
     : "${WASI_JULIA_SEED_MODULE:?Set WASI_JULIA_SEED_MODULE to the seed stage module, for the image mode}"
     : "${WASI_JULIA_SEED_HEAP:?Set WASI_JULIA_SEED_HEAP to the seed stage heap (stage.ji), for the image mode}"
     : "${WASI_JULIA_IMAGE_TOOL:?Set WASI_JULIA_IMAGE_TOOL to the native julia-image, for the image mode}"
     : "${WASI_RUNTIME_LAYOUT:?Set WASI_RUNTIME_LAYOUT to the runtime layout of the IR build, for the image mode}"
     stage=$out/image-stage-$width
     features=+exception-handling,+tail-call
+fi
+# The image is built again only when its program, the seed or the tool changed.
+if [[ -n ${stage:-} && ( ! -f $stage/image.o || $here/image.jl -nt $stage/image.o ||
+      $WASI_JULIA_SEED_MODULE -nt $stage/image.o || $WASI_JULIA_SEED_HEAP -nt $stage/image.o ||
+      $WASI_JULIA_IMAGE_TOOL -nt $stage/image.o ) ]]; then
     rm -rf "$stage"
     mkdir -p "$stage"
     (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
@@ -93,6 +100,8 @@ if [[ " ${modes[*]} " == *" image "* ]]; then
         "wasm$width-unknown-wasip1" generic "$features" 2 0 "$stage/stage.a" "$stage/emitted" object
     "$tree/contrib/link-wasm-image.sh" "$WASI_JULIA_IMAGE_TOOL" "$sdk/wasm-ld" "wasm$width" \
         "$WASI_RUNTIME_LAYOUT" "$stage/emitted/manifest.json" "$stage/image.o"
+fi
+if [[ -n ${stage:-} ]]; then
     link_fixture "$stage/image.o" "$out/worlds-image-$width.wasm"
 fi
 
@@ -105,6 +114,10 @@ for mode in "${modes[@]}"; do
             echo "== $mode, width $width, tier $tier"
             "$node" "${flags[@]}" "$here/host.mjs" "$wasm" stack
         done
+    elif [[ $mode == eh* ]]; then
+        # The exceptions fixture (guest-jit-eh) runs on the image with compiled code.
+        echo "== $mode, width $width"
+        "$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
     elif [[ $mode == image ]]; then
         echo "== $mode, width $width"
         "$node" "${stack[@]}" "$here/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
