@@ -24,6 +24,7 @@ using namespace llvm;
 
 extern "C" void jl_check_runtime_layout(uint64_t expected) JL_NOTSAFEPOINT;
 extern "C" JL_DLLEXPORT const char *jl_wasm_allocation_failure_fatal;
+extern "C" JL_DLLEXPORT uint32_t jl_wasm_interrupts_forced;
 extern "C" JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_NOTSAFEPOINT;
 
 namespace jl_wasm_jit {
@@ -611,9 +612,14 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
     JL_GC_PUSH1(&error);
     // An interrupt is deferred while the compiler is held and taken once it is released,
     // after publication or rollback; an error raised there comes first, and the interrupt
-    // stays pending for the next poll.
+    // stays pending for the next poll. One forced through the deferral is raised then too.
     JL_SIGATOMIC_BEGIN();
+    const uint32_t forced = jl_wasm_interrupts_forced;
     Status status = compile_and_publish(mi, world, entry, stats, &error);
+    // An interrupt forced through the deferral may have been caught by inference's handler,
+    // which fails inference instead of rethrowing: it is raised here.
+    if (!error && jl_wasm_interrupts_forced != forced)
+        error = jl_interrupt_exception;
     if (error) {
         jl_current_task->ptls->defer_signal--;
         jl_throw(error);
