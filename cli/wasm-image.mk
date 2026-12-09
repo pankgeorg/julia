@@ -1,9 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-ifdef wasi_output
 # The runner receives host options, a module and Julia's arguments, from base/.
 WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
-	$(wasi_contrib)/wasi-host/run.mjs
+	$(JULIAHOME)/contrib/wasi-host/run.mjs
+
+ifdef wasi_output
 WASI_IMAGE_RUNNER_FLAGS ?= --reproducible-image
 WASI_IMAGE_FEATURES ?= +exception-handling,+tail-call
 WASI_IMAGE_OPTLEVEL ?= 2
@@ -49,9 +50,9 @@ $2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_st
 		| $2/logs/$(ARCH)
 	$(wasi_stage_run) guest "$2" "$2/logs/$(ARCH)/guest.log" $(wasi_stage_$1_source_dirs) \
 		$(SHELL) -ec $(call shell_escape,exec $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1 \
-		--dir="$$$$WASI_STAGE_SOURCES::$(WASI_IMAGE_ROOT)" $(wasi_stage_$1_mounts) \
-		--dir="$$$$WASI_STAGE_TMP::$(WASI_IMAGE_ROOT)/output" $(wasi_stage_$1_runner_flags) \
-		$(if $4,--dir="$(dir $4)::$(WASI_IMAGE_ROOT)/input") \
+		--image-dir="$$$$WASI_STAGE_SOURCES::$(WASI_IMAGE_ROOT)" $(wasi_stage_$1_mounts) \
+		--image-dir="$$$$WASI_STAGE_TMP::$(WASI_IMAGE_ROOT)/output" $(wasi_stage_$1_runner_flags) \
+		$(if $4,--image-dir="$(dir $4)::$(WASI_IMAGE_ROOT)/input") \
 		$(if $(filter --reproducible-image,$(wasi_stage_$1_runner_flags)),--image-sources="$2/sources.list") "$3" \
 		$(if $4,-J "$(WASI_IMAGE_ROOT)/input/$(notdir $4)") \
 		--compile=min -C "native$(COMMA)$(WASI_IMAGE_FEATURES)" --startup-file=no \
@@ -104,7 +105,7 @@ wasi_stage_0_guest_sources := $(patsubst $(JULIAHOME)/%,$(WASI_IMAGE_SOURCE_ROOT
 	$(filter $(wasi_seed_compiler)/%,$(wasi_stage_0_sources)))
 wasi_stage_0_dependencies := $(build_datarootdir)/julia/Compiler
 wasi_stage_0_source_dirs := "$(JULIAHOME)" "$(wasi_seed_compiler)"
-wasi_stage_0_mounts := --dir="$(build_bindir)::$(WASI_IMAGE_ROOT)/bin" \
+wasi_stage_0_mounts := --image-dir="$(build_bindir)::$(WASI_IMAGE_ROOT)/bin" \
 	--argv0="$(WASI_IMAGE_ROOT)/bin/$(notdir $(wasi_output))"
 wasi_stage_0_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_0_flags := --output-wasm-seed
@@ -169,8 +170,11 @@ check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compil
 	trap 'rm -rf -- "$$dir"' EXIT; \
 	for run in 1 2 3; do \
 		printf 'Building WASI seed %s of 3\n' "$$run"; \
+		runner=$(call shell_escape,$(WASI_RUNNER)); \
+		if [ "$$run" = 3 ]; then runner="$$runner --dir=\"$(BUILDROOT)\""; fi; \
 		$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-seed WASI_MODE=$(JULIA_BUILD_MODE) \
-			WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= "wasi_stage_dir=$$dir/stage"; \
+			WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= "wasi_stage_dir=$$dir/stage" \
+			"WASI_RUNNER=$$runner"; \
 		if [ "$$run" = 1 ]; then \
 			mv "$$dir/stage" "$$dir/first"; \
 		else \

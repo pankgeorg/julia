@@ -369,10 +369,15 @@ out-of-tree build directories to apply these compiler flags to dependencies.
 Keep the SDK, LLVM prefix and compiler options fixed when comparing builds
 from independent roots. The three-run target reuses one compiled runtime
 and stages the sources and candidate outputs in fresh host directories.
+The third run also adds the build directory as a runner preopen.
 
 `WASI_RUNNER` sets the runner command prefix. The recipe appends its
-filesystem mappings and guest environment options. Use
-`WASI_IMAGE_RUNNER_FLAGS` for additional producer options.
+filesystem mappings with `--image-dir` and passes guest environment options.
+The producer mappings take precedence when translating the host working
+directory to a guest path. A caller's `--dir` may include the build directory
+on the host, but mapping any directory to `/julia` or below it is an error
+during image production. Use `WASI_IMAGE_RUNNER_FLAGS` for additional
+producer options.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,
