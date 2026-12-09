@@ -27,8 +27,9 @@ link_fixture() {
     printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$wasm" .wasm)" "$(stat -c %s "$wasm")" \
         "$(gzip -n -6 -c "$wasm" | wc -c)"
 }
-wasm=$out/jit-worlds.wasm
-link_fixture "$out" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$(realpath "$WASI_JULIA_IMAGE")"
+wasm=$out/worlds-$width.wasm
+link_fixture "$out/wasm$width" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$(realpath "$WASI_JULIA_IMAGE")"
+ln -sfn "wasm$width/jit-worlds.wasm" "$wasm"
 
 # A small image with compiled code (image.jl), written by the seed module's Julia and
 # emitted as its stages are (cli/wasm-image.mk).
@@ -47,8 +48,9 @@ if [[ " ${modes[*]} " == *" image "* ]]; then
         --output-unopt-bc "$stage/stage.a" --output-ji "$stage/stage.ji" "$here/image.jl")
     "$WASI_JULIA_IMAGE_TOOL" emit --runtime-layout "$WASI_RUNTIME_LAYOUT" --heap "$stage/stage.ji" \
         "wasm$width-unknown-wasip1" generic "$features" 2 0 "$stage/stage.a" "$stage/emitted" object
-    link_fixture "$out/image" WASI_IMAGE_OBJECTS= WASI_IMAGE_MANIFEST="$stage/emitted/manifest.json" \
+    link_fixture "$out/wasm$width/image" WASI_IMAGE_OBJECTS= WASI_IMAGE_MANIFEST="$stage/emitted/manifest.json" \
         WASI_JULIA_IMAGE="$WASI_JULIA_IMAGE_TOOL"
+    ln -sfn "wasm$width/image/jit-worlds.wasm" "$out/worlds-image-$width.wasm"
 fi
 
 stack=(--stack-size=8192 --wasm-stack-switching-stack-size=8192)
@@ -62,7 +64,7 @@ for mode in "${modes[@]}"; do
         done
     elif [[ $mode == image ]]; then
         echo "== $mode, width $width"
-        "$node" "${stack[@]}" "$here/host.mjs" "$out/image/jit-worlds.wasm" "$mode"
+        "$node" "${stack[@]}" "$here/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
     else
         echo "== $mode, width $width"
         "$node" "${stack[@]}" "$here/host.mjs" "$wasm" "$mode"

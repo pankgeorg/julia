@@ -77,7 +77,7 @@ $(fixture_dir)/obj/t7-two.o: fixture_flags := -DSECOND_MODULE='"third_host"'
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core)): fixture_flags := $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_NO_LLVM
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags = $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL $(if $(wasi_codegen),,-DJL_NO_LLVM)
 $(fixture_dir)/obj/jit-methods.o: fixture_flags += -DCHECK_RUNTIME_CODEGEN
-$(fixture_dir)/obj/jit-baseline.o: fixture_cflags := $(addprefix -I,$(WASI_BASELINE_HEADERS)) $(fixture_cflags)
+$(fixture_dir)/obj/jit-baseline.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
 
 fixture_jit_cxxflags := $(JCPPFLAGS) $(JCXXFLAGS) $(CXXFLAGS) $(JL_CXXFLAGS) \
 	$(addprefix -I,$(BUILDROOT)/src $(wasi_src) $(wasi_src)/support $(wasi_src)/flisp $(build_includedir) $(WASI_LLVM_INCDIR)) \

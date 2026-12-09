@@ -11,12 +11,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 : "${WASI_JIT_OUTPUT:?Set WASI_JIT_OUTPUT to the output directory}"
 node=${WASI_NODE:-node}
 out=$(realpath -m "$WASI_JIT_OUTPUT")
+stage=$out/wasm$width
 host=("$node" --stack-size=8192 --wasm-stack-switching-stack-size=8192 "$here/host.mjs")
 make_fixture=(make -j4 -C "$WASI_JULIA_INPUTS/cli" WASI_FIXTURE_ARCH="wasm$width" WASI_NODE="$node")
 
-"${make_fixture[@]}" WASI_FIXTURE_DIR="$out" wasm-fixture-jit-control
-"${host[@]}" "$out/jit-control.wasm" control retry
-"${host[@]}" "$out/jit-control-fixed.wasm" control exhausted
+"${make_fixture[@]}" WASI_FIXTURE_DIR="$stage" wasm-fixture-jit-control
+ln -sfn "wasm$width/jit-control.wasm" "$out/control-$width.wasm"
+ln -sfn "wasm$width/jit-control-fixed.wasm" "$out/control-fixed-$width.wasm"
+"${host[@]}" "$out/control-$width.wasm" control retry
+"${host[@]}" "$out/control-fixed-$width.wasm" control exhausted
 "$node" "$here/host-shape.mjs" "$width"
 
 if [[ -z ${WASI_JULIA_IMAGE:-} ]]; then
@@ -26,13 +29,15 @@ fi
 : "${WASI_BASELINE_HEADERS:?Set WASI_BASELINE_HEADERS to the baseline Julia source directory}"
 image=$(realpath "$WASI_JULIA_IMAGE")
 image_args=(WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$image")
-"${make_fixture[@]}" WASI_FIXTURE_DIR="$out" wasm-fixture-jit-methods "${image_args[@]}"
+"${make_fixture[@]}" WASI_FIXTURE_DIR="$stage" wasm-fixture-jit-methods "${image_args[@]}"
 lean_make=(make -j4 -C "$WASI_JULIA_LEAN_INPUTS/cli" WASI_FIXTURE_ARCH="wasm$width" WASI_NODE="$node")
-"${lean_make[@]}" WASI_FIXTURE_DIR="$out/lean" wasm-fixture-jit-lean wasm-fixture-jit-baseline \
+"${lean_make[@]}" WASI_FIXTURE_DIR="$stage/lean" wasm-fixture-jit-lean wasm-fixture-jit-baseline \
     WASI_BASELINE_HEADERS="$(realpath "$WASI_BASELINE_HEADERS")" "${image_args[@]}"
-lean=$out/lean/jit-lean.wasm
-compiler=$out/jit-methods.wasm
-cmp "$lean" "$out/lean/jit-baseline.wasm"
+lean=$out/lean-$width.wasm
+compiler=$out/compiler-$width.wasm
+ln -sfn "wasm$width/lean/jit-lean.wasm" "$lean"
+ln -sfn "wasm$width/jit-methods.wasm" "$compiler"
+cmp "$lean" "$stage/lean/jit-baseline.wasm"
 for file in "$lean" "$compiler"; do
     printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$file" .wasm)" "$(stat -c %s "$file")" \
         "$(gzip -n -6 -c "$file" | wc -c)"

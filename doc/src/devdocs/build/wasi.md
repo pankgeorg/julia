@@ -268,6 +268,14 @@ supplies the service that installs generated code. Only C++ test fixtures
 call `jl_wasm_compile_method`. Ordinary Julia dispatch does not use this
 compiler. The browser loader leaves code installation disabled.
 
+The `guest-jit-link/check-jit-link.sh` and
+`guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`
+take the width and use `WASI_JULIA_INPUTS` to locate the configured build.
+The standalone linker controls need the LLVM configuration and both SDK
+widths to produce a wrong-width input. The image fixtures need the
+runtime-codegen configuration and a compatible relocated seed image in
+`WASI_JULIA_IMAGE`. Set `WASI_JIT_OUTPUT` to the fixture output directory.
+
 ## Running Julia
 
 With an installed image, run either the shell launcher (which uses `NODE`
