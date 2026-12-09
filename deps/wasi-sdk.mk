@@ -66,7 +66,8 @@ WASI_SDK_RUNTIMES_CACHE := $(SRCDIR)/tools/wasi-runtimes.cmake
 WASI_SDK_LIBC_BUILD := $(WASI_SDK_BUILDDIR)/libc-build
 WASI_SDK_CXX_BUILD := $(WASI_SDK_BUILDDIR)/cxx-build
 WASI_SDK_CXX_INSTALL := $(WASI_SDK_BUILDDIR)/cxx-install
-WASI_SDK_CXX_FLAGS := $(WASI_EH_FLAGS) -fwasm-exceptions -resource-dir=$(WASI_SDK_STAGE_RESOURCE)
+WASI_SDK_CXX_FLAGS := $(WASI_EH_FLAGS) -fwasm-exceptions -resource-dir=$(WASI_SDK_STAGE_RESOURCE) \
+	-ffile-prefix-map=$(WASI_SDK_RUNTIMES)=.
 
 $(WASI_SDK_BUILDDIR)/build-compiled: $(WASI_LIBC_SOURCE)/source-patched $(WASI_SDK_RUNTIMES)/source-patched \
 		$(SRCDIR)/wasi-sdk.mk $(WASI_SDK_TOOLCHAIN) $(WASI_SDK_BUILTINS_MK) $(WASI_SDK_RUNTIMES_CACHE) \
