@@ -53,7 +53,7 @@ wasi_llvm_deps := $(wildcard $(wasi_llvm))
 endif
 wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
-ifneq ($(filter-out wasm-runtime-layout wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling,$(MAKECMDGOALS)),)
+ifneq ($(filter wasm-command wasm-seed check-wasm-seed wasm-seed-graph check-wasm-seed-graph,$(MAKECMDGOALS)),)
 $(error $(wasi_image_error))
 endif
 endif
