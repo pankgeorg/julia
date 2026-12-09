@@ -108,24 +108,14 @@ The linked module carries the Compiler definitions and can produce the next stag
 `make check-wasm-seed` boots the same seed in a compiler-free command, runs a full
 GC, checks the restored caches and rejects invalid member sets.
 
-`WASI_RUNNER` is the command prefix for running a module and its Julia arguments from
-the source tree's `base` directory. By default it uses `WASI_NODE` with
-`contrib/wasi-host/run.mjs`, 16 MiB engine and JSPI stacks, an identity preopen of `/`,
-and `JULIA_NUM_THREADS=1`. The `/` preopen gives the guest the build user's filesystem
-access. To scope the preopens to the checkout and build directory, pass a runner like
-this, using the same absolute paths as in the build configuration. The third preopen
-maps the Compiler sources at the staged symlink's guest path so the guest can load
-them across the directory boundary.
-
-```sh
-tree=/absolute/path/to/julia
-out=/absolute/path/to/wasm-build
-node=/absolute/path/to/node24
-runner="$node --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
-  '$tree/contrib/wasi-host/run.mjs' --dir='$tree' --dir='$out' \
-  --dir='$tree/Compiler::$out/usr/share/julia/Compiler' --env=JULIA_NUM_THREADS=1"
-make -C "$out" check-wasm-seed WASI_RUNNER="$runner"
-```
+`WASI_RUNNER` is the command prefix for running a module and its Julia arguments.
+By default it uses `WASI_NODE` with
+`contrib/wasi-host/run.mjs` and 16 MiB engine and JSPI stacks. The seed recipe
+passes one Julia thread and explicit preopens for a temporary Base and Compiler
+source tree, the module directory and the candidate output directory. The guest
+sees these at fixed paths and starts in the staged `base` directory.
+The boot fixture uses the same runner with an identity preopen of `/`.
+A custom runner must accept the same host options before the module name.
 
 `WASI_IMAGE_FEATURES` selects features for the guest and host emission. The guest's
 `native` CPU maps to LLVM's `generic` WASI target.

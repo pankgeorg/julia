@@ -42,8 +42,16 @@ def generate(stage, action, log, command):
     generation = Path(tempfile.mkdtemp(prefix=pointer.name + "-", dir=stage))
     try:
         if action == "guest":
-            subprocess.run(command, env={**os.environ, "WASI_STAGE_TMP": str(generation)},
-                           stdout=log, stderr=log, check=True)
+            checkout, compiler, *runner = command
+            # Keep relative bootstrap includes within one preopen.
+            with tempfile.TemporaryDirectory(prefix="sources-", dir=generation) as sources:
+                share = Path(sources) / "share" / "julia"
+                shutil.copytree(Path(checkout) / "base", share / "base")
+                shutil.copytree(compiler, share / "Compiler")
+                shutil.copyfile(Path(checkout) / "VERSION", share / "VERSION")
+                subprocess.run(runner, cwd=share / "base",
+                               env={**os.environ, "WASI_STAGE_SOURCES": sources, "WASI_STAGE_TMP": str(generation)},
+                               stdout=log, stderr=log, check=True)
             if not all((generation / name).stat().st_size for name in ("stage.a", "stage.ji")):
                 raise ValueError("the guest must write a nonempty archive and heap")
             replace_link(pointer, generation.name)
