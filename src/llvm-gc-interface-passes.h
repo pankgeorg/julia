@@ -313,7 +313,8 @@ struct State {
     // The set of values that are kept alive by the callee.
     SmallVector<SmallVector<int, 0>> CalleeRoots;
     // We don't bother doing liveness on Allocas that were not mem2reg'ed.
-    // they just get directly sunk into the root array.
+    // they just get directly sunk into the root array, in insertion order so
+    // that the frame layout does not depend on addresses.
     MapVector<AllocaInst *, unsigned> ArrayAllocas;
     DenseMap<AllocaInst *, AllocaInst *> ShadowAllocas;
     SmallVector<std::pair<StoreInst *, unsigned>, 0> TrackedStores;

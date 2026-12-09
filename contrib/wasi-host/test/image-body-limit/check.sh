@@ -88,14 +88,14 @@ build() {
     # The guest sees one image root, as a staged image's producer does, so
     # that the runner makes its output reproducible.
     python3 "$helper" guest "$dest" "$dest/guest.log" "$tree" "$tree/Compiler" \
-        bash -ec 'exec "$@" --image-dir="$WASI_STAGE_SOURCES::/image" --image-dir="$WASI_STAGE_TMP::/image/output" \
-            --image-dir="'"$here"'::/image/fixture" --image-dir="'"$dest/input"'::/image/input" \
-            --image-dir="'"$seed"'::/image/seed" "$0" \
-            -J /image/seed/stage.ji --compile=min -C "native,'"$features"'" --startup-file=no -O1 -g1 \
-            --compress-sysimage=no --output-unopt-bc /image/output/stage.a --output-ji /image/output/stage.ji -- \
-            /image/fixture/collect.jl /image/input/generated.jl '"$collect" "$seed/julia.wasm" \
         "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 "$tree/contrib/wasi-host/run.mjs" \
-        --reproducible-image --env=JULIA_NUM_THREADS=1
+        --reproducible-image --env=JULIA_NUM_THREADS=1 \
+        --image-dir="@WASI_STAGE_SOURCES@::/image" --image-dir="@WASI_STAGE_OUTPUT@::/image/output" \
+        --image-dir="$here::/image/fixture" --image-dir="$dest/input::/image/input" \
+        --image-dir="$seed::/image/seed" "$seed/julia.wasm" \
+        -J /image/seed/stage.ji --compile=min -C "native,$features" --startup-file=no -O1 -g1 \
+        --compress-sysimage=no --output-unopt-bc /image/output/stage.a --output-ji /image/output/stage.ji -- \
+        /image/fixture/collect.jl /image/input/generated.jl "$collect"
     local start=$SECONDS
     python3 "$helper" emit "$dest" "$dest/emit.log" "$dest/emitter.sh" "$layout" "$arch" "$features" "${OPT:-2}"
     printf 'emit (with any replay of the guest): %s s\n' $((SECONDS - start))

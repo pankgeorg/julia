@@ -36,7 +36,6 @@ def publish_image(stage, generation):
 
 def run_guest(generation, command, log, omissions=""):
     checkout, compiler, *runner = command
-    environment = {**os.environ, "WASI_STAGE_TMP": str(generation)}
     request = generation / "stage.a.omissions"
     if omissions:
         request.write_text(omissions)
@@ -46,9 +45,10 @@ def run_guest(generation, command, log, omissions=""):
         shutil.copytree(Path(checkout) / "base", share / "base")
         shutil.copytree(compiler, share / "Compiler")
         shutil.copyfile(Path(checkout) / "VERSION", share / "VERSION")
-        environment["WASI_STAGE_SOURCES"] = sources
-        subprocess.run(runner, cwd=share / "base", env=environment,
-                       stdout=log, stderr=log, check=True)
+        places = {"@WASI_STAGE_SOURCES@": sources, "@WASI_STAGE_OUTPUT@": str(generation)}
+        for placeholder, path in places.items():
+            runner = [arg.replace(placeholder, path) for arg in runner]
+        subprocess.run(runner, cwd=share / "base", stdout=log, stderr=log, check=True)
     request.unlink(missing_ok=True)
     if not all((generation / name).stat().st_size for name in ("stage.a", "stage.ji")):
         raise ValueError("the guest must write a nonempty archive and heap")
