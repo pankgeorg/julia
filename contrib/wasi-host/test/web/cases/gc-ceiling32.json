@@ -1,0 +1,52 @@
+{
+ "config": {
+  "module": "/w3-32/gc-ceiling.wasm",
+  "args": [
+   "gc-ceiling",
+   "nested-pressure"
+  ],
+  "env": {
+   "PWD": "/base",
+   "HOME": "/"
+  },
+  "dirs": [
+   "/base"
+  ],
+  "files": [
+   {
+    "path": "/base/boot.jl",
+    "url": "/base/boot.jl"
+   },
+   {
+    "path": "/base/optimized_generics.jl",
+    "url": "/base/optimized_generics.jl"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "ceiling full 1 pages=65535",
+   "timeout": 60
+  },
+  {
+   "expect": "ceiling caught StackOverflowError inside OutOfMemoryError handler",
+   "timeout": 60
+  },
+  {
+   "expect": "ceiling caught 1",
+   "timeout": 60
+  },
+  {
+   "expect": "ceiling recovered 1 finalized=4096",
+   "timeout": 60
+  },
+  {
+   "expect": "ceiling recovered 6 finalized=24576",
+   "timeout": 60
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

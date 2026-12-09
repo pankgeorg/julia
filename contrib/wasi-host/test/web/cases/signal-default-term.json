@@ -1,0 +1,26 @@
+{
+ "config": {
+  "module": "/w3-64/signals.wasm",
+  "args": [
+   "signals",
+   "default-term"
+  ],
+  "env": {
+   "PWD": "/tmp",
+   "HOME": "/tmp"
+  },
+  "dirs": [
+   "/tmp"
+  ]
+ },
+ "steps": [
+  {
+   "expect": "ok sending self SIGTERM",
+   "timeout": 60
+  },
+  {
+   "exit": 143,
+   "timeout": 60
+  }
+ ]
+}

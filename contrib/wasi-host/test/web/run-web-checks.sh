@@ -23,6 +23,9 @@
 #   BUNDLE     the tar of INSTALL's share/julia (made if missing)
 #   W3_32, W3_64   directories holding instance.wasm built with the stack and
 #              interrupt checks of compiled code (the w3 fixture), per width
+#   WEB_EXTENDED   set to 1 to run additional file, memory and signal cases.
+#              W3_32 and W3_64 must also contain gc-ceiling.wasm, and W3_64
+#              must contain file-mapping.wasm, file-watch.wasm and signals.wasm.
 #
 # Every server runs as a child this script waits for, records its browser's
 # process group in $WORK/pids, and must leave none of the browser's
@@ -102,6 +105,8 @@ serve() {
   local n=$1 c=$2 where=$3; shift 3
   server "$n" --map=h=../.. --map=bin-cached="$INSTALL/bin" --file=/b/julia-share.tar="$BUNDLE" \
     --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --out="$WORK/$n.out" \
+    --file=/base/boot.jl=../../../../base/boot.jl \
+    --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
     --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
   local rc=$?
   grep -E 'started in|first byte|done:|FAILED|failed|error|exited|left' "$WORK/$n.log" | sed "s/^/  $n: /"
@@ -241,6 +246,15 @@ grep -q '"crossOriginIsolated": true' "$WORK/probe-iso.log" || fail "isolated: c
 grep -E '"atomicsWait"' "$WORK/probe-iso.log" | sed 's/^/  /'
 serve e1-isolated e-1plus1 worker --isolate || fail "e1-isolated: status $?"
 [ "$(cat "$WORK/e1-isolated.out")" = 2 ] || fail "e1-isolated: output"
+
+if [ "${WEB_EXTENDED:-0}" = 1 ]; then
+  echo "== shared file mappings, file watch refusal, memory pressure and signal dispositions"
+  for s in file-mapping file-watch gc-ceiling32 gc-ceiling64 signal-dispositions signal-default-term signal-default-pipe signal-self-int; do
+    for where in $(wheres); do
+      serve "$s-$where" "$s" "$where" --timeout=150 || fail "$s-$where: status $?"
+    done
+  done
+fi
 
 echo "== the harness ends the browser's whole process tree"
 server reap-timeout --map=h=../.. --timeout=8 /h/test/web/hang.html

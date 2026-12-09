@@ -1,0 +1,26 @@
+{
+ "config": {
+  "module": "/w3-64/signals.wasm",
+  "args": [
+   "signals",
+   "default-pipe"
+  ],
+  "env": {
+   "PWD": "/tmp",
+   "HOME": "/tmp"
+  },
+  "dirs": [
+   "/tmp"
+  ]
+ },
+ "steps": [
+  {
+   "expect": "ok writing to a pipe with its read end closed",
+   "timeout": 60
+  },
+  {
+   "exit": 141,
+   "timeout": 60
+  }
+ ]
+}
