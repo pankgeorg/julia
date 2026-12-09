@@ -828,8 +828,12 @@ WASI_RESOURCE_DIR := $(WASI_SYSROOT)/lib/clang-resource
 endif
 WASI_EH_FLAGS := -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
 	-fno-optimize-sibling-calls
+WASI_IMAGE_ROOT := /julia
+WASI_IMAGE_SOURCE_ROOT := $(WASI_IMAGE_ROOT)/share/julia
+WASI_PREFIX_MAP := -ffile-prefix-map=$(JULIAHOME)=$(WASI_IMAGE_SOURCE_ROOT) \
+	-ffile-prefix-map=$(BUILDROOT)=$(WASI_IMAGE_ROOT)/build
 WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
-	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS)
+	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS) $(WASI_PREFIX_MAP)
 ifneq (,$(filter command override,$(origin CC)))
 override CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
 else
