@@ -291,6 +291,8 @@ const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
 void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
 int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
 int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_wasm_ccall_type_matches(const char *signature, const char *call) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_wasm_ccall_check(void *f, const char *call);
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
 #endif
 #if defined(_OS_WASI_)

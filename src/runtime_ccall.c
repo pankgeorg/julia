@@ -888,6 +888,43 @@ static void *jl_interp_ccall_resolve(jl_value_t *target, const char *name, const
 #endif
 }
 
+#ifdef _OS_WASI_
+// Whether a call of the wasm type `call` (wasm_call_type in src/ccall.cpp) is
+// a call of a function of the type `signature` (a descriptor entry): the same
+// letters, or, for a function whose C declaration is unknown ('?'), whose
+// variadic marker is unknown too, the same wasm values.
+JL_DLLEXPORT int jl_wasm_ccall_type_matches(const char *signature, const char *call) JL_NOTSAFEPOINT
+{
+    size_t n = strlen(signature), m = strlen(call);
+    if (strchr(call, '?') != NULL)
+        return 0;
+    if (n == 0 || signature[n - 1] != '?')
+        return strcmp(signature, call) == 0;
+    n--;
+    if (m > 0 && call[m - 1] == '.') {
+        const char ptr = sizeof(void*) == 8 ? 'j' : 'i';
+        return n == m && strncmp(signature, call, m - 1) == 0 && signature[m - 1] == ptr;
+    }
+    return n == m && strncmp(signature, call, n) == 0;
+}
+
+// Called by code compiled at run time before it calls the function pointer `f`
+// with the wasm type `call`: `f` must be a function of a linked library or a
+// callback of that type, since a call of another type traps.
+JL_DLLEXPORT void jl_wasm_ccall_check(void *f, const char *call)
+{
+    if (f == NULL)
+        jl_error("ccall: null function pointer");
+    const char *sig = jl_linked_function_signature(f);
+    if (sig == NULL)
+        sig = jl_ffi_callback_signature(f);
+    if (sig == NULL)
+        jl_errorf("ccall: the function pointer %p is not a function of a linked library or a callback, so the call cannot be checked", f);
+    if (!jl_wasm_ccall_type_matches(sig, call))
+        jl_errorf("ccall: the function pointer %p has the wasm type %s, the call has %s", f, sig, call);
+}
+#endif
+
 // The scratch memory of a call (the wasm values, copies of structs, the result
 // and the variable-argument buffer) is on the stack up to this many bytes, and
 // a rooted Julia object beyond.

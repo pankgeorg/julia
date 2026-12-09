@@ -2229,46 +2229,65 @@ static char wasm_value_letter(const DataLayout &DL, Type *T)
     return 0;
 }
 
+// The wasm type a call of `functype` has, in the letters of the descriptor
+// (static_exports.c): the result, then the parameters, then '.' if it is
+// variadic. A 128-bit integer is passed as two i64 and returned through a
+// pointer before the parameters. Empty if some type has no wasm value type.
+static std::string wasm_call_type(const DataLayout &DL, FunctionType *functype)
+{
+    const char ptr = DL.getPointerSizeInBits(0) == 64 ? 'j' : 'i';
+    Type *rt = functype->getReturnType();
+    std::string want = rt->isIntegerTy(128) ? std::string{'v', ptr} : std::string(1, wasm_value_letter(DL, rt));
+    for (Type *T : functype->params())
+        want += T->isIntegerTy(128) ? std::string("jj") : std::string(1, wasm_value_letter(DL, T));
+    if (functype->isVarArg())
+        want += '.';
+    return want.find('\0') == std::string::npos ? want : std::string();
+}
+
 // wasm checks the type of every call. The code generator runs in a module
 // linked with the runtime and the libraries its code calls, whose descriptor
-// (jl_static_symbol_find) gives each function's wasm type: the letter of the
-// result, then those of the parameters; a final '.' marks a variadic function,
-// whose last wasm parameter is the pointer to its variable arguments, and a
-// final '?' a function whose C declaration was not found at link time.
-// A call whose lowered wasm type is the callee's is emitted as declared. A call
-// whose Julia result is `nothing` (not a value returned through a pointer to
-// the caller's memory) of a callee returning a scalar takes the callee's type
-// and drops the result, as C allows and interpreted ccall does
-// (src/runtime_ccall.c). Any other call is an error where it is made, not a
-// trap. Calls the check does not describe (declared variadic, with an explicit
-// library, or with a type that has no wasm value letter) are emitted as
-// declared.
+// gives each function's wasm type (jl_wasm_ccall_type_matches). A named call is
+// resolved here as it is when it is made (jl_load_and_lookup): a call whose
+// wasm type is the callee's is emitted as declared. A call whose Julia result
+// is `nothing` (not a value returned through a pointer to the caller's memory)
+// of a non-variadic callee returning a scalar takes the callee's type and
+// drops the result, as C allows and interpreted ccall does
+// (src/runtime_ccall.c). A call of another type, or of data, is an error where
+// it is made, not a trap. A name or library not found is left to the lookup,
+// which raises its error when the call is made. A call whose callee is known
+// only when it is made is checked then (emit_wasm_callee_check).
 static FunctionType *wasm_ccall_type(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
                                      FunctionType *functype, bool drops_result, std::string &err)
 {
+    if (symarg.f_name == NULL || (symarg.f_lib_expr != NULL && symarg.f_lib == NULL))
+        return functype;
     jl_static_symbol_info_t info;
-    if (symarg.f_name == NULL || symarg.f_lib_expr != NULL || functype->isVarArg() ||
-        !jl_static_symbol_find(NULL, symarg.f_name, &info) || !info.is_function ||
-        info.signature == NULL)
+    if (symarg.f_lib_expr == NULL) {
+        if (!jl_static_symbol_find(NULL, symarg.f_name, &info))
+            return functype;
+    }
+    else {
+        void *handle = jl_get_library_(symarg.f_lib, 0);
+        if (handle == NULL || !jl_dlsym_info(handle, symarg.f_name, &info))
+            return functype;
+    }
+    if (!info.is_function || info.signature == NULL) {
+        err = std::string("ccall: ") + symarg.f_name + " is data, not a function";
         return functype;
+    }
     const DataLayout &DL = jl_Module->getDataLayout();
-    std::string want(1, wasm_value_letter(DL, functype->getReturnType()));
-    for (Type *T : functype->params())
-        want += wasm_value_letter(DL, T);
-    if (want.find('\0') != std::string::npos)
+    std::string want = wasm_call_type(DL, functype);
+    if (want.empty()) {
+        err = std::string("ccall: the call of ") + symarg.f_name + " has a type with no wasm value type";
         return functype;
-    StringRef desc(info.signature);
-    if (desc.ends_with("?"))
-        desc = desc.drop_back();
-    std::string sig = desc.str();
-    if (!sig.empty() && sig.back() == '.')
-        sig.back() = DL.getPointerSizeInBits(0) == 64 ? 'j' : 'i';
-    if (sig.empty() || sig.find_first_not_of("vijfd") != std::string::npos)
+    }
+    if (jl_wasm_ccall_type_matches(info.signature, want.c_str()))
         return functype;
-    if (sig == want)
-        return functype;
-    if (drops_result && want[0] == 'v' && StringRef("ijfd").contains(sig[0]) &&
-        StringRef(sig).drop_front() == StringRef(want).drop_front()) {
+    StringRef sig(info.signature);
+    if (drops_result && want[0] == 'v' && !functype->isVarArg() && sig.size() > 1 &&
+        StringRef("ijfd").contains(sig[0]) && sig.back() != '.' &&
+        jl_wasm_ccall_type_matches(("v" + sig.drop_front()).str().c_str(), want.c_str())) {
         LLVMContext &C = ctx.builder.getContext();
         Type *rt = sig[0] == 'i' ? Type::getInt32Ty(C) : sig[0] == 'j' ? Type::getInt64Ty(C) :
                    sig[0] == 'f' ? Type::getFloatTy(C) : Type::getDoubleTy(C);
@@ -2277,6 +2296,30 @@ static FunctionType *wasm_ccall_type(jl_codectx_t &ctx, const native_sym_arg_t &
     err = std::string("ccall: ") + symarg.f_name + " has the wasm type " + info.signature +
           ", the call has " + want;
     return functype;
+}
+
+// Before a call of a function pointer, checks once per new pointer that the
+// callee has the call's wasm type (jl_wasm_ccall_check raises the error).
+static void emit_wasm_callee_check(jl_codectx_t &ctx, Value *callee, FunctionType *functype)
+{
+    std::string want = wasm_call_type(jl_Module->getDataLayout(), functype);
+    if (want.empty())
+        want = "?";
+    LLVMContext &C = ctx.builder.getContext();
+    Type *T = getPointerTy(C);
+    auto *checked = new GlobalVariable(*jl_Module, T, false, GlobalVariable::InternalLinkage,
+                                       Constant::getNullValue(T), "ccall_checked");
+    Value *last = ctx.builder.CreateAlignedLoad(T, checked, Align(sizeof(void*)));
+    BasicBlock *check = BasicBlock::Create(C, "ccall_check", ctx.f);
+    BasicBlock *done = BasicBlock::Create(C, "ccall_checked", ctx.f);
+    ctx.builder.CreateCondBr(ctx.builder.CreateICmpEQ(callee, last), done, check);
+    ctx.builder.SetInsertPoint(check);
+    FunctionCallee f = jl_Module->getOrInsertFunction("jl_wasm_ccall_check",
+        FunctionType::get(getVoidTy(C), {T, T}, false));
+    ctx.builder.CreateCall(f, {callee, stringConstPtr(ctx.emission_context, ctx.builder, want)});
+    ctx.builder.CreateAlignedStore(callee, checked, Align(sizeof(void*)));
+    ctx.builder.CreateBr(done);
+    ctx.builder.SetInsertPoint(done);
 }
 #endif
 
@@ -2464,6 +2507,11 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         else
             llvmf = emit_plt(ctx, functype, attributes, cc, symarg);
     }
+#ifdef _OS_WASI_
+    if (!llvmcall && ctx.emission_context.TargetTriple.isWasm() &&
+        (symarg.jl_ptr != NULL || symarg.f_name == NULL || (symarg.f_lib_expr != NULL && symarg.f_lib == NULL)))
+        emit_wasm_callee_check(ctx, llvmf, functype);
+#endif
 
     // Potentially we could add gc_uses to `gc-transition`, instead of emitting them separately as jl_roots
     SmallVector<OperandBundleDef, 2> bundles;
