@@ -830,31 +830,28 @@ void compiler_stack_overrun()
     require(false, "an overrun of the compiler's stack did not trap");
 }
 
-// An interrupt is forced through a deferral when it follows others closely (signal-handling.c,
-// jl_check_force_sigint). Four are raised and caught just before the request; one more,
-// pending when it starts, is taken at the request's first poll and forced through its
-// deferral. The request raises it whether inference's handler caught it or not, and the
-// compiler is usable next. No host can interrupt during a request: the guest does not yield to it while
-// signals are deferred (signals-wasi.c).
+// An interrupt is forced through a deferral when it follows others that are still deferred
+// (signal-handling.c, jl_check_force_sigint; raising one starts the count again). Four are
+// taken and deferred under a deferral held around the request, as interrupts arriving in
+// quick succession while the compiler runs are; one more, pending when the request starts,
+// is taken at its first poll and forced. The request raises it whether inference's handler
+// caught it or not, and the compiler is usable next. No host can interrupt during a request:
+// the guest does not yield to it while signals are deferred (signals-wasi.c).
 void forced_interrupt()
 {
     load();
     jl_method_instance_t *mi = specialization("Tuple{typeof(rt_loop), Int}");
     JL_GC_PUSH1(&mi);
+    jl_ptls_t ptls = jl_current_task->ptls;
+    JL_SIGATOMIC_BEGIN();
     for (int i = 0; i < 4; ++i) {
-        jl_value_t *raised = nullptr;
         jl_wasm_interrupt();
-        JL_TRY {
-            jl_wasm_safepoint_poll(jl_current_task->ptls);
-        }
-        JL_CATCH {
-            raised = jl_current_exception(jl_current_task);
-        }
-        require(raised == jl_interrupt_exception, "an interrupt before the request was not raised");
+        jl_wasm_safepoint_poll(ptls);
     }
     uint32_t forced = jl_wasm_interrupts_forced;
     jl_wasm_interrupt();
     Outcome o = attempt("rt_loop", mi);
+    JL_SIGATOMIC_END();
     printf("  rt_loop: %s, %u interrupts forced\n", status_message(o.compiled.status),
            jl_wasm_interrupts_forced - forced);
     require(jl_wasm_interrupts_forced != forced, "no interrupt was forced");
@@ -864,7 +861,7 @@ void forced_interrupt()
         require_unpublished("rt_loop", mi);
     compile("cf_after");
     expect("cf_after(4)", 44);
-    printf("forced interrupt during inference: raised by the request, the compiler usable next\n");
+    printf("forced interrupt during a request: raised by the request, the compiler usable next\n");
 }
 }
 
