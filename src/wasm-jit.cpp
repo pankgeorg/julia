@@ -14,6 +14,7 @@
 #include "llvm/Target/TargetMachine.h"
 
 #include <cstdlib>
+#include <string>
 
 using namespace llvm;
 
@@ -423,12 +424,16 @@ void end_shadowing(jl_code_instance_t *ci)
 
 // JULIA_WASM_COMPILE_ALL: "1" for every method, or the name of the one module whose
 // methods are compiled on their first call.
+// The value is read once, on the first eligible call.
 bool compile_on_first_call(jl_method_t *m)
 {
-    static const char *const value = getenv("JULIA_WASM_COMPILE_ALL");
-    if (value == nullptr || *value == 0)
+    static const std::string value = [] {
+        const char *v = getenv("JULIA_WASM_COMPILE_ALL");
+        return std::string(v ? v : "");
+    }();
+    if (value.empty())
         return false;
-    return strcmp(value, "1") == 0 || strcmp(value, jl_symbol_name(m->module->name)) == 0;
+    return value == "1" || value == jl_symbol_name(m->module->name);
 }
 }
 
