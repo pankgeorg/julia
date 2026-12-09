@@ -11,15 +11,19 @@ extern "C" {
 #endif
 
 // When the run-time compiler (wasm-jit.cpp) is asked for code, by the compile setting that
-// applies to a method (--compile, or its module's @compiler_options):
+// applies to a method (--compile, or its module's own no or min, which --compile=no
+// overrides):
 //   no:  never;
-//   min: only for a body the interpreter cannot run;
+//   min: only for a body the interpreter cannot run (llvmcall), and on an explicit request
+//        for code (jl_compile_codeinst);
 //   yes: once the interpreter has entered the method `threshold` times, or on its first call
 //        when its body asks to be compiled or has a backward branch (in a method the image
 //        did not bring, by default);
 //   all: on its first call.
-// Top-level code is interpreted under every setting. The fields are read at each decision;
-// the environment variables named set them when the first decision is made.
+// Never while an image is being produced. Top-level code, opaque closures and a method's
+// unspecialized template are interpreted under every setting (a template whose body the
+// interpreter cannot run leads to a request for its specialization). The fields are read at
+// each decision; the environment variables named set them when the first decision is made.
 typedef struct {
     uint32_t threshold;          // JULIA_WASM_TIER_THRESHOLD (30); 0 acts as 1
     uint32_t eager_loops;        // JULIA_WASM_TIER_LOOPS (1): 0 none, 1 methods not in the image, 2 all
@@ -28,11 +32,13 @@ typedef struct {
     uint32_t budget_share;       // JULIA_WASM_TIER_BUDGET_SHARE (50): under yes, requests stop while the time spent
                                  // in requests exceeds the first plus this percentage of the time since the first
                                  // decision, and resume when it no longer does
-    uint32_t retries;            // JULIA_WASM_TIER_RETRIES (3): requests after transient failures, per method
+    uint32_t retries;            // JULIA_WASM_TIER_RETRIES (3, at most 16): requests after transient failures,
+                                 // per method
     uint32_t min_stack;          // JULIA_WASM_TIER_MIN_STACK (32768): under yes, a request waits for this much
                                  // stack above the limit
-    uint32_t in_requests;        // JULIA_WASM_TIER_IN_REQUESTS (0): count code run during a request, and compile
-                                 // what crossed the threshold there once the request is done
+    uint32_t max_counters;       // JULIA_WASM_TIER_MAX_COUNTERS (16384): code counted at once; when full, the
+                                 // counters of code dispatch no longer chooses are dropped, then those that
+                                 // only count, and code is not counted while it stays full
     uint32_t trace;              // JULIA_WASM_TIER_TRACE (0): one line per request on stderr
 } jl_wasm_tier_config_t;
 
@@ -41,15 +47,19 @@ enum {
     JL_WASM_TIER_LOOP,          // first call of a body with a backward branch or a force-compile marker
     JL_WASM_TIER_REQUIRED,      // a body the interpreter cannot run, or an explicit request (precompile)
     JL_WASM_TIER_FORCE,         // first call under `all`
-    JL_WASM_TIER_QUEUED,        // crossed the threshold during a request (in_requests)
     JL_WASM_TIER_REASONS
 };
 
 typedef struct {
     uint64_t entries;           // interpreter entries counted
     uint64_t suppressed;        // interpreter entries during a request or inference, not counted
-    uint64_t templates;         // interpreter entries of a method's unspecialized template, not counted
-    uint64_t counters;          // code instances with a counter
+    uint64_t templates;         // interpreter entries not counted: of a method's unspecialized template, or
+                                // under min of inferred code the interpreter can run
+    uint64_t counters;          // counters made
+    uint64_t live;              // counters held now
+    uint64_t sweeps;            // times the table was full
+    uint64_t swept;             // counters dropped from it
+    uint64_t uncounted;         // first entries not counted: the table was full of counters worth keeping
     uint64_t requests;          // requests made
     uint64_t promotions;        // requests that left the method with code
     uint64_t reasons[JL_WASM_TIER_REASONS];
@@ -61,12 +71,13 @@ typedef struct {
     uint64_t deferred_stack;    // requests put off: less than min_stack left
     uint64_t promoted_calls;    // entries that ran the promoted code instead of the interpreter
     uint64_t reset;             // promoted entries counted again: their compiled code was invalidated
+    uint64_t caught;            // exceptions raised by a request or its preparation, not raised by the hooks
     uint64_t request_ns;        // time in requests
     uint64_t max_request_ns;
     int32_t disabled;           // the result that stopped all requests in this process, or 0
 } jl_wasm_tier_stats_t;
 
-// A counter's state, as jl_wasm_tier_counter reports it.
+// A counter's state, as jl_wasm_tier_counter reports it; UNCOUNTED is a template's.
 enum { JL_WASM_TIER_COUNTING, JL_WASM_TIER_PROMOTED, JL_WASM_TIER_NEVER, JL_WASM_TIER_UNCOUNTED, JL_WASM_TIER_ABSENT };
 
 typedef struct {
@@ -82,13 +93,14 @@ extern JL_DLLEXPORT jl_wasm_tier_stats_t jl_wasm_tier_stats;
 JL_DLLEXPORT jl_wasm_tier_counter_t jl_wasm_tier_counter(jl_value_t *code) JL_NOTSAFEPOINT;
 
 // The interpreter's entry (interpreter.c): the code to run for this call instead of
-// interpreting `ci`, or NULL.
+// interpreting `ci`, or NULL. Raises nothing, and keeps errno.
 JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl_value_t **args, uint32_t nargs,
                                                     jl_code_instance_t *ci) JL_CANSAFEPOINT;
 // Dispatch's first call of a method (gf.c): whether a method under `option` starts in the
 // interpreter rather than being inferred and compiled.
 JL_DLLEXPORT int jl_wasm_tier_interprets_first(int option) JL_NOTSAFEPOINT;
-// jl_compile_codeinst (wasm-jit.cpp): compiles `ci` if the policy asks for it.
+// jl_compile_codeinst (wasm-jit.cpp): compiles `ci` if the policy asks for it, for the
+// calling task's world when `ci` is valid there. Raises nothing.
 int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 
 #ifdef __cplusplus

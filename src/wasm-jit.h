@@ -30,6 +30,7 @@ struct CompileStats {
     unsigned direct_calls = 0;      // calls bound to code this compiler installed
     unsigned image_calls = 0;       // calls bound to entries the image published
     unsigned trampolines = 0;       // calls made through jl_invoke
+    bool task_stack = false;        // the task's stack ran out (StackOverflowError) before code generation
     LinkStats link;
 };
 

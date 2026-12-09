@@ -596,6 +596,7 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
         jl_set_stack_limit(ct->ptls, ct);
         jl_value_t *e = jl_current_exception(ct);
         status = e == jl_memory_exception ? Status::OutOfMemory : Status::Unsupported;
+        stats->task_stack = e == jl_stackovf_exception;
         // An interrupt forced through the deferral fails the request and is raised after it.
         if (e == jl_interrupt_exception)
             *error = e;
