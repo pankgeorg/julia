@@ -1,5 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -33,6 +34,57 @@ def publish_image(stage, generation):
     replace_link(current, generation.name)
 
 
+def run_guest(generation, command, log, omissions=""):
+    checkout, compiler, *runner = command
+    request = generation / "stage.a.omissions"
+    if omissions:
+        request.write_text(omissions)
+    # Keep relative bootstrap includes within one preopen.
+    with tempfile.TemporaryDirectory(prefix="sources-", dir=generation) as sources:
+        share = Path(sources) / "share" / "julia"
+        shutil.copytree(Path(checkout) / "base", share / "base")
+        shutil.copytree(compiler, share / "Compiler")
+        shutil.copyfile(Path(checkout) / "VERSION", share / "VERSION")
+        places = {"@WASI_STAGE_SOURCES@": sources, "@WASI_STAGE_OUTPUT@": str(generation)}
+        for placeholder, path in places.items():
+            runner = [arg.replace(placeholder, path) for arg in runner]
+        subprocess.run(runner, cwd=share / "base", stdout=log, stderr=log, check=True)
+    request.unlink(missing_ok=True)
+    if not all((generation / name).stat().st_size for name in ("stage.a", "stage.ji")):
+        raise ValueError("the guest must write a nonempty archive and heap")
+
+
+def emit_with_body_limit(stage, generation, command, log):
+    tool, layout, arch, features, optlevel = command
+    archive, heap = (generation / name for name in ("stage.a", "stage.ji"))
+    report = generation / "oversized.json"
+    approved = generation / "omissions.json"
+    # Functions the emitter cannot bring within the engines' limit, all of one
+    # emission, are left without code by one run of the producer.
+    for replay in (False, True):
+        report.unlink(missing_ok=True)
+        args = [tool, "emit", "--runtime-layout", layout, "--heap", heap, "--oversize-report", report]
+        if replay:
+            args += ["--oversize-omissions", approved]
+        result = subprocess.run([*args, arch + "-unknown-wasip1", "generic", features, optlevel,
+                                 "0", archive, generation / "emitted", "object"], stdout=log, stderr=log)
+        if result.returncode != 3:
+            result.check_returncode()
+            approved.unlink(missing_ok=True)
+            return
+        oversized = json.loads(report.read_text())
+        if replay or not oversized:
+            listed = "; ".join(f"{e['symbol']} ({e['size']} bytes, {e['final_size']} after {','.join(e['tried']) or 'nothing'})"
+                               for e in oversized)
+            raise ValueError("functions over the engines' limit after the producer left methods without code: "
+                             + (listed or "none reported"))
+        approved.write_text(json.dumps(sorted(oversized, key=lambda e: e["symbol"])))
+        replay_command = json.loads((stage / ".guest" / "replay.json").read_text())
+        archive.unlink()
+        heap.unlink()
+        run_guest(generation, replay_command, log, "".join(e["symbol"] + "\n" for e in oversized))
+
+
 def generate(stage, action, log, command):
     pointer = stage / (".guest" if action == "guest" else ".image")
     for old in stage.glob(pointer.name + "-*"):
@@ -42,28 +94,15 @@ def generate(stage, action, log, command):
     generation = Path(tempfile.mkdtemp(prefix=pointer.name + "-", dir=stage))
     try:
         if action == "guest":
-            checkout, compiler, *runner = command
-            # Keep relative bootstrap includes within one preopen.
-            with tempfile.TemporaryDirectory(prefix="sources-", dir=generation) as sources:
-                share = Path(sources) / "share" / "julia"
-                shutil.copytree(Path(checkout) / "base", share / "base")
-                shutil.copytree(compiler, share / "Compiler")
-                shutil.copyfile(Path(checkout) / "VERSION", share / "VERSION")
-                subprocess.run(runner, cwd=share / "base",
-                               env={**os.environ, "WASI_STAGE_SOURCES": sources, "WASI_STAGE_TMP": str(generation)},
-                               stdout=log, stderr=log, check=True)
-            if not all((generation / name).stat().st_size for name in ("stage.a", "stage.ji")):
-                raise ValueError("the guest must write a nonempty archive and heap")
+            run_guest(generation, command, log)
+            (generation / "replay.json").write_text(json.dumps(command))
             replace_link(pointer, generation.name)
         else:
-            tool, layout, arch, features, optlevel = command
+            tool, layout, arch, *_ = command
             for name in ("stage.a", "stage.ji"):
                 os.link(stage / ".guest" / name, generation / name)
             emitted = generation / "emitted"
-            subprocess.run([tool, "emit", "--runtime-layout", layout, "--heap", generation / "stage.ji",
-                            arch + "-unknown-wasip1", "generic", features, optlevel, "0",
-                            generation / "stage.a", emitted, "object"],
-                           stdout=log, stderr=log, check=True)
+            emit_with_body_limit(stage, generation, command, log)
             members = subprocess.check_output([tool, "verify", emitted / "manifest.json", arch, layout],
                                               stderr=log, text=True)
             if not members or sorted(members.splitlines()) != sorted(p.name for p in emitted.glob("*.o")):

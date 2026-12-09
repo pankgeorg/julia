@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include "llvm-version.h"
+#include "wasm-limits.h"
 
 #include <llvm/ADT/StringMap.h>
 #include <llvm/IR/IRBuilder.h>
@@ -34,7 +35,11 @@ using namespace llvm;
 // frames that lead to F without checking take: a chain of functions of the
 // same object without a record that call it (jlcall wrappers, adapters), or,
 // if the runtime may hold its address, jl_fptr_args or jl_fptr_sparam
-// (JL_WASM_ENTRY_ENGINE). The two constants bound those runtime functions'
+// (JL_WASM_ENTRY_ENGINE). A helper the code of a function was moved into
+// (jl_wasm_part_md) has no record, so the engine frames of the helpers F calls,
+// down any chain of them, with the dispatch they may call, are counted in F's
+// record in place of F's own dispatch when they take more: a cycle through a
+// helper passes through F. The two constants bound those runtime functions'
 // engine frames by the same estimate. Runtime functions that call back into
 // Julia by any other path meter their own frames and the dispatch they make
 // (JL_WASM_ENGINE_FRAME in julia_internal.h).
@@ -391,7 +396,8 @@ static void wasm_frame_shape_rest(const object::WasmObjectFile &obj, const wasm:
 // bound above, judging from M compiled to an object, which is left in `obj`.
 Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
                        function_ref<Error(Module &, SmallVectorImpl<char> &)> emit,
-                       WasmEngineSteps *steps)
+                       WasmEngineSteps *steps,
+                       function_ref<bool(Module &, const object::WasmObjectFile &)> adjust)
 {
     StringMap<AllocaInst*> records;
     for (auto &F : M) {
@@ -421,6 +427,9 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
         auto *wobj = dyn_cast<object::WasmObjectFile>(bin->get());
         if (!wobj)
             return createStringError(inconvertibleErrorCode(), "not a wasm object");
+        // Records are sized from the object of a module that `adjust` leaves as it is.
+        if (adjust && adjust(M, *wobj))
+            continue;
         SmallVector<uint32_t, 0> func_sigs;
         SmallVector<bool, 0> calls_runtime;
         uint32_t nglobals = 0, sp_global = UINT32_MAX;
@@ -453,6 +462,7 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
         SmallVector<uint64_t, 0> engine(fns.size(), 0);
         SmallVector<AllocaInst*, 0> rec(fns.size(), nullptr);
         SmallVector<bool, 0> skip(fns.size(), false);
+        SmallVector<bool, 0> part(fns.size(), false);
         for (size_t i = 0; i < fns.size(); i++) {
             if (step_ctor && fns[i].SymbolName == step_ctor->getName()) {
                 skip[i] = true;
@@ -469,6 +479,8 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
             auto it = records.find(fns[i].SymbolName);
             if (it != records.end())
                 rec[i] = it->second;
+            Function *G = M.getFunction(fns[i].SymbolName);
+            part[i] = G && G->getMetadata(jl_wasm_part_md);
         }
         // The callers without a record of each function in this object.
         SmallVector<SmallVector<uint32_t, 2>, 0> plain_callers(fns.size());
@@ -524,14 +536,35 @@ Error size_wasm_frames(Module &M, SmallVectorImpl<char> &obj,
             if (dispatch)
                 step_out = std::max(step_out, s + JL_WASM_DISPATCH_ENGINE);
         }
+        auto dispatches = [&](size_t i) {
+            bool dispatch = shapes[i].indirect;
+            for (uint32_t c : shapes[i].callees)
+                dispatch |= c < nimported && calls_runtime[c];
+            return dispatch;
+        };
+        // down(F): the most engine stack the helpers F calls take, down any
+        // chain of them, with the dispatch each may call.
+        SmallVector<uint64_t, 0> down(fns.size(), 0);
+        SmallVector<uint8_t, 0> down_state(fns.size(), 0);
+        std::function<uint64_t(size_t)> down_of = [&](size_t i) -> uint64_t {
+            if (down_state[i])
+                return down[i];
+            down_state[i] = 1;
+            uint64_t d = 0;
+            for (uint32_t c : shapes[i].callees) {
+                if (c < nimported || !part[c - nimported])
+                    continue;
+                size_t j = c - nimported;
+                d = std::max(d, engine[j] + (dispatches(j) ? JL_WASM_DISPATCH_ENGINE : 0) + down_of(j));
+            }
+            return down[i] = d;
+        };
         bool grown = false;
         for (size_t i = 0; i < fns.size(); i++) {
             if (!rec[i])
                 continue;
-            bool dispatch = shapes[i].indirect;
-            for (uint32_t c : shapes[i].callees)
-                dispatch |= c < nimported && calls_runtime[c];
-            uint64_t need = engine[i] + (dispatch ? JL_WASM_DISPATCH_ENGINE : 0) + entry[i];
+            uint64_t below = std::max<uint64_t>(dispatches(i) ? JL_WASM_DISPATCH_ENGINE : 0, down_of(i));
+            uint64_t need = engine[i] + below + entry[i];
             AllocaInst *AI = rec[i];
             uint64_t size = DL.getTypeAllocSize(AI->getAllocatedType()).getFixedValue();
             // The record lies in the linear frame: the frame is at least its
