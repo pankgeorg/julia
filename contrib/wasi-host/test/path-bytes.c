@@ -14,7 +14,8 @@ int main(int argc, char **argv)
 {
     const char name[] = "\xba\xdd";
     const char renamed[] = "moved-\xba\xdd";
-    const char link[] = "link-\xba\xdd";
+    const char symlink_name[] = "link-\xba\xdd";
+    const char hardlink_name[] = "hardlink-\xba\xdd";
     const char directory[] = "dir-\xba\xdd-XXXXXX";
     assert(argc == 2 && chdir(argv[1]) == 0);
     int fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -36,24 +37,33 @@ int main(int argc, char **argv)
 
     struct stat st;
     assert(stat(name, &st) == 0 && st.st_size == 1);
-    assert(symlink(name, link) == 0);
+    assert(symlink(name, symlink_name) == 0);
     char target[16];
-    assert(readlink(link, target, sizeof(target)) == sizeof(name) - 1);
+    assert(readlink(symlink_name, target, sizeof(target)) == sizeof(name) - 1);
     assert(!memcmp(target, name, sizeof(name) - 1));
-    assert(stat(link, &st) == 0 && st.st_size == 1);
-    assert(unlink(link) == 0);
+    assert(stat(symlink_name, &st) == 0 && st.st_size == 1);
+    uv_fs_t req;
+    assert(uv_fs_realpath(NULL, &req, symlink_name, NULL) == 0);
+    const char *filename = strrchr(req.ptr, '/');
+    assert(filename && !strcmp(filename + 1, name));
+    uv_fs_req_cleanup(&req);
+    assert(unlink(symlink_name) == 0);
+
+    ino_t ino = st.st_ino;
+    assert(link(name, hardlink_name) == 0);
+    assert(stat(hardlink_name, &st) == 0 && st.st_ino == ino && st.st_nlink == 2);
+    assert(unlink(hardlink_name) == 0);
 
     assert(rename(name, renamed) == 0);
     assert(stat(name, &st) != 0);
     assert(stat(renamed, &st) == 0 && st.st_size == 1);
     assert(unlink(renamed) == 0);
 
-    uv_fs_t req;
     assert(uv_fs_mkdtemp(NULL, &req, directory, NULL) == 0);
     assert(!memcmp(req.path, directory, sizeof(directory) - 7));
     assert(stat(req.path, &st) == 0 && S_ISDIR(st.st_mode));
     assert(rmdir(req.path) == 0);
     uv_fs_req_cleanup(&req);
-    puts("open, readdir, stat, symlink, readlink, rename, unlink, mkdtemp passed");
+    puts("open, readdir, stat, symlink, readlink, realpath, hard link, rename, unlink, mkdtemp passed");
     return 0;
 }

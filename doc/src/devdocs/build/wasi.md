@@ -321,7 +321,10 @@ Guest file names and symbolic link targets retain their bytes. Managed
 child instances also receive argument and environment bytes. On Linux,
 child processes can start in directories with arbitrary path bytes.
 Native processes launched through Node require UTF-8 executable names,
-arguments and environment entries.
+arguments and environment entries. Unix socket paths and recursive watch
+roots also require UTF-8. Node can omit recursive events for names that
+are not UTF-8. A recursive event delivered without a filename reports a
+filename encoding error.
 
 For a browser, serve the module and `contrib/wasi-host/` over HTTP with
 `application/wasm` for the module. Use a browser with the same WebAssembly

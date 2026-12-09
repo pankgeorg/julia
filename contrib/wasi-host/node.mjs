@@ -1546,7 +1546,11 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         const name = recursive ? nativeText(path) : pathBuffer(path);
         if (name === null) return -E.ILSEQ;
         const w = fs.watch(name, { recursive, persistent: true, encoding: 'buffer' }, (type, name) => {
-          cb(0, type === 'rename' ? 1 : 2, name ? u8of(name) : null);
+          if (recursive && !name?.length) cb(-E.ILSEQ, 0, null);
+          else {
+            const bytes = typeof name === 'string' ? Buffer.from(name) : name;
+            cb(0, type === 'rename' ? 1 : 2, bytes ? u8of(bytes) : null);
+          }
         });
         w.on('error', (e) => cb(-errnoOf(e), 0, null));
         return w;

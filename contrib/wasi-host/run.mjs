@@ -240,15 +240,19 @@ async function main(argv) {
     else if (a.startsWith('--dir=')) {
       const [dir, guest] = a.slice('--dir='.length).split('::');
       let host;
-      try { host = realpathSync(dir); } catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
-      preopens.push({ host, guest: guest ?? dir });
+      try { host = realpathSync.native(dir, { encoding: 'buffer' }); }
+      catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
+      const text = host.toString();
+      const childPath = host.equals(Buffer.from(text)) ? text :
+        dir.startsWith('/') ? dir : `${process.cwd()}/${dir}`;
+      preopens.push({ host, guest: guest ?? dir, childPath });
     } else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
   if (!file) { process.stderr.write(USAGE); return 2; }
   const trusted = preopens.length === 0;
-  if (trusted) preopens.push({ host: '/', guest: '/' });
+  if (trusted) preopens.push({ host: Buffer.from('/'), guest: '/' });
   if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }
   const env = trusted || hostEnv ? { ...process.env } : {};
   for (const v of vars) {
@@ -258,7 +262,7 @@ async function main(argv) {
   }
   delete env.PWD;
   const mapped = preopens.map(({ host, guest }) => ({
-    host: byteString(realpathSync.native(host, { encoding: 'buffer' })), guest: byteText(guest),
+    host: byteString(host), guest: byteText(guest),
   }));
   const pwd = guestPath(mapped, byteString(realpathSync.native('.', { encoding: 'buffer' })));
   let guestEnv = control === null ? null : control.env.filter((s) => !s.startsWith('PWD='));
@@ -304,7 +308,7 @@ async function main(argv) {
     const command = argv0 ?? file;
     const childOptions = [`--argv0=${command}`];
     if (signalExitGrace !== SIGNAL_EXIT_GRACE) childOptions.push(`--signal-exit-grace-ms=${signalExitGrace}`);
-    if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
+    if (!trusted) for (const { childPath, guest } of preopens) childOptions.push(`--dir=${childPath}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
     if (moduleName !== null) childOptions.push(`--module-name=${moduleName}`);
