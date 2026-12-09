@@ -7764,8 +7764,27 @@ static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
     Type *T_ptr = ctx.builder.getPtrTy();
     ctx.wasm_frame_prev = ctx.builder.CreateAlignedLoad(T_ptr, ctx.pgcstack, align, "wasm_frame_prev");
     ctx.builder.CreateAlignedStore(ctx.wasm_frame_prev, slot(2), align);
-    ctx.builder.CreateAlignedStore(literal_pointer_val(ctx, (jl_value_t*)ci), slot(3), align);
+    Value *code = literal_pointer_val(ctx, (jl_value_t*)ci);
+    ctx.builder.CreateAlignedStore(code, slot(3), align);
     ctx.builder.CreateAlignedStore(slot(1), ctx.pgcstack, align);
+    // How to build the record again where the optimizer removes it
+    // (wasm-loop-poll.cpp): where the CodeInstance is found, and the frame's kind.
+    LLVMContext &C = ctx.builder.getContext();
+    Metadata *ref = nullptr;
+    const char *how = nullptr;
+    auto *load = dyn_cast<LoadInst>(code);
+    if (load && isa<GlobalVariable>(load->getPointerOperand())) {
+        ref = ValueAsMetadata::get(load->getPointerOperand());
+        how = "load";
+    }
+    else if (auto *constant = dyn_cast<Constant>(code)) {
+        ref = ValueAsMetadata::get(constant);
+        how = "value";
+    }
+    if (ref)
+        ctx.f->setMetadata("julia.wasm_frame_record",
+                           MDNode::get(C, {ref, MDString::get(C, how),
+                                           ConstantAsMetadata::get(ConstantInt::get(T_size, (1 << 2) | JL_GCFRAME_INTERP))}));
 }
 
 static void emit_wasm_frame_pc(jl_codectx_t &ctx, size_t pc)
@@ -7794,32 +7813,6 @@ static void finish_wasm_frame_record(jl_codectx_t &ctx)
     IRBuilder<> b(&entry, entry.getFirstNonPHIOrDbgOrAlloca());
     FunctionCallee check = M->getOrInsertFunction("jl_wasm_stack_check", FunctionType::get(b.getVoidTy(), false));
     b.CreateCall(check);
-}
-
-// Compiled loops count down a budget at each backward branch and poll the
-// runtime when it runs out, as the interpreter does at each backward jump:
-// the runtime takes interrupts there and lets the host run (signals-wasi.c).
-static void emit_wasm_loop_poll(jl_codectx_t &ctx)
-{
-    Module *M = ctx.f->getParent();
-    LLVMContext &C = M->getContext();
-    Type *T_int32 = ctx.builder.getInt32Ty();
-    auto *budget_gv = M->getOrInsertGlobal("jl_wasm_loop_budget", T_int32);
-    Value *left = ctx.builder.CreateAlignedLoad(T_int32, budget_gv, Align(4), "loop_budget");
-    left = ctx.builder.CreateSub(left, ConstantInt::get(T_int32, 1));
-    ctx.builder.CreateAlignedStore(left, budget_gv, Align(4));
-    Value *out = ctx.builder.CreateICmpSLT(left, ConstantInt::get(T_int32, 0));
-    BasicBlock *poll = BasicBlock::Create(C, "loop_poll", ctx.f);
-    BasicBlock *cont = BasicBlock::Create(C, "loop_cont", ctx.f);
-    MDBuilder MDB(C);
-    ctx.builder.CreateCondBr(out, poll, cont, MDB.createUnlikelyBranchWeights());
-    ctx.builder.SetInsertPoint(poll);
-    FunctionCallee poller = M->getOrInsertFunction("jl_wasm_loop_poll", FunctionType::get(ctx.builder.getVoidTy(), false));
-    if (auto *F = dyn_cast<Function>(poller.getCallee()))
-        F->addFnAttr(Attribute::Cold);
-    ctx.builder.CreateCall(poller);
-    ctx.builder.CreateBr(cont);
-    ctx.builder.SetInsertPoint(cont);
 }
 
 // Get PTLS through current task.
@@ -10528,9 +10521,6 @@ static jl_llvm_functions_t
     SmallVector<int, 0> workstack;
     DenseMap<size_t, BasicBlock*> BB;
     DenseMap<size_t, BasicBlock*> come_from_bb;
-    // (block an edge leaves, its destination) -> the block the edge now leaves
-    // from, where a block was put on the edge
-    std::map<std::pair<BasicBlock*, BasicBlock*>, BasicBlock*> BB_rewrite_map;
     int cursor = 0;
     int current_label = 0;
     auto find_next_stmt = [&] (int seq_next) {
@@ -10789,8 +10779,6 @@ static jl_llvm_functions_t
         }
         if (jl_is_gotonode(stmt)) {
             int lname = jl_gotonode_label(stmt);
-            if (lname <= current_label && ctx.emission_context.TargetTriple.isWasm())
-                emit_wasm_loop_poll(ctx);
             come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             auto br = ctx.builder.CreateBr(BB[lname]);
             // Check if backwards branch
@@ -10811,48 +10799,28 @@ static jl_llvm_functions_t
             int lname = jl_gotoifnot_label(stmt);
             Value *isfalse = emit_condition(ctx, cond, "if");
             mallocVisitStmt(nullptr, have_dbg_update);
-            bool wasm_poll = lname <= current_label && ctx.emission_context.TargetTriple.isWasm();
+            come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             BasicBlock *ifnot = BB[lname];
             BasicBlock *ifso = BB[cursor+2];
             Instruction *br;
             int next = cursor + 1;
             auto *constcond = ifnot == ifso ? nullptr : dyn_cast<ConstantInt>(isfalse);
-            if (wasm_poll && ifnot == ifso)
-                emit_wasm_loop_poll(ctx);
-            come_from_bb[cursor+1] = ctx.builder.GetInsertBlock();
             if (constcond) {
                 // statically known condition (e.g. `:boundscheck`): only emit the taken side
                 if (constcond->isZero()) {
                     br = ctx.builder.CreateBr(ifso);
                 }
                 else {
-                    if (wasm_poll) {
-                        BasicBlock *from = ctx.builder.GetInsertBlock();
-                        emit_wasm_loop_poll(ctx);
-                        BB_rewrite_map[std::make_pair(from, ifnot)] = ctx.builder.GetInsertBlock();
-                    }
                     br = ctx.builder.CreateBr(ifnot);
                     next = lname - 1;
                 }
             }
             else {
                 workstack.push_back(lname - 1);
-                if (ifnot == ifso) {
+                if (ifnot == ifso)
                     br = ctx.builder.CreateBr(ifnot);
-                }
-                else if (wasm_poll) {
-                    // the poll is on the backward edge only, not on the loop's exit
-                    BasicBlock *from = ctx.builder.GetInsertBlock();
-                    BasicBlock *back = BasicBlock::Create(ctx.builder.getContext(), "loop_back", ctx.f);
-                    ctx.builder.CreateCondBr(isfalse, back, ifso);
-                    ctx.builder.SetInsertPoint(back);
-                    emit_wasm_loop_poll(ctx);
-                    BB_rewrite_map[std::make_pair(from, ifnot)] = ctx.builder.GetInsertBlock();
-                    br = ctx.builder.CreateBr(ifnot);
-                }
-                else {
+                else
                     br = ctx.builder.CreateCondBr(isfalse, ifnot, ifso);
-                }
             }
 
             // Check if backwards branch
@@ -10952,6 +10920,7 @@ static jl_llvm_functions_t
     ctx.builder.ClearInsertionPoint();
 
     // Codegen Phi nodes
+    std::map<std::pair<BasicBlock*, BasicBlock*>, BasicBlock*> BB_rewrite_map;
     SmallVector<llvm::PHINode*, 0> ToDelete;
     for (auto &tup : ctx.PhiNodes) {
         jl_cgval_t phi_result;

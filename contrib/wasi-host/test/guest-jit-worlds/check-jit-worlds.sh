@@ -49,7 +49,7 @@ fi
 passes=(pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces llvm-alloc-opt llvm-alloc-helpers
     llvm-remove-addrspaces llvm-remove-ni llvm-julia-licm llvm-demote-float16 llvm-cpufeatures
     llvm-expand-atomic-modify llvm-gc-invariant-verifier llvm-final-gc-lowering llvm-final-gc-lowering-stock
-    llvm-late-gc-lowering wasm-frames wasm-jit wasm-jit-link)
+    llvm-late-gc-lowering wasm-loop-poll wasm-frames wasm-jit wasm-jit-link)
 printf '%s\0' "${passes[@]}" |
     xargs -0 -P4 -I @ "$sdk/clang++" "${cpp[@]}" -c "$tree/src/@.cpp" -o "$obj/@.o"
 "$sdk/clang++" "${cpp[@]}" -c "$here/worlds.cpp" -o "$obj/worlds.o"
