@@ -59,20 +59,16 @@ static int jl_wasm_signal_unblocked(jl_ptls_t ptls) JL_NOTSAFEPOINT
 // and delivered at the next poll unless signals are deferred. Interrupts in
 // quick succession are delivered even then (jl_check_force_sigint). It is
 // delivered only where a handler can catch it, and only in the unsafe GC
-// state: leaving a GC-safe region is a safepoint (julia_threads.h). A poll
-// never suspends.
+// state: leaving a GC-safe region is a safepoint (julia_threads.h).
 //
 // `compiled`: at a poll of compiled code (jl_wasm_loop_poll), where the values
 // the code holds may have no roots (wasm-loop-poll.cpp). There the interrupt is
 // raised without allocating (jl_wasm_throw_interrupt); when it cannot be, it
-// stays pending for the next poll. Exiting on an interrupt runs the exit hooks from the poll, as Unix runs
-// them from wherever the main thread was stopped (signals-unix.c): the polling
-// frame is never returned to.
+// stays pending for the next poll. Fatal shutdown discards the old GC frames
+// before running exit hooks, and never returns to the polling frame.
 static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
 {
-    if (jl_atomic_load_relaxed(&jl_exit_thread0_pending) &&
-            jl_wasm_signal_unblocked(ptls) &&
-            !jl_atomic_load_relaxed(&ptls->sleep_check_state))
+    if (jl_atomic_load_relaxed(&jl_exit_thread0_pending))
         jl_exit_thread0_pending_cb();
 
     if (!jl_wasm_interrupt_requested && !jl_signal_pending)
@@ -91,9 +87,7 @@ static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
                 jl_wasi_saved_handlers[SIGINT] != SIG_IGN) {
             if (exit_on_sigint) {
                 jl_wasm_request_signal_exit(SIGINT);
-                if (jl_wasm_signal_unblocked(ptls) &&
-                        !jl_atomic_load_relaxed(&ptls->sleep_check_state))
-                    jl_exit_thread0_pending_cb();
+                jl_exit_thread0_pending_cb();
                 return;
             }
             jl_safepoint_enable_sigint();
@@ -168,10 +162,10 @@ void jl_wasm_io_yield_point(jl_ptls_t ptls)
 // the backward edges of its loops (wasm-loop-poll.cpp), and calls
 // jl_wasm_loop_poll when it goes below zero. The budget adapts so that polls
 // come about every JL_WASM_LOOP_POLL_NS of compiled code, which bounds how
-// long it holds up an interrupt and the host. The poll neither allocates nor
-// collects: it returns, raises InterruptException, or exits on an interrupt
-// (jl_wasm_take_interrupt). The host can record signal requests while it waits
-// (wasm-host.h).
+// long it holds up an interrupt and the host. The returning and throwing paths
+// do not allocate or collect. Fatal shutdown discards the current GC frames
+// and can allocate in exit hooks. The host can record signal requests while
+// the execution waits (wasm-host.h).
 #define JL_WASM_LOOP_POLL_NS 1000000
 #define JL_WASM_LOOP_BUDGET_MIN (1 << 6)
 #define JL_WASM_LOOP_BUDGET_MAX (1 << 24)
@@ -325,6 +319,9 @@ void jl_thread_resume(int tid) JL_NOTSAFEPOINT
 
 void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
 {
+    jl_ptls_t ptls = jl_current_task->ptls;
+    if (!jl_wasm_may_suspend(ptls) || jl_atomic_load_relaxed(&ptls->sleep_check_state))
+        return;
     int sig = jl_atomic_exchange(&jl_exit_thread0_pending, 0);
     if (sig && !jl_wasi_signal_exiting) {
         if (sig == SIGQUIT) {

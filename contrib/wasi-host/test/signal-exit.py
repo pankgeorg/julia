@@ -102,7 +102,10 @@ def check(command, julia, cwd):
         ("managed", "wait", int(signal.SIGINT), 1, 1),
     ]
     if julia:
-        cases.append(("external", "foreign", int(signal.SIGTERM), 1, 1))
+        cases.extend([("external", "foreign", int(signal.SIGTERM), 1, 1),
+                      ("external", "locked", int(signal.SIGTERM), 1, 1)])
+    else:
+        cases.append(("kill", "inhibited", int(signal.SIGTERM), 1, 1))
     failed = []
     for case in cases:
         row = run_case(command, case, cwd)
@@ -112,6 +115,10 @@ def check(command, julia, cwd):
             expected &= row["rc"] == 0 and row["child_exitcode"] == 0 and row["child_termsignal"] == sig
         else:
             expected &= row["rc"] == 128 + sig
+        if row["state"] == "locked":
+            expected &= "lock held at exit=false" in row["stderr"]
+        if row["state"] == "inhibited":
+            expected &= "exit deferred while finalizers inhibited" in row["stderr"]
         if row["state"] == "read" and not julia:
             expected &= "read=-1 errno=27" in row["stderr"]
         if sig == signal.SIGQUIT:

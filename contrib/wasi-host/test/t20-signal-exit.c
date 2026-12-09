@@ -67,6 +67,8 @@ static void exercise(const char *sender, const char *state, int sig, int count)
 {
     if (!strcmp(state, "held"))
         jl_sigatomic_begin();
+    if (!strcmp(state, "inhibited"))
+        jl_gc_enable_finalizers(jl_current_task, 0);
     for (int i = 0; i < count; i++) {
         self_signal(sender, sig);
         if (sig == SIGINT && strcmp(state, "held"))
@@ -92,6 +94,11 @@ static void exercise(const char *sender, const char *state, int sig, int count)
     else if (!strcmp(state, "held")) {
         host_wait(2000, UV_RUN_DEFAULT);
         jl_sigatomic_end();
+    }
+    else if (!strcmp(state, "inhibited")) {
+        jl_exit_thread0_pending_cb();
+        fputs("exit deferred while finalizers inhibited\n", stderr);
+        jl_gc_enable_finalizers(jl_current_task, 1);
     }
     else if (!strcmp(state, "busy")) {
         while (1)

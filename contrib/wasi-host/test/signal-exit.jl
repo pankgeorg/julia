@@ -25,6 +25,8 @@ function exercise(sender, state, sig, count)
     end
     if state == "wait"
         sleep(0.45)
+    elseif state == "locked"
+        sleep(0.25)
     elseif state == "poll"
         loop_without_yield()
     elseif state == "read"
@@ -87,7 +89,11 @@ function main(args)
     if !isempty(foreign_lib)
         ccall(:jl_set_profile_peek_duration, Cvoid, (Cdouble,), 0.12)
     end
-    atexit(code -> println(stderr, "atexit=", code))
+    guard = ReentrantLock()
+    atexit() do code
+        println(stderr, "atexit=", code)
+        state == "locked" && println(stderr, "lock held at exit=", islocked(guard))
+    end
     finalizer(_ -> println(stderr, "finalizer"), finalizer_target)
     path, io = mktemp(pwd())
     close(io)
@@ -97,9 +103,14 @@ function main(args)
         @assert ccall(:fcntl, Cint, (Cint, Cint, Cint...), 0, 4, 0) == 0
     end
     precompile(exercise, (String, String, Int, Int))
+    state == "locked" && lock(guard)
     println(stderr, "ready|", path)
     try
-        exercise(sender, state, parse(Int, sig), parse(Int, count))
+        try
+            exercise(sender, state, parse(Int, sig), parse(Int, count))
+        finally
+            state == "locked" && unlock(guard)
+        end
     catch e
         e isa InterruptException || rethrow()
         println(stderr, "InterruptException")
