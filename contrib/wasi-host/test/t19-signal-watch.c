@@ -137,6 +137,16 @@ static void terminal_signals(void) {
   OK("host interrupt reached the loop poll and notified once");
 }
 
+static void exit_with_open_watcher(void) {
+  uv_signal_t* dirty = malloc(sizeof(*dirty));
+  CHECK(dirty != NULL);
+  uv_handle_set_data((uv_handle_t*) dirty, (void*) (uintptr_t) 0x5a5a);
+  free(dirty);
+  CHECK_EQ(watch(SIGWINCH, 0), 0);
+  jl_atexit_hook(0);
+  OK("exit cleanup closed the open watcher");
+}
+
 static void raw_signal_cb(uv_signal_t* handle, int sig) {
   (void) handle;
   (void) sig;
@@ -192,6 +202,9 @@ int main(int argc, char** argv) {
   jl_exit_on_sigint(0);
   if (argc == 1) {
     self_signals();
+  } else if (argc == 2 && !strcmp(argv[1], "open-exit")) {
+    exit_with_open_watcher();
+    return 0;
   } else if (argc == 2 && !strcmp(argv[1], "terminal")) {
     terminal_signals();
   } else if (argc == 2 && !strcmp(argv[1], "ancestor")) {

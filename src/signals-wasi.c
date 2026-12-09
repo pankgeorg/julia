@@ -223,6 +223,7 @@ static int jl_signal_watch_install(int sig)
         free(handle);
         return err;
     }
+    handle->data = NULL;
     err = uv_signal_start(handle, jl_wasi_signal_cb, sig);
     if (err) {
         uv_close((uv_handle_t*)handle, jl_wasi_signal_free);
