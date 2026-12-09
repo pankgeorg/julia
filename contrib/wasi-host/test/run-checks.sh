@@ -2,27 +2,29 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 #
 #   run-checks.sh [--width 32|64] [--libuv-tests | --spawn-fds | --fs |
-#       --child-output | --pipe-relay | --signal-exit | --signals | --paths] WORKDIR
+#       --child-output | --pipe-relay | --signal-exit | --signals | --paths |
+#       --gmp-faults] WORKDIR
 #
 # With no selection every host check runs; --libuv-tests adds libuv's own
 # tests to that. The other options select one group. NODE selects Node with
 # JSPI. RUNTIME_BUILD32 and RUNTIME_BUILD64 are the configured Julia runtime
 # builds. Only the selected build is needed with --width. WORKDIR receives the
 # modules and test results. A fixture that fails to build fails the run and
-# skips only the checks that use it.
+# skips only the checks that use it. --gmp-faults also needs
+# WASI_TOOLCHAIN_BINDIR and WASI_SYSROOT for check-gmp-faults.sh.
 
 set -u
 widths=(32 64)
 group=all
 usage() {
-  sed -n '4,5s/^# *//p' "$0" >&2
+  sed -n '4,6s/^# *//p' "$0" >&2
   exit 2
 }
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --width)
       case ${2:-} in 32|64) widths=("$2"); shift ;; *) usage ;; esac ;;
-    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths)
+    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults)
       [[ $group == all ]] || usage
       group=${1#--} ;;
     *) usage ;;
@@ -126,6 +128,10 @@ for W in "${widths[@]}"; do
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W" || exit 1
 
+  if [[ $group == gmp-faults ]]; then
+    check "wasm$W GMP faults" oks 15 "$HERE/check-gmp-faults.sh" "$W" "$build" "$WORK/gmp-faults-$W"
+    continue
+  fi
   case $group in
     fs) fixtures=(file-mapping fs-event-nowait) ;;
     child-output|pipe-relay|signal-exit) fixtures=("$group") ;;

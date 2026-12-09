@@ -422,8 +422,9 @@ fixtures using Bash and `timeout`. The signal group also uses `setsid`.
 It takes an output directory, an optional `--width 32|64`, and
 at most one selection. Without a selection it runs every host check;
 `--libuv-tests` runs those and libuv's own tests. `--fs`, `--spawn-fds`,
-`--child-output`, `--pipe-relay`, `--paths`, `--signals` and
-`--signal-exit` each run one group. Without `--width` it runs both widths,
+`--child-output`, `--pipe-relay`, `--paths`, `--signals`,
+`--signal-exit` and `--gmp-faults` each run one group. `--gmp-faults`
+also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. Without `--width` it runs both widths,
 starting with wasm32. A fixture that fails to build fails the run, and the
 checks that use other fixtures still run. Set `NODE` to the
 Node executable and set `RUNTIME_BUILD32` and `RUNTIME_BUILD64` to the

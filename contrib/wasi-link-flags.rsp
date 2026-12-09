@@ -3,3 +3,7 @@
 --wrap=close
 --wrap=raise
 --wrap=__gmp_divide_by_zero
+--wrap=__gmp_sqrt_of_negative
+--wrap=__gmp_overflow_in_mpz
+--wrap=__gmp_exception
+--wrap=__gmp_invalid_operation
