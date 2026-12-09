@@ -16,7 +16,8 @@ WASI_COMMAND_OBJECT ?= $(if $(wasi_debug_suffix),$(EXE_DOBJS),$(EXE_OBJS))
 WASI_RUNTIME_ARCHIVE ?= $(build_libdir)/libjulia-internal$(wasi_debug_suffix).a
 wasi_output := $(if $(WASI_IMAGE_STAGE_DIR),$(wasi_work)/julia.wasm,$(build_bindir)/julia$(wasi_build_suffix)$(wasi_debug_suffix).wasm)
 wasi_runtime := $(if $(wasi_codegen),$(build_libdir)/libjulia-codegen$(wasi_debug_suffix).a) $(WASI_RUNTIME_ARCHIVE)
-wasi_llvm := $(if $(wasi_codegen),$(addprefix $(build_libdir)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
+wasi_llvm_safe_prefix := $(wasi_llvm_make_path)
+wasi_llvm := $(if $(wasi_codegen),$(addprefix $(WASI_LLVM_LIBDIR)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
 ifeq ($(USE_SYSTEM_WASI_SDK),0)
 wasi_sdk_dir := $(WASI_SYSROOT)/lib/$(XC_HOST)/
 wasi_libc := $(wasi_sdk_dir)libc.a
@@ -44,7 +45,12 @@ wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
 wasi_lib_aliases = $(or $(wasi_aliases_$1),lib$1)
 wasi_aliases_julia := libjulia-internal,libjulia
 wasi_aliases_libc := libc,liblibc
-wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_sdk) $(wasi_driver_inputs)
+wasi_llvm_deps := $(wasi_llvm)
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+# The prefix checker diagnoses missing archives. Track existing archives for relinks.
+wasi_llvm_deps := $(wildcard $(wasi_llvm))
+endif
+wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
 $(error $(wasi_image_error))
 endif
@@ -190,7 +196,7 @@ wasi_rt_headers := $(filter-out $(addprefix $(wasi_src)/,julia.h julia_internal.
 wasi_mode_flags := $(if $(wasi_debug_suffix),DEBUGFLAGS,SHIPFLAGS DISABLE_ASSERTIONS)
 wasi_cxx_mode_flags := $(if $(wasi_debug_suffix),DEBUGFLAGS,SHIPFLAGS CXX_DISABLE_ASSERTION)
 $(wasi_work)/julia.decl: $(wasi_work)/julia.functions $(wasi_declare) $(wasi_src)/Makefile \
-		$(wasi_src)/flisp/Makefile $(wasi_src)/support/Makefile $(wasi_rt_headers)
+		$(wasi_src)/flisp/Makefile $(wasi_src)/support/Makefile $(wasi_rt_headers) | $(WASI_LLVM_PREFIX_CHECK)
 	@set -e; \
 	cd $(wasi_src_build); \
 	flags=$$($(MAKE) -s --no-print-directory $(addprefix print-,LLVM_CFLAGS JCPPFLAGS JCFLAGS $(wasi_mode_flags)) | sed 's/^[^=]*=//' | paste -sd ' '); \
@@ -232,7 +238,7 @@ $(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_runtime) \
 
 # The retained symbol table maps aliases to the linker-selected function types.
 $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
-		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config
+		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config | $(WASI_LLVM_PREFIX_CHECK)
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
 $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
@@ -248,7 +254,7 @@ $(wasi_work)/adapters.o $(wasi_work)/libraries.o: $(wasi_work)/%.o: $(wasi_work)
 ifeq ($(WASI_MODE),release)
 wasi_check_locals := $(wasi_contrib)/check-wasm-locals.py
 endif
-$(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm $(wasi_check_locals) | $(build_bindir)
+$(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm $(wasi_check_locals) | $(build_bindir) $(WASI_LLVM_PREFIX_CHECK)
 	@$(call PRINT_LINK,$(wasi_link) $< -o $@)
 ifeq ($(WASI_MODE),release)
 	$(WASI_PYTHON) $(wasi_check_locals) --nm=$(wasi_nm) $(addprefix --julia=,$(wasi_image)) \
