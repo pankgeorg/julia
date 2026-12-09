@@ -102,10 +102,10 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..dd401583
+index 00000000..a00f38c8
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,92 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -195,6 +195,7 @@ index 00000000..dd401583
 + * reader. The C library's own signal() is not seen by the host. Returns 0 or
 + * a UV_E* code. */
 +UV_EXTERN int uv_wasi_signal_ignore(int signum, int ignore);
++UV_EXTERN int uv_wasi_signal_raise_default(int signum);
 +
 +#endif /* UV_WASI_H */
 diff --git a/src/random.c b/src/random.c
@@ -2311,10 +2312,10 @@ index 00000000..a626607f
 +}
 diff --git a/src/unix/wasi-signal.c b/src/unix/wasi-signal.c
 new file mode 100644
-index 00000000..3812e9b4
+index 00000000..4d630007
 --- /dev/null
 +++ b/src/unix/wasi-signal.c
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,267 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2360,13 +2361,18 @@ index 00000000..3812e9b4
 +
 +
 +/* Tells the host signum's disposition: bit 0 watched, bit 1 ignored. */
-+static int uv__wasi_signal_watch(int signum) {
++static int uv__wasi_signal_set(int signum, int watched) {
 +  struct { int32_t signum; uint32_t mode; } req;
 +
 +  req.signum = signum;
-+  req.mode = (uv__wasi_signal_watchers[signum] != 0 ? 1 : 0) |
++  req.mode = (watched ? 1 : 0) |
 +             (uv__wasi_signal_ignored[signum] ? 2 : 0);
 +  return uv__wasi_host_io(UV__WASI_OP_SIGNAL, &req, sizeof(req), NULL, 0, 0);
++}
++
++
++static int uv__wasi_signal_watch(int signum) {
++  return uv__wasi_signal_set(signum, uv__wasi_signal_watchers[signum] != 0);
 +}
 +
 +
@@ -2382,6 +2388,27 @@ index 00000000..3812e9b4
 +  if (err)
 +    uv__wasi_signal_ignored[signum] = old;
 +  return err;
++}
++
++
++int uv_wasi_signal_raise_default(int signum) {
++  int err;
++  int restore;
++
++  if (signum <= 0 || signum >= UV__WASI_NSIG)
++    return UV_EINVAL;
++  if (uv__wasi_signal_ignored[signum])
++    return 0;
++  if (uv__wasi_signal_watchers[signum] == 0)
++    return uv_kill(uv_os_getpid(), signum);
++
++  /* The synchronous host calls cannot dispatch another signal in between. */
++  err = uv__wasi_signal_set(signum, 0);
++  if (err)
++    return err;
++  err = uv_kill(uv_os_getpid(), signum);
++  restore = uv__wasi_signal_watch(signum);
++  return restore ? restore : err;
 +}
 +
 +

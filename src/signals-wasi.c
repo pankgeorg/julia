@@ -197,14 +197,12 @@ int __wrap_raise(int sig)
 
 static void jl_wasi_signal_cb(uv_signal_t *handle, int sig)
 {
+    (void)handle;
     if (jl_notify_signal_watchers(sig))
         return;
-    // Let the host apply the saved disposition without queuing this signal again.
-    uv_signal_stop(handle);
-    uv_kill(uv_os_getpid(), sig);
-    int err = uv_signal_start(handle, jl_wasi_signal_cb, sig);
-    if (err)
-        jl_safe_printf("could not resume watching signal %d: %s\n", sig, uv_strerror(err));
+    int err = uv_wasi_signal_raise_default(sig);
+    if (err && err != UV_ENOSYS)
+        jl_safe_printf("could not apply the default action for signal %d: %s\n", sig, uv_strerror(err));
 }
 
 static void jl_wasi_signal_free(uv_handle_t *handle)

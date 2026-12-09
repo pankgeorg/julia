@@ -137,7 +137,17 @@ static void terminal_signals(void) {
   OK("host interrupt reached the loop poll and notified once");
 }
 
+static void raw_signal_cb(uv_signal_t* handle, int sig) {
+  (void) handle;
+  (void) sig;
+}
+
 static void terminating_signal(int sig, int intercept) {
+  uv_signal_t handle;
+  if (!intercept) {
+    CHECK_EQ(uv_signal_init(jl_io_loop, &handle), 0);
+    CHECK_EQ(uv_signal_start(&handle, raw_signal_cb, sig), 0);
+  }
   CHECK_EQ(watch(sig, intercept), 0);
   CHECK_EQ(raise(sig), 0);
   if (intercept) {
