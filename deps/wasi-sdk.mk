@@ -94,7 +94,8 @@ endif
 	mkdir -p "$(dir $(WASI_SDK_STAGE_BUILTINS))"
 	ln -s "$$($(WASI_CC) -print-resource-dir)/include" "$(WASI_SDK_STAGE_RESOURCE)/include"
 	builtins="$$($(WASI_CC) --target=$(XC_HOST) --sysroot="$(WASI_SDK_STAGE)" -print-libgcc-file-name)"; \
-		if test -r "$$builtins"; then \
+		if test -r "$$builtins" && "$(WASI_SDK_NM)" --defined-only "$$builtins" | \
+			awk '$$NF == "__fe_getround" { round = 1 } $$NF == "__fe_raise_inexact" { inexact = 1 } END { exit !(round && inexact) }'; then \
 			cp "$$builtins" "$(WASI_SDK_STAGE_BUILTINS)"; \
 		else \
 			$(MAKE) -f "$(WASI_SDK_BUILTINS_MK)" CC="$(WASI_CC)" AR="$(AR)" \

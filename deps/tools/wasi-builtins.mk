@@ -1,6 +1,6 @@
 # The generic builtins usable at both WASI widths exclude host facilities and unsupported floating-point types.
 excluded := enable_execute_stack clear_cache emutls gcc_personality_v0 eprintf os_version_check \
-	trampoline_setup cpu_model fp_mode aarch64 apple_versioning atomic_flag_clear \
+	trampoline_setup cpu_model aarch64 apple_versioning atomic_flag_clear \
 	atomic_flag_clear_explicit atomic_flag_test_and_set atomic_flag_test_and_set_explicit \
 	atomic_signal_fence atomic_thread_fence truncdfbf2 truncsfbf2 extendbfsf2 divxc3 mulxc3 crtbegin crtend \
 	floatdixf floatundixf fixxfdi fixxfti fixunsxfdi fixunsxfsi fixunsxfti floattixf \
