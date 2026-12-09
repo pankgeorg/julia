@@ -128,8 +128,6 @@ wasi_seed_sources := $(sort $(wasi_seed_base) $(addprefix $(JULIAHOME)/base/, \
 	$(shell find $(wasi_seed_compiler)/src -type f -name '*.jl' ! -name show.jl ! -name verifytrim.jl))
 ifneq ($(WASI_FFI_SOURCE_LIST),)
 wasi_julia_sources := $(strip $(file <$(WASI_FFI_SOURCE_LIST)))
-else ifneq ($(wasi_missing_image),)
-wasi_julia_sources := $(wasi_seed_sources)
 else
 wasi_julia_sources := $(sort $(shell find $(JULIAHOME)/base $(JULIAHOME)/Compiler/src \
 	$(wildcard $(JULIAHOME)/stdlib/*/src) -name '*.jl' -type f))
@@ -137,12 +135,15 @@ endif
 $(wasi_work)/roots.sources: wasm-link-config-force $(wildcard $(WASI_FFI_SOURCE_LIST)) | $(wasi_work)
 	@printf '%s\n' $(wasi_julia_sources) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+# Julia source edits only reach the link when they change its generated FFI inputs.
 $(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
-	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $(wasi_work)/roots.sources \
-		$(addprefix --public-data=,$(wasi_public_data_$*)) > $@
+		$(addprefix --public-data=,$(wasi_public_data_$*)) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 # Generated BigInt and BigFloat wrappers construct names from the public C APIs.
 wasi_libc_root_decl := $(addprefix $(wasi_work)/,stdio.decl inet.decl)
 wasi_root_decl := $(wasi_libc_root_decl) $(addprefix $(wasi_work)/, \
@@ -153,7 +154,8 @@ $(wasi_work)/mpfr-api.decl: $(wasi_work)/mpfr.decl $(wasi_rules)
 wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
 $(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_numeric_sources) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
-		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(wasi_numeric_sources) > $@
+		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(wasi_numeric_sources) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \

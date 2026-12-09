@@ -3,8 +3,7 @@
 ifdef wasi_output
 # The runner receives a module followed by Julia's arguments, from base/.
 WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
-	$(wasi_contrib)/wasi-host/run.mjs --dir=/ --env=JULIA_NUM_THREADS=1 \
-	--env=JULIA_BINDIR="$(build_bindir)" --env=JULIA_DEPOT_PATH="$(wasi_work)/depot" --env=JULIA_LOAD_PATH=@stdlib
+	$(wasi_contrib)/wasi-host/run.mjs --dir=/ --env=JULIA_NUM_THREADS=1
 WASI_IMAGE_FEATURES ?= +exception-handling,+tail-call
 WASI_IMAGE_OPTLEVEL ?= 2
 WASI_IMAGE_GUEST_FLAGS ?=
@@ -32,7 +31,7 @@ $1: $(call wasi_stage_signature_changed,$1,$2) | $3
 endef
 
 # Arguments: stage number, output directory, input module, optional input heap.
-# Stages provide a program, its source files and options, and the next command's FFI scope.
+# Stages provide a program, its source files and options, and can supply a link source list.
 define wasi_image_stage
 $2 $2/logs/$(ARCH):
 	mkdir -p "$$@"
@@ -84,14 +83,14 @@ $2/julia.wasm: $2/image.o $2/link-config $2/link.sources $(wasi_stage_$1_link_so
 		$(wasi_image_rules) $(wasi_stage_helper) $(SRCDIR)/wasm.mk $(wasi_runtime) $(WASI_COMMAND_OBJECT) $(wasi_link_deps) | $2/logs/$(ARCH)
 	+$$(if $$(wasi_stage_dry_run),,$(wasi_stage_run) link "$2" "$2/logs/$(ARCH)/link.log") \
 		$$(MAKE) $$(QUIET_MAKE) $$(if $$(wasi_stage_dry_run),-o "$2/image.o") wasm-command \
-		WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$2" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$2/image.o" WASI_FFI_SOURCE_LIST="$2/link.sources"
+		WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$2" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$2/image.o" \
+		WASI_FFI_SOURCE_LIST="$(if $(strip $(wasi_stage_$1_link_sources)),$2/link.sources)"
 
 .PRECIOUS: $2/.guest/stage.a $2/.guest/stage.ji $2/emitted/manifest.json $2/emitted/members.list $2/image.o
 endef
 
 wasi_stage_0_program := $(JULIAHOME)/base/Base_compiler.jl
 wasi_stage_0_sources := $(wasi_seed_sources) $(JULIAHOME)/VERSION $(build_datarootdir)/julia/Compiler
-wasi_stage_0_link_sources := $(wasi_seed_sources)
 wasi_stage_0_flags := --output-wasm-seed
 wasi_stage_0_args := --dataroot "$(build_datarootdir)/" --compiler-preinfer no
 
@@ -106,7 +105,7 @@ $(wasi_seed_check_module): $(call wasi_stage_module,0) | $(wasi_seed_logs)
 	+$(if $(wasi_stage_dry_run),,$(wasi_stage_run) link "$(wasi_seed_dir)" "$(wasi_seed_logs)/check-link.log") \
 		$(MAKE) $(QUIET_MAKE) $(if $(wasi_stage_dry_run),-o "$(wasi_seed_manifest)" -o "$(dir $(wasi_seed_manifest))") \
 		wasm-command JULIACODEGEN=none WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(@D)" \
-		WASI_IMAGE_MANIFEST="$(wasi_seed_manifest)" WASI_IMAGE_OBJECTS= WASI_FFI_SOURCE_LIST="$(wasi_seed_dir)/link.sources"
+		WASI_IMAGE_MANIFEST="$(wasi_seed_manifest)" WASI_IMAGE_OBJECTS= WASI_FFI_SOURCE_LIST=
 
 .PHONY: wasm-seed check-wasm-seed wasm-seed-graph check-wasm-seed-graph
 ifneq (,$(filter check-wasm-seed,$(MAKECMDGOALS)))

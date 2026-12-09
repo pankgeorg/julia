@@ -1,6 +1,14 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 @assert ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
+@assert ccall(:usleep, Cint, (UInt32,), UInt32(0)) == 0
+let usleep = cglobal(:usleep)
+    @assert ccall(usleep, Cint, (UInt32,), UInt32(0)) == 0
+end
+@assert cglobal(:strptime) != C_NULL
+@assert cglobal(:mktime) != C_NULL
+@assert cglobal(:environ, Ptr{Ptr{UInt8}}) != C_NULL
+Core.println("seed boot: named and pointer FFI calls and symbol lookups passed")
 ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
 Core.println("seed boot: full GC complete in the compiler-free command")
 @assert isdefined(Base, :Compiler)
