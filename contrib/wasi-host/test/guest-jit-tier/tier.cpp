@@ -17,14 +17,23 @@ using namespace jl_wasm_jit;
 
 extern "C" int tier_entry_cost(int argc, char **argv);
 
+// jl_static_show into a C string, so that it is ordered with printf's output.
+static std::string shown(jl_value_t *v)
+{
+    ios_t s;
+    ios_mem(&s, 0);
+    jl_static_show((JL_STREAM *)&s, v);
+    std::string text(s.buf, s.size);
+    ios_close(&s);
+    return text;
+}
+
 static void require(bool condition, const char *description)
 {
     if (!condition) {
         fprintf(stderr, "tier fixture: %s\n", description);
-        if (auto *ex = jl_exception_occurred()) {
-            jl_static_show(JL_STDERR, ex);
-            fputc('\n', stderr);
-        }
+        if (auto *ex = jl_exception_occurred())
+            fprintf(stderr, "  %s\n", shown(ex).c_str());
         abort();
     }
 }
@@ -181,20 +190,26 @@ static void threshold()
 static void loop()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
-    ev("tl(n::Int) = (s = 0; for i in 1:n; s += i; end; s)");
-    ev("tw(n::Int) = (s = 0; i = 0; while i < n; i += 1; s += 2i; end; s)");
-    expect("tl(100)", 5050);
+    // Loops LLVM cannot replace with a closed form, whose 128-bit products are library calls.
+    ev("tl(n::Int) = (s = 0; for i in 1:n; s ⊻= i; end; s)");
+    ev("tw(n::Int) = (s = 0; i = 0; while i < n; i += 1; s ⊻= 3i; end; s)");
+    expect("tl(100)", 100);
     jl_code_instance_t *code = dispatched("(tl, 1)");
+    if (!compiled(code)) {
+        print_stats("loop");
+        printf("loop: tl %s, counted %u, state %u, last %s\n", interpreted(code) ? "interpreted" : "other",
+               counter(code).entries, counter(code).state, status_message(Status(counter(code).last_status)));
+    }
     require(compiled(code), "tl was not compiled on its first call");
     require(stats.reasons[JL_WASM_TIER_LOOP] == 1 && stats.promoted_calls == 1, "not a loop request on the first call");
-    expect("tw(10)", 110);
+    expect("tw(10)", 21);
     require(compiled(dispatched("(tw, 1)")), "tw was not compiled on its first call");
     config.eager_loops = 0;
-    ev("tl2(n::Int) = (s = 0; for i in 1:n; s += i; end; s)");
+    ev("tl2(n::Int) = (s = 0; for i in 1:n; s ⊻= i; end; s)");
     for (int i = 1; i <= 29; ++i)
-        expect("tl2(4)", 10);
+        expect("tl2(4)", 4);
     require(interpreted(dispatched("(tl2, 1)")), "tl2 compiled before the threshold without eager loops");
-    expect("tl2(4)", 10);
+    expect("tl2(4)", 4);
     require(compiled(dispatched("(tl2, 1)")), "tl2 not compiled at the threshold");
     config.eager_loops = 1;
     printf("loop: tl and tw compiled on their first call; without eager loops, at entry 30\n");
@@ -413,8 +428,8 @@ static void budget()
     print_stats("budget");
 }
 
-// Inference runs the Compiler, interpreted in the seed: its entries are not counted, and no
-// request is made from inside a request.
+// Inference runs the Compiler, interpreted unless the image compiled it: its entries are not
+// counted, and no request is made from inside a request.
 static void suppression()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
@@ -426,7 +441,8 @@ static void suppression()
     printf("suppression: ts %s, counted %u, state %u, last %s\n", interpreted(code) ? "interpreted" : "compiled",
            counter(code).entries, counter(code).state, status_message(Status(counter(code).last_status)));
     require(compiled(code), "ts not promoted");
-    require(stats.suppressed > 0 && stats.requests == 1, "entries during the request were counted or requested");
+    // With an image whose Compiler is compiled, inference enters the interpreter rarely or never.
+    require(stats.requests == 1, "entries during the request were requested");
     printf("suppression: %" PRIu64 " entries during requests not counted, %" PRIu64 " requests, %" PRIu64
            " queued\n", stats.suppressed, stats.requests, stats.reasons[JL_WASM_TIER_QUEUED]);
     require(stats.reasons[JL_WASM_TIER_QUEUED] == 0 || config.in_requests, "a queued request without in_requests");
@@ -434,7 +450,7 @@ static void suppression()
 }
 
 // Time to first result and later calls of each workload under the policy given.
-static void workloads(const char *policy, bool isolated)
+static void workloads(const char *policy, bool isolated, const char *only)
 {
     int option = strcmp(policy, "off") == 0 ? JL_OPTIONS_COMPILE_OFF
                : strcmp(policy, "min") == 0 ? JL_OPTIONS_COMPILE_MIN
@@ -453,6 +469,8 @@ static void workloads(const char *policy, bool isolated)
     for (size_t k = 0; k < n; ++k) {
         jl_value_t *pair = jl_array_ptr_ref(reinterpret_cast<jl_array_t *>(list), k);
         const char *name = jl_string_ptr(jl_get_nth_field(pair, 0));
+        if (only && strcmp(only, name) != 0)
+            continue;
         jl_value_t *fn = jl_get_nth_field(pair, 1);
         std::vector<double> ms;
         uint64_t requests = stats.requests, request_ns = stats.request_ns;
@@ -468,8 +486,7 @@ static void workloads(const char *policy, bool isolated)
         printf("workload %s policy=%s first_ms=%.3f second_ms=%.3f third_ms=%.3f steady_ms=%.3f requests=%" PRIu64
                " request_ms=%.1f result=", name, policy, ms[0], ms[1], ms[2], tail[2], stats.requests - requests,
                (stats.request_ns - request_ns) / 1e6);
-        jl_static_show(JL_STDOUT, result);
-        printf("\n  runs_ms:");
+        printf("%s\n  runs_ms:", shown(result).c_str());
         for (double v : ms)
             printf(" %.3f", v);
         printf("\n");
@@ -508,9 +525,17 @@ extern "C" int check_jit_tier(int argc, char **argv)
     else if (strcmp(mode, "suppression") == 0)
         suppression();
     else if (strcmp(mode, "workloads") == 0)
-        workloads(argc > 1 ? argv[1] : "auto", argc > 2 && strcmp(argv[2], "isolated") == 0);
+    {
+        bool isolated = argc > 2 && strcmp(argv[2], "isolated") == 0;
+        const char *only = argc > 2 + isolated ? argv[2 + isolated] : nullptr;
+        workloads(argc > 1 ? argv[1] : "auto", isolated, only);
+    }
     else if (strcmp(mode, "boot") == 0)
         expect("1 + 1", 2);
+    else if (strcmp(mode, "probe") == 0) {
+        for (int i = 1; i < argc; ++i)
+            printf("probe %s => %s\n", argv[i], shown(ev(argv[i])).c_str());
+    }
     else
         require(false, "unknown mode");
     printf("guest-jit-tier %s: ok\n", mode);

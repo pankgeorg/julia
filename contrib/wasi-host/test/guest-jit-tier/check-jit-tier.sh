@@ -7,8 +7,10 @@
 # (the default set), and for measurement:
 #   cost                      interpreter entry cost with the policy under each --compile, and
 #                             without the policy linked
-#   workloads POLICY [isolated] first and later calls of tier.jl's workloads (off, min, auto, force)
+#   workloads POLICY [isolated] [NAME]  first and later calls of tier.jl's workloads under a policy
+#                             (off, min, auto, force); isolated counts Main's methods only
 #   boot                      start under BOOT_COMPILE and evaluate 1 + 1
+#   probe EXPR...             evaluate and show each expression
 set -euo pipefail
 
 if [[ $# -lt 1 || ( $1 != 64 && $1 != 32 ) ]]; then
@@ -111,11 +113,16 @@ while [[ $i -lt ${#modes[@]} ]]; do
         echo "== cost, width $width, --compile=yes, counting without promotion"
         BOOT_COMPILE=yes JULIA_WASM_TIER_THRESHOLD=4294967295 JULIA_WASM_TIER_LOOPS=0 run "$wasm" cost "$calls"
         ;;
+    probe)
+        run "$wasm" probe "${modes[@]:$i}"
+        i=${#modes[@]}
+        ;;
     workloads)
         policy=${modes[$i]}
         i=$((i + 1))
         extra=()
         if [[ ${modes[$i]:-} == isolated ]]; then extra=(isolated); i=$((i + 1)); fi
+        case ${modes[$i]:-} in loop | fib | string | generic) extra+=("${modes[$i]}"); i=$((i + 1)) ;; esac
         echo "== workloads $policy ${extra[*]}, width $width"
         run "$wasm" workloads "$policy" "${extra[@]}"
         ;;
