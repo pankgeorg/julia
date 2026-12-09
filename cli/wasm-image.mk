@@ -4,8 +4,8 @@
 WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
 	$(JULIAHOME)/contrib/wasi-host/run.mjs
 
-wasi_image_stage_goals := wasm-lowered wasm-kernel wasm-compiler wasm-image-fixture \
-	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-image-fixture
+wasi_image_stage_goals := wasm-lowered wasm-kernel wasm-compiler wasm-base wasm-image-fixture \
+	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-base check-wasm-image-fixture
 
 ifdef wasi_output
 WASI_IMAGE_RUNNER_FLAGS ?= --reproducible-image
@@ -177,6 +177,36 @@ $(eval $(call wasi_image_stage,1,$(call wasi_stage_dir,1),$(call wasi_stage_modu
 $(eval $(call wasi_image_stage,2,$(call wasi_stage_dir,2),$(call wasi_stage_module,1),$(call wasi_stage_dir,1)/stage.ji))
 $(eval $(call wasi_image_stage,3,$(call wasi_stage_dir,3),$(call wasi_stage_module,2),$(call wasi_stage_dir,2)/stage.ji))
 
+# Stage 4 runs Base's image program, base/sysimg.jl, in the stage 3 producer with the arguments
+# the native build passes it and the build settings of an image without standard libraries
+# (contrib/wasm-image/base-settings.jl). The guest's source tree holds Make's generated Base
+# files at build/base and the frontend packages beside Compiler, where those arguments name them.
+# The base collector then compiles the frontend roots of this width (frontend-roots-ARCH.txt).
+WASI_IMAGE_BASE_BATCH ?= 8
+wasi_base_generated := $(addprefix $(BUILDROOT)/base/,build_h.jl version_git.jl pcre_h.jl errno_h.jl \
+	features_h.jl file_constants.jl uv_constants.jl)
+wasi_frontend_names := JuliaSyntax JuliaLowering
+wasi_frontend_dir = $(or $(realpath $(build_datarootdir)/julia/$1),$(JULIAHOME)/$1)
+wasi_frontend_sources = $(call wasi_frontend_dir,$1)/Project.toml \
+	$(shell find $(call wasi_frontend_dir,$1)/src -type f -name '*.jl')
+wasi_base_sources := $(shell find $(JULIAHOME)/base -type f -name '*.jl') $(JULIAHOME)/VERSION
+wasi_base_compiler_sources := $(shell find $(wasi_seed_compiler)/src -type f -name '*.jl')
+wasi_base_roots := frontend-roots-$(ARCH).txt
+$(eval $(call wasi_collect_stage,4,base $(wasi_collect_guest_dir)/$(wasi_base_roots) $(WASI_IMAGE_BASE_BATCH) \
+	$(wasi_collect_guest_dir)/base-settings.jl $(WASI_IMAGE_SOURCE_ROOT)/base/sysimg.jl \
+	--buildroot ../../../build/base/ --dataroot ../../,base.jl $(wasi_base_roots) base-settings.jl))
+wasi_stage_4_sources += $(wasi_base_sources) $(wasi_base_generated) $(wasi_base_compiler_sources) \
+	$(foreach p,$(wasi_frontend_names),$(call wasi_frontend_sources,$p))
+wasi_stage_4_guest_sources += $(patsubst $(JULIAHOME)/%,$(WASI_IMAGE_SOURCE_ROOT)/%,$(wasi_base_sources)) \
+	$(patsubst $(BUILDROOT)/%,$(WASI_IMAGE_ROOT)/build/%,$(wasi_base_generated)) \
+	$(patsubst $(wasi_seed_compiler)/%,$(WASI_IMAGE_SOURCE_ROOT)/Compiler/%,$(wasi_base_compiler_sources)) \
+	$(foreach p,$(wasi_frontend_names),$(patsubst $(call wasi_frontend_dir,$p)/%,$(WASI_IMAGE_SOURCE_ROOT)/$p/%, \
+		$(call wasi_frontend_sources,$p)))
+wasi_stage_4_source_dirs += $(foreach f,$(wasi_base_generated),"--copy=$f::build/base/$(notdir $f)") \
+	$(foreach p,$(wasi_frontend_names),"--copy=$(call wasi_frontend_dir,$p)::share/julia/$p")
+wasi_stage_4_mounts += $(wasi_stage_0_mounts)
+$(eval $(call wasi_image_stage,4,$(call wasi_stage_dir,4),$(call wasi_stage_module,3),$(call wasi_stage_dir,3)/stage.ji))
+
 # The image fixture: a few methods of a program run in the seed producer, boxed or inferred
 # with the collector's functions (contrib/wasi-host/test/image-fixture.jl).
 wasi_test_dir := $(wasi_contrib)/wasi-host/test
@@ -192,7 +222,8 @@ wasi_stage_fixture_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_fixture_args := $(wasi_collect_guest_dir)/collector.jl
 $(eval $(call wasi_image_stage,fixture,$(wasi_fixture_dir),$(call wasi_stage_module,0),$(call wasi_stage_dir,0)/stage.ji))
 
-# Arguments: stage directory, goal, boot program and its arguments, further commands.
+# Arguments: stage directory, goal, boot program and its arguments, further commands, and the boot
+# runner if not the seed's.
 # The check boots the stage's image in a compiler-free command and has invalid member sets rejected.
 define wasi_stage_check
 $1/check/julia.wasm: $1/julia.wasm | $1/logs/$(ARCH)
@@ -204,7 +235,7 @@ $1/check/julia.wasm: $1/julia.wasm | $1/logs/$(ARCH)
 .PHONY: $2-graph
 $2-graph: $1/check/julia.wasm
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$1" "$1/logs/$(ARCH)/boot.log" \
-		$(SHELL) -ec $(call shell_escape,$(wasi_seed_boot_runner) "$1/check/julia.wasm" --compile=min -- $3; \
+		$(SHELL) -ec $(call shell_escape,$(or $5,$(wasi_seed_boot_runner)) "$1/check/julia.wasm" --compile=min -- $3; \
 		"$(WASI_NODE)" "$(wasi_test_dir)/seed-manifest.mjs" \
 		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$1/emitted/manifest.json"$(if $4,; $4))
 	cat "$1/logs/$(ARCH)/boot.log"
@@ -214,15 +245,26 @@ $(eval $(call wasi_stage_check,$(call wasi_stage_dir,1),check-wasm-lowered,$(was
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,2),check-wasm-kernel,$(wasi_stage_boot) kernel))
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,3),check-wasm-compiler,$(wasi_stage_boot) compiler \
 	"$(wasi_collect_dir)/kernel-roots.jl" "$(wasi_collect_dir)/collector.jl"))
+# The Base image runs as the installed command does: its directory is the build's bin directory, so
+# the standard libraries are found where an installation keeps them. It prints exactly 2 for
+# println(1+1) with the default options, and runs inference compiled (image-base.jl).
+wasi_base_dir := $(call wasi_stage_dir,4)
+wasi_base_boot_runner = $(wasi_seed_boot_runner) --argv0="$(abspath $(build_bindir))/julia"
+$(eval $(call wasi_stage_check,$(wasi_base_dir),check-wasm-base,"$(wasi_test_dir)/image-base.jl" \
+	"$(abspath $(build_datarootdir))/julia/stdlib/v$(JULIA_MAJOR_VERSION).$(JULIA_MINOR_VERSION)" \
+	"$(wasi_collect_dir)/$(wasi_base_roots)", \
+	out=$$$$($(wasi_base_boot_runner) "$(wasi_base_dir)/check/julia.wasm" -e 'println(1+1)'); \
+	printf 'base boot: println(1+1) printed %s\n' "$$$$out"; test "$$$$out" = 2,$(wasi_base_boot_runner)))
 $(eval $(call wasi_stage_check,$(wasi_fixture_dir),check-wasm-image-fixture,"$(wasi_test_dir)/image-fixture-check.jl", \
 	$(WASI_PYTHON) "$(wasi_test_dir)/image-publish.py" "$(wasi_stage_helper)" "$(wasi_fixture_dir)" \
 	"$(JULIAHOME)" "$(wasi_seed_compiler)" "$(wasi_image_tool)" "$(wasi_layout)" $(ARCH) \
 	"$(WASI_IMAGE_FEATURES)" $(WASI_IMAGE_OPTLEVEL)))
 
-.PHONY: wasm-lowered-graph wasm-kernel-graph wasm-compiler-graph wasm-image-fixture-graph
+.PHONY: wasm-lowered-graph wasm-kernel-graph wasm-compiler-graph wasm-base-graph wasm-image-fixture-graph
 wasm-lowered-graph: $(call wasi_stage_module,1)
 wasm-kernel-graph: $(call wasi_stage_module,2)
 wasm-compiler-graph: $(call wasi_stage_module,3)
+wasm-base-graph: $(call wasi_stage_module,4)
 wasm-image-fixture-graph: $(wasi_fixture_dir)/julia.wasm
 
 # One locked submake builds every requested stage goal.
@@ -244,6 +286,11 @@ $(error The WASI image stages need WASI_LLVM_PREFIX set to an LLVM installation 
 	see doc/src/devdocs/build/wasi.md)
 endif
 $(wasi_stage_top): julia-wasm-image-stages
+# Base reads Make's generated Base files and the frontend packages; its check finds the staged
+# standard libraries.
+ifneq (,$(filter julia-wasm-base check-wasm-base,$(MAKECMDGOALS)))
+julia-wasm-image-stages: julia-base $(TOP_LEVEL_PKG_LINK_TARGETS) julia-stdlib
+endif
 # Each request takes the build directory's lock, so seed goals requested alongside run first.
 julia-wasm-image-stages: julia-wasm-build $(build_datarootdir)/julia/Compiler \
 		| $(filter julia-wasm-seed check-wasm-seed,$(MAKECMDGOALS))

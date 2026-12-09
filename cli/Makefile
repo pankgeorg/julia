@@ -88,8 +88,9 @@ all: release debug
 ifeq ($(OS),WASI)
 release julia-release: $(EXE_OBJS)
 debug julia-debug: $(EXE_DOBJS)
-wasi_image_goals := wasm-seed% check-wasm-seed% wasm-lowered% wasm-kernel% wasm-compiler% wasm-image-fixture% \
-	check-wasm-lowered% check-wasm-kernel% check-wasm-compiler% check-wasm-image-fixture% wasm-image-stages
+wasi_image_goals := wasm-seed% check-wasm-seed% wasm-lowered% wasm-kernel% wasm-compiler% wasm-base% \
+	wasm-image-fixture% check-wasm-lowered% check-wasm-kernel% check-wasm-compiler% check-wasm-base% \
+	check-wasm-image-fixture% wasm-image-stages
 ifneq (,$(filter wasm-command wasm-runtime-layout $(wasi_image_goals) wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm.mk
 endif

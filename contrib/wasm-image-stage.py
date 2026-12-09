@@ -36,6 +36,10 @@ def publish_image(stage, generation):
 
 def run_guest(generation, command, log, omissions=""):
     checkout, compiler, *runner = command
+    # Further sources, --copy=HOST::PATH, are copied to PATH in the guest's source tree.
+    copies = []
+    while runner and runner[0].startswith("--copy="):
+        copies.append(runner.pop(0)[len("--copy="):].split("::", 1))
     request = generation / "stage.a.omissions"
     if omissions:
         request.write_text(omissions)
@@ -45,6 +49,13 @@ def run_guest(generation, command, log, omissions=""):
         shutil.copytree(Path(checkout) / "base", share / "base")
         shutil.copytree(compiler, share / "Compiler")
         shutil.copyfile(Path(checkout) / "VERSION", share / "VERSION")
+        for host, path in copies:
+            target = Path(sources) / path
+            if Path(host).is_dir():
+                shutil.copytree(host, target)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(host, target)
         places = {"@WASI_STAGE_SOURCES@": sources, "@WASI_STAGE_OUTPUT@": str(generation)}
         for placeholder, path in places.items():
             runner = [arg.replace(placeholder, path) for arg in runner]
