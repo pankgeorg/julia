@@ -30,10 +30,13 @@ struct CompileStats {
     unsigned direct_calls = 0;      // calls bound to code this compiler installed
     unsigned image_calls = 0;       // calls bound to entries the image published
     unsigned trampolines = 0;       // calls made through jl_invoke
+    bool task_stack = false;        // the task's stack ran out (StackOverflowError) before code generation
     LinkStats link;
 };
 
 const Entry *lookup(jl_code_instance_t *ci, size_t world) JL_NOTSAFEPOINT;
+// A request is running: from its capability probe until its entry is published or rolled back.
+bool compiler_busy() JL_NOTSAFEPOINT;
 extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
                                         Entry *entry, CompileStats *stats) JL_CANSAFEPOINT;
 
