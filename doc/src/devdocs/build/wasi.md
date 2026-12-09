@@ -247,6 +247,9 @@ build as needed. Put other native settings in the host build's
 with the WebAssembly backend. The producer uses the caller's target SDK
 and `WASI_LLVM_PREFIX`. The two builds use separate build directories and
 configuration files.
+The producer records its target configuration on first use. If the compiler,
+SDK, LLVM prefix or build flags change, use a fresh build directory or remove
+the managed `producer` directory before rebuilding.
 
 `make -j4 wasm-image-base-files` stages the producer's generated Base
 files and the Compiler, JuliaSyntax and JuliaLowering source links.

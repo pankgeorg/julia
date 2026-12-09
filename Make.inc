@@ -649,12 +649,11 @@ host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUM
 	CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX \
 	PKG_CONFIG PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH \
 	WASI_SYSROOT WASI_TOOLCHAIN_BINDIR MAKEOVERRIDES GNUMAKEFLAGS
-host_make_env = env $(addprefix -u ,$(host_make_unset)) \
+host_make = env $(addprefix -u ,$(host_make_unset)) \
 	$(strip $(foreach v,$(filter-out $(host_make_unset),$(.VARIABLES)),\
 		$(if $(filter command,$(origin $(v))),-u $(call shell_escape,$(v))))) \
 	$(addprefix -u ,$(filter USE_BINARYBUILDER USE_BINARYBUILDER_%,$(.VARIABLES))) \
-	MAKEFLAGS="$${MAKEFLAGS%% -- *}"
-host_make = $(host_make_env) $(MAKE)
+	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
 else
 JULIACODEGEN := LLVM
 endif
