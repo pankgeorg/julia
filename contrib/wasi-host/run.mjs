@@ -15,6 +15,7 @@
 //   --self-spawn         start only the invoking command (another instance of
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
+//   --reproducible-image use logical clocks and reproducible entropy for image production
 //   --trace              log each call of that module to standard error
 //
 // Two configurations. Without --dir the module is trusted: it sees the
@@ -123,7 +124,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 }
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
-  + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
+  + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--reproducible-image] [--trace] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
 // ending it: {fds, env, ancestors}, the descriptor map, the module's
@@ -189,6 +190,7 @@ async function main(argv) {
   let control = null;
   let controlFd = null;
   let selfOnly = false;
+  let reproducibleSeed = false;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
   const vars = [];
@@ -201,6 +203,7 @@ async function main(argv) {
     else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
     else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
     else if (a === '--self-spawn') selfOnly = true;
+    else if (a === '--reproducible-image') reproducibleSeed = true;
     else if (a.startsWith('--inherit=')) {
       try {
         controlFd = Number(a.slice('--inherit='.length));
@@ -229,7 +232,6 @@ async function main(argv) {
   }
   const file = argv[0];
   if (!file) { process.stderr.write(USAGE); return 2; }
-  const reproducibleSeed = process.env.JULIA_WASI_REPRODUCIBLE_SEED === '1' && argv.includes('--output-wasm-seed');
   const trusted = preopens.length === 0;
   if (trusted) preopens.push({ host: '/', guest: '/' });
   if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }

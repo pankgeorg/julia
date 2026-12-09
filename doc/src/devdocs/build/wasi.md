@@ -319,9 +319,9 @@ seed stages with the same build module and input paths. It compares the
 heap, unoptimized archive, manifest and linked command byte for byte.
 The seed producer uses the standard Node runner with a Unix-epoch wall
 clock, logical monotonic and CPU clocks, and an entropy stream derived
-from the build module. Custom seed runners receive
-`JULIA_WASI_REPRODUCIBLE_SEED=1` from the Make recipe and can use it to
-supply reproducible clock and random inputs.
+from the build module. The seed recipe passes the host option
+`--reproducible-image` before the module name. Set
+`WASI_IMAGE_RUNNER_FLAGS` for custom seed runners.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,
