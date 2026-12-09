@@ -63,6 +63,11 @@ typedef struct {
 JL_DLLEXPORT int ijl_egal(jl_value_t *a, jl_value_t *b);
 #undef jl_egal
 #define jl_egal ijl_egal
+// julia.h makes jl_genericmemory_owner an inline function; the exported function is
+// ijl_genericmemory_owner (genericmemory.c)
+JL_DLLEXPORT jl_value_t *ijl_genericmemory_owner(jl_genericmemory_t *m JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
+#undef jl_genericmemory_owner
+#define jl_genericmemory_owner ijl_genericmemory_owner
 void jl_wasi_signal_wait_begin(void);
 void jl_wasi_signal_wait_end(void);
 

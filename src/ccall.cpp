@@ -2210,6 +2210,76 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
 
 static inline Constant *literal_static_pointer_val(const void *p, Type *T);
 
+#ifdef _OS_WASI_
+// The wasm value type a parameter or result of type `T` lowers to, as
+// interpreted ccall writes it (src/runtime_ccall.c), or 0 for one it does not
+// describe.
+static char wasm_value_letter(const DataLayout &DL, Type *T)
+{
+    if (T->isVoidTy())
+        return 'v';
+    if (T->isFloatTy())
+        return 'f';
+    if (T->isDoubleTy())
+        return 'd';
+    if (T->isPointerTy())
+        return DL.getPointerSizeInBits(T->getPointerAddressSpace()) == 64 ? 'j' : 'i';
+    if (T->isIntegerTy())
+        return T->getIntegerBitWidth() <= 32 ? 'i' : T->getIntegerBitWidth() == 64 ? 'j' : 0;
+    return 0;
+}
+
+// wasm checks the type of every call. The code generator runs in a module
+// linked with the runtime and the libraries its code calls, whose descriptor
+// (jl_static_symbol_find) gives each function's wasm type: the letter of the
+// result, then those of the parameters; a final '.' marks a variadic function,
+// whose last wasm parameter is the pointer to its variable arguments, and a
+// final '?' a function whose C declaration was not found at link time.
+// A call whose lowered wasm type is the callee's is emitted as declared. A call
+// whose Julia result is `nothing` (not a value returned through a pointer to
+// the caller's memory) of a callee returning a scalar takes the callee's type
+// and drops the result, as C allows and interpreted ccall does
+// (src/runtime_ccall.c). Any other call is an error where it is made, not a
+// trap. Calls the check does not describe (declared variadic, with an explicit
+// library, or with a type that has no wasm value letter) are emitted as
+// declared.
+static FunctionType *wasm_ccall_type(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
+                                     FunctionType *functype, bool drops_result, std::string &err)
+{
+    jl_static_symbol_info_t info;
+    if (symarg.f_name == NULL || symarg.f_lib_expr != NULL || functype->isVarArg() ||
+        !jl_static_symbol_find(NULL, symarg.f_name, &info) || !info.is_function ||
+        info.signature == NULL)
+        return functype;
+    const DataLayout &DL = jl_Module->getDataLayout();
+    std::string want(1, wasm_value_letter(DL, functype->getReturnType()));
+    for (Type *T : functype->params())
+        want += wasm_value_letter(DL, T);
+    if (want.find('\0') != std::string::npos)
+        return functype;
+    StringRef desc(info.signature);
+    if (desc.ends_with("?"))
+        desc = desc.drop_back();
+    std::string sig = desc.str();
+    if (!sig.empty() && sig.back() == '.')
+        sig.back() = DL.getPointerSizeInBits(0) == 64 ? 'j' : 'i';
+    if (sig.empty() || sig.find_first_not_of("vijfd") != std::string::npos)
+        return functype;
+    if (sig == want)
+        return functype;
+    if (drops_result && want[0] == 'v' && StringRef("ijfd").contains(sig[0]) &&
+        StringRef(sig).drop_front() == StringRef(want).drop_front()) {
+        LLVMContext &C = ctx.builder.getContext();
+        Type *rt = sig[0] == 'i' ? Type::getInt32Ty(C) : sig[0] == 'j' ? Type::getInt64Ty(C) :
+                   sig[0] == 'f' ? Type::getFloatTy(C) : Type::getDoubleTy(C);
+        return FunctionType::get(rt, functype->params(), false);
+    }
+    err = std::string("ccall: ") + symarg.f_name + " has the wasm type " + info.signature +
+          ", the call has " + want;
+    return functype;
+}
+#endif
+
 jl_cgval_t function_sig_t::emit_a_ccall(
         jl_codectx_t &ctx,
         const native_sym_arg_t &symarg,
@@ -2376,6 +2446,17 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
     else {
         ++DeferredCCallLookups;
+#ifdef _OS_WASI_
+        if (ctx.emission_context.TargetTriple.isWasm()) {
+            std::string err;
+            functype = wasm_ccall_type(ctx, symarg, functype,
+                                       !sret && rt == (jl_value_t*)jl_nothing_type, err);
+            if (!err.empty()) {
+                emit_error(ctx, err);
+                return jl_cgval_t();
+            }
+        }
+#endif
         // vararg requires musttail,
         // but musttail is incompatible with noreturn.
         if (functype->isVarArg())
