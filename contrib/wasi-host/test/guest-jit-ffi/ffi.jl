@@ -193,8 +193,439 @@ function survey(first::Int, compile::Bool=true)
     return true
 end
 
+# ---- checks ----
+const FAILED = Base.RefValue{Int}(0)
+function check(ok::Bool, label::String)
+    Core.println(ok ? "  ok: " : "  FAILED: ", label)
+    ok || (FAILED[] += 1)
+    return ok
+end
+full_gc() = ccall(:jl_gc_collect, Cvoid, (Cint,), Cint(1))
+# Compiles `f` for `args` and requires the code to be installed and run.
+function compiled(@nospecialize(f), @nospecialize(args::Tuple))
+    tt = sig(f, args)
+    status = jf_compile(tt)
+    check(status == STATUS_OK, "compiled")
+    return check(jf_tier(tt) == 2, "runs compiled code")
+end
+function same(@nospecialize(a), @nospecialize(b))
+    a === b && return true
+    Core.print("    got "); show_value(a); Core.print(", expected "); show_value(b); Core.println()
+    return false
+end
+calls_result(@nospecialize(f), @nospecialize(args::Tuple)) = try; f(args...); catch e; e; end
+function expect_error(@nospecialize(f), @nospecialize(args::Tuple), parts::Tuple)
+    r = calls_result(f, args)
+    parts === (:undefref,) && return r isa UndefRefError
+    ok = r isa ErrorException
+    if ok
+        for part in parts
+            ok &= jf_contains(r.msg, part)
+        end
+    end
+    ok || (Core.print("    got "); show_value(r); Core.println())
+    return ok
+end
+
+# Julia calling C: every case of the survey that is not a diagnostic, compiled and right.
+function calls()
+    ADD_PTR[] = cglobal(:jf_add)
+    for case in CASES
+        label, f, args, expected = case
+        expected === :error && continue
+        Core.println(label)
+        failures = jf_failures()
+        compiled(f, args)
+        r = calls_result(f, args)
+        check((expected === nothing ? !(r isa Exception) : same(r, expected)) && jf_failures() == failures,
+              "the oracle's result")
+    end
+    Core.println("GC preservation across collections inside the call")
+    compiled(c_gc_keep, (Int64(10),))
+    check(same(c_gc_keep(Int64(10)), Int64(20 * 55)), "a preserved array read by C after full collections")
+    compiled(c_gc_closure_ref, (Int64(5),))
+    check(same(c_gc_closure_ref(Int64(5)), Int64(5 * 7 + 1)), "a Ref passed to C while collecting")
+    Core.println("a foreign call that suspends to the host, in a task")
+    compiled(c_suspend, (Int64(41),))
+    compiled(suspend_body, ())
+    yields = ccall(:jitffi_yields, Int64, ())
+    SW_ROOT[] = ccall(:jl_get_current_task, Any, ())
+    SW_VALUE[] = 41
+    sw_switch(ccall(:jl_new_task, Any, (Any, Any, Int), suspend_body, nothing, 0))
+    check(same(SW_VALUE[], Int64(42)), "the call returns after the host ran")
+    check(ccall(:jitffi_yields, Int64, ()) > yields, "the guest suspended inside the call")
+    Core.println("a task switch inside a callback from C")
+    compiled(c_task_switch, (Int64(5),))
+    check(same(c_task_switch(Int64(5)), Int64(5 * 100 + 1)), "the callback switched tasks and came back")
+    return FAILED[] == 0
+end
+
+# GC preservation: the array and a Ref stay where C reads them across full collections
+# made by callbacks.
+function c_gc_keep(n::Int64)
+    v = Int64[]
+    for i in 1:n; push!(v, i); end
+    s = Int64(0)
+    GC.@preserve v begin
+        p = pointer(v)
+        for k in 1:20
+            garbage = Any[]
+            for j in 1:200; push!(garbage, Base.RefValue{Int64}(j)); end
+            full_gc()
+            s += ccall(:jf_sum, Int64, (Ptr{Int64}, Csize_t), p, length(v) % Csize_t)
+        end
+    end
+    return s
+end
+const GC_CB = Base.RefValue{Int64}(0)
+cb_collect(x::Int64) = (full_gc(); GC_CB[] = x; x * 7)
+function c_gc_closure_ref(x::Int64)
+    r = Base.RefValue{Int64}(x)
+    y = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_collect, Int64, (Int64,)), r[])
+    ccall(:jf_store, Cvoid, (Ptr{Int64}, Int64), r, y)
+    return r[]
+end
+c_suspend(x::Int64) = (r = Base.RefValue{Int64}(x); ccall(:jf_suspend, Int64, (Ptr{Int64},), r))
+const SW_ROOT = Base.RefValue{Any}(nothing)
+const SW_VALUE = Base.RefValue{Int64}(0)
+sw_switch(@nospecialize t) = (ccall(:jl_set_next_task, Cvoid, (Any,), t); ccall(:jl_switch, Cvoid, ()); nothing)
+suspend_body() = (SW_VALUE[] = c_suspend(SW_VALUE[]); sw_switch(SW_ROOT[]); nothing)
+sw_body() = (SW_VALUE[] = SW_VALUE[] * 100; sw_switch(SW_ROOT[]); nothing)
+function cb_switch(x::Int64)
+    SW_ROOT[] = ccall(:jl_get_current_task, Any, ())
+    SW_VALUE[] = x
+    t = ccall(:jl_new_task, Any, (Any, Any, Int), sw_body, nothing, 0)
+    sw_switch(t)
+    return SW_VALUE[]
+end
+c_task_switch(x::Int64) = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_switch, Int64, (Int64,)), x)
+
+# ---- C calling Julia ----
+cb_big(x::Big, k::Int64) = Big(x.a * k, x.b * k, x.c * k, x.d * k)
+c_cb_big(k::Int64) = (r = ccall(:jf_apply_big, Big, (Ptr{Cvoid}, Int64), @cfunction(cb_big, Big, (Big, Int64)), k);
+    r.a + r.b + r.c + Core.Intrinsics.fptosi(Int64, r.d))
+cb_i128(x::Int128) = x * Int128(3)
+c_cb_i128(x::Int128) = ccall(:jf_apply_i128, Int128, (Ptr{Cvoid}, Int128), @cfunction(cb_i128, Int128, (Int128,)), x)
+cb_narrow(a::Int8, b::UInt16) = (a + (b % Int8)) % Int8
+c_cb_narrow(a::Int8, b::UInt16) = ccall(:jf_apply_narrow, Int8, (Ptr{Cvoid}, Int8, UInt16), @cfunction(cb_narrow, Int8, (Int8, UInt16)), a, b)
+cb_l128(x::L128) = L128(x.a + 1, x.b + Int128(1))
+c_cb_l128(a::Int64) = (r = ccall(:jf_apply_l128, L128, (Ptr{Cvoid}, Int64), @cfunction(cb_l128, L128, (L128,)), a);
+    r.a + Int64(r.b >> 64) + Int64(r.b % UInt64))
+cb_compare(a::Ptr{Int64}, b::Ptr{Int64}) = (x = unsafe_load(a); y = unsafe_load(b); Cint(x < y ? 1 : x > y ? -1 : 0))
+function c_sort(n::Int64)
+    v = Int64[]
+    for i in 1:n; push!(v, i); end
+    GC.@preserve v ccall(:jf_sort, Cvoid, (Ptr{Int64}, Csize_t, Ptr{Cvoid}), pointer(v), length(v) % Csize_t,
+        @cfunction(cb_compare, Cint, (Ptr{Int64}, Ptr{Int64})))
+    return v[1] * 1000 + v[n]
+end
+cb_inner(x::Int64) = x + 1000
+cb_outer(x::Int64) = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_inner, Int64, (Int64,)), x * 2)
+c_nested(x::Int64) = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_outer, Int64, (Int64,)), x)
+cb_redef(x::Int64) = x + 1
+c_redef(x::Int64) = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_redef, Int64, (Int64,)), x)
+c_loop_cb(n::Int64) = ccall(:jf_apply_loop, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_sq, Int64, (Int64,)), n)
+# Closures: the pool callback owned by each CFunction.
+adder(a::Base.RefValue{Int64}) = y::Int64 -> y + a[]
+function c_closure_gc(x::Int64)
+    cf = @cfunction($(adder(Base.RefValue{Int64}(x))), Int64, (Int64,))
+    full_gc()
+    return GC.@preserve cf ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), Base.unsafe_convert(Ptr{Cvoid}, cf), Int64(2))
+end
+make_closure(k::Int64) = (f = y::Int64 -> y * k; @cfunction($f, Int64, (Int64,)))
+call_cf(cf::Base.CFunction, x::Int64) = GC.@preserve cf ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), Base.unsafe_convert(Ptr{Cvoid}, cf), x)
+
+# Each step in its own function: the interpreter keeps a frame's values until it returns.
+function pool_fill()
+    held = Any[]
+    for k in 1:64
+        cf = try
+            make_closure(Int64(k))
+        catch e
+            return held, e
+        end
+        push!(held, cf)
+    end
+    return held, nothing
+end
+pool_one(k::Int64, x::Int64) = call_cf(make_closure(k), x)
+function pool_refill(n::Int)
+    held = Any[]
+    for k in 1:n
+        push!(held, make_closure(Int64(k)))
+    end
+    return length(held)
+end
+
+function callbacks()
+    for (label, f, args, expected) in Any[
+            ("static @cfunction", c_cfunc, (Int64(6),), Int64(37)),
+            ("static @cfunction of an intrinsic", c_cfunc_dd, (1.0,), 5.0),
+            ("sret and byval callback", c_cb_big, (Int64(2),), Int64(2 + 4 + 6 + 9)),
+            ("Int128 callback", c_cb_i128, (Int128(1) << 66,), (Int128(3) << 66) + Int128(1)),
+            ("narrow callback", c_cb_narrow, (Int8(-3), UInt16(0x0105)), Int8(2)),
+            ("Int128-field callback", c_cb_l128, (Int64(4),), Int64(5 + 4 + 8)),
+            ("qsort comparator", c_sort, (Int64(9),), Int64(9001)),
+            ("nested callbacks", c_nested, (Int64(5),), Int64(1012)),
+            ("a callback looping from C", c_loop_cb, (Int64(10),), Int64(285)),
+            ("closure", c_closure, (Int64(3),), Int64(13)),
+            ("closure whose capture is held by its CFunction across a collection", c_closure_gc, (Int64(40),), Int64(43))]
+        Core.println(label)
+        failures = jf_failures()
+        compiled(f, args)
+        check(same(calls_result(f, args), expected) && jf_failures() == failures, "the oracle's result")
+    end
+    Core.println("a callback after its function is redefined runs in the latest world")
+    compiled(c_redef, (Int64(1),))
+    check(same(c_redef(Int64(1)), Int64(3)), "before")
+    Core.eval(Main, :(cb_redef(x::Int64) = x + 100))
+    check(same(c_redef(Int64(1)), Int64(102)), "after, from the same compiled caller")
+    check(jf_tier(sig(c_redef, (Int64(1),))) == 2, "the caller is still compiled code")
+    Core.println("the image calls run-time code through its own @cfunction")
+    compiled(cb_sq, (Int64(1),))
+    check(same(img_apply(cb_sq, Int64(7)), Int64(50)), "image wrapper, run-time callee")
+    Core.println("closure callbacks: the pool, its limit and release")
+    compiled(make_closure, (Int64(1),))
+    compiled(call_cf, (make_closure(Int64(2)), Int64(1)))
+    full_gc()
+    held, limit_error = pool_fill()
+    n = length(held)
+    Core.println("    ", n, " closures of one wasm type held at once")
+    check(limit_error isa ErrorException && jf_contains(limit_error.msg, "callbacks of wasm type jj are in use"),
+          "the pool limit is a Julia error naming the wasm type")
+    ok = true
+    for k in 1:n
+        r = call_cf(held[k], Int64(10))
+        r == Int64(10) * Int64(k) + Int64(1) || (Core.println("    closure ", k, " gave ", r); ok = false)
+    end
+    check(ok, "every held closure calls its own function")
+    for cf in held
+        ccall(:jl_finalize_th, Cvoid, (Any, Any), ccall(:jl_get_current_task, Any, ()), cf)
+    end
+    check(same(pool_one(Int64(7), Int64(6)), Int64(43)), "finalized closures release their slots")
+    full_gc()
+    check(pool_refill(n) == n, "as many closures again")
+    full_gc()
+    full_gc()
+    check(same(pool_one(Int64(3), Int64(5)), Int64(16)), "collected closures release their slots")
+    return FAILED[] == 0
+end
+
+# ---- callbacks that throw ----
+cb_throw(x::Int64) = x == 3 ? error("thrown by the callback") : x == 4 ? throw(DomainError(x)) : x + 1
+c_through(x::Int64) = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_throw, Int64, (Int64,)), x)
+c_through_frame(x::Int64) = ccall(:jf_apply_frame, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_throw, Int64, (Int64,)), x)
+cb_compare_throw(a::Ptr{Int64}, b::Ptr{Int64}) = unsafe_load(a) == 2 ? error("comparator") : cb_compare(a, b)
+function c_through_sort(x::Int64)
+    v = Int64[3, 1, 2]
+    GC.@preserve v ccall(:jf_sort, Cvoid, (Ptr{Int64}, Csize_t, Ptr{Cvoid}), pointer(v), Csize_t(3),
+        @cfunction(cb_compare_throw, Cint, (Ptr{Int64}, Ptr{Int64})))
+    return v[1]
+end
+c_through_closure(x::Int64) = (f = y::Int64 -> cb_throw(y); cf = @cfunction($f, Int64, (Int64,));
+    GC.@preserve cf ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), Base.unsafe_convert(Ptr{Cvoid}, cf), x))
+function rt_catch(@nospecialize(g), x::Int64)
+    try
+        return g(x)
+    catch e
+        return -1000 - (e isa ErrorException ? 1 : e isa DomainError ? 2 : 0)
+    end
+end
+function interp_catch(@nospecialize(g), x::Int64)
+    try
+        return g(x)
+    catch e
+        return -1000 - (e isa ErrorException ? 1 : e isa DomainError ? 2 : 0)
+    end
+end
+const SP_SEEN = Base.RefValue{UInt}(0)
+function rt_catch_sp(x::Int64)
+    sp = ccall(:jf_stack_pointer, UInt, ())
+    r = try
+        c_through_frame(x)
+    catch
+        -1
+    end
+    SP_SEEN[] = ccall(:jf_stack_pointer, UInt, ()) - sp
+    return r
+end
+img_catcher_rt(g, x) = img_catch(g, x)
+
+function throws()
+    compiled(rt_catch, (c_through, Int64(1)))
+    for g in Any[c_through, c_through_frame, c_through_closure]
+        compiled(g, (Int64(1),))
+    end
+    compiled(c_through_sort, (Int64(1),))
+    compiled(cb_throw, (Int64(1),))
+    compiled(rt_catch_sp, (Int64(1),))
+    for (name, g, expected) in Any[
+            ("a C frame", c_through, (Int64(3), Int64(-1001), Int64(-1002), Int64(7))),
+            ("a C frame with its own setjmp and stack locals", c_through_frame, (Int64(2), Int64(-1001), Int64(-1002), Int64(6))),
+            ("a closure through a C frame", c_through_closure, (Int64(3), Int64(-1001), Int64(-1002), Int64(7)))]
+        Core.println("thrown through ", name)
+        for (catcher, cname) in Any[(rt_catch, "caught by run-time code"), (img_catch, "caught by image code"),
+                                    (interp_catch, "caught by interpreted code")]
+            entered = ccall(:jf_frames_entered, Int64, ())
+            left = ccall(:jf_frames_left, Int64, ())
+            r = map(Int64, (catcher(g, Int64(1)), catcher(g, Int64(3)), catcher(g, Int64(4)), catcher(g, Int64(5))))
+            check(same(r, expected), cname)
+            if g === c_through_frame
+                check(ccall(:jf_frames_entered, Int64, ()) - entered == 4 &&
+                      ccall(:jf_frames_left, Int64, ()) - left == 2, "the C frame's code after the call did not run")
+            end
+        end
+    end
+    check(jf_tier(sig(interp_catch, (c_through, Int64(1)))) != 2, "interp_catch is interpreted")
+    Core.println("thrown through libc's qsort")
+    check(same(Int64(rt_catch(c_through_sort, Int64(1))), Int64(-1001)), "caught by run-time code")
+    Core.println("the linear stack after a caught throw")
+    for i in 1:3
+        r = rt_catch_sp(Int64(3))
+        check(r == -1 && SP_SEEN[] == 0, "the stack pointer is the catcher's")
+    end
+    Core.println("the image's @cfunction calling run-time code that throws, caught by run-time code")
+    check(same(Int64(rt_catch(x -> img_apply(cb_throw, x), Int64(3))), Int64(-1001)), "caught")
+    check(same(img_apply(cb_throw, Int64(5)), Int64(7)), "the same wrapper works after")
+    check(jf_failures() == 0, "the oracles saw no wrong value")
+    return FAILED[] == 0
+end
+
+# ---- diagnostics ----
+struct V4; v::NTuple{4, VecElement{Float32}}; end
+d_missing_lib(x::Int64) = ccall((:jf_add, "libnosuch"), Int64, (Int64, Int64), x, x)
+d_mismatch_lib(x::Int32) = ccall((:jf_add, "libjitffi"), Int32, (Int32,), x)
+d_data_lib(x::Int64) = ccall((:jf_counter, "libjitffi"), Int64, (Int64,), x)
+d_variadic_fixed(x::Int64) = ccall(:jf_vsum, Int64, (Ptr{UInt8}, Int64), "j", x)
+d_fixed_variadic(x::Int64) = @ccall jf_add(x::Int64; x::Int64)::Int64
+d_layout(x::Float32) = ccall(:jf_halve, Float32, (V4,), V4((VecElement(x), VecElement(x), VecElement(x), VecElement(x))))
+const RUNTIME_PTR = Base.RefValue{Ptr{Cvoid}}(C_NULL)
+d_ptr_unknown(x::Int64) = ccall(RUNTIME_PTR[], Int64, (Int64,), x)
+d_ptr_null(x::Int64) = ccall(Ptr{Cvoid}(C_NULL), Int64, (Int64,), x)
+d_ptr_dropped(x::Int64) = ccall(ADD_PTR[], Cvoid, (Int64, Int64), x, x)
+d_dropped(x::Int64) = ccall(:jf_add, Cvoid, (Int64, Int64), x, x)
+
+const DIAGNOSTICS = Any[
+    ("missing symbol", c_missing, (Int64(1),), ("jf_no_such_symbol",)),
+    ("missing library", d_missing_lib, (Int64(1),), ("libnosuch",)),
+    ("signature mismatch", c_mismatch, (Int32(1),), ("jf_add", "wasm type jjj", "the call has ii")),
+    ("signature mismatch, library given", d_mismatch_lib, (Int32(1),), ("jf_add", "wasm type jjj", "the call has ii")),
+    ("data called", c_data_call, (Int64(1),), ("jf_counter", "data, not a function")),
+    ("data called, library given", d_data_lib, (Int64(1),), ("jf_counter", "data, not a function")),
+    ("variadic callee called with fixed arguments", d_variadic_fixed, (Int64(1),), ("jf_vsum", "the call has")),
+    ("fixed callee called as variadic", d_fixed_variadic, (Int64(1),), ("jf_add",)),
+    ("unsupported layout", d_layout, (1.0f0,), ("jf_halve",)),
+    ("pointer: wrong type", c_ptr_mismatch, (Int64(1),), ("function pointer", "wasm type jjj", "the call has dd")),
+    ("pointer: not a function the module knows", d_ptr_unknown, (Int64(1),), ("function pointer", "cannot be checked")),
+    ("pointer: null (Julia's null-pointer check)", d_ptr_null, (Int64(1),), (:undefref,)),
+    ("pointer: a result declared as nothing", d_ptr_dropped, (Int64(1),), ("function pointer", "the call has vjj")),
+]
+
+function diagnostics()
+    ADD_PTR[] = cglobal(:jf_add)
+    RUNTIME_PTR[] = img_cfunction_pointer()
+    for (label, f, args, parts) in DIAGNOSTICS
+        Core.println(label)
+        tt = sig(f, args)
+        status = jf_compile(tt)
+        tier = jf_tier(tt)
+        Core.println("    status ", status, ", tier ", tier)
+        check(status == STATUS_OK || tier != 2, "compiled, or left to the interpreter")
+        check(expect_error(f, args, parts), "a Julia error naming the symbol and the reason")
+        check(expect_error(f, args, parts), "the same error the second time")
+        compiled(c_add, (Int64(1), Int64(2)))
+    end
+    for (label, def, part) in Any[
+            ("invalid declaration: an argument type with no C type",
+             :(d_invalid(x::Int64) = ccall(:jf_add, Int64, (Integer, Int64), x, x)), "argument 1 type doesn't correspond to a C type"),
+            ("invalid declaration: a result type with no C type",
+             :(d_invalid_rt(x::Int64) = ccall(:jf_add, Ptr, (Int64, Int64), x, x)), "return type doesn't correspond to a C type")]
+        Core.println(label)
+        r = try
+            Core.eval(Main, def)
+        catch e
+            e
+        end
+        check(r isa ErrorException && jf_contains(r.msg, part), "an error when the method is defined")
+        compiled(c_add, (Int64(1), Int64(2)))
+    end
+    Core.println("a call of a scalar result declared as nothing drops it")
+    compiled(d_dropped, (Int64(1),))
+    check(d_dropped(Int64(1)) === nothing, "named callee")
+    check(same(c_add(Int64(40), Int64(2)), Int64(42)), "the compiler is usable after the diagnostics")
+    return FAILED[] == 0
+end
+
+# ---- measurements ----
+function rt_add_loop(n::Int64)
+    s = Int64(0)
+    i = Int64(1)
+    while i <= n
+        s = ccall(:jf_add, Int64, (Int64, Int64), s, i)
+        i += Int64(1)
+    end
+    return s
+end
+function interp_add_loop(n::Int64)
+    s = Int64(0)
+    i = Int64(1)
+    while i <= n
+        s = ccall(:jf_add, Int64, (Int64, Int64), s, i)
+        i += Int64(1)
+    end
+    return s
+end
+function rt_ptr_loop(n::Int64)
+    s = Int64(0)
+    i = Int64(1)
+    p = ADD_PTR[]
+    while i <= n
+        s = ccall(p, Int64, (Int64, Int64), s, i)
+        i += Int64(1)
+    end
+    return s
+end
+hrtime() = ccall(:jl_hrtime, UInt64, ())
+function per_call_ns(@nospecialize(f), n::Int64)
+    f(Int64(10))
+    best = typemax(UInt64)
+    for round in 1:5
+        t = hrtime()
+        f(n)
+        d = hrtime() - t
+        d < best && (best = d)
+    end
+    return Core.Intrinsics.div_float(Core.Intrinsics.sitofp(Float64, best % Int64), Core.Intrinsics.sitofp(Float64, n))
+end
+function measure()
+    ADD_PTR[] = cglobal(:jf_add)
+    Core.println("a first compile, then rt_add_loop's (stats on the compile line)")
+    compiled(c_add, (Int64(1), Int64(2)))
+    compiled(rt_add_loop, (Int64(1),))
+    compiled(rt_ptr_loop, (Int64(1),))
+    compiled(c_loop_cb, (Int64(1),))
+    compiled(cb_sq, (Int64(1),))
+    n = Int64(200000)
+    check(rt_add_loop(n) == img_add_loop(n) && rt_ptr_loop(n) == img_add_loop(n) &&
+          interp_add_loop(Int64(1000)) == rt_add_loop(Int64(1000)), "the loops agree")
+    for round in 1:3
+        Core.println("ns per call: run-time ", per_call_ns(rt_add_loop, n))
+        Core.println("ns per call: image ", per_call_ns(img_add_loop, n))
+        Core.println("ns per call: interpreter ", per_call_ns(interp_add_loop, Int64(20000)))
+        Core.println("ns per call: run-time, through a pointer ", per_call_ns(rt_ptr_loop, n))
+        Core.println("ns per callback: run-time @cfunction from C ", per_call_ns(c_loop_cb, Int64(20000)))
+    end
+    check(jf_tier(sig(interp_add_loop, (Int64(1),))) != 2, "interp_add_loop is interpreted")
+    return FAILED[] == 0
+end
+
 function ffi_main(mode::String, arg::Int)
     mode == "survey" && return survey(arg)
     mode == "interp" && return survey(arg, false)
+    mode == "calls" && return calls()
+    mode == "callbacks" && return callbacks()
+    mode == "throws" && return throws()
+    mode == "diagnostics" && return diagnostics()
+    mode == "measure" && return measure()
     error("unknown mode")
 end

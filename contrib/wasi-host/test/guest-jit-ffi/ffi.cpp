@@ -52,11 +52,11 @@ extern "C" __attribute__((visibility("default"))) int32_t jitffi_compile(void *s
     jl_static_show(JL_STDOUT, sig);
     printf(" status=%d \"%s\"%s%s inference_ms=%.3f ir_ms=%.3f passes_ms=%.3f emission_ms=%.3f"
            " prepare_ms=%.3f host_compile_ms=%.3f instantiate_ms=%.3f object=%zu module=%zu"
-           " direct=%u image=%u trampolines=%u\n",
+           " code=%llu direct=%u image=%u trampolines=%u\n",
            int(last_status), status_message(last_status), s.link.symbol[0] ? " symbol=" : "", s.link.symbol,
            s.inference_ns / 1e6, s.ir_ns / 1e6, s.passes_ns / 1e6, s.emission_ns / 1e6,
            s.link.prepare_ns / 1e6, s.link.host_compile_ns / 1e6, s.link.host_instantiate_ns / 1e6,
-           s.link.object_bytes, s.link.module_bytes, s.direct_calls, s.image_calls, s.trampolines);
+           s.link.object_bytes, s.link.module_bytes, (unsigned long long)s.code_bytes, s.direct_calls, s.image_calls, s.trampolines);
     return int32_t(last_status);
 }
 

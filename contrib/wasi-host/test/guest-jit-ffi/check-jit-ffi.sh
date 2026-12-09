@@ -95,6 +95,12 @@ if [[ ! -f $stage/image.o || $here/image.jl -nt $stage/image.o ||
         "$WASI_RUNTIME_LAYOUT" "$stage/emitted/manifest.json" "$stage/image.o"
 fi
 
+# The code size of img_add_loop in the image (measure mode compares the run-time method's).
+"$sdk/llvm-objdump" -d "$stage"/emitted/*.o | awk '
+    /^[0-9a-f]+ <.*>:$/ { if (name != "") sizes[name] = strtonum("0x" $1) - start
+                          start = strtonum("0x" $1); name = substr($2, 2, length($2) - 3) }
+    END { for (n in sizes) if (n ~ /^(julia|jfptr)_img_add_loop_/) printf "image %s code_bytes=%d\n", n, sizes[n] }' | sort
+
 # The module's library descriptor and adapters, made as the seed link makes them
 # (cli/wasm.mk) with libjitffi added: its functions, its data that Julia code looks up,
 # and its C declarations.

@@ -23,6 +23,8 @@ function img_apply(@nospecialize(f), x::Int64)
     cf = @cfunction(img_trampoline, Int64, (Int64,))
     return ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), cf, x)
 end
+# A function pointer that no library lists: the image's own @cfunction wrapper.
+img_cfunction_pointer() = @cfunction(img_trampoline, Int64, (Int64,))
 function img_catch(@nospecialize(f), x::Int64)
     try
         return f(x)
@@ -35,7 +37,8 @@ end
 # signatures, keeping code for them alone.
 const compile_list = Any[Tuple{typeof(img_add), Int64, Int64}, Tuple{typeof(img_add_loop), Int64},
     Tuple{typeof(img_big), Int64, Int64}, Tuple{typeof(img_trampoline), Int64},
-    Tuple{typeof(img_apply), Any, Int64}, Tuple{typeof(img_catch), Any, Int64}]
+    Tuple{typeof(img_apply), Any, Int64}, Tuple{typeof(img_catch), Any, Int64},
+    Tuple{typeof(img_cfunction_pointer)}]
 function collect_listed(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool,
                         newmodules, mod_array, all::Bool, init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
     mis = Any[]
