@@ -1,0 +1,312 @@
+# WebAssembly (WASI)
+
+Julia has experimental support for cross-compiling to a statically linked
+WebAssembly command module for WASI preview 1. Use `wasm32-wasip1` for
+32-bit pointers or `wasm64-wasip1` for 64-bit pointers. The runtime has one
+Julia thread. It uses
+`wasi_snapshot_preview1` for system calls and the small `julia_host` import
+module for task switching and asynchronous libuv operations (`task_switch`,
+`wait`, `wake`, and `io`). The 64-bit sysroot uses the preview 1 calls with
+`_wasm64` suffixes and 64-bit pointer arguments.
+
+## Prerequisites
+
+* Install the native C and C++ build tools from the [general build
+  instructions](build.md#required-build-tools-and-external-libraries),
+  including GNU Make 4.3 or later and CMake. Make builds a native flisp
+  and its dependencies in a host prefix to generate the bootstrap data.
+  The native compilers default to `gcc` and `g++` and can be set with
+  `HOSTCC` and `HOSTCXX`. Python 3.11 or later is needed for dependency staging
+  (`tomllib`) and also suffices for the WASI link tools. The dependency
+  recipes fetch their sources during the build.
+* The tested toolchain is Clang/LLVM and LLD 23.1.4 from
+  `JuliaLang/llvm-project`, tag `julia-23.1.4-2` (revision
+  `998dcd33d849921c6d45fba9ae02d89401bc51b3`). The LLVM binaries, including
+  `wasm-ld` and the LLVM archive and object utilities, run on the build host.
+  Clang must support WASI at the selected width and use the standard
+  WebAssembly exception-handling encoding for SjLj. Make supplies the
+  target and exception-handling flags.
+* Use Node.js with JavaScript Promise Integration (JSPI,
+  `WebAssembly.Suspending` and `WebAssembly.promising`). The engine also
+  needs standard WebAssembly exception handling and tail calls. For
+  `wasm64-wasip1` it needs Memory64, including 64-bit tables. Node.js
+  24.22.1 on AArch64 Linux was tested without feature flags.
+
+### WASI SDK
+
+Provision the SDK separately before configuring Julia. The sysroot supplies
+the command CRT, libc, libm, `libsetjmp`, `libdl`, the WASI signal, mmap,
+process-clock and getpid emulation archives, and the static C++ runtime. A
+sysroot can contain both target widths in separate `include/<triple>` and
+`lib/<triple>` directories.
+
+* The wasm32 SDK uses `WebAssembly/wasi-libc` at wasi-sdk 34 (revision
+  `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`), built statically with setjmp
+  and dlmalloc enabled.
+* The wasm64 SDK uses the memory64 port in `trcrsired/wasi-libc` at
+  `33983baf671eaa50da2ec0f7c9e9eeceb1f089b1`. The tested build applies
+  `wasi-libc64-setjmp-rt.patch`, which takes the setjmp runtime from the
+  wasm32 pin above with its 32-bit label and `__c_longjmp` tag, and
+  `wasi-libc64-int64-constants.patch`, which corrects the types of the
+  64-bit constants and their format macros in `<stdint.h>` and `<inttypes.h>`
+  for `int64_t` and `uint64_t`. At wasm64 the single-thread pthread stubs are
+  in the separate `libwasi-emulated-pthread.a` archive. At wasm32 the
+  requisite stubs are in `libc.a`.
+* At both widths the tested libc++, libc++abi and libunwind use the LLVM
+  revision above and ABI version 1 for libc++. The libraries enable RTTI,
+  filesystem, localization and wide characters, with serial parallel
+  algorithms and the pthread backend over the single-thread stubs. The
+  libc++ configuration leaves `LIBCXX_HAS_MUSL_LIBC` off. It uses standard
+  WebAssembly exception handling (`-fwasm-exceptions` and
+  `-mllvm -wasm-use-legacy-eh=false`) and
+  `-fno-optimize-sibling-calls`. The members of `libunwind.a` are included
+  in `libc++abi.a`. A libc++ patch restricts the z/OS locale fallback in
+  `libcxx/include/__locale_dir/locale_base_api.h` to `__MVS__`.
+
+The Julia tree does not yet carry these libc and libc++ patches or build the
+SDK. Use compiler-rt builtins from the same LLVM revision. Clang looks for
+`libclang_rt.builtins.a` under `lib/<target>` in its resource directory.
+Check that it finds a readable archive for each width in the SDK you intend
+to use.
+
+```sh
+toolchain=/path/to/llvm/bin
+sysroot=/path/to/wasi-sysroot
+
+for sdk_width in 64 32; do
+    target=wasm${sdk_width}-wasip1
+    builtins=$("$toolchain/clang" --target="$target" --sysroot="$sysroot" \
+        -print-libgcc-file-name) || exit 1
+    printf '%s: %s\n' "$target" "$builtins"
+    test -f "$builtins" && test -r "$builtins" || exit 1
+done
+```
+
+The output should name the archives under `wasm64-unknown-wasip1` and
+`wasm32-unknown-wasip1`, respectively.
+
+## Compiling Julia
+
+Start from a fresh source checkout. For example, from an existing Julia clone,
+run `git worktree add --detach /path/to/julia HEAD`. Set the example paths to
+the checkout, an empty out-of-tree build directory, the installed tools, and
+the intended installation prefix. Use a separate build directory per target
+width and code-generation configuration.
+
+```sh
+src=/path/to/julia
+build=/path/to/build-wasm64
+prefix=/path/to/install-wasm64
+toolchain=/path/to/llvm/bin
+sysroot=/path/to/wasi-sysroot
+node=/path/to/node
+python=/path/to/python3
+width=64
+
+make -C "$src" O="$build" configure
+cat > "$build/Make.user" <<EOF_CONFIG
+XC_HOST := wasm${width}-wasip1
+WASI_TOOLCHAIN_BINDIR := $toolchain
+WASI_SYSROOT := $sysroot
+WASI_NODE := $node
+WASI_PYTHON := $python
+JULIACODEGEN := none
+EOF_CONFIG
+
+make -j4 -C "$build" PYTHON="$python" julia-src-release
+```
+
+Set `width=32` and choose new build and installation paths for wasm32.
+On a fresh build directory, `configure` may print `find` diagnostics for
+`base` and `doc` before it creates the directories.
+`PYTHON` selects the interpreter for dependency staging, while `WASI_PYTHON`
+selects it for the command link. The checkout needs to be writable for the
+source cache and for generated Base and standard-library metadata.
+`julia-src-release` builds the static runtime archive
+`usr/lib/libjulia-internal.a` and its dependencies. The release executable
+target is `julia-wasm`, which links `usr/bin/julia.wasm`. The usual `release`
+target also selects the WASI command link.
+
+To stage Base sources and standard libraries separately from the command link,
+run `make -j4 -C "$build" PYTHON="$python" julia-base julia-stdlib`.
+
+The full image for this target is not yet produced by `make`. From the
+configuration above, both commands below stop at the `wasi-image-error`
+target with this message.
+
+```sh
+make -j4 -C "$build" PYTHON="$python" julia-wasm
+make -j4 -C "$build" PYTHON="$python" install prefix="$prefix"
+```
+
+```text
+The compiler-free WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+```
+
+If you already have a compatible target image, pass one of the following
+as a Make variable to both goals, or set it in `Make.user`. Use absolute
+paths.
+
+* `WASI_IMAGE_OBJECTS` names a single already-relocated WebAssembly image
+  object.
+* `WASI_IMAGE_MANIFEST` names the manifest for the image members. The linker
+  recipe checks it against the target runtime layout and relocates its
+  members. Set `WASI_JULIA_IMAGE` to the native `usr/bin/julia-image` executable
+  from a separate out-of-tree Julia build of the same source, configured
+  without `XC_HOST` and built with `make julia-image`. This is also the host
+  tool that emits objects and a manifest from target-produced bitcode and a
+  serialized heap. For WebAssembly emission, the native LLVM build must
+  include the WebAssembly backend.
+
+If the manifest path points to a file that has yet to be created, Make reports
+`No rule to make target '…/manifest.json', needed by '…/cli/wasm-release/image.o'`
+for the release link.
+
+Installation puts the module in `bin/julia.wasm`, a shell launcher in
+`bin/julia`, the JavaScript host in `share/wasi-host`, and Julia's sources and
+staged data in `share/julia`. The command uses code from the linked image and
+the interpreter by default. This target does not support dynamic library
+loading. C calls can use libraries and symbols linked into the module. The
+runtime build omits several native dependencies, including OpenBLAS,
+libblastrampoline and libgit2. `umask`, `getrlimit` and `setrlimit` fail with
+`errno` set to `ENOSYS`. The Node host delivers guest interrupts cooperatively
+at suspension points. The default linear stack is 8 MiB, and the default
+linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
+
+### Optional code generation
+
+For the image-production guest, configure another build directory as above
+with `JULIACODEGEN := LLVM` and set `LLVM_HOST_TABLEGEN` in its `Make.user` to
+the path of a native `llvm-tblgen` 23.1.4. The fallback is a matching tool in
+the build's `usr/host/tools`, the toolchain binary directory, or `PATH`.
+The dependency recipe cross-compiles the pinned LLVM IR libraries using the
+host TableGen and no LLVM backend. From the LLVM build directory,
+`make -j4 PYTHON="$python" julia-wasm-build` builds `usr/bin/julia-build.wasm`.
+The build module can start without an image when invoked for image output.
+Set `WASI_JULIA_IMAGE` in `Make.user` to the native emitter, then run
+`make -j4 PYTHON="$python" julia-wasm-seed` to build the Compiler seed.
+See `contrib/julia-image.md` for the seed and the host emitter inputs. The
+seed contains a partial Base.
+
+To build the experimental runtime compiler and linker into the command
+module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
+and the same TableGen setting. This selects LLVM with the WebAssembly backend.
+`make -j4 PYTHON="$python" julia-wasm` links `usr/bin/julia.wasm`, still
+requiring a target image, and exports a growable function table. The Node host
+supplies the service that installs generated code. Only C++ test fixtures
+call `jl_wasm_compile_method`. Ordinary Julia dispatch does not use this
+compiler. The browser loader leaves code installation disabled.
+
+## Running Julia
+
+With an installed image, run either the shell launcher (which uses `NODE`
+or looks up `node` on `PATH`) or the Node loader directly.
+
+```sh
+NODE="$node" "$prefix/bin/julia" -e 'println(1+1)'
+"$node" "$src/contrib/wasi-host/run.mjs" --argv0="$prefix/bin/julia" \
+    "$prefix/bin/julia.wasm" -e 'println(1+1)'
+```
+
+The default Node launcher is for trusted modules. It preopens the host's
+root directory, passes the host environment, and lets the guest start and
+signal processes with the launching user's permissions. TCP, UDP and DNS
+are available through libuv, including with explicit preopens or
+`--self-spawn`. The installed launcher forwards loader options from
+`WASM_HOST_OPTIONS`.
+
+* `--dir=HOST[::GUEST]` replaces the default root preopen with the specified
+  directories. Repeat it for each directory and use an absolute guest path.
+  Explicit preopens disable environment inheritance and spawning by default
+  and permit the guest to signal only itself and its own children. Use
+  `--env=NAME[=VALUE]` or `--host-env` to pass selected values or the whole
+  host environment. The loader sets `PWD` to the guest path of the host
+  working directory when a preopen contains it.
+* `--allow-processes` restores permission to start processes and to signal
+  other processes the launching user can signal. A native child runs with
+  the launching user's permissions outside the guest's preopens.
+* `--self-spawn` limits an already permitted spawn to the guest's `argv[0]`,
+  which starts another instance of the same module. With explicit preopens,
+  spawning still requires `--allow-processes`. This filter applies only to
+  the executable.
+
+Self-signals are handled within the module, and children are signalled
+through their process handles. When permitted, signals to ancestor module
+instances travel over the loader's control streams. Signals to a process
+group or to all processes are rejected.
+
+For a browser, serve the module and `contrib/wasi-host/` over HTTP with
+`application/wasm` for the module. Use a browser with the same WebAssembly
+features listed above. Import `boot` from `web-run.mjs` in a page or
+dedicated worker. Call `boot(config, out)` with the module URL, Julia arguments
+(including `argv[0]`), and a tar of the installed `share/julia` tree as a bundle.
+Create the tar with `tar --format=gnu --owner=0 --group=0 -cf julia-share.tar -C "$prefix" share/julia`
+and unpack it at `/julia` in the guest by setting `at` on the bundle entry.
+See the `config` object in `contrib/wasi-host/test/web/cases/e-1plus1.json`.
+The loader preopens the in-memory root and supplies output through `out(fd, bytes)`.
+Supply `config.engineStack` in bytes if the loader cannot measure the engine's
+JSPI stack bound. The web host has no child processes or sockets. Name lookup
+handles numeric addresses, `localhost`, and empty or null node names for
+wildcard or loopback addresses.
+
+## Checks
+
+The following targets use the runtime build from above. They link their own
+fixture modules and can run before a full image is available.
+
+```sh
+make -j4 -C "$build/cli" check-wasm-sockets
+make -j4 -C "$build/cli" check-wasm-gc-ceiling
+```
+
+`make -j4 PYTHON="$python" check-wasm-seed` runs from the top level of the LLVM
+build directory with `WASI_JULIA_IMAGE` set as above. It uses the seed image
+and also checks rejection of mismatched image members.
+
+`contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
+builds and runs Node host and libuv fixtures for both widths using Bash,
+`timeout`, and an SDK with both sysroots and compiler-rt archives. Set `NODE`,
+`CC`, `CFLAGS`, `LDFLAGS` and `LIBS` for the SDK, `LIBUV_SRC` to the
+WASI-patched source (`deps/libuv-*-wasi-src` in either target build), and
+`LIBUV32` and `LIBUV64` to the two builds' `usr/lib/libuv.a`. The full
+runner also uses `RUNTIME32` and `RUNTIME64`, the runtime's
+`src/sys.static.o` at each width. When Clang lacks a suitable default sysroot,
+include `--sysroot=$sysroot` in `LDFLAGS` for the separate `--libuv-tests`
+link. For example, run the filesystem fixtures
+with the two completed runtime builds and the SDK paths from above.
+
+```sh
+build32=/path/to/build-wasm32
+build64=/path/to/build-wasm64
+libuv_src=/path/to/build-wasm64/deps/libuv-REV-wasi-src
+work=/path/to/host-checks
+
+cflags="--sysroot=$sysroot -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj"
+cflags="$cflags -mllvm -wasm-use-legacy-eh=false -fno-optimize-sibling-calls"
+cflags="$cflags -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN"
+cflags="$cflags -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID"
+libs="-lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman"
+libs="$libs -lwasi-emulated-process-clocks -lwasi-emulated-getpid -ldl"
+NODE="$node" CC="$toolchain/clang" CFLAGS="$cflags" LDFLAGS= LIBS="$libs" \
+    LIBUV_SRC="$libuv_src" LIBUV32="$build32/usr/lib/libuv.a" LIBUV64="$build64/usr/lib/libuv.a" \
+    bash "$src/contrib/wasi-host/test/run-checks.sh" --fs "$work"
+```
+
+To probe browser engine features before building a Julia image, set `browser`
+to the path of a Chromium or Firefox executable and run the standalone probe.
+It checks the engine in a page and in a worker.
+
+```sh
+web_tests="$src/contrib/wasi-host/test/web"
+browser_work=/path/to/browser-checks
+"$node" "$web_tests/serve.mjs" --browser="$browser" \
+    --profile="$browser_work/profile" --map=t="$web_tests" --timeout=45 /t/probe.html
+```
+
+`contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
+browser fixture. It uses Bash, GNU `tar` and `pgrep`, Node for the local
+server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
+`NODE`, `WORK`, `INSTALL`, `BUNDLE`, `SMALL32`, `SMALL64`, `W3_32`, and `W3_64`
+as described at the start of the script, even for one case. The latter four directories hold
+the image, overflow, and interrupt fixture modules. The runtime build
+above does not produce those fixture modules or the full installation.
