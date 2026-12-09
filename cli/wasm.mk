@@ -36,6 +36,7 @@ wasi_emulated := setjmp wasi-emulated-signal wasi-emulated-mman wasi-emulated-pr
 ifneq (,$(wasi_pthread))
 wasi_emulated += wasi-emulated-pthread
 endif
+wasi_emulated_flags := $(addprefix -l,$(wasi_emulated))
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
 
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing
@@ -52,7 +53,7 @@ wasi_llvm_deps := $(wildcard $(wasi_llvm))
 endif
 wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm_deps) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
-ifneq ($(filter-out wasm-runtime-layout,$(MAKECMDGOALS)),)
+ifneq ($(filter-out wasm-runtime-layout wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling,$(MAKECMDGOALS)),)
 $(error $(wasi_image_error))
 endif
 endif
@@ -80,16 +81,17 @@ $(wasi_missing_image): $(SRCDIR)/wasm.mk | $(wasi_work)
 	printf '%s\n' jl_image_pointers jl_image_unpack jl_system_image_checksum jl_system_image_data jl_system_image_size > $@
 endif
 
-wasi_flags := $(JLDFLAGS) $(LDFLAGS) $(JL_LDFLAGS) -Wl,--fatal-warnings,--error-limit=0 \
+wasi_command_flags := $(JLDFLAGS) $(LDFLAGS) $(JL_LDFLAGS) -Wl,--fatal-warnings,--error-limit=0 \
 	-Wl,--max-memory=$(WASI_MAX_MEMORY) $(addprefix -Wl$(COMMA)--export=,$(WASI_EXPORTS)) \
-	$(if $(WASI_INITIAL_MEMORY),-Wl$(COMMA)--initial-memory=$(WASI_INITIAL_MEMORY)) \
+	$(if $(WASI_INITIAL_MEMORY),-Wl$(COMMA)--initial-memory=$(WASI_INITIAL_MEMORY))
+wasi_flags := $(wasi_command_flags) $(addprefix -Wl$(COMMA)--wrap=,$(wasi_fixture_wrap)) \
 	$(if $(wasi_missing_image),-Wl$(COMMA)--allow-undefined-file=$(wasi_missing_image))
 ifeq ($(WASM_RUNTIME_CODEGEN),1)
 wasi_flags += -Wl,--export-table,--growable-table,--export=__c_longjmp,--undefined=jl_wasm_compile_method
 endif
-wasi_inputs := $(WASI_COMMAND_OBJECT) $(wasi_image) \
+wasi_inputs := $(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) \
 	-Wl,--whole-archive $(wasi_runtime) -Wl,--no-whole-archive \
-	$(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(addprefix -l,$(wasi_emulated))
+	$(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_emulated_flags)
 wasi_link = $(CXX) $(wasi_flags) -Wl,@$(wasi_work)/roots.rsp $(wasi_inputs) $(wasi_work)/adapters.o
 wasi_generator_flags := $(JCPPFLAGS) $(JCFLAGS) $(CFLAGS) $(JL_CFLAGS) -O2
 
@@ -109,7 +111,7 @@ $(wasi_work)/config $(wasi_work)/ffi-config $(wasi_work)/image-config: wasm-link
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc \
-	$(wasi_contrib)/wasi-link-flags.rsp $(wasi_work)/ffi-config
+	$(wasi_wrap_response) $(wasi_work)/ffi-config
 wasi_functions := $(addprefix $(wasi_work)/,$(addsuffix .functions,$(wasi_libraries)))
 wasi_wanted := $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_libraries)))
 wasi_referenced_data := $(addprefix $(wasi_work)/,$(addsuffix .data,libc $(wasi_c_packages)))
@@ -243,13 +245,13 @@ else
 	@printf '%s\n' 'Scan target runtime declarations in $(wasi_src_build) for $@'
 endif
 
-$(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_runtime) \
+$(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) $(wasi_runtime) \
 		$(call wasi_archives,$(wasi_packages)) $(wasi_sdk) $(wasi_contrib)/wasm-ffi-adapters.mjs $(wasi_rules) $(wasi_work)/config
 	$(WASI_NODE) $(wasi_contrib)/wasm-ffi-adapters.mjs $(filter %.a %.o %.obj,$^) > $@
 
 # The retained symbol table maps aliases to the linker-selected function types.
 $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
-		$(WASI_COMMAND_OBJECT) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config | $(WASI_LLVM_PREFIX_CHECK)
+		$(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config | $(WASI_LLVM_PREFIX_CHECK)
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
 $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp

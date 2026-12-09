@@ -358,33 +358,42 @@ before the module name. This mode takes Julia options followed by
 `-- PROGRAM [args...]` and reads the input files at their build paths.
 Set `WASI_IMAGE_RUNNER_FLAGS` for custom seed runners.
 
-`contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
-builds and runs Node host and libuv fixtures for both widths using Bash,
-`timeout`, and an SDK with both sysroots and compiler-rt archives. Set `NODE`,
-`CC`, `CFLAGS`, `LDFLAGS` and `LIBS` for the SDK, `LIBUV_SRC` to the
-WASI-patched source (`deps/libuv-*-wasi-src` in either target build), and
-`LIBUV32` and `LIBUV64` to the two builds' `usr/lib/libuv.a`. The full
-runner also uses `RUNTIME32` and `RUNTIME64`, the runtime's
-`src/sys.static.o` at each width. When Clang lacks a suitable default sysroot,
-include `--sysroot=$sysroot` in `LDFLAGS` for the separate `--libuv-tests`
-link. For example, run the filesystem fixtures
-with the two completed runtime builds and the SDK paths from above.
+`contrib/wasi-host/test/run-checks.sh` builds and runs Node host and libuv
+fixtures. It takes an output directory, an optional `--width 32|64`, and
+one of `--fs`, `--libuv-tests`, `--spawn-fds`, `--child-output`,
+`--pipe-relay`, `--paths`, `--signals`, or `--signal-exit`. Without
+`--width` it runs both widths, starting with wasm32. Set `NODE` to the
+Node executable and set `RUNTIME_BUILD32` and `RUNTIME_BUILD64` to the
+configured build directories for the selected widths. Build
+`julia-src-release` in each directory first.
 
 ```sh
 build32=/path/to/build-wasm32
 build64=/path/to/build-wasm64
-libuv_src=/path/to/build-wasm64/deps/libuv-REV-wasi-src
 work=/path/to/host-checks
 
-cflags="--sysroot=$sysroot -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj"
-cflags="$cflags -mllvm -wasm-use-legacy-eh=false -fno-optimize-sibling-calls"
-cflags="$cflags -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN"
-cflags="$cflags -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID"
-libs="-lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman"
-libs="$libs -lwasi-emulated-process-clocks -lwasi-emulated-getpid -ldl"
-NODE="$node" CC="$toolchain/clang" CFLAGS="$cflags" LDFLAGS= LIBS="$libs" \
-    LIBUV_SRC="$libuv_src" LIBUV32="$build32/usr/lib/libuv.a" LIBUV64="$build64/usr/lib/libuv.a" \
+NODE="$node" RUNTIME_BUILD32="$build32" RUNTIME_BUILD64="$build64" \
     bash "$src/contrib/wasi-host/test/run-checks.sh" --fs "$work"
+```
+
+The runner uses `make -C "$build/cli" wasm-fixture-<name>` to build
+each module from the configured SDK, staged headers, and target archives.
+The standalone fixtures exercise libc and libuv directly. The Core
+fixtures use the command's runtime archives and generated FFI tables.
+To link an embedding fixture, use `wasm-fixture-embed-core` with a
+compiler-free build or `wasm-fixture-embed-image` with
+`WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` as for the normal command.
+Set `WASI_FIXTURE_SOURCE` to the absolute path of the C main.
+`WASI_FIXTURE_OBJECTS` accepts additional objects for the fixture and
+`WASI_FIXTURE_WRAP` accepts the names of symbols they wrap.
+`WASI_FIXTURE_DIR` selects the output directory and defaults to
+`$build/cli/wasm-fixtures-release` for a release build.
+
+The browser fixture builder uses the same Make targets.
+
+```sh
+NODE="$node" bash "$src/contrib/wasi-host/test/web/build-fixtures.sh" \
+    64 "$build64" "$work/web-stage" "$work/web-modules"
 ```
 
 To probe browser engine features before building a Julia image, set `browser`
