@@ -14,14 +14,18 @@ static void caught(uv_signal_t *watch, int signum)
     calls++;
 }
 
-static void broken_pipe(void)
+static uv_os_fd_t pipe_without_reader(void)
 {
     uv_os_fd_t fds[2];
     CHECK_EQ(uv_pipe(fds, 0, 0), 0);
     CHECK_EQ(close(fds[0]), 0);
-    CHECK_EQ(write(fds[1], "x", 1), -1);
+    return fds[1];
+}
+
+static void write_broken_pipe(uv_os_fd_t fd)
+{
+    CHECK_EQ(write(fd, "x", 1), -1);
     CHECK_EQ(errno, EPIPE);
-    CHECK_EQ(close(fds[1]), 0);
 }
 
 static void watch_once(int signum)
@@ -32,8 +36,15 @@ static void watch_once(int signum)
     calls = 0;
     CHECK_EQ(uv_signal_init(loop, &watch), 0);
     CHECK_EQ(uv_signal_start(&watch, caught, signum), 0);
-    if (signum == SIGPIPE)
-        broken_pipe();
+    if (signum == SIGPIPE) {
+        uv_os_fd_t fd = pipe_without_reader();
+        uv_run(loop, UV_RUN_NOWAIT);
+        CHECK_EQ(calls, 0);
+        write_broken_pipe(fd);
+        uv_run(loop, UV_RUN_NOWAIT);
+        CHECK_EQ(calls, 1);
+        CHECK_EQ(close(fd), 0);
+    }
     else
         CHECK_EQ(uv_kill(uv_os_getpid(), signum), 0);
     uv_run(loop, UV_RUN_NOWAIT);
@@ -62,7 +73,9 @@ static void check_dispositions(void)
     watch_once(SIGPIPE);
     OK("caught one self SIGUSR1; broken pipe returned EPIPE and delivered one SIGPIPE");
     CHECK_EQ(uv_wasi_signal_ignore(SIGPIPE, 1), 0);
-    broken_pipe();
+    uv_os_fd_t fd = pipe_without_reader();
+    write_broken_pipe(fd);
+    CHECK_EQ(close(fd), 0);
     OK("ignored SIGPIPE: write returned EPIPE");
 }
 
@@ -86,8 +99,9 @@ int main(int argc, char **argv)
     test_init();
     CHECK_EQ(argc, 2);
     if (!strcmp(argv[1], "default-pipe")) {
+        uv_os_fd_t fd = pipe_without_reader();
         OK("writing to a pipe with its read end closed");
-        broken_pipe();
+        write_broken_pipe(fd);
         return 2;
     }
     if (!strcmp(argv[1], "default-term")) {
