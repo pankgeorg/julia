@@ -86,7 +86,7 @@ $(fixture_dir)/obj/methods.o: $(fixture_src)/guest-jit-link/methods.cpp
 $(fixture_dir)/obj/worlds.o: $(fixture_src)/guest-jit-worlds/worlds.cpp
 $(addprefix $(fixture_dir)/obj/,methods.o worlds.o): $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
 	@mkdir -p "$(@D)"
-	@$(call PRINT_CC,$(CXX) $(fixture_jit_cxxflags) -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
+	@$(call PRINT_CC,$(CXX) $(fixture_jit_cxxflags) -MMD -MP -MF "$(@:.o=.d)" -c "$(firstword $(filter %.cpp,$^))" -o "$@")
 
 fixture_control := $(fixture_src)/guest-jit-link
 fixture_control_dir := $(fixture_dir)/control
@@ -111,7 +111,7 @@ $(fixture_dir)/obj/wasm-jit-link.o: $(wasi_src)/wasm-jit-link.cpp
 $(fixture_dir)/obj/control.o $(fixture_dir)/obj/wasm-jit-link.o: $(fixture_dir)/config $(fixture_rules) \
 		$(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
 	@mkdir -p "$(@D)"
-	@$(call PRINT_CC,$(CXX) $(fixture_control_cxxflags) --embed-dir="$(fixture_control_dir)" -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
+	@$(call PRINT_CC,$(CXX) $(fixture_control_cxxflags) --embed-dir="$(fixture_control_dir)" -MMD -MP -MF "$(@:.o=.d)" -c "$(firstword $(filter %.cpp,$^))" -o "$@")
 
 # Standalone commands have no Julia foreign calls and use libc's own signal
 # handling. Only the mapping checks exercise the runtime's wrapped file I/O.
