@@ -199,7 +199,7 @@ Status resolve(const Symbols &symbols, StringRef name, const WasmSignature *type
     auto found = symbols.entries.find(name);
     if (found != symbols.entries.end()) {
         const auto &symbol = found->second;
-        if (bool(symbol.signature) != bool(type) || (type && *symbol.signature != *type))
+        if (symbol.engine_typed ? !type : bool(symbol.signature) != bool(type) || (type && *symbol.signature != *type))
             return Status::Signature;
         address = symbol.address;
     }
