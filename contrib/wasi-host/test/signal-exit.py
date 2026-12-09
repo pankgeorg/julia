@@ -41,7 +41,7 @@ def run_case(command, case, cwd, ready_limit=None):
                         timed_out = True
                         break
                     if ready is not None:
-                        if sender == "external" and sends < count and now - ready >= 0.04 * sends:
+                        if sender == "external" and sends < count and now - ready >= 0.06 + 0.04 * sends:
                             proc.send_signal(signum)
                             sends += 1
                         if state == "read" and not closed and now - ready >= 0.3:
@@ -101,6 +101,8 @@ def check(command, julia, cwd):
         ("managed", "wait", int(signal.SIGTERM), 1, 1),
         ("managed", "wait", int(signal.SIGINT), 1, 1),
     ]
+    if julia:
+        cases.append(("external", "foreign", int(signal.SIGTERM), 1, 1))
     failed = []
     for case in cases:
         row = run_case(command, case, cwd)
@@ -110,8 +112,12 @@ def check(command, julia, cwd):
             expected &= row["rc"] == 0 and row["child_exitcode"] == 0 and row["child_termsignal"] == sig
         else:
             expected &= row["rc"] == 128 + sig
+        if row["state"] == "read" and not julia:
+            expected &= "read=-1 errno=27" in row["stderr"]
         if sig == signal.SIGQUIT:
             expected &= row["quit_trace"]
+            if julia:
+                expected &= "loop_without_yield at" in row["stderr"]
         if julia:
             expected &= row["hook"] == 128 + sig and row["temp_removed"] and row["finalizer"]
         if expected:
@@ -124,7 +130,7 @@ def check(command, julia, cwd):
             elapsed = row["time_after_ready"]
             deadline_ok = elapsed and (0.9 <= elapsed < 1.8 if count == 1 else elapsed < 0.9)
             if row["rc"] == 143 and row["ready"] and deadline_ok and not row["stdout"]:
-                print("ok forced termination", sender, count)
+                print("ok forced termination", sender, count, f"{elapsed:.3f}s")
             else:
                 failed.append(row)
         row = run_case(command, ("external", "busy", int(signal.SIGTERM), 1, 2), cwd, 1.3)

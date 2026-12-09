@@ -2,6 +2,8 @@
 
 const finalizer_target = Ref(0)
 const foreign_lib = get(ENV, "SIGNAL_EXIT_PROBE_LIB", "")
+const base_overlay = get(ENV, "SIGNAL_EXIT_BASE_OVERLAY", "")
+isempty(base_overlay) || Base.include(Base, base_overlay)
 
 @noinline function loop_without_yield()
     deadline = time_ns() + 450_000_000
@@ -31,7 +33,7 @@ function exercise(sender, state, sig, count)
         println(stderr, "read=", result, " errno=", result < 0 ? Base.Libc.errno() : 0)
     elseif state == "foreign"
         if isempty(foreign_lib)
-            ccall(:sleep, Cuint, (Cuint,), 1)
+            ccall(:uv_sleep, Cvoid, (Cuint,), 450)
         else
             ccall((:signal_exit_foreign_work, foreign_lib), Cvoid, ())
         end
@@ -55,6 +57,7 @@ function managed(args)
             println(stderr, line)
             if startswith(line, "ready|")
                 @async begin
+                    sleep(0.06)
                     for _ in 1:parse(Int, count)
                         process_running(proc) || break
                         kill(proc, parse(Int, sig))

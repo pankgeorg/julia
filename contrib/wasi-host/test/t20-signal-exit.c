@@ -148,9 +148,7 @@ static void child_ready(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
     CHECK_EQ(nread, 1);
     CHECK_EQ(buf->base[0], 'R');
     uv_close((uv_handle_t *)stream, NULL);
-    send_child(&send_timer);
-    if (sends_left)
-        CHECK_EQ(uv_timer_start(&send_timer, send_child, 40, 40), 0);
+    CHECK_EQ(uv_timer_start(&send_timer, send_child, 60, 40), 0);
     CHECK_EQ(uv_timer_start(&release_timer, release_read, 300, 0), 0);
 }
 

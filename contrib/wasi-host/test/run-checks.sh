@@ -18,6 +18,7 @@
 #   WASI_TOOLCHAIN_BINDIR, WASI_SYSROOT   toolchain used by the runtime builds
 #   RUNTIME_BUILD32, RUNTIME_BUILD64     configured runtime build directories
 #   SIGNAL_EXIT_JULIA    optional stand-in Julia command for the Julia fixture
+#   SIGNAL_EXIT_BASE_OVERLAY  optional source methods missing from the stand-in image
 # WORKDIR receives the modules, a scratch directory and the libuv test results.
 
 set -u
@@ -70,7 +71,7 @@ if [ "$SIGNAL_EXIT_ONLY" = 1 ]; then
     fi
   done
   if [ -n "${SIGNAL_EXIT_JULIA:-}" ]; then
-    check "scaffolded Julia signal exit" oks 6 python3 "$HERE/signal-exit.py" --julia -- \
+    check "scaffolded Julia signal exit" oks 7 python3 "$HERE/signal-exit.py" --julia -- \
       "$SIGNAL_EXIT_JULIA" --startup-file=no --history-file=no --compile=min \
       --compiled-modules=existing --pkgimages=existing --threads=1,0 "$HERE/signal-exit.jl"
   fi
