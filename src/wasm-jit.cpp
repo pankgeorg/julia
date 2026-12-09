@@ -485,6 +485,10 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
     code->next = installed;
     installed = code.release();
     jl_wasm_register_engine_step(job->steps.step, job->steps.step_out);
+    // A task's limit is set from the reserve when it starts or is switched to; the
+    // running task enters the new code with the reserve that includes it.
+    jl_task_t *ct = jl_current_task;
+    jl_set_stack_limit(ct->ptls, ct);
     publish(ci, installed->entry);
     *entry = installed->entry;
     JL_GC_POP();

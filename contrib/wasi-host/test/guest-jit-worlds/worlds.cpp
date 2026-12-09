@@ -241,11 +241,34 @@ static void list_image()
            census[0], census[1], census[2], census[3], census[4], census[5]);
 }
 
-static void stack_overflow()
+// The limit jl_set_stack_limit gives the running task for the current engine reserve.
+static char *expected_stack_limit()
+{
+    jl_task_t *ct = jl_current_task;
+    char *lo = static_cast<char *>(ct->ctx.stkbuf);
+    require(lo != nullptr, "the running task has no linear stack bounds");
+    size_t size = ct->ctx.bufsz;
+    if (size > JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span)
+        return lo + size - jl_wasm_stack_span;
+    return lo + JL_STACK_LIMIT_RESERVE;
+}
+
+// `first`: deep is the first code installed, so its engine step raises the reserve.
+static void stack_overflow(bool first)
 {
     define("deep(n::Int) = n == 0 ? 0 : deep(n - 1) + 1");
+    jl_ptls_t ptls = jl_current_task->ptls;
+    size_t span = jl_wasm_stack_span;
+    char *limit = ptls->stack_limit;
+    require(limit == expected_stack_limit() && jl_wasm_stack_limit == limit, "the running task's limit is not its own");
     Compiled deep = compile("deep", "Tuple{typeof(deep), Int}");
     check_published("deep", deep);
+    printf("  stack span %zu -> %zu, running task's limit %+td (expected %+td)\n", span, jl_wasm_stack_span,
+           ptls->stack_limit - limit, expected_stack_limit() - limit);
+    if (first)
+        require(jl_wasm_stack_span < span, "installing deep did not raise the engine reserve");
+    require(ptls->stack_limit == expected_stack_limit() && jl_wasm_stack_limit == ptls->stack_limit,
+            "the running task kept the limit of the smaller engine reserve");
     expect_dispatch("(deep, 10)", world(), deep);
     for (int i = 0; i < 3; ++i) {
         expect_true("try; deep(typemax(Int)); false; catch e; e isa StackOverflowError; end");
@@ -541,7 +564,7 @@ extern "C" int check_jit_worlds(int argc, char **argv)
     const char *mode = argc > 0 ? argv[0] : "worlds";
     printf("mode %s, world %zu\n", mode, world());
     if (strcmp(mode, "stack") == 0)
-        stack_overflow();
+        stack_overflow(true);
     else if (strcmp(mode, "locals") == 0)
         many_locals(argc > 1 ? argv[1] : "12600");
     else if (strcmp(mode, "compile-all") == 0)
@@ -554,7 +577,7 @@ extern "C" int check_jit_worlds(int argc, char **argv)
         timings();
     else {
         worlds();
-        stack_overflow();
+        stack_overflow(false);
     }
     puts("guest-jit-worlds: ok");
     return 0;
