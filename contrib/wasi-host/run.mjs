@@ -16,6 +16,7 @@
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --reproducible-image use logical clocks and reproducible entropy for image production
+//   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
 //   --image-sources=FILE hash the newline-separated build inputs listed in FILE
 //   --trace              log each call of that module to standard error
 //
@@ -81,7 +82,7 @@ import { readFileSync, readSync, writeSync, closeSync, realpathSync } from 'node
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
-import { ExitStatus, SIG } from './kernel.mjs';
+import { ExitStatus, SIG, SIGNAL_EXIT_GRACE } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
@@ -194,6 +195,7 @@ async function main(argv) {
   let selfOnly = false;
   let reproducibleSeed = false;
   let imageSources;
+  let signalExitGrace = SIGNAL_EXIT_GRACE;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
   const vars = [];
@@ -208,6 +210,14 @@ async function main(argv) {
     else if (a === '--self-spawn') selfOnly = true;
     else if (a === '--reproducible-image') reproducibleSeed = true;
     else if (a.startsWith('--image-sources=')) imageSources = a.slice('--image-sources='.length);
+    else if (a.startsWith('--signal-exit-grace-ms=')) {
+      const ms = a.slice('--signal-exit-grace-ms='.length);
+      signalExitGrace = Number(ms);
+      if (!/^\d+$/.test(ms) || signalExitGrace > 0x7fffffff) {
+        process.stderr.write('host: invalid signal exit grace period\n');
+        return 2;
+      }
+    }
     else if (a.startsWith('--inherit=')) {
       try {
         controlFd = Number(a.slice('--inherit='.length));
@@ -292,6 +302,7 @@ async function main(argv) {
     const moduleFile = realpathSync(file);
     const command = argv0 ?? file;
     const childOptions = [`--argv0=${command}`];
+    if (signalExitGrace !== SIGNAL_EXIT_GRACE) childOptions.push(`--signal-exit-grace-ms=${signalExitGrace}`);
     if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
@@ -314,6 +325,7 @@ async function main(argv) {
       held: controlFd === null ? [] : [controlFd],
       imageKey,
     });
+    inst.kernel.signalExitGrace = signalExitGrace;
     inst.kernel.onTerminate = terminate;
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);

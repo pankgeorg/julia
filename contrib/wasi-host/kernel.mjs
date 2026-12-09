@@ -64,7 +64,7 @@ export const SIG = {
   TSTP: 20, TTIN: 21, TTOU: 22, URG: 23, XCPU: 24, XFSZ: 25, VTALRM: 26, PROF: 27, WINCH: 28,
   IO: 29, PWR: 30, SYS: 31,
 };
-const SIGNAL_EXIT_GRACE = 1000;
+export const SIGNAL_EXIT_GRACE = 1000;
 
 // What signal `signum` does to a module that neither catches nor ignores
 // it: 'ignore', 'stop' (the host cannot suspend a module), or 'terminate'
@@ -205,6 +205,7 @@ export class Kernel {
     this.ignored = new Set(); // signals the module ignores
     this.deferredSignals = new Set();
     this.signalExitTimer = null;
+    this.signalExitGrace = SIGNAL_EXIT_GRACE;
     this.onCaught = null;
     this.onSignalExit = null;
     this.onTerminate = null;
@@ -252,7 +253,7 @@ export class Kernel {
     if (this.closed || this.stopped || this.signalExitTimer !== null ||
         !this.onSignalExit?.(signum)) return false;
     if (this.onTerminate !== null)
-      this.signalExitTimer = setTimeout(() => this.onTerminate?.(signum, true), SIGNAL_EXIT_GRACE);
+      this.signalExitTimer = setTimeout(() => this.onTerminate?.(signum, true), this.signalExitGrace);
     this.interrupts++;
     this.notify();
     return true;

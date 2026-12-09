@@ -202,6 +202,13 @@ def check(command, julia, cwd):
                 print("ok forced termination", sender, count, f"{elapsed:.3f}s")
             else:
                 failed.append(row)
+        short_grace = [*command[:-1], "--signal-exit-grace-ms=250", command[-1]]
+        row = run_case(short_grace, ("raise", "held", int(signal.SIGTERM), 1, 1), cwd)
+        elapsed = row["time_after_ready"]
+        if row["rc"] == 143 and row["ready"] and 0.18 <= elapsed < 0.8 and not row["stdout"]:
+            print("ok configured grace period", f"{elapsed:.3f}s")
+        else:
+            failed.append(row)
         row = run_case(command, ("external", "busy", int(signal.SIGTERM), 1, 2), cwd, 1.3)
         if row["rc"] == -signal.SIGKILL and row["ready"] and row["timeout"] and not row["stdout"]:
             print("ok a no-poll loop needs termination from outside")

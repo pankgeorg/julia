@@ -64,7 +64,7 @@ if [ "$SIGNAL_EXIT_ONLY" = 1 ]; then
     runtime_build=RUNTIME_BUILD$W
     dir="$WORK/signal-exit-$W"
     if "$HERE/build-signal-watch.sh" "$W" "${!runtime_build}" "$dir" exit; then
-      check "wasm$W signal exit" oks 15 python3 "$HERE/signal-exit.py" \
+      check "wasm$W signal exit" oks 16 python3 "$HERE/signal-exit.py" \
         --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$dir/signal-exit.wasm"
     else
       failed+=("build signal-exit-$W")
