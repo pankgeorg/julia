@@ -587,6 +587,7 @@ override USE_BINARYBUILDER_LLVM := 0
 WASI_NODE ?= node
 # The linked-library descriptor generator requires Python 3.8 or newer.
 WASI_PYTHON ?= python3
+wasi_default_image_tool := $(if $(filter undefined,$(origin WASI_JULIA_IMAGE)),1)
 # Build the native tool with `make julia-image` in a separate build directory.
 WASI_JULIA_IMAGE ?= julia-image
 # Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
