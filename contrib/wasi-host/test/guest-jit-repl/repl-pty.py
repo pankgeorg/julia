@@ -100,6 +100,23 @@ class Session:
                 raise Failure(f"{step}: the REPL did not read input within {seconds * self.scale:.0f}s")
             self.read(min(deadline - time.monotonic(), 0.05))
 
+    # Everything printed since the last step, once the REPL reads input again and its prompt is
+    # the last output. A long input line wraps and redraws the prompt while it is echoed, so a
+    # prompt alone does not end a step.
+    def settle(self, n, seconds, step):
+        self.ready(n, seconds, step)
+        deadline = time.monotonic() + seconds * self.scale
+        while not self.text().rstrip().endswith(PROMPT.rstrip()):
+            if self.eof:
+                raise Failure(f"{step}: terminal closed before the prompt")
+            if time.monotonic() >= deadline:
+                raise Failure(f"{step}: no prompt within {seconds * self.scale:.0f}s")
+            self.read(min(deadline - time.monotonic(), 0.05))
+        clean = self.text()
+        seen = clean[self.position:]
+        self.position = len(clean)
+        return seen
+
     def send(self, data):
         deadline = time.monotonic() + 10
         while data:
@@ -112,8 +129,7 @@ class Session:
         n = self.output.count(READY)
         self.send(code.encode() + b"\r")
         start = time.monotonic()
-        seen, _ = self.expect(rb"\n" + PROMPT, seconds, step)
-        self.ready(n + 1, seconds, step)
+        seen = self.settle(n + 1, seconds, step)
         elapsed = time.monotonic() - start
         if want is not None and not re.search(want, seen):
             raise Failure(f"{step}: expected {want!r} in:\n{seen.decode(errors='replace')}")
@@ -130,9 +146,8 @@ class Session:
             self.read(min(end - time.monotonic(), 0.05))
         sent = time.monotonic()
         self.send(b"\x03")
-        seen, _ = self.expect(rb"\n" + PROMPT, seconds, step)
+        seen = self.settle(n + 1, seconds, step)
         latency = time.monotonic() - sent
-        self.ready(n + 1, seconds, step)
         if not re.search(want, seen):
             raise Failure(f"{step}: expected {want!r} in:\n{seen.decode(errors='replace')}")
         print(f"step {step}: Ctrl-C after {sent - start:.3f}s, prompt {latency:.3f}s later", flush=True)
@@ -167,8 +182,7 @@ def how(lean):
 
 def session(s, jitstats, lean):
     start = time.monotonic()
-    s.expect(PROMPT, 900, "first prompt")
-    s.ready(1, 900, "first prompt")
+    s.settle(1, 900, "first prompt")
     print(f"step first prompt: {time.monotonic() - start:.3f}s", flush=True)
     s.line("1+1", "first 1+1", want=rb"\n2\n")
     s.line("1+2", "second 1+2", want=rb"\n3\n")
@@ -196,7 +210,9 @@ def session(s, jitstats, lean):
 
     # an error through a compiled callee and an interpreted caller
     s.line('inner(x) = x > 0 ? error("boom ", x) : x', "define inner")
-    s.line("sum(inner(-i) for i in 1:40)", "inner called 40 times", want=rb"\n-820\n")
+    # Called directly: a compiled caller would inline it and stop counting its entries.
+    calls = ", ".join(f"inner(-{i})" for i in range(1, 41))
+    s.line(f"+({calls})", "inner called 40 times", want=rb"\n-820\n")
     s.line("JITStats.how(inner, (Int,))", "inner after the threshold", want=how(lean))
     s.line("outer(x) = inner(x) + 1", "define outer")
     seen, _ = s.line("outer(7)", "error from outer(7)", want=rb"ERROR: boom 7")
