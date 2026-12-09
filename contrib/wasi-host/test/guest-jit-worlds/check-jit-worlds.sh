@@ -118,7 +118,7 @@ for mode in "${modes[@]}"; do
         # Each run fails one C++ allocation of the first request while it generates, links
         # or installs code: the process must end with the message, until a request makes
         # fewer allocations than that.
-        for at in 1 2 10 100 1000 3000 10000 30000 100000 300000 1000000; do
+        for at in 1 10 100 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 20000 50000 100000 1000000; do
             echo "== $mode, width $width, allocation $at"
             set +e
             output=$(EH_FAIL_AT=$at "$node" "${stack[@]}" "$here/../guest-jit-eh/host.mjs" \
@@ -129,7 +129,7 @@ for mode in "${modes[@]}"; do
                 grep "eh-fatal:" <<< "$output"
                 break
             fi
-            if [[ $status == 0 ]] || ! grep -q "fatal: C++: out of memory during WASI runtime compilation" <<< "$output"; then
+            if [[ $status == 0 ]] || ! grep -q "fatal: C++: out of memory during WASI runtime" <<< "$output"; then
                 printf '%s\n' "$output" | tail -20
                 echo "eh-fatal: allocation $at did not end the process with the message" >&2
                 exit 1

@@ -7,6 +7,7 @@
 
 #include "jitlayers.h"
 #include "wasm-jit.h"
+#include "julia_gcext.h"
 #include <inttypes.h>
 #include <string>
 
@@ -830,18 +831,29 @@ void compiler_stack_overrun()
     require(false, "an overrun of the compiler's stack did not trap");
 }
 
-// Interrupts delivered continuously while inference runs inside a request are forced through
-// its deferral; inference's handler catches the one raised, and the request raises it when it
-// returns. The method stays interpreted, and the compiler is usable next.
+// Interrupts requested at every collection while inference runs inside a request (inference
+// allocates throughout) are forced through its deferral; inference's handler catches the one
+// raised, and the request raises it when it returns. The method stays interpreted, and the
+// compiler is usable next.
+bool interrupt_at_collection;
+
+void request_interrupt(int)
+{
+    if (interrupt_at_collection)
+        jl_wasm_interrupt();
+}
+
 void forced_interrupt()
 {
     load();
     jl_method_instance_t *mi = specialization("Tuple{typeof(rt_loop), Int}");
     JL_GC_PUSH1(&mi);
     uint32_t forced = jl_wasm_interrupts_forced;
-    interrupt_armed = -1;
+    jl_gc_set_cb_pre_gc(request_interrupt, 1);
+    interrupt_at_collection = true;
     Outcome o = attempt("rt_loop", mi);
-    interrupt_armed = 0;
+    interrupt_at_collection = false;
+    jl_gc_set_cb_pre_gc(request_interrupt, 0);
     printf("  rt_loop: %s, %u interrupts forced\n", status_message(o.compiled.status),
            jl_wasm_interrupts_forced - forced);
     require(jl_wasm_interrupts_forced != forced, "no interrupt was forced");
