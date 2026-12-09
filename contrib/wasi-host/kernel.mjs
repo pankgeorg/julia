@@ -50,7 +50,11 @@ export class ExitStatus extends Error {
 // The module ended by the default action of signal `signal`: its status is
 // 128 + signal, as a shell reports a process a signal ended.
 export class Terminated extends ExitStatus {
-  constructor(signal) { super(128 + signal); this.signal = signal; }
+  constructor(signal, force = false) {
+    super(128 + signal);
+    this.signal = signal;
+    this.force = force;
+  }
 }
 
 // Signal numbers as the module's libc defines them (Linux's), 1 to 31.
@@ -60,6 +64,7 @@ export const SIG = {
   TSTP: 20, TTIN: 21, TTOU: 22, URG: 23, XCPU: 24, XFSZ: 25, VTALRM: 26, PROF: 27, WINCH: 28,
   IO: 29, PWR: 30, SYS: 31,
 };
+export const SIGNAL_EXIT_GRACE = 1000;
 
 // What signal `signum` does to a module that neither catches nor ignores
 // it: 'ignore', 'stop' (the host cannot suspend a module), or 'terminate'
@@ -168,16 +173,17 @@ export class Desc {
 //
 // Interrupts: interrupt() hands one to the module (onInterrupt) only while
 // the module is suspended in the host; otherwise it is kept until the
-// module next enters a wait (safePoint()). `interrupts` counts those
-// delivered, so that a wait can end when one arrives.
+// module next enters a wait (safePoint()). `interrupts` counts requests
+// delivered to the module, so a wait can end when one arrives.
 //
 // Signals the module sends itself never reach the host's process: raise()
 // gives a caught signal to onCaught (the module's event loop), drops an
 // ignored one, hands SIGINT to the interrupt path when there is one, and
-// otherwise takes the default action, ending the module by throwing
-// Terminated from the import that raised it. receive() does the same for a
-// signal from outside, where ending the module is onTerminate's (the
-// loader's) to do; without onTerminate such a signal is dropped.
+// otherwise takes the default action. The module can defer a fatal default
+// to its next safe poll. A second such signal, or a grace period that expires
+// while the host can run, ends the module as if the default happened at once.
+// A synchronous raise throws Terminated; the loader ends an asynchronous run
+// through onTerminate.
 export class Kernel {
   constructor() {
     this.fds = [];
@@ -197,7 +203,11 @@ export class Kernel {
     this.onClose = null;      // called with a descriptor number closed
     this.caught = new Set();  // signals the module's event loop watches
     this.ignored = new Set(); // signals the module ignores
+    this.deferredSignals = new Set();
+    this.signalExitTimer = null;
+    this.signalExitGrace = SIGNAL_EXIT_GRACE;
     this.onCaught = null;
+    this.onSignalExit = null;
     this.onTerminate = null;
   }
   // Signal `signum` (1 to 31) sent by the module to itself: 0, -errno, or
@@ -209,15 +219,26 @@ export class Kernel {
     // As a handler runs before raise() returns: the interrupt is the
     // module's before the import that raised it returns.
     if (action === 'interrupt') { if (!this.closed && !this.stopped) this.deliverInterrupt(); return 0; }
+    if (action === 'defer') {
+      if (this.requestSignalExit(signum)) return 0;
+      throw new Terminated(signum, true);
+    }
     if (action === 'terminate') throw new Terminated(signum);
     return action === 'stop' ? -E.NOSYS : 0;
   }
   // Signal `signum` from another process.
   receive(signum) {
-    if (this.closed || this.stopped) return;
+    if (this.closed) return;
     const action = this.action(signum);
+    if (this.stopped) {
+      if (action === 'defer') this.onTerminate?.(signum, true);
+      return;
+    }
     if (action === 'catch') this.onCaught?.(signum);
     else if (action === 'interrupt') this.interrupt();
+    else if (action === 'defer') {
+      if (!this.requestSignalExit(signum)) this.onTerminate?.(signum, true);
+    }
     else if (action === 'terminate') this.onTerminate?.(signum);
   }
   action(signum) {
@@ -225,7 +246,17 @@ export class Kernel {
     if (this.caught.has(signum)) return 'catch';
     if (this.ignored.has(signum)) return 'ignore';
     if (signum === SIG.INT && this.onInterrupt) return 'interrupt';
+    if (this.deferredSignals.has(signum)) return 'defer';
     return defaultAction(signum);
+  }
+  requestSignalExit(signum) {
+    if (this.closed || this.stopped || this.signalExitTimer !== null ||
+        !this.onSignalExit?.(signum)) return false;
+    if (this.onTerminate !== null)
+      this.signalExitTimer = setTimeout(() => this.onTerminate?.(signum, true), this.signalExitGrace);
+    this.interrupts++;
+    this.notify();
+    return true;
   }
   // Records a preopened directory under its name in the module (absolute).
   // The name belongs to the descriptor slot: replacing or closing that
@@ -320,7 +351,7 @@ export class Kernel {
     return to;
   }
   // Nothing that waits resumes any more; descriptors stay open, so that
-  // output already written can still drain.
+  // output already written can still drain, within the fatal signal's grace.
   stop() {
     this.stopped = true;
     this.interruptPending = false;
@@ -328,10 +359,12 @@ export class Kernel {
   // Closes every descriptor and the kernel: what waits is dropped, and
   // never resumes.
   closeAll() {
+    this.stop();
+    clearTimeout(this.signalExitTimer);
+    this.signalExitTimer = null;
     this.closed = true;
     for (const w of this.waiters) w.cancel?.();
     this.waiters = new Set();
-    this.interruptPending = false;
     for (let fd = 0; fd < this.fds.length; fd++) if (this.fds[fd] !== undefined) this.close(fd);
     this.preopens = [];
   }
@@ -418,6 +451,7 @@ export class PipeEnd extends Desc {
     this.sink = null;        // where data arriving at this end goes instead
     this.sinkBacklog = () => 0;
     this.onEof = null;
+    this.sharedInput = null;
     this.drainListeners = new Set();
   }
   static pair(kernel, duplex) {
@@ -432,11 +466,20 @@ export class PipeEnd extends Desc {
     return [a, b];
   }
   backlog() { return this.queued + this.sinkBacklog(); }
+  readClosed() { return this.sharedInput ? this.sharedInput.error !== 0 : this.released; }
+  notifyDrain() {
+    if (this.readClosed() || this.backlog() < PIPE_CAPACITY) {
+      for (const resume of this.drainListeners) resume();
+    }
+    if (this.readClosed()) this.drainListeners.clear();
+    this.k.notify();
+  }
   deliver(chunk) {
     if (chunk.length === 0) return;
-    if (this.sink) this.sink(chunk);
-    else { this.queue.push(chunk); this.queued += chunk.length; }
+    const accepted = this.sink?.(chunk);
+    if (!this.sink) { this.queue.push(chunk); this.queued += chunk.length; }
     this.k.notify();
+    return accepted ?? chunk.length;
   }
   markEof() {
     if (this.eof) return;
@@ -446,6 +489,7 @@ export class PipeEnd extends Desc {
   }
   read(u8) {
     if (!this.canRead) return -E.BADF;
+    if (this.sharedInput) return this.sharedInput.read(u8);
     if (this.queued === 0) return this.eof ? 0 : -E.AGAIN;
     let n = 0;
     while (n < u8.length && this.queue.length > 0) {
@@ -457,40 +501,38 @@ export class PipeEnd extends Desc {
       else this.queue[0] = head.subarray(take);
     }
     this.queued -= n;
-    if (this.backlog() < PIPE_CAPACITY) {
-      for (const resume of this.drainListeners) resume();
-    }
-    if (this.peer) this.k.notify();
+    this.notifyDrain();
     return n;
   }
   write(u8, all = false) {
     if (!this.canWrite) return -E.BADF;
     const p = this.peer;
-    if (p === null || p.released) return -E.PIPE;
+    if (this.broken()) return -(p?.sharedInput?.error || E.PIPE);
+    if (all && p.sharedInput) return p.sharedInput.writeBlocking(u8);
     const room = all ? u8.length : PIPE_CAPACITY - p.backlog();
     if (room <= 0) return -E.AGAIN;
     const n = Math.min(room, u8.length);
-    p.deliver(u8.slice(0, n));
-    return n;
+    return p.deliver(u8.slice(0, n));
   }
   // A child's output, taken whole. Returns whether the reader has room for
   // more; null once there is no reader (the writer is then owed EPIPE).
   writeAll(chunk) {
     if (this.broken()) return null;
     this.peer.deliver(chunk);
-    return this.peer.backlog() < PIPE_CAPACITY;
+    return this.broken() ? null : this.peer.backlog() < PIPE_CAPACITY;
   }
-  broken() { return this.peer === null || this.peer.released; }
+  broken() { return this.peer === null || this.peer.readClosed(); }
   shutdownWrite() { if (this.peer) this.peer.markEof(); }
   poll() {
     let bits = 0;
     if (this.canRead) {
+      if (this.sharedInput) return this.sharedInput.poll();
       if (this.queued > 0 || this.eof) bits |= POLL.IN;
       if (this.eof && this.queued === 0) bits |= POLL.HUP;
     }
     if (this.canWrite) {
       const p = this.peer;
-      if (p === null || p.released) bits |= POLL.OUT | POLL.ERR;
+      if (this.broken()) bits |= POLL.OUT | POLL.ERR;
       else if (p.backlog() < PIPE_CAPACITY) bits |= POLL.OUT;
     }
     return bits;
@@ -498,11 +540,13 @@ export class PipeEnd extends Desc {
   nread() { return this.queued; }
   release() {
     this.released = true;
+    if (this.sharedInput) {
+      this.sharedInput.release();
+      return;
+    }
     this.queue = [];
     this.queued = 0;
     this.shutdownWrite();
-    for (const resume of this.drainListeners) resume();
-    this.drainListeners.clear();
-    this.k.notify();
+    this.notifyDrain();
   }
 }

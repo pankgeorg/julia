@@ -18,7 +18,8 @@ objects=()
 while IFS= read -r member; do
     objects+=("$directory/$member")
 done <<< "$members"
-temporary=$(mktemp -- "$output.tmp.XXXXXX")
-trap 'rm -f -- "$temporary"' EXIT
-"$linker" -m "$arch" -r --fatal-warnings -o "$temporary" "${objects[@]}"
-mv -f -- "$temporary" "$output"
+temporary=$(mktemp -d -- "$output.tmp.XXXXXX")
+trap 'rm -rf -- "$temporary"' EXIT
+candidate="$temporary/${output##*/}"
+"$linker" -m "$arch" -r --fatal-warnings -o "$candidate" "${objects[@]}"
+mv -f -- "$candidate" "$output"

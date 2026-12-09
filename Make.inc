@@ -587,6 +587,7 @@ override USE_BINARYBUILDER_LLVM := 0
 WASI_NODE ?= node
 # The linked-library descriptor generator requires Python 3.8 or newer.
 WASI_PYTHON ?= python3
+wasi_default_image_tool := $(if $(filter undefined,$(origin WASI_JULIA_IMAGE)),1)
 # Build the native tool with `make julia-image` in a separate build directory.
 WASI_JULIA_IMAGE ?= julia-image
 # Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
@@ -827,8 +828,12 @@ WASI_RESOURCE_DIR := $(WASI_SYSROOT)/lib/clang-resource
 endif
 WASI_EH_FLAGS := -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
 	-fno-optimize-sibling-calls
+WASI_IMAGE_ROOT := /julia
+WASI_IMAGE_SOURCE_ROOT := $(WASI_IMAGE_ROOT)/share/julia
+WASI_PREFIX_MAP := -ffile-prefix-map=$(JULIAHOME)=$(WASI_IMAGE_SOURCE_ROOT) \
+	-ffile-prefix-map=$(BUILDROOT)=$(WASI_IMAGE_ROOT)/build
 WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
-	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS)
+	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS) $(WASI_PREFIX_MAP)
 ifneq (,$(filter command override,$(origin CC)))
 override CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
 else

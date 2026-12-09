@@ -4,7 +4,7 @@
 # Builds the C checks of the WASI host and libuv backend for wasm32 and wasm64,
 # runs each under Node, and exits non-zero if any fails.
 #
-#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output] WORKDIR
+#   run-checks.sh [--libuv-tests | --spawn-fds | --fs | --child-output | --pipe-relay | --signal-exit] WORKDIR
 #
 # Environment:
 #   CC          clang that targets wasm32/wasm64-wasip1
@@ -14,6 +14,11 @@
 #   LIBUV_SRC   libuv source with the WASI backend (for uv.h and its tests)
 #   LIBUV32, LIBUV64       libuv.a built for each width
 #   RUNTIME32, RUNTIME64   runtime sys.static.o built for each width
+# For --signal-exit:
+#   WASI_TOOLCHAIN_BINDIR, WASI_SYSROOT   toolchain used by the runtime builds
+#   RUNTIME_BUILD32, RUNTIME_BUILD64     configured runtime build directories
+#   SIGNAL_EXIT_JULIA    optional stand-in Julia command for the Julia fixture
+#   SIGNAL_EXIT_BASE_OVERLAY  optional source methods missing from the stand-in image
 # WORKDIR receives the modules, a scratch directory and the libuv test results.
 
 set -u
@@ -21,10 +26,14 @@ LIBUV_TESTS=0
 SPAWN_FDS_ONLY=0
 FS_ONLY=0
 CHILD_OUTPUT_ONLY=0
+PIPE_RELAY_ONLY=0
+SIGNAL_EXIT_ONLY=0
 if [ "${1:-}" = "--libuv-tests" ]; then LIBUV_TESTS=1; shift; fi
 if [ "${1:-}" = "--spawn-fds" ]; then SPAWN_FDS_ONLY=1; shift; fi
 if [ "${1:-}" = "--fs" ]; then FS_ONLY=1; shift; fi
 if [ "${1:-}" = "--child-output" ]; then CHILD_OUTPUT_ONLY=1; shift; fi
+if [ "${1:-}" = "--pipe-relay" ]; then PIPE_RELAY_ONLY=1; shift; fi
+if [ "${1:-}" = "--signal-exit" ]; then SIGNAL_EXIT_ONLY=1; shift; fi
 WORK=$(mkdir -p "$1" && cd "$1" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
@@ -50,6 +59,29 @@ oks() { # N command...
   [ "$(printf '%s\n' "$out" | grep -c '^ok ')" -ge "$n" ] || { echo "fewer than $n checks reported ok"; return 1; }
 }
 
+if [ "$SIGNAL_EXIT_ONLY" = 1 ]; then
+  for W in 32 64; do
+    runtime_build=RUNTIME_BUILD$W
+    dir="$WORK/signal-exit-$W"
+    if "$HERE/build-signal-watch.sh" "$W" "${!runtime_build}" "$dir" exit; then
+      check "wasm$W signal exit" oks 16 python3 "$HERE/signal-exit.py" \
+        --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$dir/signal-exit.wasm"
+    else
+      failed+=("build signal-exit-$W")
+    fi
+  done
+  if [ -n "${SIGNAL_EXIT_JULIA:-}" ]; then
+    check "scaffolded Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
+      "$SIGNAL_EXIT_JULIA" --startup-file=no --history-file=no --compile=min \
+      --compiled-modules=existing --pkgimages=existing --threads=1,0 "$HERE/signal-exit.jl"
+  fi
+  if [ "${#failed[@]}" -ne 0 ]; then
+    printf 'FAILED: %s\n' "${failed[@]}"
+    exit 1
+  fi
+  exit 0
+fi
+
 mapping_exit_conflict() {
   local output status
   output=$(timeout 30 "$NODE" "$HOST" "$1" exit-conflict 2>&1)
@@ -62,7 +94,7 @@ mapping_exit_conflict() {
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
 
-if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ] && [ "$CHILD_OUTPUT_ONLY" = 0 ]; then
+if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ] && [ "$CHILD_OUTPUT_ONLY" = 0 ] && [ "$PIPE_RELAY_ONLY" = 0 ]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
     oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
 fi
@@ -74,7 +106,7 @@ for W in 32 64; do
   lib=LIBUV$W; lib=${!lib}
   mkdir -p "$WORK/cwd$W"
   cd "$WORK/cwd$W"
-  if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ]; then
+  if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ] && [ "$PIPE_RELAY_ONLY" = 0 ]; then
     t=child-output
     if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
         -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
@@ -84,6 +116,16 @@ for W in 32 64; do
     fi
   fi
   if [ "$CHILD_OUTPUT_ONLY" = 1 ]; then continue; fi
+  if [ "$SPAWN_FDS_ONLY" = 0 ] && [ "$FS_ONLY" = 0 ]; then
+    t=pipe-relay
+    if $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "$HERE/$t.c" \
+        -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS; then
+      check "wasm$W $t" oks 111 timeout --foreground -k 4 180 "$NODE" "$HOST" "$WORK/$t-$W.wasm"
+    else
+      failed+=("build $t-$W")
+    fi
+  fi
+  if [ "$PIPE_RELAY_ONLY" = 1 ]; then continue; fi
   if [ "$SPAWN_FDS_ONLY" = 0 ]; then
     tree=$(cd "$HERE/../../.." && pwd)
     rm -f mapping.bin mapping-alias.bin replacement.bin

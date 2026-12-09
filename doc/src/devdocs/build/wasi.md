@@ -237,6 +237,27 @@ Set `WASI_JULIA_IMAGE` in `Make.user` to the native emitter, then run
 See `contrib/julia-image.md` for the seed and the host emitter inputs. The
 seed contains a partial Base.
 
+From a WASI build directory, `make -j4 wasm-image-inputs` prepares an
+IR-only producer under `wasm-bootstrap/<arch>/<mode>/producer`. It also
+builds the native `julia-image` in the sibling `host` directory if
+`WASI_JULIA_IMAGE` is unset. To build just the native tool, run
+`make -j4 wasm-image-host-tool`. Set `HOSTCC` and `HOSTCXX` in the calling
+build as needed. Put other native settings in the host build's
+`Make.wasi-image-host.user` to, for example, select a system host LLVM
+with the WebAssembly backend. The producer uses the caller's target SDK
+and `WASI_LLVM_PREFIX`. The two builds use separate build directories and
+configuration files.
+The producer records its target configuration on first use. If the compiler,
+SDK, LLVM prefix or build flags change, use a fresh build directory or remove
+the managed `producer` directory before rebuilding.
+
+`make -j4 wasm-image-base-files` stages the producer's generated Base
+files and the Compiler, JuliaSyntax and JuliaLowering source links.
+Their input list is `producer/base/wasm-image-inputs.list`.
+`make -j4 wasm-image-layout` writes the calling build's runtime fingerprint
+to `cli/wasm-<mode>/runtime-layout.txt`. The producer's fingerprint is at
+the same relative path inside its build directory.
+
 To build the experimental runtime compiler and linker into the command
 module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
 and either the TableGen setting for a source build or a compatible
@@ -257,6 +278,9 @@ NODE="$node" "$prefix/bin/julia" -e 'println(1+1)'
 "$node" "$src/contrib/wasi-host/run.mjs" --argv0="$prefix/bin/julia" \
     "$prefix/bin/julia.wasm" -e 'println(1+1)'
 ```
+
+An installation using the Compiler seed has the bootstrap script entry
+point. Pass it a Julia file containing `println(1+1)` to check the launcher.
 
 The default Node launcher is for trusted modules. It preopens the host's
 root directory, passes the host environment, and lets the guest start and
@@ -279,6 +303,13 @@ are available through libuv, including with explicit preopens or
   which starts another instance of the same module. With explicit preopens,
   spawning still requires `--allow-processes`. This filter applies only to
   the executable.
+* `--signal-exit-grace-ms=N` sets the time Node allows for deferred fatal
+  signal handling, including output drain, after it accepts the signal.
+  The default is 1000 milliseconds and child instances inherit the setting.
+  A timeout ends the run with status 128 plus the original signal number.
+  A second deferred fatal signal ends the run with status 128 plus the
+  second signal number. A managed parent sees the corresponding signal.
+  Node must get an event-loop turn to deliver a signal or act on a timeout.
 
 Self-signals are handled within the module, and children are signalled
 through their process handles. When permitted, signals to ancestor module
@@ -327,8 +358,31 @@ arguments and environment, and any input heap. The temporary output names
 are ignored.
 The seed recipe passes `--reproducible-image` and the stage's source list
 before the module name. This mode takes Julia options followed by
-`-- PROGRAM [args...]` and reads the input files at their build paths.
-Set `WASI_IMAGE_RUNNER_FLAGS` for custom seed runners.
+`-- PROGRAM [args...]`. The source list is a host file containing guest
+paths. The producer stages Base and Compiler under one preopen, starts in
+`/julia/share/julia/base`, and writes the candidate archive and heap under
+`/julia/output`. Its working directory and executable name are guest paths.
+Base and Compiler record filenames relative to the source directory as in
+a native build. The WASI C and C++ compile rules map checkout and build
+paths in file macros and debug information to fixed prefixes. Use fresh
+out-of-tree build directories to apply these compiler flags to dependencies.
+Keep the SDK, LLVM prefix and compiler options fixed when comparing builds
+from independent roots. DWARF can still contain the SDK, Clang resource and
+LLVM header paths. Map those prefixes to fixed guest paths to make the
+debug information independent of the toolchain location. Source literals
+from `fallback_malloc.cpp.o` and `private_typeinfo.cpp.o` in the SDK's
+`libc++abi.a` require rebuilding the archive with source prefix maps.
+The three-run target reuses one compiled runtime and stages the sources
+and candidate outputs in fresh host directories. The third run also adds
+the build directory as a runner preopen.
+
+`WASI_RUNNER` sets the runner command prefix. The recipe appends its
+filesystem mappings with `--image-dir` and passes guest environment options.
+The producer mappings take precedence when translating the host working
+directory to a guest path. A caller's `--dir` may include the build directory
+on the host, but mapping any directory to `/julia` or below it is an error
+during image production. Use `WASI_IMAGE_RUNNER_FLAGS` for additional
+producer options.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,

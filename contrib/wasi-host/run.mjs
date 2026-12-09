@@ -5,7 +5,7 @@
 //   node run.mjs [options] module.wasm [args...]
 //
 //   --dir=HOST[::GUEST]  preopen host directory HOST as GUEST (default: the
-//                        same name); repeatable. Without it, "/" is preopened.
+//                        same name); repeatable.
 //   --allow-processes    let the module start host processes and signal
 //                        processes it did not start
 //   --host-env           give the module the host's environment
@@ -16,13 +16,16 @@
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --reproducible-image use logical clocks and reproducible entropy for image production
-//   --image-sources=FILE hash the newline-separated build inputs listed in FILE
+//   --image-dir=HOST::GUEST  producer preopen with priority over --dir;
+//                        the first reserves its guest subtree for these mounts
+//   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
+//   --image-sources=FILE hash the newline-separated guest paths listed in FILE
 //   --trace              log each call of that module to standard error
 //
-// Two configurations. Without --dir the module is trusted: it sees the
+// With no explicit preopens the module is trusted: it sees the
 // whole host file system as "/", the host's environment, and may start and
-// signal processes, as the user running the host. With --dir it sees only
-// the preopened directories; it may not start processes or signal any but
+// signal processes, as the user running the host. With explicit preopens it
+// sees only those directories; it may not start processes or signal any but
 // its own children, and gets no host environment, unless --allow-processes
 // and --host-env say otherwise. A child runs natively with the authority of
 // the user running the host: its file, arguments and environment are not
@@ -78,10 +81,11 @@
 // EXIT_GRACE ms, saying what was left).
 
 import { readFileSync, readSync, writeSync, closeSync, realpathSync } from 'node:fs';
+import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
-import { ExitStatus, SIG } from './kernel.mjs';
+import { ExitStatus, SIG, SIGNAL_EXIT_GRACE } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
@@ -126,6 +130,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
   + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace]\n'
+  + '              [--image-dir=HOST::GUEST]...\n'
   + '              [--reproducible-image [--image-sources=FILE]] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
@@ -175,7 +180,7 @@ function controlLine(fd, line) {
   } catch { return false; }
 }
 
-// Set when the run ends by a second interrupt: exit without waiting.
+// Set when the host forces termination: exit without waiting.
 let quit = false;
 
 // While no instance exists, SIGUSR1 is only recorded; an instance's host
@@ -194,8 +199,10 @@ async function main(argv) {
   let selfOnly = false;
   let reproducibleSeed = false;
   let imageSources;
+  let signalExitGrace = SIGNAL_EXIT_GRACE;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
+  const imagePreopens = [];
   const vars = [];
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
@@ -208,6 +215,14 @@ async function main(argv) {
     else if (a === '--self-spawn') selfOnly = true;
     else if (a === '--reproducible-image') reproducibleSeed = true;
     else if (a.startsWith('--image-sources=')) imageSources = a.slice('--image-sources='.length);
+    else if (a.startsWith('--signal-exit-grace-ms=')) {
+      const ms = a.slice('--signal-exit-grace-ms='.length);
+      signalExitGrace = Number(ms);
+      if (!/^\d+$/.test(ms) || signalExitGrace > 0x7fffffff) {
+        process.stderr.write('host: invalid signal exit grace period\n');
+        return 2;
+      }
+    }
     else if (a.startsWith('--inherit=')) {
       try {
         controlFd = Number(a.slice('--inherit='.length));
@@ -226,19 +241,43 @@ async function main(argv) {
       // process from now on.
       controlLine(controlFd, 'ready');
     }
-    else if (a.startsWith('--dir=')) {
-      const [dir, guest] = a.slice('--dir='.length).split('::');
+    else if (a.startsWith('--dir=') || a.startsWith('--image-dir=')) {
+      const imageDir = a.startsWith('--image-dir=');
+      const [dir, guest = imageDir ? '' : dir] = a.slice(a.indexOf('=') + 1).split('::');
+      if (!guest.startsWith('/')) {
+        process.stderr.write(`host: a preopen must be named by an absolute guest path: ${a}\n`);
+        return 2;
+      }
       let host;
       try { host = realpathSync(dir); } catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
-      preopens.push({ host, guest: guest ?? dir });
+      if (imageDir) imagePreopens.push({ host, guest: posix.resolve(guest), option: a });
+      else preopens.push({ host, guest, option: a });
     } else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
   if (!file) { process.stderr.write(USAGE); return 2; }
+  if (imagePreopens.length > 0) {
+    const root = imagePreopens[0].guest;
+    const inImage = (guest) => root === '/' || guest === root || guest.startsWith(root + '/');
+    const seen = new Set([root]);
+    for (const { guest, option } of imagePreopens.slice(1)) {
+      if (!inImage(guest) || seen.has(guest)) {
+        process.stderr.write(`host: invalid producer preopen under ${root}: ${option}\n`);
+        return 2;
+      }
+      seen.add(guest);
+    }
+    for (const { guest, option } of preopens) {
+      if (inImage(posix.resolve(guest))) {
+        process.stderr.write(`host: ${option} conflicts with the reserved image root ${root}\n`);
+        return 2;
+      }
+    }
+    preopens.unshift(...imagePreopens);
+  }
   const trusted = preopens.length === 0;
   if (trusted) preopens.push({ host: '/', guest: '/' });
-  if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }
   const env = trusted || hostEnv ? { ...process.env } : {};
   for (const v of vars) {
     const i = v.indexOf('=');
@@ -256,20 +295,31 @@ async function main(argv) {
   delete env.PWD;
   const pwd = guestPath(preopens, realpathSync(process.cwd()));
   if (pwd !== null) env.PWD = pwd;
-  let done;
+  let done, cancelDrain;
   const finished = new Promise((resolve) => { done = resolve; });
+  const forced = new Promise((resolve) => { cancelDrain = resolve; });
   let inst;
   let signal = 0;
   // The run ends: nothing the module waits for resumes it any more, while
   // what it wrote can still drain.
   const finish = (code, signum = 0) => {
-    signal ||= signum;
+    if (inst?.kernel.stopped) return;
+    signal = signum;
     julia.dispose();
     inst?.kernel.stop();
     done(code);
   };
+  const terminate = (signum, force) => {
+    finish(128 + signum, signum);
+    if (force) {
+      quit = true;
+      signal = signum;
+      cancelDrain();
+    }
+  };
   const failed = (error) => {
-    if (error instanceof ExitStatus) return finish(error.code, error.signal);
+    if (error instanceof ExitStatus)
+      return error.signal ? terminate(error.signal, error.force) : finish(error.code);
     if (isStackExhaustion(error))
       process.stderr.write(`host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`);
     else
@@ -279,8 +329,10 @@ async function main(argv) {
   const julia = juliaHost({ fail: failed });
   try {
     const moduleFile = realpathSync(file);
-    const command = argv0 ?? file;
+    const command = argv0 ?? (reproducibleSeed ? guestPath(preopens, moduleFile) : file);
+    if (command === null) throw new Error('--reproducible-image requires --argv0 for a module outside the preopens');
     const childOptions = [`--argv0=${command}`];
+    if (signalExitGrace !== SIGNAL_EXIT_GRACE) childOptions.push(`--signal-exit-grace-ms=${signalExitGrace}`);
     if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
@@ -295,7 +347,7 @@ async function main(argv) {
     };
     const bytes = readFileSync(moduleFile);
     const args = [command, ...argv.slice(1)];
-    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources) : null;
+    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources, preopens) : null;
     instantiated = true;
     inst = instantiate(bytes, {
       args, env, moduleName, trace, preopens, inherited, self,
@@ -303,7 +355,8 @@ async function main(argv) {
       held: controlFd === null ? [] : [controlFd],
       imageKey,
     });
-    inst.kernel.onTerminate = (signum) => finish(128 + signum, signum);
+    inst.kernel.signalExitGrace = signalExitGrace;
+    inst.kernel.onTerminate = terminate;
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
@@ -359,10 +412,10 @@ async function main(argv) {
   const code = await finished;
   process.off('beforeExit', deadlock);
   stopInterrupts();
-  if (!quit) await sys.drainOutput();
+  if (!quit) await Promise.race([sys.drainOutput(), forced]);
   inst.dispose();
   if (signal && controlFd !== null) controlLine(controlFd, `signal ${signal}`);
-  return code;
+  return signal ? 128 + signal : code;
 }
 
 const EXIT_GRACE = 1000;

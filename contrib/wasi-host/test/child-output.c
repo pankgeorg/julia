@@ -13,7 +13,7 @@ typedef struct {
   uv_pipe_t pipe;
   uv_timer_t resume;
   size_t received, expected, size;
-  int fd;
+  int fd, marked;
   char buf[CHUNK];
 } reader_t;
 
@@ -21,7 +21,7 @@ static uv_loop_t* loop;
 static const char* self;
 static read_mode_t mode;
 static reader_t readers[2];
-static int nreaders, exited, blocked, ticks;
+static int nreaders, exited, blocked, ticks, timer_gate;
 static uv_timer_t timer;
 static uv_pipe_t ready_pipe;
 
@@ -30,17 +30,25 @@ static char byte_at(size_t pos, size_t size, int fd) {
   return (char) ((offset % 251) ^ ((offset / 251) % 241) ^ (fd * 19) ^ (pos / size));
 }
 
-static int writer(size_t size, output_t output, int report_ready) {
+static int writer(size_t size, output_t output, const char* control) {
   char* data = malloc(size);
   int first = output == ERR ? 2 : 1;
   int count = output == ALTERNATE ? 4 : 1;
 
   CHECK(data != NULL);
+  if (control != NULL && strcmp(control, "timer") == 0) {
+    char go;
+    CHECK_EQ(write(first, "t", 1), 1);
+    if (output == ALTERNATE)
+      CHECK_EQ(write(2, "t", 1), 1);
+    CHECK_EQ(read(0, &go, 1), 1);
+    CHECK_EQ(go, 't');
+  }
   for (int i = 0; i < count; i++) {
     int fd = first + i % 2;
     for (size_t j = 0; j < size; j++)
       data[j] = byte_at((i / 2) * size + j, size, fd);
-    if (i == 0 && report_ready)
+    if (i == 0 && control != NULL && strcmp(control, "ready") == 0)
       CHECK_EQ(write(3, "r", 1), 1);
     CHECK_EQ(write(fd, data, size), size);
   }
@@ -76,9 +84,16 @@ static void read_cb(uv_stream_t* stream, ssize_t n, const uv_buf_t* buf) {
     uv_close((uv_handle_t*) stream, NULL);
     uv_close((uv_handle_t*) &r->resume, NULL);
   } else if (n > 0) {
+    const char* data = buf->base;
+    if (mode == TIMER && !r->marked) {
+      CHECK(r->expected > 0);
+      CHECK_EQ(*data++, 't');
+      r->marked = 1;
+      n--;
+    }
     CHECK(r->received + n <= r->expected);
     for (ssize_t i = 0; i < n; i++) {
-      if (buf->base[i] != byte_at(r->received + i, r->size, r->fd)) {
+      if (data[i] != byte_at(r->received + i, r->size, r->fd)) {
         fprintf(stderr, "FAIL fd %d differs at byte %zu\n", r->fd, r->received + i);
         exit(1);
       }
@@ -101,9 +116,19 @@ static void exit_cb(uv_process_t* p, int64_t status, int signal) {
 }
 
 static void tick_cb(uv_timer_t* t) {
-  if (++ticks == 1) {
-    start_readers();
-    uv_unref((uv_handle_t*) t);
+  for (int i = 0; i < nreaders; i++) {
+    reader_t* r = &readers[i];
+    if (r->expected == 0)
+      continue;
+    if (!r->marked)
+      return;
+    CHECK(uv_is_active((uv_handle_t*) &r->pipe));
+    CHECK(r->received < r->expected);
+  }
+  if (++ticks == 2) {
+    CHECK_EQ(write(timer_gate, "t", 1), 1);
+    CHECK_EQ(close(timer_gate), 0);
+    CHECK_EQ(uv_timer_stop(t), 0);
   }
 }
 
@@ -140,11 +165,12 @@ static void test_output(size_t size, output_t output, read_mode_t how) {
   uv_process_options_t opts = {0};
   uv_process_t child;
   uv_timer_t deadline;
-  uv_os_fd_t fds[2];
+  uv_os_fd_t fds[2], gate[2];
   /* Above the pipe capacity, waiting for exit needs a timer to start draining. */
   int expect_block = how == AFTER_EXIT && size > CHUNK;
   char amount[32], which[16], label[64];
-  char* argv[] = {(char*) self, "write", amount, which, expect_block ? "ready" : NULL, NULL};
+  char* control = how == TIMER ? "timer" : expect_block ? "ready" : NULL;
+  char* argv[] = {(char*) self, "write", amount, which, control, NULL};
 
   mode = how;
   nreaders = output == SHARED ? 1 : 2;
@@ -179,6 +205,12 @@ static void test_output(size_t size, output_t output, read_mode_t how) {
     stdio[3].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
     stdio[3].data.stream = (uv_stream_t*) &ready_pipe;
   }
+  if (how == TIMER) {
+    CHECK_EQ(uv_pipe(gate, 0, 0), 0);
+    stdio[0].flags = UV_INHERIT_FD;
+    stdio[0].data.file = gate[0];
+    timer_gate = gate[1];
+  }
   opts.file = self;
   opts.args = argv;
   opts.stdio = stdio;
@@ -187,6 +219,8 @@ static void test_output(size_t size, output_t output, read_mode_t how) {
   CHECK_EQ(uv_spawn(loop, &child, &opts), 0);
   if (output == SHARED)
     CHECK_EQ(close(fds[1]), 0);
+  if (how == TIMER)
+    CHECK_EQ(close(gate[0]), 0);
 
   CHECK_EQ(uv_timer_init(loop, &timer), 0);
   if (how != TIMER)
@@ -195,7 +229,7 @@ static void test_output(size_t size, output_t output, read_mode_t how) {
     CHECK_EQ(uv_read_start((uv_stream_t*) &ready_pipe, ready_alloc, ready_cb), 0);
   if (how == TIMER)
     CHECK_EQ(uv_timer_start(&timer, tick_cb, 20, 20), 0);
-  if (how == PROMPT || how == SLOW)
+  if (how != AFTER_EXIT)
     start_readers();
 
   CHECK_EQ(uv_timer_init(loop, &deadline), 0);
@@ -206,7 +240,7 @@ static void test_output(size_t size, output_t output, read_mode_t how) {
   CHECK(exited);
   CHECK_EQ(blocked, expect_block);
   if (how == TIMER)
-    CHECK(ticks > 0);
+    CHECK_EQ(ticks, 2);
   for (int i = 0; i < nreaders; i++)
     CHECK_EQ(readers[i].received, readers[i].expected);
   uv_close((uv_handle_t*) &timer, NULL);
@@ -222,7 +256,7 @@ int main(int argc, char** argv) {
   test_init();
   if (argc > 1 && strcmp(argv[1], "write") == 0) {
     CHECK(argc == 4 || argc == 5);
-    return writer(strtoul(argv[2], NULL, 10), atoi(argv[3]), argc == 5);
+    return writer(strtoul(argv[2], NULL, 10), atoi(argv[3]), argv[4]);
   }
 
   self = argv[0];
