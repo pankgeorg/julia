@@ -6,6 +6,14 @@ wasi_image_host := $(wasi_bootstrap)/host
 wasi_host_user := Make.wasi-image-host.user
 wasi_producer_user := Make.wasi-image-producer.user
 wasi_isolated_env = env -u BUILDROOT -u WASI_LLVM_PREFIX $(host_make_env)
+wasi_host_env_vars := PATH HOME USER LOGNAME TMPDIR TMP TEMP LANG LANGUAGE \
+	$(filter LC_%,$(.VARIABLES)) LD_LIBRARY_PATH DYLD_LIBRARY_PATH SYSTEMROOT SystemRoot COMSPEC PATHEXT \
+	http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+	SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE
+# Only ambient process settings and the jobserver cross into the native configuration.
+wasi_image_host_env = env -i $(foreach v,$(wasi_host_env_vars),\
+	$(if $(filter environment,$(origin $v)),$${$v+$v="$$$v"})) \
+	MAKELEVEL="$$MAKELEVEL" MAKEFLAGS="$${MAKEFLAGS%% -- *}"
 wasi_input_dry_run = $(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS))))
 # A dry configure prints the Makefile recipes without creating the submake directory.
 wasi_unconfigured_dry_run = $(if $(wasi_input_dry_run),$(if $(wildcard $1/Makefile),,true))
@@ -42,13 +50,13 @@ wasi_input_goals := wasm-image-host-tool wasm-image-inputs wasm-image-base-files
 	wasm-image-producer-inputs wasm-image-producer-base-files
 
 $(wasi_image_host)/Makefile:
-	+$(wasi_isolated_env) $(MAKE) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_image_host) $(wasi_native_options) configure-y
+	+$(wasi_image_host_env) $(MAKE) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_image_host) $(wasi_native_options) configure-y
 
 $(wasi_producer)/Makefile:
 	+$(wasi_producer_make) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_producer) $(wasi_producer_options) configure-y
 
 wasm-image-host-tool-locked: | $(wasi_image_host)/Makefile
-	+$(call wasi_unconfigured_dry_run,$(wasi_image_host)) $(wasi_isolated_env) $(MAKE) $(QUIET_MAKE) \
+	+$(call wasi_unconfigured_dry_run,$(wasi_image_host)) $(wasi_image_host_env) $(MAKE) $(QUIET_MAKE) \
 		-C $(wasi_image_host) $(wasi_native_options) julia-image
 
 ifneq (,$(filter wasm-image-host-tool,$(MAKECMDGOALS)))
