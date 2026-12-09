@@ -128,11 +128,14 @@ The build module can start without an image when invoked for image output.
 tool to build the Compiler seed. See `contrib/julia-image.md` for the seed
 and the host emitter inputs. The seed contains a partial Base.
 
-To enable code generation at run time, configure a further build directory
-with `WASM_RUNTIME_CODEGEN := 1` and the same TableGen setting. This selects
-LLVM with the WebAssembly backend and links `usr/bin/julia.wasm` via
-`make julia-wasm`, still requiring a target image. This mode relies on the
-Node host to install generated code and uses a growable function table.
+To build the experimental runtime compiler and linker into the command
+module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
+and the same TableGen setting. This selects LLVM with the WebAssembly backend.
+`make julia-wasm` links `usr/bin/julia.wasm`, still requiring a target image,
+and exports a growable function table. The Node host supplies the service
+that installs generated code. Only test fixtures call `jl_wasm_compile_method`
+directly. Ordinary Julia dispatch does not use this compiler. The browser
+loader leaves code installation disabled.
 
 ## Running Julia
 
