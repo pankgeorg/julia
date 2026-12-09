@@ -24,7 +24,7 @@
 #   W3_32, W3_64   directories holding instance.wasm built with the stack and
 #              interrupt checks of compiled code (the w3 fixture), per width
 #   WEB_EXTENDED   set to 1 to run additional file, memory and signal cases.
-#              W3_32 and W3_64 must also contain gc-ceiling.wasm, and W3_64
+#              W3_32 and W3_64 must also contain gc-ceiling.wasm and signal-watch.wasm, and W3_64
 #              must contain file-mapping.wasm, file-watch.wasm and signals.wasm.
 #
 # Every server runs as a child this script waits for, records its browser's
@@ -271,7 +271,9 @@ serve e1-isolated e-1plus1 worker --isolate || fail "e1-isolated: status $?"
 
 if [ "${WEB_EXTENDED:-0}" = 1 ]; then
   echo "== shared file mappings, file watch refusal, memory pressure and signal dispositions"
-  for s in file-mapping file-watch gc-ceiling32 gc-ceiling64 signal-dispositions signal-default-term signal-default-pipe signal-self-int; do
+  for s in file-mapping file-watch gc-ceiling32 gc-ceiling64 signal-dispositions signal-default-term signal-default-pipe signal-self-int \
+      signal-watch{,-terminal,-close-hup,-close-term,-observe-hup,-observe-term}{32,64} \
+      signal-watch-{open-exit,close-before-poll,reopen-before-poll,libc-dispositions,callback-close}{32,64}; do
     for where in $(wheres); do
       serve "$s-$where" "$s" "$where" --timeout=150 || fail "$s-$where: status $?"
     done

@@ -1,0 +1,47 @@
+{
+ "config": {
+  "module": "/w3-32/signal-watch.wasm",
+  "args": [
+   "signal-watch"
+  ],
+  "env": {
+   "PWD": "/base",
+   "HOME": "/"
+  },
+  "dirs": [
+   "/base"
+  ],
+  "files": [
+   {
+    "path": "/base/boot.jl",
+    "url": "/base/boot.jl"
+   },
+   {
+    "path": "/base/optimized_generics.jl",
+    "url": "/base/optimized_generics.jl"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "ok invalid watchers and unsupported stop actions",
+   "timeout": 30
+  },
+  {
+   "expect": "ok raise and self kill notify until last close; watcher can reopen",
+   "timeout": 30
+  },
+  {
+   "expect": "ok observing and closing preserves the saved ignore disposition",
+   "timeout": 30
+  },
+  {
+   "expect": "ok interrupt reaches the loop poll before, during and after observation",
+   "timeout": 30
+  },
+  {
+   "exit": 0,
+   "timeout": 30
+  }
+ ]
+}

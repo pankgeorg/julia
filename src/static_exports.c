@@ -63,9 +63,14 @@ typedef struct {
 JL_DLLEXPORT int ijl_egal(jl_value_t *a, jl_value_t *b);
 #undef jl_egal
 #define jl_egal ijl_egal
+void jl_wasi_signal_wait_begin(void);
+void jl_wasi_signal_wait_end(void);
+
 #define XX(name) { #name, (void*)&name },
 static const jl_static_symbol_t jl_static_exported_funcs[] = {
     JL_RUNTIME_EXPORTED_FUNCS(XX)
+    XX(jl_wasi_signal_wait_begin)
+    XX(jl_wasi_signal_wait_end)
 };
 #undef XX
 #define XX(name, type) { #name, (void*)&name },

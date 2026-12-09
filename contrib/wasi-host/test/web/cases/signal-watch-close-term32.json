@@ -1,0 +1,16 @@
+{
+ "config": {
+  "module": "/w3-32/signal-watch.wasm",
+  "args": ["signal-watch", "intercept", "term"],
+  "env": {"PWD": "/base", "HOME": "/"},
+  "dirs": ["/base"],
+  "files": [
+   {"path": "/base/boot.jl", "url": "/base/boot.jl"},
+   {"path": "/base/optimized_generics.jl", "url": "/base/optimized_generics.jl"}
+  ]
+ },
+ "steps": [
+  {"expect": "ok intercepted signal before last close", "timeout": 30},
+  {"exit": 143, "timeout": 30}
+ ]
+}

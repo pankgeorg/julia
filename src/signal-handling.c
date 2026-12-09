@@ -642,6 +642,10 @@ JL_DLLEXPORT int jl_signal_watch_start(int sig, int intercept, uv_async_cb cb)
     if (jl_signal_is_reserved(sig) || sig > JL_MAX_WATCHED_SIGNAL)
         return UV_EINVAL;
     jl_init_signal_watchers(cb);
+#ifdef _OS_WASI_
+    if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON && sig != SIGINT)
+        uv_wasi_signal_flush(jl_wasi_signal_handles[sig]);
+#endif
     // with --handle-signals=no, leave signal dispositions alone and never notify watchers
     if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON &&
             jl_atomic_load_relaxed(&signal_watchers[sig]) == 0) {
@@ -657,6 +661,13 @@ JL_DLLEXPORT int jl_signal_watch_start(int sig, int intercept, uv_async_cb cb)
 
 JL_DLLEXPORT void jl_signal_watch_stop(int sig, int intercept)
 {
+#ifdef _OS_WASI_
+    if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON && sig != SIGINT) {
+        uv_wasi_signal_flush(jl_wasi_signal_handles[sig]);
+        if (jl_atomic_load_relaxed(&signal_watchers[sig]) == 1)
+            jl_atomic_store_relaxed(&signal_pending[sig], 0);
+    }
+#endif
     if (intercept)
         jl_atomic_fetch_add_relaxed(&signal_interceptors[sig], -1);
     if (jl_atomic_fetch_add(&signal_watchers[sig], -1) == 1 &&

@@ -133,6 +133,31 @@ void jl_wake_signal_watchers(void)
     uv_async_send(&signal_watch_async);
 }
 
+#ifdef _OS_WASI_
+static unsigned int signal_waiters;
+
+JL_DLLEXPORT void jl_wasi_signal_wait_begin(void)
+{
+    signal_waiters++;
+}
+
+JL_DLLEXPORT void jl_wasi_signal_wait_end(void)
+{
+    signal_waiters--;
+}
+
+int jl_wasi_run_event_loop(uv_loop_t *loop, int wait_for_signals)
+{
+    int keep_alive = wait_for_signals && signal_waiters != 0;
+    if (keep_alive)
+        uv_ref((uv_handle_t*)&signal_watch_async);
+    int active = uv_run(loop, UV_RUN_ONCE);
+    if (keep_alive)
+        uv_unref((uv_handle_t*)&signal_watch_async);
+    return active;
+}
+#endif
+
 jl_mutex_t jl_uv_mutex;
 int jl_uv_loop_unwatched = 0;
 
