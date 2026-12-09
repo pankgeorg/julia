@@ -116,6 +116,9 @@ source tree, the module directory and the candidate output directory. The guest
 sees these at fixed paths and starts in the staged `base` directory.
 The boot fixture uses the same runner with an identity preopen of `/`.
 A custom runner must accept the same host options before the module name.
+Make tracks the runner's first word and the in-tree host scripts; list any other file
+the runner reads, such as a script passed to an interpreter, in
+`WASI_RUNNER_DEPENDENCIES` so that editing it rebuilds the stage images.
 
 `WASI_IMAGE_FEATURES` selects features for the guest and host emission. The guest's
 `native` CPU maps to LLVM's `generic` WASI target.

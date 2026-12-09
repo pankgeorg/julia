@@ -22,6 +22,8 @@ wasi_stage_helper := $(wasi_contrib)/wasm-image-stage.py
 wasi_stage_run := $(WASI_PYTHON) $(wasi_stage_helper)
 wasi_host_sources := $(wildcard $(wasi_contrib)/wasi-host/*.mjs)
 wasi_runner_exe := $(shell command -v "$(firstword $(WASI_RUNNER))" 2>/dev/null)
+# Files a custom WASI_RUNNER reads beyond its first word, such as a script given to an interpreter.
+WASI_RUNNER_DEPENDENCIES ?=
 wasi_stage_dir = $(wasi_work)/stage$1
 wasi_stage_module = $(call wasi_stage_dir,$1)/julia.wasm
 wasi_stage_dry_run = $(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS))))
@@ -62,7 +64,7 @@ $(call wasi_stage_signature,$2/guest-config,$(ARCH) $(call shell_escape,$(wasi_s
 
 # The guest candidate is visible only to the emitter until verification commits it.
 $2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) $(wasi_stage_$1_dependencies) \
-		$(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) \
+		$(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) $(WASI_RUNNER_DEPENDENCIES) \
 		$2/guest-config $2/sources.list \
 		$(if $(wildcard $2/.image),$(if $(filter 2,$(words $(wildcard $2/stage.a $2/stage.ji))),,wasm-link-config-force)) \
 		| $2/logs/$(ARCH)
