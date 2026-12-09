@@ -12,6 +12,8 @@
 
 using namespace jl_wasm_jit;
 
+extern "C" JL_DLLEXPORT jl_method_instance_t *jl_get_unspecialized(jl_method_t *def);
+
 static void require(bool condition, const char *description)
 {
     if (!condition) {
@@ -160,7 +162,67 @@ static void expect_not_dispatch(const char *call_tuple, size_t w, const Compiled
 
 static jl_code_instance_t *pending_ci;
 static const char *redefine_during_install;
+static bool fill_during_install;
 static int install_hooks;
+
+static void **fill_libc()
+{
+    void **first = nullptr;
+    for (size_t size = 64 * 1024 * 1024; size >= sizeof(void *);) {
+        void **block = static_cast<void **>(malloc(size));
+        if (block == nullptr) {
+            size /= 2;
+            continue;
+        }
+        *block = first;
+        first = block;
+    }
+    return first;
+}
+
+static void free_libc(void **first)
+{
+    while (first != nullptr) {
+        void **next = static_cast<void **>(*first);
+        free(first);
+        first = next;
+    }
+}
+
+// The memory ceiling: libc's heap filled up to the module's maximum, then every free cell of
+// the small pool classes (single-object svecs of 16 to 520 bytes, so no failed
+// allocation leaves a partial object behind) taken, pass after pass until one takes
+// nothing. What is taken is chained from Main.CEILING_HOLD; the libc blocks are returned.
+static void **fill_memory()
+{
+    jl_gc_collect(JL_GC_FULL);
+    void **first = fill_libc();
+    jl_array_t *hold = reinterpret_cast<jl_array_t *>(jl_get_global(jl_main_module, jl_symbol("CEILING_HOLD")));
+    size_t taken = 0, passes = 0;
+    for (size_t pass_taken = 1; pass_taken > 0; ++passes) {
+        pass_taken = 0;
+        for (size_t n = 1; n <= 64; ++n) {
+            for (bool full = false; !full;) {
+                JL_TRY {
+                    jl_svec_t *v = jl_alloc_svec(n);
+                    jl_svecset(v, 0, jl_array_ptr_ref(hold, 0));
+                    jl_array_ptr_set(hold, 0, reinterpret_cast<jl_value_t *>(v));
+                    ++pass_taken;
+                }
+                JL_CATCH {
+                    if (jl_current_exception(jl_current_task) != jl_memory_exception)
+                        return nullptr;
+                    full = true;
+                }
+            }
+        }
+        taken += pass_taken;
+    }
+    printf("  memory ceiling reached: %zu pool objects taken in %zu passes\n", taken, passes);
+    return first;
+}
+
+static void **ceiling_libc;
 
 // The host calls this while it installs each module, before the engine instantiates it.
 extern "C" __attribute__((export_name("worlds_install_hook"))) int32_t worlds_install_hook()
@@ -169,6 +231,17 @@ extern "C" __attribute__((export_name("worlds_install_hook"))) int32_t worlds_in
     if (pending_ci && (jl_atomic_load_relaxed(&pending_ci->invoke) != nullptr ||
                        jl_atomic_load_relaxed(&pending_ci->specptr.fptr) != nullptr))
         return 1;
+    if (fill_during_install) {
+        // The memory is already at its maximum: growing it here would detach the views
+        // the host holds of the request and the reply.
+        size_t pages = __builtin_wasm_memory_size(0);
+        fill_during_install = false;
+        ceiling_libc = fill_memory();
+        if (ceiling_libc == nullptr)
+            return 3;
+        if (__builtin_wasm_memory_size(0) != pages)
+            return 4;
+    }
     if (redefine_during_install) {
         const char *source = redefine_during_install;
         redefine_during_install = nullptr;
@@ -317,6 +390,46 @@ static void compile_all()
     require(leaf && caller && lookup(leaf, world()) && lookup(caller, world()),
             "a first call did not compile its method");
     printf("compile on first call: all_leaf and all_caller dispatch to run-time compiled entries\n");
+}
+
+// Out of memory after the entry is published: the request raises OutOfMemoryError and
+// leaves the compiler free for the next one.
+static void out_of_memory()
+{
+    define("@noinline oom_target(x::Int) = x * 7\noom_after(x::Int) = x * 9\nconst CEILING_HOLD = Any[nothing]");
+    // A method whose template exists, as after jl_compile_method_internal's fallback:
+    // publication ends the dispatch entries that send the signature to it, which allocates.
+    jl_method_instance_t *mi = specialization("Tuple{typeof(oom_target), Int}");
+    require(jl_is_method_instance(jl_get_unspecialized(mi->def.method)), "oom_target has no template");
+    Entry entry{};
+    CompileStats stats{};
+    free_libc(fill_libc());
+    fill_during_install = true;
+    bool raised = false;
+    JL_GC_PUSH1(&mi);
+    Status status = Status::Ok;
+    JL_TRY {
+        status = jl_wasm_compile_method(mi, world(), &entry, &stats);
+    }
+    JL_CATCH {
+        raised = jl_current_exception(jl_current_task) == jl_memory_exception;
+    }
+    JL_GC_POP();
+    require(!fill_during_install, "the install hook did not run");
+    jl_array_ptr_set(reinterpret_cast<jl_array_t *>(jl_get_global(jl_main_module, jl_symbol("CEILING_HOLD"))), 0,
+                     jl_nothing);
+    free_libc(ceiling_libc);
+    ceiling_libc = nullptr;
+    jl_gc_collect(JL_GC_FULL);
+    printf("  out of memory in publication: %s\n", raised ? "OutOfMemoryError raised" : status_message(status));
+    require(raised, "the allocation after publication did not fail");
+    jl_code_instance_t *ci = dispatched("(oom_target, 6)", world());
+    require(ci && lookup(ci, world()), "the entry published before the error is not installed");
+    expect("oom_target(6)", 42);
+    Compiled after = compile("oom_after", "Tuple{typeof(oom_after), Int}");
+    check_published("oom_after", after);
+    expect("oom_after(6)", 54);
+    printf("out of memory after publication: raised, and the next request compiled\n");
 }
 
 static double per_call_us(const char *call, intptr_t iterations, intptr_t expected)
@@ -571,6 +684,8 @@ extern "C" int check_jit_worlds(int argc, char **argv)
         compile_all();
     else if (strcmp(mode, "late") == 0)
         late_publication();
+    else if (strcmp(mode, "oom") == 0)
+        out_of_memory();
     else if (strcmp(mode, "census") == 0)
         list_image();
     else if (strcmp(mode, "timings") == 0)

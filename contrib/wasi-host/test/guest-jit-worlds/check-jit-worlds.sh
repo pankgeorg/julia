@@ -10,7 +10,7 @@ fi
 width=$1
 shift
 modes=("$@")
-if [[ ${#modes[@]} == 0 ]]; then modes=(worlds stack locals compile-all timings); fi
+if [[ ${#modes[@]} == 0 ]]; then modes=(worlds stack oom locals compile-all timings); fi
 here=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "$here/../../../.." && pwd)
 : "${WASI_SDK:?Set WASI_SDK to the directory containing Clang and wasm-ld}"

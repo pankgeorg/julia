@@ -53,7 +53,8 @@ Installed *installed;
 bool compiling = false;
 
 // Held from the capability probe until the entry is published or rolled back, so a host
-// callback made during installation cannot start a second compilation.
+// callback made during installation cannot start a second compilation. Nothing raises a
+// Julia exception while it is held, other than inside JL_TRY.
 struct Active {
     Active() JL_NOTSAFEPOINT { compiling = true; }
     ~Active() JL_NOTSAFEPOINT { compiling = false; }
@@ -432,13 +433,12 @@ const Entry *lookup(jl_code_instance_t *ci, size_t world)
     return nullptr;
 }
 
-extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
-                                         Entry *entry, CompileStats *stats)
+namespace {
+// Compiles and publishes. An error raised after publication is returned in `error`, to be
+// raised once the compiler and this request's state are released.
+Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry, CompileStats *stats,
+                           jl_value_t **error)
 {
-    *entry = {};
-    *stats = {};
-    if (world == 0 || world > jl_get_world_counter())
-        return Status::World;
     if (compiling)
         return Status::Busy;
     Active active;
@@ -492,8 +492,32 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
     publish(ci, installed->entry);
     *entry = installed->entry;
     JL_GC_POP();
-    end_shadowing(ci);
+    {
+        JL_TRY {
+            end_shadowing(ci);
+        }
+        JL_CATCH {
+            *error = jl_current_exception(jl_current_task);
+        }
+    }
     return Status::Ok;
+}
+}
+
+extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
+                                         Entry *entry, CompileStats *stats)
+{
+    *entry = {};
+    *stats = {};
+    if (world == 0 || world > jl_get_world_counter())
+        return Status::World;
+    jl_value_t *error = nullptr;
+    JL_GC_PUSH1(&error);
+    Status status = compile_and_publish(mi, world, entry, stats, &error);
+    if (error)
+        jl_throw(error);
+    JL_GC_POP();
+    return status;
 }
 
 }
