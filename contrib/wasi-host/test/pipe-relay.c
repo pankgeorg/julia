@@ -6,13 +6,15 @@
 #include <signal.h>
 
 enum { CHUNK = 32768, SMALL_WRITE = 4093, BROKEN = 7 };
-typedef enum { TWO, PARENT, THREE, SHARED, EARLY, EOF_AFTER_EXIT } topology_t;
+typedef enum { TWO, PARENT, THREE, SHARED, EARLY, EOF_AFTER_EXIT, TWO_READERS } topology_t;
 typedef enum { PROMPT, SLOW, DELAYED } pace_t;
 typedef enum { ONE, MANY } writes_t;
 typedef enum { DEFAULT, IGNORE, CATCH } disposition_t;
 
 static const size_t sizes[] = {65536, 1000000, 1100000, 16000000};
-static const char* const topologies[] = {"two", "parent", "three", "shared", "early", "eof-after-exit"};
+static const char* const topologies[] = {
+  "two", "parent", "three", "shared", "early", "eof-after-exit", "two-readers"
+};
 static const char* const paces[] = {"prompt", "slow", "delayed"};
 static const char* const writes[] = {"one", "many"};
 static const char* const dispositions[] = {"default", "ignore", "catch"};
@@ -102,6 +104,16 @@ static int reader(size_t size, pace_t pace, topology_t topology, int forward) {
   char data[CHUNK];
   size_t received = 0;
   size_t expected = topology == SHARED ? 2 * size : size;
+  if (topology == TWO_READERS) {
+    if (forward) {
+      CHECK_EQ(read(0, data, 1), 1);
+      check_bytes(data, 0, 1);
+      return 0;
+    }
+    CHECK_EQ(read(3, data, 1), 0);
+    received = 1;
+    forward = 0;
+  }
   /* The parent closes the gate when it sees the writer exit. */
   if (!forward && topology == EOF_AFTER_EXIT)
     CHECK_EQ(read(3, data, 1), 0);
@@ -231,7 +243,7 @@ static void test_relay(topology_t topology, size_t size, pace_t pace, writes_t m
   relay_t relay = {0};
   child_t* writer_child = &relay.children[0];
   int ack = topology == SHARED;
-  int gate = topology == EOF_AFTER_EXIT;
+  int gate = topology == EOF_AFTER_EXIT || topology == TWO_READERS;
 
   snprintf(amount, sizeof(amount), "%zu", size);
   snprintf(label, sizeof(label), "%s %s %s %s %s", topologies[topology],
@@ -243,13 +255,18 @@ static void test_relay(topology_t topology, size_t size, pace_t pace, writes_t m
   if (ack || gate)
     CHECK_EQ(uv_pipe(control, 0, 0), 0);
 
+  if (topology == TWO_READERS) {
+    child_t* first = &relay.children[relay.count++];
+    spawn(first, "reader", amount, PROMPT, topology, 1, (int[4]) {p[0], -1, 2, -1});
+    first->gate = control[1];
+  }
   if (topology != PARENT) {
     spawn(&relay.children[relay.count++], "writer", amount, mode, topology, disposition,
           (int[4]) {-1, p[1], ack ? p[1] : 2, ack ? control[0] : -1});
     CHECK_EQ(close(p[1]), 0);
     if (ack)
       CHECK_EQ(close(control[0]), 0);
-    if (gate)
+    if (topology == EOF_AFTER_EXIT)
       writer_child->gate = control[1];
   }
   if (topology == THREE) {
@@ -320,6 +337,7 @@ int main(int argc, char** argv) {
       for (writes_t mode = ONE; mode <= MANY; mode++)
         test_relay(EARLY, sizes[3], DELAYED, mode, disposition, 20000);
     test_relay(EOF_AFTER_EXIT, 4096, PROMPT, ONE, DEFAULT, 20000);
+    test_relay(TWO_READERS, 1100000, PROMPT, ONE, DEFAULT, 20000);
   }
   CHECK_EQ(uv_loop_close(loop), 0);
   return 0;

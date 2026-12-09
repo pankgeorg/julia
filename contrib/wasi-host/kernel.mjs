@@ -418,6 +418,7 @@ export class PipeEnd extends Desc {
     this.sink = null;        // where data arriving at this end goes instead
     this.sinkBacklog = () => 0;
     this.onEof = null;
+    this.sharedInput = null;
     this.drainListeners = new Set();
   }
   static pair(kernel, duplex) {
@@ -432,17 +433,20 @@ export class PipeEnd extends Desc {
     return [a, b];
   }
   backlog() { return this.queued + this.sinkBacklog(); }
+  readClosed() { return this.sharedInput ? this.sharedInput.error !== 0 : this.released; }
   notifyDrain() {
-    if (this.released || this.backlog() < PIPE_CAPACITY) {
+    if (this.readClosed() || this.backlog() < PIPE_CAPACITY) {
       for (const resume of this.drainListeners) resume();
     }
+    if (this.readClosed()) this.drainListeners.clear();
     this.k.notify();
   }
   deliver(chunk) {
     if (chunk.length === 0) return;
-    if (this.sink) this.sink(chunk);
-    else { this.queue.push(chunk); this.queued += chunk.length; }
+    const accepted = this.sink?.(chunk);
+    if (!this.sink) { this.queue.push(chunk); this.queued += chunk.length; }
     this.k.notify();
+    return accepted ?? chunk.length;
   }
   markEof() {
     if (this.eof) return;
@@ -452,6 +456,7 @@ export class PipeEnd extends Desc {
   }
   read(u8) {
     if (!this.canRead) return -E.BADF;
+    if (this.sharedInput) return this.sharedInput.read(u8);
     if (this.queued === 0) return this.eof ? 0 : -E.AGAIN;
     let n = 0;
     while (n < u8.length && this.queue.length > 0) {
@@ -469,31 +474,31 @@ export class PipeEnd extends Desc {
   write(u8, all = false) {
     if (!this.canWrite) return -E.BADF;
     const p = this.peer;
-    if (p === null || p.released) return -E.PIPE;
+    if (this.broken()) return -(p?.sharedInput?.error || E.PIPE);
     const room = all ? u8.length : PIPE_CAPACITY - p.backlog();
     if (room <= 0) return -E.AGAIN;
     const n = Math.min(room, u8.length);
-    p.deliver(u8.slice(0, n));
-    return n;
+    return p.deliver(u8.slice(0, n));
   }
   // A child's output, taken whole. Returns whether the reader has room for
   // more; null once there is no reader (the writer is then owed EPIPE).
   writeAll(chunk) {
     if (this.broken()) return null;
     this.peer.deliver(chunk);
-    return this.peer.backlog() < PIPE_CAPACITY;
+    return this.broken() ? null : this.peer.backlog() < PIPE_CAPACITY;
   }
-  broken() { return this.peer === null || this.peer.released; }
+  broken() { return this.peer === null || this.peer.readClosed(); }
   shutdownWrite() { if (this.peer) this.peer.markEof(); }
   poll() {
     let bits = 0;
     if (this.canRead) {
+      if (this.sharedInput) return this.sharedInput.poll();
       if (this.queued > 0 || this.eof) bits |= POLL.IN;
       if (this.eof && this.queued === 0) bits |= POLL.HUP;
     }
     if (this.canWrite) {
       const p = this.peer;
-      if (p === null || p.released) bits |= POLL.OUT | POLL.ERR;
+      if (this.broken()) bits |= POLL.OUT | POLL.ERR;
       else if (p.backlog() < PIPE_CAPACITY) bits |= POLL.OUT;
     }
     return bits;
@@ -501,10 +506,13 @@ export class PipeEnd extends Desc {
   nread() { return this.queued; }
   release() {
     this.released = true;
+    if (this.sharedInput) {
+      this.sharedInput.release();
+      return;
+    }
     this.queue = [];
     this.queued = 0;
     this.shutdownWrite();
     this.notifyDrain();
-    this.drainListeners.clear();
   }
 }

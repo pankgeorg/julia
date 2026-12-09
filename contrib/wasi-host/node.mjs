@@ -10,6 +10,7 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import os from 'node:os';
+import path from 'node:path';
 import tty from 'node:tty';
 import child_process from 'node:child_process';
 import process from 'node:process';
@@ -57,6 +58,133 @@ function writeWaiting(fd, u8, off = 0) {
     }
   }
   return { off, err: 0 };
+}
+
+const FIFO_READ = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK;
+const FIFO_WRITE = fs.constants.O_WRONLY | fs.constants.O_NONBLOCK;
+
+// Only a guest read consumes bytes. In particular, polling and closing one
+// of the readers must leave the shared FIFO's unread bytes in the kernel.
+class SharedPipeInput extends Desc {
+  constructor(kernel, nfd, close) {
+    super(KIND.PIPE, FT.STREAM);
+    this.k = kernel;
+    this.nfd = nfd;
+    this.close = close;
+    this.canWrite = false;
+    this.retry = 0;
+    this.timer = null;
+    this.eof = false;
+    this.error = 0;
+  }
+  read(u8) {
+    try {
+      const n = fs.readSync(this.nfd, u8, 0, u8.length, null);
+      this.eof = n === 0;
+      if (this.timer !== null) clearTimeout(this.timer);
+      this.timer = null;
+      this.retry = 0;
+      return n;
+    } catch (e) {
+      const err = errnoOf(e);
+      if (err === E.AGAIN && this.timer === null) {
+        this.retry = Math.min(this.retry + 1, 10);
+        this.timer = setTimeout(() => {
+          this.timer = null;
+          this.k.notify();
+        }, this.retry);
+      }
+      return -err;
+    }
+  }
+  poll(interest = POLL.IN) {
+    if (this.eof) return POLL.IN | POLL.HUP;
+    return this.timer === null ? interest & POLL.IN : 0;
+  }
+  drain() { return Promise.resolve(); }
+  release() {
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.close();
+  }
+}
+
+function sharePipeInput(d) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wasi-pipe-'));
+  const fifo = path.join(dir, 'input');
+  const procFds = process.platform === 'linux';
+  let rfd, wfd;
+  try {
+    const result = child_process.spawnSync('mkfifo', [fifo], { stdio: 'ignore' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw Object.assign(new Error('mkfifo failed'), { code: 'EIO' });
+    rfd = fs.openSync(fifo, FIFO_READ);
+    wfd = fs.openSync(fifo, FIFO_WRITE);
+    if (procFds) fs.rmSync(dir, { recursive: true });
+  } catch (e) {
+    if (rfd !== undefined) fs.closeSync(rfd);
+    if (wfd !== undefined) fs.closeSync(wfd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+  const input = new SharedPipeInput(d.k, rfd, () => {
+    fs.closeSync(rfd);
+    if (!procFds) fs.rmSync(dir, { recursive: true });
+  });
+  input.open = () => fs.openSync(procFds ? `/proc/self/fd/${rfd}` : fifo, FIFO_READ);
+  const queued = new Inbox();
+  let retry = 0;
+  let timer = null;
+  const closeWriter = () => {
+    if (wfd === undefined) return;
+    fs.closeSync(wfd);
+    wfd = undefined;
+  };
+  const flush = () => {
+    let written = 0;
+    while (queued.size > 0) {
+      const head = queued.chunks[0];
+      let n;
+      try {
+        n = fs.writeSync(wfd, head, 0, head.length, null);
+      } catch (e) {
+        const err = errnoOf(e);
+        if (err === E.AGAIN) {
+          retry = Math.min(retry + 1, 10);
+          timer = setTimeout(() => { timer = null; flush(); }, retry);
+          break;
+        }
+        input.error = err;
+        queued.chunks = [];
+        queued.size = 0;
+        closeWriter();
+        break;
+      }
+      retry = 0;
+      written += n;
+      queued.size -= n;
+      if (n === head.length) queued.chunks.shift();
+      else queued.chunks[0] = head.subarray(n);
+    }
+    if (d.eof && queued.size === 0) closeWriter();
+    d.notifyDrain();
+    return written;
+  };
+  d.sharedInput = input;
+  d.sink = (chunk) => {
+    if (input.error) return -input.error;
+    queued.push(chunk);
+    if (timer !== null) return chunk.length;
+    const n = flush();
+    return input.error ? n || -input.error : chunk.length;
+  };
+  d.sinkBacklog = () => queued.size;
+  d.onEof = () => { if (queued.size === 0) closeWriter(); };
+  const chunks = d.queue;
+  d.queue = [];
+  d.queued = 0;
+  for (const chunk of chunks) d.sink(chunk);
+  if (d.eof) d.onEof();
+  return input;
 }
 const familyOf = (address, fam) => {
   if (fam === 'IPv6' || fam === 6) return 'inet6';
@@ -881,7 +1009,15 @@ export function nodeSystem({ self = null, held = [] } = {}) {
     inherit: (kernel, nfd, info) => {
       if (nfd > 2) adopted.add(nfd);
       let d;
-      if (info.kind === KIND.PIPE || info.kind === KIND.TCP || info.kind === KIND.LOCAL) {
+      if (info.sharedPipe) {
+        const socket = new net.Socket({ fd: nfd, readable: true, writable: false, pauseOnCreate: true });
+        d = new SharedPipeInput(kernel, nfd, () => {
+          socket.destroy();
+          // Libuv leaves host standard descriptors open when closing a handle.
+          if (nfd <= 2) fs.closeSync(nfd);
+        });
+        d.open = () => fs.openSync(`/proc/self/fd/${nfd}`, FIFO_READ);
+      } else if (info.kind === KIND.PIPE || info.kind === KIND.TCP || info.kind === KIND.LOCAL) {
         const socket = new net.Socket({
           fd: nfd, readable: info.read, writable: info.write, allowHalfOpen: true, pauseOnCreate: true,
         });
@@ -936,6 +1072,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       const stdio = [];
       const mapping = [];
       const sockets = new Set();
+      const inputs = new Map();
       // A descriptor the child reads that the host reads through a stream:
       // the stream is stopped. What the host had read ahead and the module
       // had not read yet goes first to a child instance; a native child
@@ -950,13 +1087,17 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         }
         let target;
         const stream = d instanceof StreamSocket ? d.socket : d instanceof Stdio ? d.stream : null;
-        if (d instanceof PipeEnd) target = 'pipe';
+        const read = d.canRead && (fd === 0 || fd > 2);
+        const sharedPipe = read && d.kind === KIND.PIPE && (d instanceof PipeEnd || d instanceof SharedPipeInput);
+        if (sharedPipe) {
+          inputs.set(fd, d);
+          target = 'pipe';
+        } else if (d instanceof PipeEnd) target = 'pipe';
         else if (typeof d.nfd === 'number') target = d.nfd;
         else if (d instanceof StreamSocket && d.state === 'connected' && !d.socket.destroyed) {
           target = d.socket;
           sockets.add(d);
         } else return fail(-E.NOTSUP);
-        const read = d.canRead && (fd === 0 || fd > 2);
         if (read && stream !== null) {
           if (!quiesce(stream)) return fail(-E.BUSY);
           if (!own && d instanceof StreamSocket && d.inbox.size > 0) return fail(-E.BUSY);
@@ -968,7 +1109,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
           kind: d.kind, filetype: d.filetype, family: d.family, localPath: d.localPath, peerPath: d.peerPath,
           read, write: d.canWrite && fd !== 0,
           pos: file || (fd > 2 && !d.append) ? d.pos : undefined,
-          file, append: !!d.append, nativeAppend: !!d.nativeAppend,
+          file, append: !!d.append, nativeAppend: !!d.nativeAppend, sharedPipe,
         });
       }
       // A descriptor this process was started with and the module does not
@@ -1002,12 +1143,19 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       if (!own && req.gid !== null) options.gid = req.gid;
       let child;
       let report = null;
+      const inputFds = [];
       try {
+        for (const [i, d] of inputs) {
+          const input = d instanceof PipeEnd ? d.sharedInput ?? sharePipeInput(d) : d;
+          stdio[i] = input.open();
+          inputFds.push(stdio[i]);
+        }
         const argv = own ? self.arguments(control, req.argv.slice(1)) : req.argv.slice(1);
         child = child_process.spawn(own ? process.execPath : req.file, argv, options);
       } catch (e) {
         return fail(-errnoOf(e));
       } finally {
+        for (const fd of inputFds) fs.closeSync(fd);
         if (blank !== null) fs.closeSync(blank);
       }
       if (own && child.pid !== undefined && child.stdio[control]) {
@@ -1120,7 +1268,11 @@ export function nodeSystem({ self = null, held = [] } = {}) {
             d.sink = (chunk) => {
               if (!(current && readers.has(current) && current.writable && current.writableLength < HIGH_WATER))
                 current = leastBacklog();
-              current?.write(Buffer.from(chunk), () => d.notifyDrain());
+              const target = current;
+              if (target) target.write(Buffer.from(chunk), (err) => {
+                if (err) target.destroy();
+                d.notifyDrain();
+              });
             };
             d.sinkBacklog = () => leastBacklog()?.writableLength ?? Infinity;
             d.onEof = () => { for (const stream of readers) stream.end(); };
