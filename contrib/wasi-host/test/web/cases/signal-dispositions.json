@@ -1,0 +1,38 @@
+{
+ "config": {
+  "module": "/w3-64/signals.wasm",
+  "args": [
+   "signals",
+   "dispositions"
+  ],
+  "env": {
+   "PWD": "/tmp",
+   "HOME": "/tmp"
+  },
+  "dirs": [
+   "/tmp"
+  ]
+ },
+ "steps": [
+  {
+   "expect": "ok self probe and ignored signals returned 0; stop UV_ENOSYS; invalid UV_EINVAL; groups UV_EPERM",
+   "timeout": 60
+  },
+  {
+   "expect": "ok caught one self SIGUSR1; broken pipe returned EPIPE and delivered one SIGPIPE",
+   "timeout": 60
+  },
+  {
+   "expect": "ok ignored SIGPIPE: write returned EPIPE",
+   "timeout": 60
+  },
+  {
+   "expect": "ok spawn UV_ENOSYS; kill by failed child handle and foreign pid UV_ESRCH",
+   "timeout": 60
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

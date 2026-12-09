@@ -44,6 +44,8 @@ int main(int argc, char **argv)
     int rc = uv_fs_event_start(&watch, change, ".", 0);
     if (browser) {
         CHECK_EQ(rc, UV_ENOSYS);
+        CHECK_EQ(uv_is_active((uv_handle_t *)&watch), 0);
+        CHECK_EQ(uv_wasi_fs_event_count, 0);
         puts("ok fs_event_start returned UV_ENOSYS");
     }
     else {

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 #include "julia.h"
 #include "julia_internal.h"
@@ -22,6 +23,8 @@ static void check_failed(const char *what, int line)
 
 void libsupport_init(void);
 void jl_init_(jl_image_buf_t);
+void jl_exit_on_sigint(int);
+void jl_install_sigint_handler(void);
 
 void *jl_image_pointers[6];
 void *jl_image_unpack;
@@ -71,7 +74,37 @@ static jl_array_t *new_block(size_t size)
     return jl_alloc_array_1d(jl_array_uint8_type, size);
 }
 
-static void expect_oom(void)
+void jl_wasm_stack_check(void);
+
+static NOINLINE unsigned recurse_at_ceiling(unsigned depth)
+{
+    volatile unsigned char frame[4096];
+    jl_wasm_stack_check();
+    frame[depth % sizeof(frame)] = 1;
+    if (depth == 0)
+        return frame[0];
+    return recurse_at_ceiling(depth - 1) + frame[depth % sizeof(frame)];
+}
+
+static void nested_stack_overflow(jl_excstack_t *stack)
+{
+    size_t top = stack->top;
+    void *brk = sbrk(0);
+    JL_TRY {
+        recurse_at_ceiling(1024);
+        CHECK(!"recursion returned at the ceiling");
+    }
+    JL_CATCH {
+        CHECK(jl_current_exception(jl_current_task) == jl_stackovf_exception);
+        CHECK(jl_current_task->excstack == stack);
+        CHECK(sbrk(0) == brk);
+    }
+    CHECK(stack->top == top);
+    CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
+    puts("ceiling caught StackOverflowError inside OutOfMemoryError handler");
+}
+
+static void expect_oom(int nested)
 {
     jl_excstack_t *stack = jl_current_task->excstack;
     JL_TRY {
@@ -81,6 +114,8 @@ static void expect_oom(void)
     JL_CATCH {
         CHECK(jl_current_exception(jl_current_task) == jl_memory_exception);
         CHECK(jl_current_task->excstack == stack);
+        if (nested)
+            nested_stack_overflow(stack);
     }
 }
 
@@ -96,7 +131,7 @@ static void catch_in_julia(jl_value_t *drop, jl_array_t *holder, jl_value_t *byt
     CHECK(jl_array_ptr_ref(holder, 0) == jl_nothing);
 }
 
-static void pressure(void)
+static void pressure(int nested)
 {
     jl_array_t *weakrefs = NULL, *objects = NULL, *holder = NULL, *block = NULL;
     jl_value_t *bytes = NULL;
@@ -151,7 +186,7 @@ static void pressure(void)
         jl_gc_collect(JL_GC_FULL);
         CHECK(sbrk(0) == brk);
         CHECK(((jl_weakref_t*)jl_array_ptr_ref(weakrefs, 0))->value == jl_nothing);
-        expect_oom();
+        expect_oom(nested && round == 1);
         catch_in_julia(drop, holder, bytes);
         printf("ceiling caught %u\n", round);
         objects = NULL;
@@ -167,6 +202,21 @@ static void pressure(void)
         jl_gc_collect(JL_GC_FULL);
     }
     JL_GC_POP();
+}
+
+static void self_interrupt(void)
+{
+    jl_install_sigint_handler();
+    jl_exit_on_sigint(0);
+    JL_TRY {
+        CHECK(uv_kill(uv_os_getpid(), SIGINT) == 0);
+        jl_wasm_safepoint_poll(jl_get_ptls_states());
+        CHECK(!"self SIGINT returned from poll");
+    }
+    JL_CATCH {
+        CHECK(jl_current_exception(jl_current_task) == jl_interrupt_exception);
+    }
+    puts("caught InterruptException from self SIGINT");
 }
 
 static int try_weakref(jl_array_t *roots, size_t i)
@@ -477,8 +527,12 @@ int main(int argc, char **argv)
         emergencies(0);
     else if (argc == 2 && !strcmp(argv[1], "emergency-fatal"))
         emergencies(1);
+    else if (argc == 2 && !strcmp(argv[1], "nested-pressure"))
+        pressure(1);
+    else if (argc == 2 && !strcmp(argv[1], "self-interrupt"))
+        self_interrupt();
     else if (argc == 1)
-        pressure();
+        pressure(0);
     else
         return 2;
     return 0;
