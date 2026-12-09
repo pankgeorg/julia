@@ -52,6 +52,28 @@ extern "C" JL_DLLEXPORT NOINLINE void jl_wasm_on_compiler_stack(void (*fn)(void 
 }
 extern "C" JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_NOTSAFEPOINT;
 
+// The compiler-rt functions the backend calls for 128-bit integer operations, which
+// code compiled here calls where the module defines them.
+extern "C" {
+__int128 __multi3(__int128, __int128);
+__int128 __divti3(__int128, __int128);
+__int128 __modti3(__int128, __int128);
+unsigned __int128 __udivti3(unsigned __int128, unsigned __int128);
+unsigned __int128 __umodti3(unsigned __int128, unsigned __int128);
+__int128 __ashlti3(__int128, int);
+__int128 __ashrti3(__int128, int);
+__int128 __lshrti3(__int128, int);
+__int128 __muloti4(__int128, __int128, int *);
+__int128 __fixdfti(double);
+__int128 __fixsfti(float);
+unsigned __int128 __fixunsdfti(double);
+unsigned __int128 __fixunssfti(float);
+double __floattidf(__int128);
+float __floattisf(__int128);
+double __floatuntidf(unsigned __int128);
+float __floatuntisf(unsigned __int128);
+}
+
 namespace jl_wasm_jit {
 
 namespace {
@@ -252,6 +274,59 @@ void link_call_targets(Job &job, size_t world, CompileStats &stats)
     }
 }
 
+// The library functions the backend calls by name (compiler-rt's, and the half-precision
+// conversions, which are the runtime's as in the image: aotcompile.cpp, injectCRTAlias).
+// The engine checks each one's type against the import when the module is instantiated.
+void bind_builtins(Job &job)
+{
+    static const std::pair<const char *, uintptr_t> builtins[] = {
+        {"__multi3", reinterpret_cast<uintptr_t>(&__multi3)},
+        {"__divti3", reinterpret_cast<uintptr_t>(&__divti3)},
+        {"__modti3", reinterpret_cast<uintptr_t>(&__modti3)},
+        {"__udivti3", reinterpret_cast<uintptr_t>(&__udivti3)},
+        {"__umodti3", reinterpret_cast<uintptr_t>(&__umodti3)},
+        {"__ashlti3", reinterpret_cast<uintptr_t>(&__ashlti3)},
+        {"__ashrti3", reinterpret_cast<uintptr_t>(&__ashrti3)},
+        {"__lshrti3", reinterpret_cast<uintptr_t>(&__lshrti3)},
+        {"__muloti4", reinterpret_cast<uintptr_t>(&__muloti4)},
+        {"__fixdfti", reinterpret_cast<uintptr_t>(&__fixdfti)},
+        {"__fixsfti", reinterpret_cast<uintptr_t>(&__fixsfti)},
+        {"__fixunsdfti", reinterpret_cast<uintptr_t>(&__fixunsdfti)},
+        {"__fixunssfti", reinterpret_cast<uintptr_t>(&__fixunssfti)},
+        {"__floattidf", reinterpret_cast<uintptr_t>(&__floattidf)},
+        {"__floattisf", reinterpret_cast<uintptr_t>(&__floattisf)},
+        {"__floatuntidf", reinterpret_cast<uintptr_t>(&__floatuntidf)},
+        {"__floatuntisf", reinterpret_cast<uintptr_t>(&__floatuntisf)},
+        {"__gnu_h2f_ieee", reinterpret_cast<uintptr_t>(&julia_half_to_float)},
+        {"__extendhfsf2", reinterpret_cast<uintptr_t>(&julia_half_to_float)},
+        {"__gnu_f2h_ieee", reinterpret_cast<uintptr_t>(&julia_float_to_half)},
+        {"__truncsfhf2", reinterpret_cast<uintptr_t>(&julia_float_to_half)},
+        {"__truncdfhf2", reinterpret_cast<uintptr_t>(&julia_double_to_half)},
+    };
+    for (auto [name, address] : builtins)
+        job.symbols.entries.try_emplace(name, Symbol{address, std::nullopt, true});
+}
+
+// A @cfunction's data starts with the wrapper's fallback, an adapter that calls the
+// function by dynamic dispatch, as the image's do when they have no code for it
+// (aotcompile.cpp, generate_cfunc_thunks): the wrapper runs it in the world of each call
+// (runtime_ccall.c, jl_get_abi_converter).
+void bind_cfunctions(jl_codegen_output_t &out)
+{
+    for (cfunc_decl_t &cfunc : out.cfuncs) {
+        Function *unspec = out.get_module().getFunction(emit_abi_dispatcher(out, cfunc.abi, nullptr, nullptr));
+        auto *init = cast<ConstantArray>(cfunc.cfuncdata->getInitializer());
+        SmallVector<Constant *, 8> values;
+        for (unsigned i = 0; i < init->getNumOperands(); ++i)
+            values.push_back(init->getOperand(i));
+        assert(values.size() == 8 && values[0]->isNullValue() && values[4]->isNullValue());
+        values[0] = unspec;
+        values[4] = unspec;
+        cfunc.cfuncdata->setInitializer(ConstantArray::get(init->getType(), values));
+    }
+    out.cfuncs.clear();
+}
+
 void collect_cells(Job &job)
 {
     const auto &out = *job.output;
@@ -272,12 +347,13 @@ Status generate_ir(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t
     out.params = &params;
     out.imaging_mode = false;
     auto funcs = jl_emit_codeinst(out, ci, src);
-    if (!funcs || !funcs->specptr || !out.llvmcall_modules.empty() || !out.cfuncs.empty() ||
-        !out.external_fns.empty() || !out.coverage_counters.empty())
+    if (!funcs || !funcs->specptr || !out.external_fns.empty() || !out.coverage_counters.empty())
         return Status::Unsupported;
     emit_always_inline(out, jl_get_method_ir);
-    if (!out.llvmcall_modules.empty() || !out.cfuncs.empty())
-        return Status::Unsupported;
+    emit_llvmcall_modules(out);
+    out.llvmcall_modules.clear();
+    bind_cfunctions(out);
+    bind_builtins(job);
 
     funcs->specptr->setName(SpecName);
     if (funcs->invoke) {
@@ -307,6 +383,7 @@ void count_locals(ArrayRef<char> object, CompileStats &stats)
         for (const auto &l : fn.Locals)
             locals += l.Count;
         stats.max_locals = std::max(stats.max_locals, locals);
+        stats.code_bytes += fn.Size;
     }
 }
 
