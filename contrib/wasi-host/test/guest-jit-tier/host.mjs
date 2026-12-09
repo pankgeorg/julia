@@ -4,7 +4,8 @@
 // after the module is: mode, then the mode's arguments; BOOT_COMPILE sets the --compile value
 // the guest starts with (min by default: the fixture sets the policy under test itself), and
 // JULIA_WASM_TIER_* variables are passed through. While it installs code, the host asks the
-// guest whether to refuse the module (tier_refuse_install).
+// guest what to do (tier_install_action): 0 install, 1 refuse the module, 2 interrupt the
+// guest and install.
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,10 +29,12 @@ hostExtra.io = (...args) => {
     reportError: error => { if (!process.env.TIER_QUIET) console.error(error.message); },
     instantiate(module, imports) {
       const exports = session.instance.exports;
-      if (exports.tier_refuse_install && exports.tier_refuse_install()) {
+      const action = exports.tier_install_action ? exports.tier_install_action() : 0;
+      if (action === 1) {
         ++refused;
         throw new Error('the host refused the module');
       }
+      if (action === 2) exports.interrupt();
       new WebAssembly.Instance(module, imports);
       ++installs;
     },

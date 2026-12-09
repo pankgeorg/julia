@@ -4,7 +4,7 @@
 # fresh process.
 #   check-jit-tier.sh 32|64 [mode...]
 # Modes: threshold loop llvmcall off min force failing redefine exceptions budget suppression
-# (the default set), and for measurement:
+# producer inherited bounded interrupt oldworld (the default set), and for measurement:
 #   cost                      interpreter entry cost under --compile=no, min, and yes while
 #                             counting without promotion
 #   workloads POLICY [isolated] [NAME]  first and later calls of tier.jl's workloads under a policy
@@ -23,7 +23,8 @@ width=$1
 shift
 modes=("$@")
 if [[ ${#modes[@]} == 0 ]]; then
-    modes=(threshold loop llvmcall off min force failing redefine exceptions budget suppression)
+    modes=(threshold loop llvmcall off min force failing redefine exceptions budget suppression
+        producer inherited bounded interrupt oldworld)
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"

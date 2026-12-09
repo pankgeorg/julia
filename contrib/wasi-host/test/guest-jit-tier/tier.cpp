@@ -2,12 +2,14 @@
 
 // When code compiled at run time is asked for (wasm-jit-tier.h): the entry counter and its
 // threshold, first-call compilation of loops and of bodies the interpreter cannot run, the
-// policies of --compile, failure memory, budgets, suppression during requests, redefinition,
-// and the workloads that compare first and later calls under each policy.
+// policies of --compile, image production, failure memory, budgets, suppression during
+// requests, redefinition, the counter table's bound, exceptions raised during a request, old
+// worlds, and the workloads that compare first and later calls under each policy.
 
 #include "jitlayers.h"
 #include "wasm-jit.h"
 #include "wasm-jit-tier.h"
+#include <cerrno>
 #include <inttypes.h>
 #include <string>
 #include <vector>
@@ -127,15 +129,16 @@ static void print_stats(const char *when)
 {
     const auto &s = stats;
     printf("stats %s: entries=%" PRIu64 " suppressed=%" PRIu64 " templates=%" PRIu64 " counters=%" PRIu64
+           " live=%" PRIu64 " sweeps=%" PRIu64 " swept=%" PRIu64 " uncounted=%" PRIu64
            " requests=%" PRIu64 " promotions=%" PRIu64 " threshold=%" PRIu64 " loop=%" PRIu64 " required=%" PRIu64
-           " force=%" PRIu64 " queued=%" PRIu64 " never=%" PRIu64 " retried=%" PRIu64 " refused_size=%" PRIu64
+           " force=%" PRIu64 " never=%" PRIu64 " retried=%" PRIu64 " refused_size=%" PRIu64
            " refused_budget=%" PRIu64 " deferred_stack=%" PRIu64 " promoted_calls=%" PRIu64 " reset=%" PRIu64
-           " request_ms=%.1f max_request_ms=%.1f disabled=%d\n",
-           when, s.entries, s.suppressed, s.templates, s.counters, s.requests, s.promotions,
-           s.reasons[JL_WASM_TIER_THRESHOLD], s.reasons[JL_WASM_TIER_LOOP], s.reasons[JL_WASM_TIER_REQUIRED],
-           s.reasons[JL_WASM_TIER_FORCE], s.reasons[JL_WASM_TIER_QUEUED], s.never, s.retried, s.refused_size,
-           s.refused_budget, s.deferred_stack, s.promoted_calls, s.reset, s.request_ns / 1e6, s.max_request_ns / 1e6,
-           s.disabled);
+           " caught=%" PRIu64 " request_ms=%.1f max_request_ms=%.1f disabled=%d\n",
+           when, s.entries, s.suppressed, s.templates, s.counters, s.live, s.sweeps, s.swept, s.uncounted,
+           s.requests, s.promotions, s.reasons[JL_WASM_TIER_THRESHOLD], s.reasons[JL_WASM_TIER_LOOP],
+           s.reasons[JL_WASM_TIER_REQUIRED], s.reasons[JL_WASM_TIER_FORCE], s.never, s.retried, s.refused_size,
+           s.refused_budget, s.deferred_stack, s.promoted_calls, s.reset, s.caught, s.request_ns / 1e6,
+           s.max_request_ns / 1e6, s.disabled);
     printf("  statuses:");
     for (int i = 0; i < 32; ++i)
         if (s.statuses[i])
@@ -152,10 +155,12 @@ static void isolate(int option)
     jl_options.compile_enabled = option;
 }
 
-static int refuse;
-extern "C" __attribute__((export_name("tier_refuse_install"))) int32_t tier_refuse_install()
+// What the host does when it installs a module (host.mjs): 0 install, 1 refuse, 2 interrupt
+// the guest and install.
+static int install_action;
+extern "C" __attribute__((export_name("tier_install_action"))) int32_t tier_install_action()
 {
-    return refuse;
+    return install_action;
 }
 
 // Entry 30 promotes: 29 calls run in the interpreter, the 30th runs the code it compiled,
@@ -320,7 +325,7 @@ static void failing()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
     ev("tff(x::Int) = x * 3");
-    refuse = 1;
+    install_action = 1;
     for (int i = 1; i <= 1000; ++i)
         expect("tff(" + std::to_string(i) + ")", 3 * i);
     jl_code_instance_t *ci = dispatched("(tff, 1)");
@@ -331,7 +336,7 @@ static void failing()
     require(stats.requests == 1 + config.retries && stats.retried == config.retries, "requests not bounded by the retries");
     require(stats.statuses[int(Status::Instantiate)] == 1 + config.retries, "not the refusal's status");
     require(c.state == JL_WASM_TIER_NEVER, "tff is still counted for requests");
-    refuse = 0;
+    install_action = 0;
     for (int i = 1; i <= 200; ++i)
         expect("tff(" + std::to_string(i) + ")", 3 * i);
     require(stats.requests == 1 + config.retries, "tff was asked for after giving up");
@@ -340,6 +345,21 @@ static void failing()
         expect("tfg(" + std::to_string(i) + ")", 4 * i);
     require(compiled(dispatched("(tfg, 1)")), "the compiler is not usable after the failures");
     printf("failing: no request after giving up; the next method compiles\n");
+    // A configured retry count past the cap: 16 retries, backing off by 2, 4, ... 65536 entries.
+    uint64_t requests = stats.requests;
+    config.threshold = 1;
+    config.retries = 1000;
+    ev("tfr(x::Int) = x * 6");
+    install_action = 1;
+    ev("for i in 1:200000; tfr(i); end");
+    install_action = 0;
+    jl_code_instance_t *r = dispatched("(tfr, 1)");
+    printf("failing: retries=1000, 200000 calls: %" PRIu64 " requests, failures %u, state %u\n",
+           stats.requests - requests, counter(r).failures, counter(r).state);
+    require(stats.requests - requests == 17 && counter(r).failures == 16 && counter(r).state == JL_WASM_TIER_NEVER,
+            "the retries were not capped at 16");
+    config.threshold = 30;
+    config.retries = 3;
     print_stats("failing");
 }
 
@@ -465,10 +485,265 @@ static void suppression()
     require(compiled(code), "ts not promoted");
     // With an image whose Compiler is compiled, inference enters the interpreter rarely or never.
     require(stats.requests == 1, "entries during the request were requested");
-    printf("suppression: %" PRIu64 " entries during requests not counted, %" PRIu64 " requests, %" PRIu64
-           " queued\n", stats.suppressed, stats.requests, stats.reasons[JL_WASM_TIER_QUEUED]);
-    require(stats.reasons[JL_WASM_TIER_QUEUED] == 0 || config.in_requests, "a queued request without in_requests");
+    printf("suppression: %" PRIu64 " entries during requests not counted, %" PRIu64 " requests\n",
+           stats.suppressed, stats.requests);
     print_stats("suppression");
+}
+
+static const char *const llvmcall_definition =
+    "tlc(x::Int32, y::Int32) = llvmcall(\"%3 = add i32 %1, %0\\nret i32 %3\", Int32, "
+    "Tuple{Int32, Int32}, x, y)";
+
+// The inferred code of `call`'s specialization (a tuple of the function and its argument
+// types' examples), without code: what dispatch hands jl_compile_codeinst.
+static jl_code_instance_t *inferred(const std::string &call_tuple)
+{
+    jl_value_t *t = ev(call_tuple);
+    JL_GC_PUSH1(&t);
+    size_t n = jl_nfields(t);
+    jl_value_t **args;
+    JL_GC_PUSHARGS(args, n);
+    for (size_t i = 0; i < n; ++i)
+        args[i] = jl_get_nth_field(t, i);
+    jl_method_instance_t *mi = jl_method_lookup(args, n, world());
+    jl_code_instance_t *ci = mi ? jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0) : nullptr;
+    JL_GC_POP();
+    JL_GC_POP();
+    return ci;
+}
+
+// While an image is produced nothing is counted or asked for, under any setting: the
+// producer's dispatch records stay those of a build without the compiler.
+static void producer()
+{
+    isolate(JL_OPTIONS_COMPILE_ON);
+    ev("tp(x::Int) = x + 1");
+    ev("tpl(n::Int) = (s = 0; for i in 1:n; s ⊻= i; end; s)");
+    ev("import Core.Intrinsics: llvmcall");
+    ev(llvmcall_definition);
+    ev("tp2(x::Int) = x * 5");
+    const char *saved = jl_options.outputo;
+    jl_options.outputo = "producer.o";
+    require(jl_generating_output(), "not producing an image");
+    for (int option : {JL_OPTIONS_COMPILE_ON, JL_OPTIONS_COMPILE_MIN, JL_OPTIONS_COMPILE_ALL}) {
+        jl_options.compile_enabled = option;
+        for (int i = 1; i <= 40; ++i)
+            expect("tp(" + std::to_string(i) + ")", i + 1);
+        expect("tpl(10)", 11);
+        ev("try; tlc(Int32(1), Int32(2)); catch; end");
+    }
+    jl_options.compile_enabled = JL_OPTIONS_COMPILE_MIN;
+    jl_code_instance_t *ci = inferred("(tp2, 1)");
+    require(ci && !jl_is_compiled_codeinst(ci), "tp2 has no inferred code without an entry");
+    JL_GC_PUSH1(&ci);
+    int explicit_result = jl_compile_codeinst(ci);
+    jl_options.outputo = saved;
+    print_stats("producer");
+    require(explicit_result == 0 && !jl_is_compiled_codeinst(ci), "an explicit request compiled while producing");
+    require(stats.requests == 0 && stats.counters == 0 && stats.entries == 0,
+            "a count or a request while producing an image");
+    printf("producer: yes, min and all: 120 calls, a loop, an llvmcall body and an explicit request; "
+           "0 counters, 0 requests\n");
+    jl_options.compile_enabled = JL_OPTIONS_COMPILE_MIN;
+    require(jl_compile_codeinst(ci) && jl_is_compiled_codeinst(ci), "the explicit request was not made after");
+    JL_GC_POP();
+    expect("tp2(3)", 15);
+    printf("producer: once done, the explicit request for tp2 compiles it\n");
+    print_stats("producer");
+}
+
+// --compile=no is absolute: a module whose methods inherit min from a parent asks for nothing,
+// neither for a body the interpreter cannot run nor on an explicit request. Dispatch caches
+// the template for the llvmcall body then; once the setting allows it, a call that reaches
+// the template asks for the specialization.
+static void inherited()
+{
+    isolate(JL_OPTIONS_COMPILE_OFF);
+    ev("module TMin end");
+    jl_module_t *parent = reinterpret_cast<jl_module_t *>(ev("TMin"));
+    parent->compile = JL_OPTIONS_COMPILE_MIN;
+    ev("Core.eval(TMin, :(module Inner end))");
+    ev("Core.eval(TMin.Inner, :(f(x::Int) = x + 1))");
+    ev("Core.eval(TMin.Inner, :(import Core.Intrinsics: llvmcall))");
+    ev(std::string("Core.eval(TMin.Inner, :(") + llvmcall_definition + "))");
+    ev("Core.eval(TMin.Inner, :(tlc_try(x) = try; Int(tlc(Int32(x), Int32(2))); catch e; "
+       "e isa ErrorException ? -1 : -2; end))");
+    require(jl_get_module_compile(reinterpret_cast<jl_module_t *>(ev("TMin.Inner"))) == JL_OPTIONS_COMPILE_MIN,
+            "TMin.Inner does not inherit min");
+    for (int i = 1; i <= 40; ++i)
+        expect("TMin.Inner.f(" + std::to_string(i) + ")", i + 1);
+    intptr_t off_result = evi("TMin.Inner.tlc_try(1)");
+    jl_code_instance_t *ci = inferred("(TMin.Inner.f, 1)");
+    JL_GC_PUSH1(&ci);
+    int explicit_result = jl_compile_codeinst(ci);
+    JL_GC_POP();
+    print_stats("inherited, no");
+    require(off_result == -1, "the llvmcall body ran under --compile=no");
+    require(explicit_result == 0 && stats.requests == 0 && stats.counters == 0,
+            "a request under --compile=no from a module that inherits min");
+    printf("inherited: --compile=no with a module that inherits min: 40 calls, an llvmcall body, an explicit "
+           "request; 0 requests\n");
+    jl_options.compile_enabled = JL_OPTIONS_COMPILE_ON;
+    intptr_t later = evi("TMin.Inner.tlc_try(1)");
+    printf("inherited: under yes the llvmcall body gives %" PRIdPTR " after %" PRIu64 " required request(s)\n",
+           later, stats.reasons[JL_WASM_TIER_REQUIRED]);
+    require(stats.reasons[JL_WASM_TIER_REQUIRED] == 1, "the cached interpreter entry's body was not asked for");
+    require(later == 3 || later == -1, "wrong llvmcall result");
+    for (int i = 0; i < 20; ++i)
+        require(evi("TMin.Inner.tlc_try(1)") == later, "llvmcall result changed");
+    require(stats.reasons[JL_WASM_TIER_REQUIRED] == 1 || later == 3, "a permanent failure was asked for again");
+    printf("inherited: the body behind dispatch's cached interpreter entry was asked for once\n");
+    print_stats("inherited");
+}
+
+// The table holds at most max_counters counters: those of replaced code are dropped first,
+// then those that only count, with full collections in between; no stale promotion survives a
+// redefinition, and nothing new is counted once requests stop for the process.
+static void bounded()
+{
+    isolate(JL_OPTIONS_COMPILE_ON);
+    config.max_counters = 64;
+    size_t most = 0;
+    for (int k = 0; k < 400; ++k) {
+        ev("tq(x::Int) = x + " + std::to_string(k));
+        for (int i = 0; i < 3; ++i)
+            expect("tq(1)", 1 + k);
+        if (k % 50 == 49)
+            ev("GC.gc(true)");
+        most = std::max<size_t>(most, stats.live);
+        require(stats.live <= 64, "the table grew past max_counters");
+    }
+    printf("bounded: 400 definitions of tq, 1200 calls, full collections: at most %zu counters held, %" PRIu64
+           " sweeps, %" PRIu64 " dropped\n", most, stats.sweeps, stats.swept);
+    for (int k = 0; k < 200; ++k) {
+        std::string f = "tcold" + std::to_string(k);
+        ev(f + "(x::Int) = x * " + std::to_string(k));
+        expect(f + "(2)", 2 * k);
+        require(stats.live <= 64, "cold calls grew the table past max_counters");
+    }
+    require(stats.sweeps > 0 && stats.uncounted == 0, "no sweep, or code left uncounted");
+    printf("bounded: 200 methods called once: %" PRIu64 " counters held\n", stats.live);
+    ev("tz(x::Int) = x + 1");
+    for (int i = 1; i <= 30; ++i)
+        expect("tz(" + std::to_string(i) + ")", i + 1);
+    require(compiled(dispatched("(tz, 1)")), "tz not promoted");
+    ev("GC.gc(true)");
+    ev("tz(x::Int) = x + 2");
+    for (int k = 0; k < 100; ++k) {
+        ev("tq(x::Int) = x - " + std::to_string(k));
+        expect("tq(1)", 1 - k);
+    }
+    ev("GC.gc(true)");
+    for (int i = 1; i <= 30; ++i)
+        expect("tz(" + std::to_string(i) + ")", i + 2);
+    require(compiled(dispatched("(tz, 1)")), "tz's redefinition not promoted");
+    require(stats.live <= 64, "the table grew past max_counters");
+    printf("bounded: tz promoted, redefined, swept with full collections: every result right, promoted again\n");
+    uint64_t counters = stats.counters, requests = stats.requests;
+    jl_wasm_tier_stats.disabled = int32_t(Status::Unavailable);
+    for (int k = 0; k < 20; ++k) {
+        std::string f = "toff" + std::to_string(k);
+        ev(f + "(x::Int) = x + " + std::to_string(k));
+        for (int i = 0; i < 35; ++i)
+            expect(f + "(1)", 1 + k);
+    }
+    expect("tz(1)", 3);
+    require(stats.counters == counters && stats.requests == requests, "counted or asked for after requests stopped");
+    jl_wasm_tier_stats.disabled = 0;
+    printf("bounded: once requests stop, 20 new methods: 0 counters made; promoted tz still runs its code\n");
+    print_stats("bounded");
+}
+
+// Promotion leaves errno as the caller set it. An interrupt delivered while the host installs
+// the code of entry 30 is not raised by the entry hook: the hook returns the code it got, the
+// task is not left inside compilation, and the interrupt is raised at the next poll, which is
+// the compiled code's entry safepoint, in its own frame.
+static void interrupt()
+{
+    isolate(JL_OPTIONS_COMPILE_ON);
+    ev("terr(x::Int) = x + 2");
+    for (int i = 1; i <= 29; ++i)
+        expect("terr(" + std::to_string(i) + ")", i + 2);
+    jl_value_t *f = ev("terr");
+    jl_value_t *arg = jl_box_long(30);
+    jl_value_t *ran = nullptr;
+    JL_GC_PUSH3(&f, &arg, &ran);
+    errno = 77;
+    jl_value_t *r = jl_call1(f, arg);
+    int after = errno;
+    require(r && jl_unbox_long(r) == 32 && compiled(dispatched("(terr, 1)")), "terr not promoted at entry 30");
+    require(after == 77, "errno changed by the request");
+    printf("interrupt: entry 30 promoted terr; errno kept\n");
+
+    ev("const TI_RAN = Base.RefValue{Int}(0)");
+    ev("ti(x::Int) = (TI_RAN[] += 1; x + 1)");
+    for (int i = 1; i <= 29; ++i)
+        expect("ti(" + std::to_string(i) + ")", i + 1);
+    ran = ev("TI_RAN");
+    f = ev("ti");
+    install_action = 2;
+    r = jl_call1(f, arg);
+    install_action = 0;
+    jl_value_t *raised = r ? nullptr : jl_exception_occurred();
+    intptr_t runs = jl_unbox_long(jl_get_nth_field(ran, 0));
+    printf("interrupt: entry 30 %s; the body ran %" PRIdPTR " times; %" PRIu64 " caught by the hook\n",
+           r ? "returned" : ("raised " + shown(raised)).c_str(), runs, stats.caught);
+    require(stats.caught == 1, "the request's interrupt was not caught by the hook");
+    require(compiled(dispatched("(ti, 1)")), "ti not compiled");
+    require((jl_current_task->reentrant_timing & 1) == 0, "the task was left inside compilation");
+    if (r) {
+        require(runs == 30 && jl_unbox_long(r) == 31, "wrong result");
+        expect("try; s = 0; for i in 1:100000; s += i; end; 0; catch e; e isa InterruptException ? 1 : 2; end", 1);
+        printf("interrupt: raised at the next poll, inside the caller's try\n");
+    }
+    else {
+        require(raised == jl_interrupt_exception && runs == 29, "not the interrupt, at the compiled code's entry");
+        printf("interrupt: raised at the compiled code's entry poll, before its body\n");
+        expect("ti(31)", 32);
+    }
+    require(jl_excstack_state(jl_current_task) == 0, "an exception was left on the task's stack");
+    JL_GC_POP();
+    print_stats("interrupt");
+}
+
+// A task already in an older world when another task redefines a callee promotes a caller
+// in its own world: it runs the code of that world, and the latest world the new code.
+static void oldworld()
+{
+    isolate(JL_OPTIONS_COMPILE_ON);
+    config.eager_loops = 0;
+    ev("owcallee(x::Int) = x + 1");
+    ev("owcaller(x::Int) = owcallee(x) * 2");
+    ev("const OW_ROOT = Base.RefValue{Any}(nothing)");
+    ev("const OW_OUT = Int[]");
+    ev("ow_switch(@nospecialize t) = (ccall(:jl_set_next_task, Cvoid, (Any,), t); ccall(:jl_switch, Cvoid, ()); nothing)");
+    ev("function ow_body(); for i in 1:40; push!(OW_OUT, owcaller(i)); end; ow_switch(OW_ROOT[]); end");
+    expect("owcaller(1)", 4);
+    jl_code_instance_t *icode = dispatched("(owcaller, 1)");
+    require(interpreted(icode) && counter(icode).entries == 1, "owcaller is not counted");
+    ev("const OW_T = ccall(:jl_new_task, Any, (Any, Any, Int), ow_body, nothing, 0)");
+    size_t w_task = reinterpret_cast<jl_task_t *>(ev("OW_T"))->world_age;
+    ev("owcallee(x::Int) = x + 100");
+    uint64_t before = stats.reasons[JL_WASM_TIER_THRESHOLD];
+    ev("OW_ROOT[] = ccall(:jl_get_current_task, Any, ()); ow_switch(OW_T)");
+    require(evi("length(OW_OUT)") == 40, "the task did not finish");
+    for (int i = 1; i <= 40; ++i)
+        expect("OW_OUT[" + std::to_string(i) + "]", (i + 1) * 2);
+    require(stats.reasons[JL_WASM_TIER_THRESHOLD] == before + 1, "not one promotion in the task");
+    auto c = counter(icode);
+    jl_code_instance_t *ci = c.compiled;
+    require(c.state == JL_WASM_TIER_PROMOTED && ci && lookup(ci, w_task) != nullptr &&
+            jl_atomic_load_relaxed(&ci->max_world) < world(),
+            "the task's promotion is not code of its own world");
+    printf("oldworld: a task in world %zu promoted owcaller at its 30th entry with the old callee; 40 results "
+           "right\n", w_task);
+    expect("owcaller(1)", 202);
+    for (int i = 2; i <= 30; ++i)
+        expect("owcaller(" + std::to_string(i) + ")", (i + 100) * 2);
+    require(compiled(dispatched("(owcaller, 1)")), "owcaller not promoted in the latest world");
+    expect("owcaller(5)", 210);
+    printf("oldworld: the latest world counts afresh and promotes with the new callee\n");
+    print_stats("oldworld");
 }
 
 // Time to first result and later calls of each workload under the policy given.
@@ -546,6 +821,16 @@ extern "C" int check_jit_tier(int argc, char **argv)
         budget();
     else if (strcmp(mode, "suppression") == 0)
         suppression();
+    else if (strcmp(mode, "producer") == 0)
+        producer();
+    else if (strcmp(mode, "inherited") == 0)
+        inherited();
+    else if (strcmp(mode, "bounded") == 0)
+        bounded();
+    else if (strcmp(mode, "interrupt") == 0)
+        interrupt();
+    else if (strcmp(mode, "oldworld") == 0)
+        oldworld();
     else if (strcmp(mode, "workloads") == 0)
     {
         bool isolated = argc > 2 && strcmp(argv[2], "isolated") == 0;

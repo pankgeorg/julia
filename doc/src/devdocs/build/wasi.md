@@ -267,17 +267,26 @@ requiring a target image, and exports a growable function table. The Node host
 supplies the service that installs generated code. The browser loader leaves
 code installation disabled.
 
-In such a command, `--compile` selects when dispatch asks the compiler for
-code. `--compile=no` never asks. `--compile=min` asks only for bodies the
-interpreter cannot run, such as `llvmcall`. `--compile=yes`, the default,
-interprets a method first and compiles it after 30 interpreter entries. A
-method that has a loop and is not in the image is compiled on its first call.
-`--compile=all` compiles every method on its first call. Top-level code is
-always interpreted. A module's `@compiler_options compile=` setting applies to
-its methods in the same way. `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`,
-`_MAX_STATEMENTS`, `_BUDGET_MS`, `_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK` and
-`_TRACE` adjust the automatic policy. They are described in
-`src/wasm-jit-tier.h`.
+In such a command, `--compile` selects when the compiler is asked for code.
+`--compile=no` never asks, whatever a module sets. `--compile=min` asks only
+for bodies the interpreter cannot run, such as `llvmcall`, and on explicit
+requests for a code instance's code (`jl_compile_codeinst`, as `invoke` with a
+code instance makes); so do `yes` and `all`. `--compile=yes`, the default,
+also interprets a method first and asks for it on its 30th interpreter entry. A method that has a loop or a
+force-compile marker, and is not in the image, is asked for on its first call.
+`--compile=all` asks for every method on its first call. These differ from a
+native build, where `yes` and `all` compile through inference at dispatch: here
+both go through the interpreter's entry, which also reuses code already
+compiled for the specialization or its template. Top-level code, opaque
+closures and a method's unspecialized template stay interpreted under every
+setting; a template whose body the interpreter cannot run leads to a request
+for the specialization of the call. Code that runs while a request or inference
+runs is not counted. Nothing is asked for while an image is being produced. A
+module's `Base.Experimental.@compiler_options compile=min`, the only value the
+macro accepts, applies `min` to its methods and those of its submodules.
+`JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
+`_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK`, `_MAX_COUNTERS` and `_TRACE` adjust
+the automatic policy. They are described in `src/wasm-jit-tier.h`.
 
 The `guest-jit-link/check-jit-link.sh`,
 `guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-tier/check-jit-tier.sh`
