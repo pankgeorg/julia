@@ -34,7 +34,7 @@
 // starts with an interrupt pending, or during which one is delivered, ends
 // with EINTR.
 
-import { E, FT, POLL, Desc, ExitStatus, errnoOf, unsigned } from './kernel.mjs';
+import { E, FT, POLL, SIG, Desc, ExitStatus, errnoOf, unsigned } from './kernel.mjs';
 
 // File offsets are kept as Numbers: an offset or size past 2^53 - 1 is
 // refused with `errno` rather than rounded.
@@ -445,6 +445,12 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
     return d.write(tmp, all);
   };
 
+  // A write that fails with EPIPE raises SIGPIPE in the module first.
+  const brokenPipe = (r) => {
+    if (r === -E.PIPE) k.raise(SIG.PIPE);
+    return r;
+  };
+
   const finish = (r, out) => {
     if (r < 0) return -r;
     mem.setSize(out, r);
@@ -621,7 +627,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       const d = desc(fd);
       if (!d) return E.BADF;
       if (d instanceof FileDesc) return finish(transfer(iovs, count, (u8) => d.write(u8)), out);
-      return finish(writev(d, iovs, count, !d.nonblock), out);
+      return finish(brokenPipe(writev(d, iovs, count, !d.nonblock)), out);
     },
 
     path_create_directory(fd, p, len) {
@@ -724,7 +730,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
     sock_send(fd, iovs, count, siflags, outlen) {
       const d = desc(fd);
       if (!d) return E.BADF;
-      return finish(writev(d, iovs, count), outlen);
+      return finish(brokenPipe(writev(d, iovs, count)), outlen);
     },
     sock_shutdown(fd, how) {
       const d = desc(fd);

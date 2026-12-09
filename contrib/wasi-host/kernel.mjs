@@ -47,6 +47,31 @@ export class ExitStatus extends Error {
   constructor(code) { super(`exit ${code}`); this.code = code; }
 }
 
+// The module ended by the default action of signal `signal`: its status is
+// 128 + signal, as a shell reports a process a signal ended.
+export class Terminated extends ExitStatus {
+  constructor(signal) { super(128 + signal); this.signal = signal; }
+}
+
+// Signal numbers as the module's libc defines them (Linux's), 1 to 31.
+export const SIG = {
+  HUP: 1, INT: 2, QUIT: 3, ILL: 4, TRAP: 5, ABRT: 6, BUS: 7, FPE: 8, KILL: 9, USR1: 10,
+  SEGV: 11, USR2: 12, PIPE: 13, ALRM: 14, TERM: 15, STKFLT: 16, CHLD: 17, CONT: 18, STOP: 19,
+  TSTP: 20, TTIN: 21, TTOU: 22, URG: 23, XCPU: 24, XFSZ: 25, VTALRM: 26, PROF: 27, WINCH: 28,
+  IO: 29, PWR: 30, SYS: 31,
+};
+
+// What signal `signum` does to a module that neither catches nor ignores
+// it: 'ignore', 'stop' (the host cannot suspend a module), or 'terminate'
+// (also for the signals whose POSIX default writes a core image).
+export function defaultAction(signum) {
+  switch (signum) {
+    case SIG.CHLD: case SIG.CONT: case SIG.URG: case SIG.WINCH: return 'ignore';
+    case SIG.STOP: case SIG.TSTP: case SIG.TTIN: case SIG.TTOU: return 'stop';
+    default: return 'terminate';
+  }
+}
+
 // A pointer or size argument of an import as an unsigned Number: wasm32
 // passes i32 (a Number, negative from 2 GiB up), wasm64 passes i64 (a
 // signed BigInt).
@@ -145,6 +170,14 @@ export class Desc {
 // the module is suspended in the host; otherwise it is kept until the
 // module next enters a wait (safePoint()). `interrupts` counts those
 // delivered, so that a wait can end when one arrives.
+//
+// Signals the module sends itself never reach the host's process: raise()
+// gives a caught signal to onCaught (the module's event loop), drops an
+// ignored one, hands SIGINT to the interrupt path when there is one, and
+// otherwise takes the default action, ending the module by throwing
+// Terminated from the import that raised it. receive() does the same for a
+// signal from outside, where ending the module is onTerminate's (the
+// loader's) to do; without onTerminate such a signal is dropped.
 export class Kernel {
   constructor() {
     this.fds = [];
@@ -162,6 +195,37 @@ export class Kernel {
     this.reading = new Map(); // fd -> preview1 calls waiting to read it
     this.yields = 0;          // waits with deadline 0 (the module yields)
     this.onClose = null;      // called with a descriptor number closed
+    this.caught = new Set();  // signals the module's event loop watches
+    this.ignored = new Set(); // signals the module ignores
+    this.onCaught = null;
+    this.onTerminate = null;
+  }
+  // Signal `signum` (1 to 31) sent by the module to itself: 0, -errno, or
+  // throws Terminated.
+  raise(signum) {
+    if (signum === SIG.KILL) throw new Terminated(signum);
+    const action = this.action(signum);
+    if (action === 'catch') { this.onCaught?.(signum); return 0; }
+    // As a handler runs before raise() returns: the interrupt is the
+    // module's before the import that raised it returns.
+    if (action === 'interrupt') { if (!this.closed && !this.stopped) this.deliverInterrupt(); return 0; }
+    if (action === 'terminate') throw new Terminated(signum);
+    return action === 'stop' ? -E.NOSYS : 0;
+  }
+  // Signal `signum` from another process.
+  receive(signum) {
+    if (this.closed || this.stopped) return;
+    const action = this.action(signum);
+    if (action === 'catch') this.onCaught?.(signum);
+    else if (action === 'interrupt') this.interrupt();
+    else if (action === 'terminate') this.onTerminate?.(signum);
+  }
+  action(signum) {
+    if (signum === SIG.STOP) return 'stop';
+    if (this.caught.has(signum)) return 'catch';
+    if (this.ignored.has(signum)) return 'ignore';
+    if (signum === SIG.INT && this.onInterrupt) return 'interrupt';
+    return defaultAction(signum);
   }
   // Records a preopened directory under its name in the module (absolute).
   // The name belongs to the descriptor slot: replacing or closing that
@@ -401,14 +465,14 @@ export class PipeEnd extends Desc {
     p.deliver(u8.slice(0, n));
     return n;
   }
-  // Child output is discarded after the reader closes. Only a live, full
-  // reader can apply backpressure.
+  // A child's output, taken whole. Returns whether the reader has room for
+  // more; null once there is no reader (the writer is then owed EPIPE).
   writeAll(chunk) {
-    const p = this.peer;
-    if (p === null || p.released) return true;
-    p.deliver(chunk);
-    return p.backlog() < PIPE_CAPACITY;
+    if (this.broken()) return null;
+    this.peer.deliver(chunk);
+    return this.peer.backlog() < PIPE_CAPACITY;
   }
+  broken() { return this.peer === null || this.peer.released; }
   shutdownWrite() { if (this.peer) this.peer.markEof(); }
   poll() {
     let bits = 0;
