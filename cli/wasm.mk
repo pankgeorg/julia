@@ -17,16 +17,25 @@ WASI_RUNTIME_ARCHIVE ?= $(build_libdir)/libjulia-internal$(wasi_debug_suffix).a
 wasi_output := $(if $(WASI_IMAGE_STAGE_DIR),$(wasi_work)/julia.wasm,$(build_bindir)/julia$(wasi_build_suffix)$(wasi_debug_suffix).wasm)
 wasi_runtime := $(if $(wasi_codegen),$(build_libdir)/libjulia-codegen$(wasi_debug_suffix).a) $(WASI_RUNTIME_ARCHIVE)
 wasi_llvm := $(if $(wasi_codegen),$(addprefix $(build_libdir)/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))))
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+wasi_sdk_dir := $(WASI_SYSROOT)/lib/$(XC_HOST)/
+wasi_libc := $(wasi_sdk_dir)libc.a
+wasi_driver_inputs := $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a) \
+	$(WASI_RESOURCE_DIR)/lib/$(ARCH)-unknown-wasip1/libclang_rt.builtins.a
+wasi_pthread := $(filter wasm64,$(ARCH))
+else
 wasi_libc := $(shell $(CC) -print-file-name=libc.a)
 wasi_sdk_dir := $(dir $(wasi_libc))
+wasi_driver_inputs := $(wildcard $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a)) \
+	$(shell $(CC) -print-libgcc-file-name)
+wasi_pthread := $(wildcard $(wasi_sdk_dir)libwasi-emulated-pthread.a)
+endif
 wasi_emulated := setjmp wasi-emulated-signal wasi-emulated-mman wasi-emulated-process-clocks wasi-emulated-getpid dl
 # Some sysroots package the single-thread pthread implementation separately.
-ifneq (,$(wildcard $(wasi_sdk_dir)libwasi-emulated-pthread.a))
+ifneq (,$(wasi_pthread))
 wasi_emulated += wasi-emulated-pthread
 endif
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
-wasi_driver_inputs := $(wildcard $(addprefix $(wasi_sdk_dir),crt1-command.o libc++.a libc++abi.a)) \
-	$(shell $(CC) -print-libgcc-file-name)
 
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
