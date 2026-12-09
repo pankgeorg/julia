@@ -488,6 +488,22 @@ static void timings()
            "direct calls %.2f us (direct calls %u)\n", li, lj, lt.stats.trampolines, lj2, ldirect, ld.stats.direct_calls);
 }
 
+static double per_call_us(const char *call, intptr_t iterations, intptr_t expected);
+
+static bool published_entry_of(jl_code_instance_t *ci, Entry &entry)
+{
+    uint8_t flags;
+    jl_callptr_t invoke;
+    void *specptr;
+    jl_read_codeinst_invoke(ci, &flags, &invoke, &specptr, 0);
+    if (invoke == nullptr || invoke == jl_fptr_interpret_call_addr || specptr == nullptr)
+        return false;
+    entry.ci = ci;
+    entry.specptr = reinterpret_cast<uintptr_t>(specptr);
+    entry.api = jl_callptr_invoke_api(invoke);
+    return true;
+}
+
 static void expect_in_world(const char *call, size_t w, intptr_t expected)
 {
     std::string source = "Base.invoke_in_world(UInt(" + std::to_string(w) + "), " + call + ")";
@@ -563,6 +579,41 @@ static void bound_callees()
     expect("forced_caller2(40)", 43);
     jl_atomic_store_release(&forced.entry.ci->max_world, forced_end);
     printf("bound callees: capped with their callers, never bound outside the compile world\n");
+}
+
+// With an image that has compiled code (image.jl): run-time code binds the image's
+// entries directly, and image code reaches run-time code through dispatch.
+static void image_code()
+{
+    jl_code_instance_t *leaf = dispatched("(img_leaf, 7)", world());
+    Entry image_entry;
+    require(leaf && (jl_atomic_load_relaxed(&leaf->flags) & JL_CI_FLAGS_FROM_IMAGE) &&
+            published_entry_of(leaf, image_entry) && image_entry.api == JL_INVOKE_SPECSIG,
+            "img_leaf has no specialized image entry");
+    define("rt_to_image(x::Int) = img_leaf(x) + 1");
+    Compiled caller = compile_watched("rt_to_image", "Tuple{typeof(rt_to_image), Int}");
+    check_published("rt_to_image", caller);
+    require(caller.stats.image_calls >= 1 && caller.stats.trampolines == 0,
+            "run-time code does not call the image's entry directly");
+    expect("rt_to_image(7)", 38);
+
+    jl_code_instance_t *loop = dispatched("(img_loop, 10)", world());
+    require(loop && (jl_atomic_load_relaxed(&loop->flags) & JL_CI_FLAGS_FROM_IMAGE) &&
+            jl_atomic_load_relaxed(&loop->invoke) != nullptr &&
+            jl_atomic_load_relaxed(&loop->invoke) != jl_fptr_interpret_call_addr, "img_loop has no image code");
+    jl_code_instance_t *before = dispatched("(rt_leaf, 1)", world());
+    require(!before || !lookup(before, world()), "rt_leaf already has run-time code");
+    intptr_t sum = evi("img_loop(1000)");
+    double interpreted = per_call_us("img_loop(1000)", 3, sum);
+    Compiled leafc = compile_watched("rt_leaf", "Tuple{typeof(rt_leaf), Int}");
+    check_published("rt_leaf", leafc);
+    expect_dispatch("(rt_leaf, 1)", world(), leafc);
+    double compiled = per_call_us("img_loop(1000)", 50, sum);
+    printf("image loop over 1000 calls of rt_leaf: interpreted leaf %.1f us, run-time compiled leaf %.1f us\n",
+           interpreted, compiled);
+    require(compiled * 4 < interpreted, "image code does not reach the run-time compiled leaf");
+    printf("image code: run-time code binds it directly (image calls %u), and it calls run-time code\n",
+           caller.stats.image_calls);
 }
 
 // Redefinitions while code is being installed. A caller whose callee is redefined is
@@ -770,6 +821,8 @@ extern "C" int check_jit_worlds(int argc, char **argv)
         late_publication();
     else if (strcmp(mode, "oom") == 0)
         out_of_memory();
+    else if (strcmp(mode, "image") == 0)
+        image_code();
     else if (strcmp(mode, "census") == 0)
         list_image();
     else if (strcmp(mode, "timings") == 0)

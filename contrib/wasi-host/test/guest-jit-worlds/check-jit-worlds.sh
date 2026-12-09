@@ -61,14 +61,40 @@ libs=(-Wl,--whole-archive "$inputs/usr/lib/libjulia-internal.a" -Wl,--no-whole-a
 for dependency in "${deps[@]}"; do libs+=("$inputs/usr/lib/lib$dependency.a"); done
 pass_objects=()
 for pass in "${passes[@]}"; do pass_objects+=("$obj/$pass.o"); done
+# link_fixture IMAGE.o OUTPUT.wasm
+link_fixture() {
+    "$sdk/clang++" "${target[@]}" -o "$2" "$obj/main.o" "$obj/worlds.o" \
+        "$1" "$WASI_JULIA_DESCRIPTOR".{adapters,libs}.o "${pass_objects[@]}" \
+        -Wl,--whole-archive "$inputs/usr/lib/libjulia-codegen.a" -Wl,--no-whole-archive \
+        "${libs[@]}" "$llvm/lib/"libLLVM*.a -Wl,--export-table -Wl,--growable-table \
+        -Wl,--export=__c_longjmp "${link[@]}"
+    printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$2" .wasm)" "$(stat -c %s "$2")" \
+        "$(gzip -n -6 -c "$2" | wc -c)"
+}
 wasm=$out/worlds-$width.wasm
-"$sdk/clang++" "${target[@]}" -o "$wasm" "$obj/main.o" "$obj/worlds.o" \
-    "$WASI_JULIA_IMAGE" "$WASI_JULIA_DESCRIPTOR".{adapters,libs}.o "${pass_objects[@]}" \
-    -Wl,--whole-archive "$inputs/usr/lib/libjulia-codegen.a" -Wl,--no-whole-archive \
-    "${libs[@]}" "$llvm/lib/"libLLVM*.a -Wl,--export-table -Wl,--growable-table \
-    -Wl,--export=__c_longjmp "${link[@]}"
-printf 'worlds-%s raw_bytes=%s gzip_bytes=%s\n' "$width" "$(stat -c %s "$wasm")" \
-    "$(gzip -n -6 -c "$wasm" | wc -c)"
+link_fixture "$WASI_JULIA_IMAGE" "$wasm"
+
+# A small image with compiled code (image.jl), written by the seed module's Julia and
+# emitted as its stages are (cli/wasm-image.mk).
+if [[ " ${modes[*]} " == *" image "* ]]; then
+    : "${WASI_JULIA_SEED_MODULE:?Set WASI_JULIA_SEED_MODULE to the seed stage module, for the image mode}"
+    : "${WASI_JULIA_SEED_HEAP:?Set WASI_JULIA_SEED_HEAP to the seed stage heap (stage.ji), for the image mode}"
+    : "${WASI_JULIA_IMAGE_TOOL:?Set WASI_JULIA_IMAGE_TOOL to the native julia-image, for the image mode}"
+    : "${WASI_RUNTIME_LAYOUT:?Set WASI_RUNTIME_LAYOUT to the runtime layout of the IR build, for the image mode}"
+    stage=$out/image-stage-$width
+    features=+exception-handling,+tail-call
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+        "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 "$WASI_JULIA_SEED_MODULE" \
+        -J "$WASI_JULIA_SEED_HEAP" --compile=min -C "native,$features" --startup-file=no --compress-sysimage=no -g1 -O1 \
+        --output-unopt-bc "$stage/stage.a" --output-ji "$stage/stage.ji" "$here/image.jl")
+    "$WASI_JULIA_IMAGE_TOOL" emit --runtime-layout "$WASI_RUNTIME_LAYOUT" --heap "$stage/stage.ji" \
+        "wasm$width-unknown-wasip1" generic "$features" 2 0 "$stage/stage.a" "$stage/emitted" object
+    "$tree/contrib/link-wasm-image.sh" "$WASI_JULIA_IMAGE_TOOL" "$sdk/wasm-ld" "wasm$width" \
+        "$WASI_RUNTIME_LAYOUT" "$stage/emitted/manifest.json" "$stage/image.o"
+    link_fixture "$stage/image.o" "$out/worlds-image-$width.wasm"
+fi
 
 stack=(--stack-size=8192 --wasm-stack-switching-stack-size=8192)
 for mode in "${modes[@]}"; do
@@ -79,6 +105,9 @@ for mode in "${modes[@]}"; do
             echo "== $mode, width $width, tier $tier"
             "$node" "${flags[@]}" "$here/host.mjs" "$wasm" stack
         done
+    elif [[ $mode == image ]]; then
+        echo "== $mode, width $width"
+        "$node" "${stack[@]}" "$here/host.mjs" "$out/worlds-image-$width.wasm" "$mode"
     else
         echo "== $mode, width $width"
         "$node" "${stack[@]}" "$here/host.mjs" "$wasm" "$mode"
