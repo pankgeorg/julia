@@ -7,7 +7,6 @@
 
 #include "jitlayers.h"
 #include "wasm-jit.h"
-#include "julia_gcext.h"
 #include <inttypes.h>
 #include <string>
 
@@ -831,58 +830,31 @@ void compiler_stack_overrun()
     require(false, "an overrun of the compiler's stack did not trap");
 }
 
-// Interrupts requested at every collection and every large allocation while inference runs
-// inside a request are forced through its deferral once they come close together; inference's
-// handler catches the one raised, and the request raises it when it returns. The compiler is usable next. No host can interrupt
-// during a request: the guest does not yield to it while signals are deferred
-// (signals-wasi.c).
-bool interrupt_at_collection;
-unsigned collections;
-
-void request_interrupt(int)
-{
-    if (interrupt_at_collection) {
-        ++collections;
-        jl_wasm_interrupt();
-    }
-}
-
-unsigned large_allocations;
-
-void request_interrupt_at_allocation(void *, size_t)
-{
-    if (interrupt_at_collection) {
-        ++large_allocations;
-        jl_wasm_interrupt();
-    }
-}
-
+// An interrupt is forced through a deferral when it follows others closely (signal-handling.c,
+// jl_check_force_sigint). Four are raised and caught just before the request; one more,
+// pending when it starts, is taken at the request's first poll and forced through its
+// deferral. The request raises it whether inference's handler caught it or not, and the
+// compiler is usable next. No host can interrupt during a request: the guest does not yield to it while
+// signals are deferred (signals-wasi.c).
 void forced_interrupt()
 {
     load();
     jl_method_instance_t *mi = specialization("Tuple{typeof(rt_loop), Int}");
     JL_GC_PUSH1(&mi);
+    for (int i = 0; i < 4; ++i) {
+        jl_wasm_interrupt();
+        jl_value_t *r = jl_eval_string("let s = 0; for i in 1:10^6; s += i; end; s end");
+        require(r == nullptr && jl_exception_occurred() == jl_interrupt_exception,
+                "an interrupt before the request was not raised");
+        jl_exception_clear();
+    }
     uint32_t forced = jl_wasm_interrupts_forced;
-    jl_gc_set_cb_pre_gc(request_interrupt, 1);
-    jl_gc_set_cb_notify_external_alloc(request_interrupt_at_allocation, 1);
-    interrupt_at_collection = true;
+    jl_wasm_interrupt();
     Outcome o = attempt("rt_loop", mi);
-    interrupt_at_collection = false;
-    jl_gc_set_cb_notify_external_alloc(request_interrupt_at_allocation, 0);
-    jl_gc_set_cb_pre_gc(request_interrupt, 0);
-    printf("  rt_loop: %s, %u collections, %u large allocations, %u interrupts forced\n",
-           status_message(o.compiled.status), collections, large_allocations, jl_wasm_interrupts_forced - forced);
+    printf("  rt_loop: %s, %u interrupts forced\n", status_message(o.compiled.status),
+           jl_wasm_interrupts_forced - forced);
     require(jl_wasm_interrupts_forced != forced, "no interrupt was forced");
     require(o.raised == jl_interrupt_exception, "the forced interrupt was not raised by the request");
-    // Interrupts still pending are taken by a loop that catches them.
-    for (int i = 0; i < 4; ++i) {
-        JL_TRY {
-            jl_eval_string("let s = 0; for i in 1:10^6; s += i; end; s end");
-            jl_exception_clear();
-        }
-        JL_CATCH {
-        }
-    }
     JL_GC_POP();
     if (o.compiled.status != Status::Ok)
         require_unpublished("rt_loop", mi);
