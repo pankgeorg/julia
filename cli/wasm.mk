@@ -35,6 +35,9 @@ wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
 wasi_lib_aliases = $(or $(wasi_aliases_$1),lib$1)
 wasi_aliases_julia := libjulia-internal,libjulia
 wasi_aliases_libc := libc,liblibc
+ifneq ($(WASI_LLVM_LIBDIR),$(build_libdir))
+wasi_llvm := $(wasi_llvm:$(build_libdir)/%=$(WASI_LLVM_LIBDIR)/%)
+endif
 wasi_link_deps := $(call wasi_archives,$(wasi_packages)) $(wasi_llvm) $(wasi_sdk) $(wasi_driver_inputs)
 ifneq ($(wasi_image_error),)
 $(error $(wasi_image_error))

@@ -221,6 +221,8 @@ DEP_LIBS := $(filter-out blastrampoline openblas lapack objconv csl lld lmdb \
 	$(DEP_LIBS))
 ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
+else ifneq ($(strip $(WASI_LLVM_PREFIX)),)
+DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 endif
 DEP_LIBS += pureblas
 endif
