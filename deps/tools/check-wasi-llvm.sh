@@ -1,16 +1,47 @@
 #!/bin/sh
 
+prefix=
+
+fail() {
+    if test -n "$prefix"; then
+        printf "WASI_LLVM_PREFIX '%s': " "$prefix" >&2
+    fi
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+valid_make_path() {
+    LC_ALL=C
+    case $1 in
+        *[!A-Za-z0-9_./+-]*) return 1 ;;
+        /*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+case $1 in
+    --make-path)
+        if valid_make_path "$2"; then
+            printf '%s\n' "$2"
+        fi
+        exit 0
+        ;;
+    --prefix)
+        prefix=$2
+        valid_make_path "$prefix" ||
+            fail "use an absolute path containing only letters, digits, underscores, dots, slashes, plus signs and hyphens"
+        test "$3" = 0 || fail "cannot be combined with USE_SYSTEM_LLVM"
+        shift 3
+        set -- "$prefix/include" "$prefix/lib" "$@"
+        ;;
+esac
+
 includedir=$1
 libdir=$2
 expected_version=$3
 expected_target=$4
 need_backend=$5
 shift 5
-
-fail() {
-    printf '%s\n' "$*" >&2
-    exit 1
-}
 
 for header in llvm/Config/llvm-config.h llvm/Config/abi-breaking.h llvm/Config/Targets.def \
     llvm/IR/Module.h llvm/IR/IntrinsicEnums.inc llvm-c/Core.h; do

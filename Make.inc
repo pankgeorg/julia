@@ -623,27 +623,21 @@ LLVM_WASI_LIBS += LLVMPasses LLVMWebAssemblyCodeGen LLVMWebAssemblyDesc LLVMWebA
 	LLVMFrontendDriver LLVMFrontendDirective LLVMCGData LLVMObjectYAML LLVMSandboxIR
 LLVM_WASI_LIBS := $(sort $(LLVM_WASI_LIBS))
 endif
-WASI_LLVM_INCDIR := $(build_includedir)
-WASI_LLVM_LIBDIR := $(build_libdir)
 LLVM_WASI_CHECK := $(JULIAHOME)/deps/tools/check-wasi-llvm.sh
+WASI_LLVM_INCDIR = $(if $(wasi_llvm_safe_prefix),$(wasi_llvm_safe_prefix)/include,$(build_includedir))
+WASI_LLVM_LIBDIR = $(if $(wasi_llvm_safe_prefix),$(wasi_llvm_safe_prefix)/lib,$(build_libdir))
 ifeq ($(USE_LLVM),1)
 ifneq ($(strip $(WASI_LLVM_PREFIX)),)
-ifneq ($(USE_SYSTEM_LLVM),0)
-$(error WASI_LLVM_PREFIX cannot be combined with USE_SYSTEM_LLVM)
-endif
-ifeq ($(and $(filter /%,$(WASI_LLVM_PREFIX)),$(if $(word 2,$(WASI_LLVM_PREFIX)),,1)),)
-$(error WASI_LLVM_PREFIX must be an absolute path without whitespace)
-endif
 include $(JULIAHOME)/deps/llvm.version
-WASI_LLVM_INCDIR := $(WASI_LLVM_PREFIX)/include
-WASI_LLVM_LIBDIR := $(WASI_LLVM_PREFIX)/lib
-llvm_wasi_error := $(shell sh $(call shell_escape,$(LLVM_WASI_CHECK)) \
-	$(call shell_escape,$(WASI_LLVM_INCDIR)) $(call shell_escape,$(WASI_LLVM_LIBDIR)) \
-	$(LLVM_VER) $(patsubst %-wasip1,%-unknown-wasip1,$(XC_HOST)) \
-	$(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS) 2>&1)
-ifneq ($(.SHELLSTATUS),0)
-$(error WASI_LLVM_PREFIX '$(WASI_LLVM_PREFIX)': $(llvm_wasi_error))
-endif
+WASI_LLVM_PREFIX_CHECK := .check-wasi-llvm-prefix
+# Only paths that are safe for Make and the shell can become build inputs.
+wasi_llvm_make_path = $(shell sh $(call shell_escape,$(LLVM_WASI_CHECK)) --make-path \
+	$(call shell_escape,$(WASI_LLVM_PREFIX)))
+.PHONY: $(WASI_LLVM_PREFIX_CHECK)
+$(WASI_LLVM_PREFIX_CHECK):
+	@sh $(call shell_escape,$(LLVM_WASI_CHECK)) --prefix $(call shell_escape,$(WASI_LLVM_PREFIX)) \
+		$(USE_SYSTEM_LLVM) $(LLVM_VER) $(patsubst %-wasip1,%-unknown-wasip1,$(XC_HOST)) \
+		$(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS)
 endif
 endif
 override USE_CROSS_FLISP := 1
