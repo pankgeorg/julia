@@ -11,10 +11,12 @@ ZSTD_INSTALL_TARGETS := install
 ifeq ($(OS), WASI)
 # The static library only, single-threaded and without the x86-64 assembly decoder;
 # the command-line programs need processes and threads.
-ZSTD_BUILD_OPTS := CC="$(CC)" AR="$(AR)" MOREFLAGS="" ZSTD_NO_ASM=1 bindir=$(build_private_libexecdir)
+# Keep the Huffman encoder within the WASI command's locals bound.
+ZSTD_BUILD_OPTS := CC="$(CC)" AR="$(AR)" MOREFLAGS="-O2" ZSTD_NO_ASM=1 bindir=$(build_private_libexecdir)
 ZSTD_MAKE_TARGETS := -C lib libzstd.a
 ZSTD_INSTALL_TARGETS := -C lib install-static install-includes install-pc
 ZSTD_INSTALL_MT :=
+$(BUILDDIR)/$(ZSTD_SRC_DIR)/build-compiled: $(SRCDIR)/zstd.mk
 else
 ZSTD_BUILD_OPTS := MOREFLAGS="-DZSTD_MULTITHREAD $(fPIC)" bindir=$(build_private_libexecdir)
 endif
