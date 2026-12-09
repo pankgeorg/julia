@@ -244,14 +244,17 @@ $(error The WASI image stages need WASI_LLVM_PREFIX set to an LLVM installation 
 	see doc/src/devdocs/build/wasi.md)
 endif
 $(wasi_stage_top): julia-wasm-image-stages
-julia-wasm-image-stages: julia-wasm-build $(build_datarootdir)/julia/Compiler
+# Each request takes the build directory's lock, so seed goals requested alongside run first.
+julia-wasm-image-stages: julia-wasm-build $(build_datarootdir)/julia/Compiler \
+		| $(filter julia-wasm-seed check-wasm-seed,$(MAKECMDGOALS))
 	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli \
 		$(patsubst julia-%,%,$(or $(filter $(wasi_stage_top),$(MAKECMDGOALS)),julia-wasm-compiler)) \
 		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
 
 # Two fresh builds of stages 0 to 3 at the same paths compare byte for byte. A failed comparison
 # keeps both builds.
-$(wasi_stage_repro): julia-wasm-build $(build_datarootdir)/julia/Compiler
+$(wasi_stage_repro): julia-wasm-build $(build_datarootdir)/julia/Compiler \
+		| $(filter julia-wasm-seed check-wasm-seed $(wasi_stage_top),$(MAKECMDGOALS))
 	+@set -eu; \
 	dir=$$(mktemp -d "$(BUILDROOT)/stages-repro.XXXXXX"); \
 	trap 'rm -rf -- "$$dir"' EXIT; \
