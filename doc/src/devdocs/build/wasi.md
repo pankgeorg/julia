@@ -313,6 +313,10 @@ through their process handles. When permitted, signals to ancestor module
 instances travel over the loader's control streams. Signals to a process
 group or to all processes are rejected.
 
+With Julia's signal handlers enabled on WASI, unwatched `SIGUSR1` and
+`SIGUSR2` are ignored. Linux Julia uses `SIGUSR1` for a profile peek
+and `SIGUSR2` for internal thread signalling.
+
 For a browser, serve the module and `contrib/wasi-host/` over HTTP with
 `application/wasm` for the module. Use a browser with the same WebAssembly
 features listed above. Import `boot` from `web-run.mjs` in a page or

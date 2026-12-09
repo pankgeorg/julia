@@ -193,6 +193,17 @@ def check(command, julia, cwd):
         else:
             failed.append(row)
     if not julia:
+        for sig in (signal.SIGUSR1, signal.SIGUSR2):
+            for sender in ("raise", "kill", "external", "managed"):
+                case = (sender, "wait", int(sig), 1, 1)
+                row = run_case(command, case, cwd)
+                expected = row["ready"] and not row["timeout"] and row["stdout"] and row["rc"] == 0
+                if sender == "managed":
+                    expected &= row["child_exitcode"] == 0 and row["child_termsignal"] == 0
+                if expected:
+                    print("ok continued after unwatched user signal", case)
+                else:
+                    failed.append(row)
         failed.extend(check_drain(command, cwd))
         for sender, count in (("raise", 1), ("external", 2)):
             row = run_case(command, (sender, "held", int(signal.SIGTERM), 1, count), cwd)
