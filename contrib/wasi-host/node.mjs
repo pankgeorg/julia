@@ -1349,6 +1349,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
             else { s.once('finish', () => s.destroy()); if (!s.writableEnded) s.end(); }
           };
           const resume = () => {
+            if (s.destroyed) return;
             if (d.broken()) breakPipe();
             else if (s.isPaused()) s.resume();
           };
