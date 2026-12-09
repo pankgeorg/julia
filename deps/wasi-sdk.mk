@@ -67,8 +67,17 @@ WASI_SDK_RUNTIMES_CACHE := $(SRCDIR)/tools/wasi-runtimes.cmake
 WASI_SDK_LIBC_BUILD := $(WASI_SDK_BUILDDIR)/libc-build
 WASI_SDK_CXX_BUILD := $(WASI_SDK_BUILDDIR)/cxx-build
 WASI_SDK_CXX_INSTALL := $(WASI_SDK_BUILDDIR)/cxx-install
-WASI_SDK_CXX_FLAGS := $(WASI_EH_FLAGS) -fwasm-exceptions -resource-dir=$(WASI_SDK_STAGE_RESOURCE) \
+WASI_SDK_CLANG_RESOURCE_DIR := $(shell $(WASI_CC) -print-resource-dir 2>/dev/null)
+WASI_SDK_PREFIX_MAP := $(WASI_PREFIX_MAP) \
+	$(call wasi_file_prefix_map,$(WASI_SDK_CLANG_RESOURCE_DIR),$(WASI_VIRTUAL_RESOURCE_DIR)) \
+	-ffile-prefix-map=$(WASI_SDK_BUILDDIR)=$(WASI_IMAGE_ROOT)/sdk/build \
+	-ffile-prefix-map=$(WASI_SDK_STAGE)=$(WASI_VIRTUAL_SYSROOT) \
+	-ffile-prefix-map=$(WASI_SDK_STAGE_RESOURCE)=$(WASI_VIRTUAL_RESOURCE_DIR)
+WASI_SDK_LIBC_FLAGS := $(WASI_SDK_PREFIX_MAP) \
+	-ffile-prefix-map=$(WASI_LIBC_SOURCE)=$(WASI_IMAGE_ROOT)/sdk/wasi-libc
+WASI_SDK_RUNTIME_FLAGS := $(WASI_SDK_PREFIX_MAP) -resource-dir=$(WASI_SDK_STAGE_RESOURCE) \
 	-ffile-prefix-map=$(WASI_SDK_RUNTIMES)=.
+WASI_SDK_CXX_FLAGS := $(WASI_SDK_RUNTIME_FLAGS) $(WASI_EH_FLAGS) -fwasm-exceptions
 
 $(WASI_SDK_BUILDDIR)/build-compiled: $(WASI_LIBC_SOURCE)/source-patched $(WASI_SDK_RUNTIMES)/source-patched \
 		$(SRCDIR)/wasi-sdk.mk $(WASI_SDK_TOOLCHAIN) $(WASI_SDK_BUILTINS_MK) $(WASI_SDK_RUNTIMES_CACHE) \
@@ -82,23 +91,25 @@ ifeq ($(ARCH),wasm32)
 		-DCMAKE_C_COMPILER="$$(command -v "$(WASI_CC)")" -DCMAKE_AR="$$(command -v "$(AR)")" \
 		-DCMAKE_NM="$$(command -v "$(WASI_SDK_NM)")" -DCMAKE_INSTALL_PREFIX="$(WASI_SDK_STAGE)" \
 		-DTARGET_TRIPLE="$(XC_HOST)" -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_C_FLAGS="$(WASI_SDK_LIBC_FLAGS)" -DCMAKE_ASM_FLAGS="$(WASI_SDK_LIBC_FLAGS)" \
 		-DBUILD_SHARED=OFF -DBUILD_TESTS=OFF -DSETJMP=ON -DMALLOC=dlmalloc \
 		-DBUILTINS_LIB="$(WASI_SDK_LIBC_BUILD)/empty-builtins.a"
 	$(CMAKE) --build "$(WASI_SDK_LIBC_BUILD)" --parallel $(WASI_SDK_JOBS)
 	$(CMAKE) --install "$(WASI_SDK_LIBC_BUILD)"
 else
 	$(MAKE) -C "$(WASI_LIBC_SOURCE)" WASM64=yes TARGET_TRIPLE="$(XC_HOST)" \
-		CC="$(WASI_CC)" AR="$(AR)" NM="$(WASI_SDK_NM)" SYSROOT="$(WASI_SDK_STAGE)" \
+		CC="$(WASI_CC) $(WASI_SDK_LIBC_FLAGS)" AR="$(AR)" NM="$(WASI_SDK_NM)" SYSROOT="$(WASI_SDK_STAGE)" \
 		OBJDIR="$(WASI_SDK_LIBC_BUILD)" no-check-symbols
 endif
 	mkdir -p "$(dir $(WASI_SDK_STAGE_BUILTINS))"
-	ln -s "$$($(WASI_CC) -print-resource-dir)/include" "$(WASI_SDK_STAGE_RESOURCE)/include"
+	ln -s "$(WASI_SDK_CLANG_RESOURCE_DIR)/include" "$(WASI_SDK_STAGE_RESOURCE)/include"
 	builtins="$$($(WASI_CC) --target=$(XC_HOST) --sysroot="$(WASI_SDK_STAGE)" -print-libgcc-file-name)"; \
 		if test -r "$$builtins"; then \
 			cp "$$builtins" "$(WASI_SDK_STAGE_BUILTINS)"; \
 		else \
 			$(MAKE) -f "$(WASI_SDK_BUILTINS_MK)" CC="$(WASI_CC)" AR="$(AR)" \
-				target="$(XC_HOST)" sysroot="$(WASI_SDK_STAGE)" \
+				target="$(XC_HOST)" sysroot="$(WASI_SDK_STAGE)" resource="$(WASI_SDK_STAGE_RESOURCE)" \
+				prefix_map="$(WASI_SDK_PREFIX_MAP)" \
 				source="$(WASI_SDK_LLVM)/compiler-rt/lib/builtins" \
 				build="$(WASI_SDK_LIBC_BUILD)/builtins" archive="$(WASI_SDK_STAGE_BUILTINS)"; \
 		fi
@@ -112,6 +123,7 @@ endif
 		-DCMAKE_ASM_COMPILER_TARGET="$(XC_HOST)" -DCMAKE_SYSROOT="$(WASI_SDK_STAGE)" \
 		-DWASI_SYSROOT="$(WASI_SDK_STAGE)" -DCMAKE_INSTALL_PREFIX="$(WASI_SDK_CXX_INSTALL)" \
 		-DCMAKE_C_FLAGS="$(WASI_SDK_CXX_FLAGS)" -DCMAKE_CXX_FLAGS="$(WASI_SDK_CXX_FLAGS)" \
+		-DCMAKE_ASM_FLAGS="$(WASI_SDK_RUNTIME_FLAGS)" \
 		-DCMAKE_INSTALL_INCLUDEDIR="include/$(XC_HOST)" \
 		-DLIBCXX_INSTALL_INCLUDE_DIR=include/c++/v1 -DLIBCXX_INSTALL_INCLUDE_TARGET_DIR="include/$(XC_HOST)/c++/v1" \
 		-DLIBCXX_INSTALL_LIBRARY_DIR="lib/$(XC_HOST)" -DLIBCXXABI_INSTALL_LIBRARY_DIR="lib/$(XC_HOST)" \
