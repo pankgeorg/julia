@@ -450,6 +450,10 @@ static int may_sleep(jl_ptls_t ptls) JL_NOTSAFEPOINT
 }
 
 
+#ifdef _OS_WASI_
+int jl_wasi_run_event_loop(uv_loop_t *loop, int wait_for_signals);
+#endif
+
 JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, jl_value_t *checkempty) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
@@ -543,7 +547,11 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         loop->stop_flag = 0;
                         jl_uv_loop_unwatched = 0;
                         JULIA_DEBUG_SLEEPWAKE( ptls->uv_run_enter = cycleclock() );
+#ifdef _OS_WASI_
+                        active = jl_wasi_run_event_loop(loop, wait_empty == NULL);
+#else
                         active = uv_run(loop, UV_RUN_ONCE);
+#endif
                         JULIA_DEBUG_SLEEPWAKE( ptls->uv_run_leave = cycleclock() );
                         jl_gc_safepoint();
                     }
