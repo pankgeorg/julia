@@ -28,8 +28,10 @@ const PORTABLE = ['kernel.mjs', 'wasi.mjs', 'uv.mjs'];
 // The services, `sys.NAME`. Asynchronous ones report through callbacks;
 // errors are -errno with the values of kernel.mjs (E).
 export const SERVICES = {
+  realtimeNs: 'optional wall clock, BigInt nanoseconds; defaults to Date.now',
   monotonicNs: 'monotonic clock, BigInt nanoseconds',
   cpuNs: 'process CPU time, BigInt nanoseconds',
+  randomFill: 'optional in-place byte fill; defaults to crypto.getRandomValues',
   setImmediate: 'run a callback after pending host events',
   clearImmediate: 'cancel a callback setImmediate scheduled',
   sleepSync: 'block the thread for ms milliseconds (Atomics.wait); optional: without it, a clock-only poll_oneoff from a plain call fails',
