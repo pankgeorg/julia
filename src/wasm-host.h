@@ -44,8 +44,10 @@ int32_t jl_wasm_host_wait(uint64_t deadline, void *events, uint32_t capacity, ui
 // host must therefore have entered so that it can suspend (with JSPI, through
 // WebAssembly.promising), with no plain call from the host between that entry
 // and the import. The host enters "task_entry" so, and the command's "_start".
-// It may call "interrupt" plainly at any time, also while executions are
-// suspended. A reactor's "_initialize" and jl_init_with_image_handle may be
+// It may call "interrupt" and "request_signal_exit" plainly at any time, also
+// while executions are suspended. The latter records a fatal signal for the
+// next safe poll and returns zero once shutdown has started.
+// A reactor's "_initialize" and jl_init_with_image_handle may be
 // called plainly: they neither switch tasks nor wait. Any other export that
 // runs Julia code may switch tasks, wait for the event loop or exit (which
 // flushes and closes the loop's handles), and must be entered as a

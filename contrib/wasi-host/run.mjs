@@ -175,7 +175,7 @@ function controlLine(fd, line) {
   } catch { return false; }
 }
 
-// Set when the run ends by a second interrupt: exit without waiting.
+// Set when the host forces termination: exit without waiting.
 let quit = false;
 
 // While no instance exists, SIGUSR1 is only recorded; an instance's host
@@ -303,7 +303,10 @@ async function main(argv) {
       held: controlFd === null ? [] : [controlFd],
       imageKey,
     });
-    inst.kernel.onTerminate = (signum) => finish(128 + signum, signum);
+    inst.kernel.onTerminate = (signum, force) => {
+      quit ||= force === true;
+      finish(128 + signum, signum);
+    };
   } catch (e) {
     process.stderr.write(`host: ${e.message}\n`);
     return 1;
