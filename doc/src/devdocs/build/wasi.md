@@ -314,6 +314,15 @@ Julia build directory with `WASI_JULIA_IMAGE` set as above. Run it at each
 target width when checking a reused LLVM prefix. It loads the seed image and
 checks rejection of mismatched image members.
 
+`make -j4 PYTHON="$python" check-wasm-seed-reproducible` runs three fresh
+seed stages with the same build module and input paths. It compares the
+heap, unoptimized archive, manifest and linked command byte for byte.
+The seed producer uses the standard Node runner with a Unix-epoch wall
+clock, logical monotonic and CPU clocks, and an entropy stream derived
+from the build module. Custom seed runners receive
+`JULIA_WASI_REPRODUCIBLE_SEED=1` from the Make recipe and can use it to
+supply reproducible clock and random inputs.
+
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,
 `timeout`, and an SDK with both sysroots and compiler-rt archives. Set `NODE`,

@@ -98,3 +98,32 @@ julia-wasm-seed check-wasm-seed:
 	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
 endif
 endif
+
+ifdef wasi_output
+$(addprefix $(call wasi_stage_dir,0)/,stage.a stage.ji): private export JULIA_WASI_REPRODUCIBLE_SEED := 1
+else
+.PHONY: check-wasm-seed-reproducible
+ifeq ($(JULIACODEGEN),LLVM)
+check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compiler
+	+@set -eu; \
+	dir=$$(mktemp -d "$(BUILDROOT)/seed-repro.XXXXXX"); \
+	trap 'rm -rf -- "$$dir"' EXIT; \
+	for run in 1 2 3; do \
+		printf 'Building WASI seed %s of 3\n' "$$run"; \
+		$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-seed WASI_MODE=$(JULIA_BUILD_MODE) \
+			WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= "wasi_stage_dir=$$dir/stage"; \
+		if [ "$$run" = 1 ]; then \
+			mv "$$dir/stage" "$$dir/first"; \
+		else \
+			for file in stage.ji stage.a emitted/manifest.json julia.wasm; do \
+				cmp "$$dir/first/$$file" "$$dir/stage/$$file"; \
+			done; \
+			rm -rf -- "$$dir/stage"; \
+		fi; \
+	done; \
+	printf '%s\n' 'WASI seed artifacts match byte for byte'
+else
+check-wasm-seed-reproducible:
+	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
+endif
+endif

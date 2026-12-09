@@ -83,6 +83,7 @@ import { ExitStatus, SIG } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
+import { seedInputs } from './seed-inputs.mjs';
 
 export { hostModuleName, guestPath, deliverInterrupts, INTERRUPT_GRACE } from './instance.mjs';
 
@@ -101,10 +102,11 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
   preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true, inherited = [], self = null,
-  held = [] }) {
+  held = [], reproducibleSeed = false }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const sys = nodeSystem({ self, held });
+  if (reproducibleSeed) Object.assign(sys, seedInputs(bytes));
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
   const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode,
     inherited, is64, sys, trace: log });
@@ -227,6 +229,7 @@ async function main(argv) {
   }
   const file = argv[0];
   if (!file) { process.stderr.write(USAGE); return 2; }
+  const reproducibleSeed = process.env.JULIA_WASI_REPRODUCIBLE_SEED === '1' && argv.includes('--output-wasm-seed');
   const trusted = preopens.length === 0;
   if (trusted) preopens.push({ host: '/', guest: '/' });
   if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }
@@ -289,6 +292,7 @@ async function main(argv) {
       args: [command, ...argv.slice(1)], env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
       held: controlFd === null ? [] : [controlFd],
+      reproducibleSeed,
     });
     inst.kernel.onTerminate = (signum) => finish(128 + signum, signum);
   } catch (e) {
