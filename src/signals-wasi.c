@@ -9,6 +9,7 @@
 // requested by the host is delivered at the next poll.
 
 #include "wasm-host.h"
+#include <gmp.h>
 
 extern JL_DLLEXPORT sig_atomic_t jl_signal_pending;
 JL_DLLEXPORT void jl_fprint_backtracet(ios_t *s, jl_task_t *t) JL_NOTSAFEPOINT;
@@ -204,6 +205,31 @@ int __real_raise(int sig);
 
 JL_NORETURN void __wrap___gmp_divide_by_zero(void);
 JL_NORETURN void __wrap___gmp_divide_by_zero(void)
+{
+    jl_throw(jl_diverror_exception);
+}
+
+JL_NORETURN void __wrap___gmp_exception(int error_bit);
+JL_NORETURN void __wrap___gmp_exception(int error_bit)
+{
+    gmp_errno |= error_bit;
+    jl_throw(jl_diverror_exception);
+}
+
+JL_NORETURN void __wrap___gmp_sqrt_of_negative(void);
+JL_NORETURN void __wrap___gmp_sqrt_of_negative(void)
+{
+    __wrap___gmp_exception(GMP_ERROR_SQRT_OF_NEGATIVE);
+}
+
+JL_NORETURN void __wrap___gmp_overflow_in_mpz(void);
+JL_NORETURN void __wrap___gmp_overflow_in_mpz(void)
+{
+    __wrap___gmp_exception(GMP_ERROR_MPZ_OVERFLOW);
+}
+
+JL_NORETURN void __wrap___gmp_invalid_operation(void);
+JL_NORETURN void __wrap___gmp_invalid_operation(void)
 {
     jl_throw(jl_diverror_exception);
 }
