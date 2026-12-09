@@ -268,9 +268,12 @@ supplies the service that installs generated code. Only C++ test fixtures
 call `jl_wasm_compile_method`. Ordinary Julia dispatch does not use this
 compiler. The browser loader leaves code installation disabled.
 
-The `guest-jit-link/check-jit-link.sh` and
-`guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`
-take the width and use `WASI_JULIA_INPUTS` to locate the configured build.
+The `guest-jit-link/check-jit-link.sh`,
+`guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-ffi/check-jit-ffi.sh`
+drivers under `contrib/wasi-host/test/` take the width and use
+`WASI_JULIA_INPUTS` to locate the configured build. The foreign-call fixture,
+`wasm-fixture-jit-ffi`, links its C test library as a library of the module, so
+the linked-library descriptor lists it with the runtime's libraries.
 The standalone linker controls need the LLVM configuration and both SDK
 widths to produce a wrong-width input. The image fixtures need the
 runtime-codegen configuration and a compatible relocated seed image in
