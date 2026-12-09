@@ -1,0 +1,13 @@
+diff --git a/mpz/powm.c b/mpz/powm.c
+--- a/mpz/powm.c
++++ b/mpz/powm.c
+@@ -95,5 +95,8 @@ mpz_powm (mpz_ptr r, mpz_srcptr b, mpz_srcptr e, mpz_srcptr m)
+       if (UNLIKELY (! mpz_invert (new_b, b, m)))
+-	DIVIDE_BY_ZERO;
++	{
++	  TMP_FREE;
++	  DIVIDE_BY_ZERO;
++	}
+       b = new_b;
+       es = -es;
+ #else
