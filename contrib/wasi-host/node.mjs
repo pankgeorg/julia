@@ -1120,18 +1120,18 @@ export function nodeSystem({ self = null, held = [] } = {}) {
             d.sink = (chunk) => {
               if (!(current && readers.has(current) && current.writable && current.writableLength < HIGH_WATER))
                 current = leastBacklog();
-              current?.write(Buffer.from(chunk));
+              current?.write(Buffer.from(chunk), () => d.notifyDrain());
             };
             d.sinkBacklog = () => leastBacklog()?.writableLength ?? Infinity;
             d.onEof = () => { for (const stream of readers) stream.end(); };
           }
           readers.add(s);
-          s.on('drain', () => kernel.notify());
           const chunks = d.queue;
           d.queue = [];
           d.queued = 0;
           for (const c of chunks) d.sink(c);
           if (d.eof) s.end();
+          d.notifyDrain();
           s.once('close', () => {
             readers.delete(s);
             if (readers.size === 0) {
@@ -1141,7 +1141,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
               d.onEof = null;
             }
             done();
-            kernel.notify();
+            if (!d.released) d.notifyDrain();
           });
         }
         if (d.canWrite && i !== 0 && s.readable) {

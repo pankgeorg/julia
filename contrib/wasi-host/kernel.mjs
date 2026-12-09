@@ -432,6 +432,12 @@ export class PipeEnd extends Desc {
     return [a, b];
   }
   backlog() { return this.queued + this.sinkBacklog(); }
+  notifyDrain() {
+    if (this.released || this.backlog() < PIPE_CAPACITY) {
+      for (const resume of this.drainListeners) resume();
+    }
+    this.k.notify();
+  }
   deliver(chunk) {
     if (chunk.length === 0) return;
     if (this.sink) this.sink(chunk);
@@ -457,10 +463,7 @@ export class PipeEnd extends Desc {
       else this.queue[0] = head.subarray(take);
     }
     this.queued -= n;
-    if (this.backlog() < PIPE_CAPACITY) {
-      for (const resume of this.drainListeners) resume();
-    }
-    if (this.peer) this.k.notify();
+    this.notifyDrain();
     return n;
   }
   write(u8, all = false) {
@@ -501,8 +504,7 @@ export class PipeEnd extends Desc {
     this.queue = [];
     this.queued = 0;
     this.shutdownWrite();
-    for (const resume of this.drainListeners) resume();
+    this.notifyDrain();
     this.drainListeners.clear();
-    this.k.notify();
   }
 }
