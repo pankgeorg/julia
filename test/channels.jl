@@ -792,7 +792,8 @@ end
                 @test readline(p) == "got 1"
                 kill(p, sig)
                 @test readline(p) == "got 2"
-                # A pending signal would skip exit cleanup.
+                # WASI reports progress after close. Unix also checks for a pending
+                # signal, which would skip exit cleanup.
                 @test readline(p) == (wasi ? "closed" : "closed, pending: 0")
                 # With the condition closed, the signal has its usual effect again.
                 kill(p, sig)

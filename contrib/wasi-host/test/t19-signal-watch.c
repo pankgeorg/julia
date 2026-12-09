@@ -23,12 +23,16 @@ const char jl_system_image_data[1];
 size_t jl_system_image_size;
 
 static int deliveries[NSIG];
+static int close_on_delivery;
 
 static void drain_signals(uv_async_t* handle) {
   int sig;
   (void) handle;
-  while ((sig = jl_signal_take_pending()) != 0)
+  while ((sig = jl_signal_take_pending()) != 0) {
     deliveries[sig]++;
+    if (sig == close_on_delivery)
+      jl_signal_watch_stop(sig, 1);
+  }
 }
 
 static int watch(int sig, int intercept) {
@@ -112,6 +116,17 @@ static void self_signals(void) {
   jl_process_events();
   CHECK_EQ(deliveries[SIGINT], 1);
   OK("interrupt reaches the loop poll before, during and after observation");
+}
+
+static void close_from_callback(void) {
+  close_on_delivery = SIGWINCH;
+  CHECK_EQ(watch(SIGWINCH, 1), 0);
+  CHECK_EQ(raise(SIGWINCH), 0);
+  wait_for_signal(SIGWINCH, 1);
+  CHECK_EQ(raise(SIGWINCH), 0);
+  jl_process_events();
+  CHECK_EQ(deliveries[SIGWINCH], 1);
+  OK("watcher closed itself from its notification callback");
 }
 
 static void terminal_signals(void) {
@@ -283,6 +298,8 @@ int main(int argc, char** argv) {
     reopen_before_poll();
   } else if (argc == 2 && !strcmp(argv[1], "libc-dispositions")) {
     libc_dispositions();
+  } else if (argc == 2 && !strcmp(argv[1], "callback-close")) {
+    close_from_callback();
   } else if (argc == 2 && !strcmp(argv[1], "terminal")) {
     terminal_signals();
   } else if (argc == 2 && !strcmp(argv[1], "ancestor")) {
