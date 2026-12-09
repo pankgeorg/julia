@@ -22,6 +22,10 @@ static int jl_wasi_signal_exiting;
 // Set by the host through the "interrupt" export; read only by the mutator.
 static volatile sig_atomic_t jl_wasm_interrupt_requested = 0;
 
+// Interrupts raised through a deferral; a handler that cannot rethrow what it caught compares
+// it before and after.
+JL_DLLEXPORT uint32_t jl_wasm_interrupts_forced = 0;
+
 JL_WASM_HOST_EXPORT("request_signal_exit") int jl_wasm_request_signal_exit(int sig)
 {
     if (jl_wasi_signal_exiting)
@@ -100,8 +104,11 @@ static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
         jl_safepoint_defer_sigint();
     }
     else if (jl_safepoint_consume_sigint()) {
-        if (force)
+        if (force) {
             jl_safe_printf("WARNING: Force throwing a SIGINT\n");
+            if (ptls->defer_signal)
+                jl_wasm_interrupts_forced++;
+        }
         jl_clear_force_sigint();
         if (!compiled)
             jl_throw(jl_interrupt_exception);

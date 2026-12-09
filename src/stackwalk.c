@@ -69,8 +69,9 @@ static jl_gcframe_t *is_enter_interpreter_frame(jl_gcframe_t **ppgcstack, uintpt
 // the table grows with the distinct (CodeInstance, pc) pairs ever recorded. A
 // record does not root its CodeInstance, which must outlive every trace holding
 // it: compiled code names its CodeInstance as a literal, so the CodeInstance
-// lives as long as the code, and code compiled for wasm is part of an image,
-// which is never unloaded.
+// lives as long as the code, and code compiled for wasm is never unloaded: it is
+// part of an image, or compiled at run time, whose objects and roots are kept for
+// the life of the process (wasm-jit.cpp).
 typedef struct {
     jl_code_instance_t *ci;
     size_t pc;
