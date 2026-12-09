@@ -150,6 +150,10 @@ for where in $(wheres); do
 done
 serve stdin stdin worker || fail "stdin: status $?"
 [ "$(cat "$WORK/stdin.out")" = 2 ] || fail "stdin: output"
+if [ $quick = 0 ]; then
+  serve stdin-page stdin page || fail "stdin-page: status $?"
+  [ "$(cat "$WORK/stdin-page.out")" = 2 ] || fail "stdin-page: output"
+fi
 serve workload workload worker || fail "workload: status $?"
 sed 's/^/  /' "$WORK/workload.out"
 [ "$(grep -c '^CHECK [^ ]* PASS' "$WORK/workload.out")" -eq 12 ] || fail "workload: 12 checks pass"
