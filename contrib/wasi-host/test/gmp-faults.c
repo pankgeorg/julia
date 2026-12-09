@@ -102,6 +102,11 @@ int main(int argc, char **argv)
             mpz_set_d(z, NAN);
         else if (!strcmp(argv[1], "set-inf"))
             mpz_set_d(z, INFINITY);
+        else if (!strcmp(argv[1], "mpf-init-nan")) {
+            mpf_t f;
+            mpf_init_set_d(f, NAN);
+            mpf_clear(f);
+        }
         else if (!strcmp(argv[1], "cmp-nan")) {
             volatile int result = mpz_cmp_d(x, NAN);
             (void)result;

@@ -87,7 +87,7 @@ fi
 if [ "$GMP_FAULTS_ONLY" = 1 ]; then
   for W in 32 64; do
     runtime_build=RUNTIME_BUILD$W
-    check "wasm$W GMP faults" oks 14 "$HERE/check-gmp-faults.sh" "$W" "${!runtime_build}" "$WORK/gmp-faults-$W"
+    check "wasm$W GMP faults" oks 15 "$HERE/check-gmp-faults.sh" "$W" "${!runtime_build}" "$WORK/gmp-faults-$W"
   done
   exit "${#failed[@]}"
 fi

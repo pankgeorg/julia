@@ -22,7 +22,7 @@ make -j4 -C "$build/cli" SHELL=/bin/bash wasm-command \
 run_fault() {
     (cd "$tree/base" && timeout --foreground 30 "$NODE" "$here/../run.mjs" "$out/julia.wasm" "$1")
 }
-for fault in div rem powm invert-failure sqrt root overflow exception set-nan set-inf cmp-nan alloc-overflow; do
+for fault in div rem powm invert-failure sqrt root overflow exception set-nan set-inf mpf-init-nan cmp-nan alloc-overflow; do
     run_fault "$fault"
     echo "ok $fault"
 done
