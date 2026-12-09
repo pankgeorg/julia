@@ -55,6 +55,7 @@ printf '%s\0' "${passes[@]}" |
 "$sdk/clang++" "${cpp[@]}" -c "$here/worlds.cpp" -o "$obj/worlds.o"
 "$sdk/clang" "${c[@]}" -c "$here/main.c" -o "$obj/main.o"
 
+link+=("-Wl,@$tree/contrib/wasi-link-flags.rsp")
 deps=(uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing)
 libs=(-Wl,--whole-archive "$inputs/usr/lib/libjulia-internal.a" -Wl,--no-whole-archive)
 for dependency in "${deps[@]}"; do libs+=("$inputs/usr/lib/lib$dependency.a"); done
