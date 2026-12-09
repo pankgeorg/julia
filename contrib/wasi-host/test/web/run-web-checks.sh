@@ -23,6 +23,9 @@
 #   BUNDLE     the tar of INSTALL's share/julia (made if missing)
 #   W3_32, W3_64   directories holding instance.wasm built with the stack and
 #              interrupt checks of compiled code (the w3 fixture), per width
+#   WEB_EXTENDED   set to 1 to run additional file, memory and signal cases.
+#              W3_32 and W3_64 must also contain gc-ceiling.wasm, and W3_64
+#              must contain file-mapping.wasm, file-watch.wasm and signals.wasm.
 #
 # Every server runs as a child this script waits for, records its browser's
 # process group in $WORK/pids, and must leave none of the browser's
@@ -60,21 +63,42 @@ left_in() {
 }
 reap_all() {
   local f
-  for f in "$WORK"/pids/*; do [ -f "$f" ] && kill -KILL -- "-$(cat "$f")" 2> /dev/null; done
+  for f in "${1:-$WORK}"/pids/*; do [ -f "$f" ] && kill -KILL -- "-$(cat "$f")" 2> /dev/null; done
   return 0
 }
 current=
+nested=
+starting=0
+pending_signal=()
 on_signal() {
-  trap - INT TERM
+  # A child must be recorded before its parent starts cleanup.
+  if [ "$starting" -eq 1 ]; then
+    pending_signal=("$@")
+    return
+  fi
+  trap '' INT TERM
   echo "run-web-checks: $1: ending the running check"
-  [ -n "$current" ] && kill -TERM "$current" 2> /dev/null && wait "$current"
+  if [ -n "$current" ]; then
+    kill -TERM "$current" 2> /dev/null
+    wait "$current"
+  fi
   reap_all
+  if [ -n "$nested" ]; then reap_all "$nested"; fi
   sleep 0.5
-  echo "run-web-checks: browser processes left: $(left_in)"
+  local left
+  left=$(left_in)
+  if [ -n "$nested" ]; then left=$((left + $(left_in "$nested"))); fi
+  echo "run-web-checks: browser processes left: $left"
   exit "$2"
 }
 trap 'on_signal SIGINT 130' INT
 trap 'on_signal SIGTERM 143' TERM
+
+track_check() {
+  current=$1
+  starting=0
+  if [ "${#pending_signal[@]}" -ne 0 ]; then on_signal "${pending_signal[@]}"; fi
+}
 
 # server NAME [serve.mjs options...] PAGE: runs serve.mjs with a fresh
 # profile; log in $WORK/NAME.log; returns its status, or 126 when processes
@@ -82,9 +106,10 @@ trap 'on_signal SIGTERM 143' TERM
 server() {
   local n=$1; shift
   rm -rf "$WORK/profiles/$n" "$WORK/profiles/$n.browser.log" "$WORK/pids/$n"
+  starting=1
   (cd "$here" && exec $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/$n" \
     --pidfile="$WORK/pids/$n" "$@") > "$WORK/$n.log" 2>&1 &
-  current=$!
+  track_check "$!"
   wait "$current"
   local rc=$?
   current=
@@ -102,6 +127,8 @@ serve() {
   local n=$1 c=$2 where=$3; shift 3
   server "$n" --map=h=../.. --map=bin-cached="$INSTALL/bin" --file=/b/julia-share.tar="$BUNDLE" \
     --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --out="$WORK/$n.out" \
+    --file=/base/boot.jl=../../../../base/boot.jl \
+    --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
     --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
   local rc=$?
   grep -E 'started in|first byte|done:|FAILED|failed|error|exited|left' "$WORK/$n.log" | sed "s/^/  $n: /"
@@ -150,6 +177,10 @@ for where in $(wheres); do
 done
 serve stdin stdin worker || fail "stdin: status $?"
 [ "$(cat "$WORK/stdin.out")" = 2 ] || fail "stdin: output"
+if [ $quick = 0 ]; then
+  serve stdin-page stdin page || fail "stdin-page: status $?"
+  [ "$(cat "$WORK/stdin-page.out")" = 2 ] || fail "stdin-page: output"
+fi
 serve workload workload worker || fail "workload: status $?"
 sed 's/^/  /' "$WORK/workload.out"
 [ "$(grep -c '^CHECK [^ ]* PASS' "$WORK/workload.out")" -eq 12 ] || fail "workload: 12 checks pass"
@@ -238,6 +269,15 @@ grep -E '"atomicsWait"' "$WORK/probe-iso.log" | sed 's/^/  /'
 serve e1-isolated e-1plus1 worker --isolate || fail "e1-isolated: status $?"
 [ "$(cat "$WORK/e1-isolated.out")" = 2 ] || fail "e1-isolated: output"
 
+if [ "${WEB_EXTENDED:-0}" = 1 ]; then
+  echo "== shared file mappings, file watch refusal, memory pressure and signal dispositions"
+  for s in file-mapping file-watch gc-ceiling32 gc-ceiling64 signal-dispositions signal-default-term signal-default-pipe signal-self-int; do
+    for where in $(wheres); do
+      serve "$s-$where" "$s" "$where" --timeout=150 || fail "$s-$where: status $?"
+    done
+  done
+fi
+
 echo "== the harness ends the browser's whole process tree"
 server reap-timeout --map=h=../.. --timeout=8 /h/test/web/hang.html
 rc=$?
@@ -249,8 +289,9 @@ for sig in INT TERM; do
   nested=$WORK/interrupted-$sig
   rm -rf "$nested"
   set -m
+  starting=1
   WORK=$nested "$0" --case hang worker > "$WORK/interrupted-$sig.log" 2>&1 &
-  runner=$!
+  track_check "$!"
   set +m
   g=
   for i in $(seq 150); do
@@ -260,15 +301,17 @@ for sig in INT TERM; do
   done
   had=0; [ -n "$g" ] && had=$(pgrep -g "$g" | wc -l)
   sleep 1
-  if [ $sig = INT ]; then kill -INT -- "-$runner"; else kill -TERM "$runner"; fi
-  wait "$runner"
+  if [ $sig = INT ]; then kill -INT -- "-$current"; else kill -TERM "$current"; fi
+  wait "$current"
   rc=$?
+  current=
   sleep 0.5
   left=$(left_in "$nested")
   echo "  runner interrupted by SIG$sig: status $rc; its browser had $had processes, $left left"
   [ "$had" -ge 3 ] || fail "interrupted-$sig: the browser did not start"
   [ "$left" -eq 0 ] || fail "interrupted-$sig: $left browser processes left"
   [ $rc -eq "$([ $sig = INT ] && echo 130 || echo 143)" ] || fail "interrupted-$sig: status $rc"
+  nested=
 done
 
 [ "$(left_in)" -eq 0 ] || fail "browser processes are still running"
