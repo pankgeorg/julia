@@ -287,10 +287,11 @@ macro accepts, applies `min` to its methods and those of its submodules.
 `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
 `_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK`, `_MAX_COUNTERS` and `_TRACE` adjust
 the automatic policy. They are described in `src/wasm-jit-tier.h`.
+`contrib/wasi-host/test/guest-jit-tier/check-jit-tier.sh` checks these
+policies; it takes the width and inputs as the drivers below do.
 
-The `guest-jit-link/check-jit-link.sh`,
-`guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-tier/check-jit-tier.sh`
-drivers under `contrib/wasi-host/test/`
+The `guest-jit-link/check-jit-link.sh` and
+`guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`
 take the width and use `WASI_JULIA_INPUTS` to locate the configured build.
 The standalone linker controls need the LLVM configuration and both SDK
 widths to produce a wrong-width input. The image fixtures need the
