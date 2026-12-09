@@ -34,7 +34,7 @@
 // starts with an interrupt pending, or during which one is delivered, ends
 // with EINTR.
 
-import { E, FT, POLL, SIG, Desc, ExitStatus, errnoOf, unsigned } from './kernel.mjs';
+import { E, FT, POLL, SIG, Desc, ExitStatus, errnoOf, unsigned, byteString, stringBytes, byteText, environmentBytes } from './kernel.mjs';
 
 // File offsets are kept as Numbers: an offset or size past 2^53 - 1 is
 // refused with `errno` rather than rounded.
@@ -133,6 +133,20 @@ export class FileDesc extends Desc {
   }
 }
 
+// Guest paths stay byte strings until they reach the backing filesystem.
+export function byteFileSystem(fs, encode) {
+  const view = Object.create(fs);
+  for (const name of ['openSync', 'statSync', 'lstatSync', 'chmodSync', 'lchmodSync', 'chownSync',
+    'lchownSync', 'accessSync', 'statfsSync', 'mkdirSync', 'rmdirSync', 'unlinkSync',
+    'utimesSync', 'lutimesSync', 'readdirSync', 'readlinkSync']) {
+    if (typeof fs[name] === 'function')
+      view[name] = (path, ...args) => fs[name](encode(path), ...args);
+  }
+  for (const name of ['renameSync', 'linkSync', 'symlinkSync'])
+    view[name] = (from, to) => fs[name](encode(from), encode(to));
+  return view;
+}
+
 const MAX_LINKS = 40;
 const parts = (p) => p.split('/').filter((c) => c !== '' && c !== '.');
 const joinRoot = (root, cur) => {
@@ -178,7 +192,7 @@ export function resolveIn(fs, root, base, rel, follow) {
     if (st.isSymbolicLink()) {
       if (++links > MAX_LINKS) return -E.LOOP;
       let target;
-      try { target = fs.readlinkSync(p); } catch (e) { return -errnoOf(e); }
+      try { target = byteString(fs.readlinkSync(p, { encoding: 'buffer' })); } catch (e) { return -errnoOf(e); }
       if (target.startsWith('/')) {
         if (!inside(root, target)) return -E.PERM;
         cur = [];
@@ -349,21 +363,24 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
   const k = kernel;
   const n = unsigned;
   const enc = new TextEncoder();
-  const argv = args.map((a) => enc.encode(`${a}\0`));
-  const envv = Object.entries(env).map(([key, v]) => enc.encode(`${key}=${v}\0`));
+  const argv = args.map((a) => typeof a === 'string' ? byteText(a) : byteString(a));
+  const envv = environmentBytes(env);
 
-  const strings = (list) => ({
-    sizes(countp, sizep) {
-      mem.setSize(countp, list.length);
-      mem.setSize(sizep, list.reduce((s, b) => s + b.length, 0));
-      return E.SUCCESS;
-    },
-    get(ptrs, buf) {
-      let p = n(buf);
-      list.forEach((b, i) => { mem.setSize(n(ptrs) + i * mem.S, p); mem.u8.set(b, p); p += b.length; });
-      return E.SUCCESS;
-    },
-  });
+  const strings = (entries) => {
+    const list = entries.map((s) => stringBytes(s + '\0'));
+    return {
+      sizes(countp, sizep) {
+        mem.setSize(countp, list.length);
+        mem.setSize(sizep, list.reduce((s, b) => s + b.length, 0));
+        return E.SUCCESS;
+      },
+      get(ptrs, buf) {
+        let p = n(buf);
+        list.forEach((b, i) => { mem.setSize(n(ptrs) + i * mem.S, p); mem.u8.set(b, p); p += b.length; });
+        return E.SUCCESS;
+      },
+    };
+  };
   const a = strings(argv), e = strings(envv);
 
   const desc = (fd) => k.get(n(fd));
@@ -372,7 +389,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
   const pathOf = (fd, p, len, follow) => {
     const d = desc(fd);
     if (!d) return -E.BADF;
-    return resolveAt(sys, d, mem.str(p, len), follow);
+    return resolveAt(sys, d, mem.path(p, len), follow);
   };
   const guard = (f) => { try { return f(); } catch (err) { return errnoOf(err); } };
   // Runs f(path) for a resolved path argument.
@@ -578,16 +595,21 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
         const base = checkBase(sys.fs, d);
         if (base < 0) return -base;
         if (cookie === 0n || d.entries === null) {
-          const list = sys.fs.readdirSync(d.path, { withFileTypes: true });
-          d.entries = [['.', FT.DIR], ['..', FT.DIR]].concat(list.map((ent) => [ent.name, filetypeOf(ent)]));
+          const names = sys.fs.readdirSync(d.path, { encoding: 'buffer' });
+          d.entries = ['.', '..', ...names.map(byteString)];
         }
         let p = n(buf);
         const end = p + n(len);
         for (let i = Number(cookie); i < d.entries.length && p < end; i++) {
-          const [name, type] = d.entries[i];
-          const bytes = enc.encode(name);
+          const name = d.entries[i];
+          const bytes = stringBytes(name);
           let ino = 0n;
-          try { ino = sys.fs.lstatSync(`${d.path === '/' ? '' : d.path}/${name}`, { bigint: true }).ino; } catch {}
+          let type = FT.UNKNOWN;
+          try {
+            const st = sys.fs.lstatSync(`${d.path === '/' ? '' : d.path}/${name}`, { bigint: true });
+            ino = st.ino;
+            type = filetypeOf(st);
+          } catch {}
           const head = new Uint8Array(24);
           const hv = new DataView(head.buffer);
           hv.setBigUint64(0, BigInt(i + 1), true);
@@ -658,7 +680,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       const d = desc(fd);
       if (!d) return E.BADF;
       const write = (base & R_WRITE) !== 0n;
-      const f = openAt(sys, d, mem.str(p, len), {
+      const f = openAt(sys, d, mem.path(p, len), {
         read: (base & (R_READ | R_READDIR)) !== 0n || !write, write,
         creat: (oflags & O.CREAT) !== 0, excl: (oflags & O.EXCL) !== 0,
         trunc: (oflags & O.TRUNC) !== 0, directory: (oflags & O.DIRECTORY) !== 0,
@@ -688,7 +710,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       return onPath(fd, op, olen, false, (from) => (sys.fs.renameSync(from, to), 0));
     },
     path_symlink(op, olen, fd, np, nlen) {
-      return onPath(fd, np, nlen, false, (to) => (sys.fs.symlinkSync(mem.str(op, olen), to), 0));
+      return onPath(fd, np, nlen, false, (to) => (sys.fs.symlinkSync(mem.path(op, olen), to), 0));
     },
     path_unlink_file(fd, p, len) {
       return onPath(fd, p, len, false, (path) => (sys.fs.unlinkSync(path), 0));

@@ -38,7 +38,7 @@
 // A child whose file is the module's argv[0] is another instance of the
 // same module under this host, with the same options. Its native process
 // starts with the host's own environment, never the module's: the module's
-// environment and the map of the descriptors it is given (slot, kind,
+// argument bytes, environment bytes and the map of the descriptors it is given (slot, kind,
 // direction, a file's position and append flags, bytes the parent's host
 // had read ahead) travel on a private stream the child reads whole before
 // it instantiates. Its descriptors 0 and up are the slots given; preopens
@@ -85,7 +85,7 @@ import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
-import { ExitStatus, SIG, SIGNAL_EXIT_GRACE } from './kernel.mjs';
+import { ExitStatus, SIG, SIGNAL_EXIT_GRACE, byteString, byteText, stringBytes, environmentBytes } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
@@ -134,7 +134,7 @@ const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--ho
   + '              [--reproducible-image [--image-sources=FILE]] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
-// ending it: {fds, env, ancestors}, the descriptor map, the module's
+// ending it: {fds, args, env, ancestors}, the descriptor map, the module's
 // environment and the process ids of the instances' hosts above this one,
 // nearest last. Read whole before the module is instantiated. The
 // descriptor stays open for the child's lines (controlLine) until the
@@ -189,6 +189,13 @@ let usr1Early = false;
 let instantiated = false;
 const usr1Guard = () => { if (!instantiated) usr1Early = true; };
 
+// The text whose UTF-8 encoding is the byte string `s`, or null.
+function guestText(s) {
+  if (s === null) return null;
+  const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(stringBytes(s));
+  return byteText(text) === s ? text : null;
+}
+
 async function main(argv) {
   let moduleName = null;
   let trace = false;
@@ -231,7 +238,8 @@ async function main(argv) {
         if (!Array.isArray(inherited) || !inherited.every((d) =>
           d === null || (Number.isInteger(d?.kind) && Number.isInteger(d.filetype) &&
             typeof d.read === 'boolean' && typeof d.write === 'boolean'))) throw new Error();
-        if (!Array.isArray(control.env) || !control.env.every((kv) => typeof kv === 'string')) throw new Error();
+        if (![control.args, control.env].every((list) => Array.isArray(list) &&
+          list.every((s) => typeof s === 'string' && !/[^\x01-\xff]/.test(s)))) throw new Error();
         if (!Array.isArray(control.ancestors) || !control.ancestors.every((p) => Number.isInteger(p) && p > 0)) throw new Error();
       } catch {
         process.stderr.write('host: invalid inherited descriptors\n');
@@ -249,9 +257,13 @@ async function main(argv) {
         return 2;
       }
       let host;
-      try { host = realpathSync(dir); } catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
-      if (imageDir) imagePreopens.push({ host, guest: posix.resolve(guest), option: a });
-      else preopens.push({ host, guest, option: a });
+      try { host = realpathSync.native(dir, { encoding: 'buffer' }); }
+      catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
+      const text = host.toString();
+      const childPath = host.equals(Buffer.from(text)) ? text :
+        dir.startsWith('/') ? dir : `${process.cwd()}/${dir}`;
+      if (imageDir) imagePreopens.push({ host, guest: posix.resolve(guest), childPath, option: a });
+      else preopens.push({ host, guest, childPath, option: a });
     } else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
@@ -277,24 +289,24 @@ async function main(argv) {
     preopens.unshift(...imagePreopens);
   }
   const trusted = preopens.length === 0;
-  if (trusted) preopens.push({ host: '/', guest: '/' });
+  if (trusted) preopens.push({ host: Buffer.from('/'), guest: '/' });
   const env = trusted || hostEnv ? { ...process.env } : {};
   for (const v of vars) {
     const i = v.indexOf('=');
     if (i > 0) env[v.slice(0, i)] = v.slice(i + 1);
     else if (process.env[v] !== undefined) env[v] = process.env[v];
   }
-  if (control !== null) {
-    for (const k of Object.keys(env)) delete env[k];
-    for (const kv of control.env) {
-      const i = kv.indexOf('=');
-      if (i < 0) env[kv] = '';
-      else env[kv.slice(0, i)] = kv.slice(i + 1);
-    }
-  }
   delete env.PWD;
-  const pwd = guestPath(preopens, realpathSync(process.cwd()));
-  if (pwd !== null) env.PWD = pwd;
+  const mapped = preopens.map(({ host, guest }) => ({
+    host: byteString(host), guest: byteText(guest),
+  }));
+  const pwd = guestPath(mapped, byteString(realpathSync.native('.', { encoding: 'buffer' })));
+  let guestEnv = control === null ? null : control.env.filter((s) => !s.startsWith('PWD='));
+  if (pwd !== null) {
+    const text = guestText(pwd);
+    if (guestEnv === null && text !== null) env.PWD = text;
+    else (guestEnv ??= environmentBytes(env)).push(`PWD=${pwd}`);
+  }
   let done, cancelDrain;
   const finished = new Promise((resolve) => { done = resolve; });
   const forced = new Promise((resolve) => { cancelDrain = resolve; });
@@ -329,11 +341,11 @@ async function main(argv) {
   const julia = juliaHost({ fail: failed });
   try {
     const moduleFile = realpathSync(file);
-    const command = argv0 ?? (reproducibleSeed ? guestPath(preopens, moduleFile) : file);
-    if (command === null) throw new Error('--reproducible-image requires --argv0 for a module outside the preopens');
+    const command = argv0 ?? (reproducibleSeed ? guestText(guestPath(mapped, byteString(realpathSync.native(file, { encoding: 'buffer' })))) : file);
+    if (command === null) throw new Error('--reproducible-image requires --argv0 for a module outside the preopens or not named in UTF-8');
     const childOptions = [`--argv0=${command}`];
     if (signalExitGrace !== SIGNAL_EXIT_GRACE) childOptions.push(`--signal-exit-grace-ms=${signalExitGrace}`);
-    if (!trusted) for (const { host, guest } of preopens) childOptions.push(`--dir=${host}::${guest}`);
+    if (!trusted) for (const { childPath, guest } of preopens) childOptions.push(`--dir=${childPath}::${guest}`);
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
     if (moduleName !== null) childOptions.push(`--module-name=${moduleName}`);
@@ -346,11 +358,11 @@ async function main(argv) {
         `--inherit=${fd}`, '--', moduleFile, ...args],
     };
     const bytes = readFileSync(moduleFile);
-    const args = [command, ...argv.slice(1)];
-    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources, preopens) : null;
+    const args = [command, ...(control === null ? argv.slice(1) : control.args.map(stringBytes))];
+    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, guestEnv ?? env, imageSources, mapped) : null;
     instantiated = true;
     inst = instantiate(bytes, {
-      args, env, moduleName, trace, preopens, inherited, self,
+      args, env: guestEnv ?? env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
       held: controlFd === null ? [] : [controlFd],
       imageKey,

@@ -3,7 +3,12 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { posix } from 'node:path';
-import { resolveIn } from './wasi.mjs';
+import { byteString, byteText } from './kernel.mjs';
+import { byteFileSystem, resolveIn } from './wasi.mjs';
+
+const pathBuffer = (p) => Buffer.from(p, 'latin1');
+const bytesFS = byteFileSystem(fs, pathBuffer);
+const bytesOf = (s) => typeof s === 'string' ? byteText(s) : byteString(s);
 
 async function fileDigest(path) {
   const hash = createHash('sha256');
@@ -11,7 +16,15 @@ async function fileDigest(path) {
   return hash.digest('hex');
 }
 
-export async function imageInputKey(moduleBytes, args, env, sourceList, preopens) {
+// Paths, arguments and environment entries are compared as byte strings.
+// `args` holds text or byte arrays, `env` is an object of text values or an
+// array of NAME=VALUE byte strings, and `preopens` maps byte-string host
+// directories to byte-string guest paths.
+export async function imageInputKey(moduleBytes, guestArgs, guestEnv, sourceList, preopens) {
+  const args = guestArgs.map(bytesOf);
+  const env = Array.isArray(guestEnv)
+    ? Object.fromEntries(guestEnv.map((e) => { const i = e.indexOf('='); return [e.slice(0, i), e.slice(i + 1)]; }))
+    : Object.fromEntries(Object.entries(guestEnv).map(([k, v]) => [byteText(k), byteText(v)]));
   const separator = args.indexOf('--', 1);
   const program = separator < 0 ? undefined : args[separator + 1];
   if (!program) throw new Error('--reproducible-image requires Julia options followed by -- PROGRAM [args...]');
@@ -37,11 +50,11 @@ export async function imageInputKey(moduleBytes, args, env, sourceList, preopens
   function hostFile(path) {
     const mount = mounts.find(({ guest }) => guest === '/' || path === guest || path.startsWith(guest + '/'));
     if (!mount) throw new Error(`image input is outside the guest preopens: ${path}`);
-    const file = resolveIn(fs, mount.host, mount.host, posix.relative(mount.guest, path), true);
+    const file = resolveIn(bytesFS, mount.host, mount.host, posix.relative(mount.guest, path), true);
     if (typeof file !== 'string') throw new Error(`cannot resolve guest image input: ${path}`);
-    return file;
+    return pathBuffer(file);
   }
-  const paths = sourceList ? fs.readFileSync(sourceList, 'utf8').split('\n').filter(Boolean) : [];
+  const paths = sourceList ? byteString(fs.readFileSync(sourceList)).split('\n').filter(Boolean) : [];
   const files = [];
   const guestPaths = new Set([program, ...paths].map(path => posix.resolve(cwd, path)));
   for (const path of [...guestPaths].sort()) files.push([path, await fileDigest(hostFile(path))]);
