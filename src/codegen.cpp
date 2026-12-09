@@ -11262,6 +11262,9 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
     std::optional<jl_llvm_functions_t> ret;
     JL_TIMING(CODEGEN, CODEGEN_LLVM);
     jl_timing_show_func_sig((jl_value_t *)li->specTypes, JL_TIMING_DEFAULT_BLOCK);
+#if defined(_CPU_WASM_)
+    jl_codegen_output_t *wasm_output = jl_wasm_current_output;
+#endif
     JL_TRY {
         ret = emit_function(out, li, src, abi_at, abi_rt, codeinst);
 #ifndef JL_NO_JIT
@@ -11279,6 +11282,10 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
 #endif
     }
     JL_CATCH {
+#if defined(_CPU_WASM_)
+        // A throw skips the destructors of the output scopes it leaves.
+        jl_wasm_current_output = wasm_output;
+#endif
         // Something failed! This is very, very bad.
         // Try to pretend that it isn't and attempt to recover.
         std::string mname = out.get_module().getModuleIdentifier();

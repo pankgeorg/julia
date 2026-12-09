@@ -22,6 +22,7 @@
 using namespace llvm;
 
 extern "C" void jl_check_runtime_layout(uint64_t expected) JL_NOTSAFEPOINT;
+extern "C" JL_DLLEXPORT const char *jl_wasm_allocation_failure_fatal;
 extern "C" JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_NOTSAFEPOINT;
 
 namespace jl_wasm_jit {
@@ -75,17 +76,32 @@ struct Active {
     ~Active() JL_NOTSAFEPOINT { compiling = false; }
 };
 
-// Set only inside the JL_TRY blocks of a request. There a failed allocation of C++ or LLVM
-// raises OutOfMemoryError, which fails the request, as codegen raises its own errors through
-// LLVM's frames; elsewhere it is fatal.
-bool raise_out_of_memory = false;
+// The memory a request must be able to allocate when it starts to generate code, or it
+// leaves the method to the interpreter. Code generation, the pipeline and emission of the
+// largest test function that was measured took less than 3.7 MiB at either width.
+constexpr size_t MemoryHeadroom = 8 * 1024 * 1024;
 
+// A failed allocation of C++ or LLVM ends the process: LLVM's state is not built to be
+// unwound, and a request that could fail in it is refused before it starts.
 [[noreturn]] void out_of_memory(const char *prefix, const char *reason)
 {
-    if (raise_out_of_memory)
-        jl_throw(jl_memory_exception);
-    jl_safe_printf("%s: out of memory\n%s\n", prefix, reason);
+    jl_safe_printf("fatal: %s: out of memory during WASI runtime compilation\n%s\n", prefix, reason);
     abort();
+}
+
+// While generating code, an OutOfMemoryError ends the process too (task.c).
+struct FatalAllocation {
+    explicit FatalAllocation(const char *work) JL_NOTSAFEPOINT { jl_wasm_allocation_failure_fatal = work; }
+    ~FatalAllocation() JL_NOTSAFEPOINT { jl_wasm_allocation_failure_fatal = nullptr; }
+};
+
+bool memory_available() JL_NOTSAFEPOINT
+{
+    void *volatile probe = malloc(MemoryHeadroom);
+    if (probe == nullptr)
+        return false;
+    free(probe);
+    return true;
 }
 
 void llvm_out_of_memory(void *, const char *reason, bool)
@@ -397,8 +413,12 @@ Status infer_and_emit(Job &job, jl_method_instance_t *mi, size_t world, CompileS
     if (src && limit != 0 && (sp < limit || sp - limit < EmitHeadroom)) {
         status = Status::Stack;
     }
+    else if (src && !memory_available()) {
+        status = Status::OutOfMemory;
+    }
     else if (src) {
         job.installed.entry.ci = ci;
+        FatalAllocation fatal("WASI runtime code generation");
         status = emit(job, ci, src, world, stats);
     }
     else if (ci && !valid_world(ci, world)) {
@@ -500,39 +520,25 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
                                   install_bad_alloc_error_handler(llvm_out_of_memory), true);
     (void)handlers;
 
-    std::unique_ptr<Job> job;
-    std::unique_ptr<Installed> code;
-    {
-        JL_TRY {
-            raise_out_of_memory = true;
-            job = std::make_unique<Job>();
-            code = std::make_unique<Installed>();
-            raise_out_of_memory = false;
-        }
-        JL_CATCH {
-            raise_out_of_memory = false;
-            status = Status::OutOfMemory;
-        }
-    }
-    if (status != Status::Ok)
-        return status;
+    auto job = std::make_unique<Job>();
+    auto code = std::make_unique<Installed>();
+    bool thrown = false;
     JL_GC_PUSH1(&job->installed.roots);
     JL_TRY {
-        raise_out_of_memory = true;
         status = infer_and_emit(*job, mi, world, *stats, *entry);
-        raise_out_of_memory = false;
     }
     JL_CATCH {
-        raise_out_of_memory = false;
+        thrown = true;
+        jl_wasm_allocation_failure_fatal = nullptr;
         jl_value_t *e = jl_current_exception(jl_current_task);
         status = e == jl_memory_exception ? Status::OutOfMemory : Status::Unsupported;
         // An interrupt forced through the deferral fails the request and is raised after it.
         if (e == jl_interrupt_exception)
             *error = e;
     }
-    // The LLVM objects an allocation failure interrupted are in a state nothing can rely on,
-    // their destructors included: they are abandoned.
-    if (status == Status::OutOfMemory) {
+    // A throw left LLVM objects in a state their destructors cannot rely on: they are
+    // abandoned.
+    if (thrown) {
         (void)job->context.release();
         (void)job->module.release();
         (void)job->output.release();
@@ -637,14 +643,13 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_compile_codeinst_impl(jl_code_instance_t 
 }
 
 // C++ allocation in a build with the run-time compiler: as libc++'s, except that a failure
-// goes through out_of_memory rather than std::bad_alloc, which no Julia handler catches. The
-// nothrow forms, which are noexcept, return null and raise nothing. libc++'s operator delete
-// frees all of them.
+// ends the process with a message (out_of_memory) rather than raising std::bad_alloc, which
+// nothing catches. The nothrow forms return null. libc++'s operator delete frees all of them.
 namespace {
 void *checked_allocation(void *p)
 {
     if (p == nullptr)
-        jl_wasm_jit::out_of_memory("fatal", "C++ allocation failed");
+        jl_wasm_jit::out_of_memory("C++", "an allocation failed");
     return p;
 }
 
