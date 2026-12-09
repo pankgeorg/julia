@@ -4,9 +4,12 @@
 #   run-checks.sh [--width 32|64] [--libuv-tests | --spawn-fds | --fs |
 #       --child-output | --pipe-relay | --signal-exit | --signals | --paths] WORKDIR
 #
-# NODE selects Node with JSPI. RUNTIME_BUILD32 and RUNTIME_BUILD64 are the
-# configured Julia runtime builds. Only the selected build is needed with
-# --width. WORKDIR receives the modules and test results.
+# With no selection every host check runs; --libuv-tests adds libuv's own
+# tests to that. The other options select one group. NODE selects Node with
+# JSPI. RUNTIME_BUILD32 and RUNTIME_BUILD64 are the configured Julia runtime
+# builds. Only the selected build is needed with --width. WORKDIR receives the
+# modules and test results. A fixture that fails to build fails the run and
+# skips only the checks that use it.
 
 set -u
 widths=(32 64)
@@ -65,10 +68,30 @@ mapping_exit_conflict() {
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
 
-if [[ $group == all ]]; then
+if [[ $group == all || $group == libuv-tests ]]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
     oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
 fi
+
+build_fixtures() { # fixture...
+  local make_fixture=(make -j4 -C "$build/cli" WASI_FIXTURE_ARCH="wasm$W" WASI_FIXTURE_DIR="$modules" WASI_NODE="$NODE")
+  local f
+  selected=("$@")
+  broken=()
+  "${make_fixture[@]}" -k "${selected[@]/#/wasm-fixture-}" && return
+  for f in "${selected[@]}"; do
+    if ! "${make_fixture[@]}" "wasm-fixture-$f" > /dev/null 2>&1; then
+      broken+=("$f")
+      failed+=("build wasm$W $f")
+    fi
+  done
+  [[ ${#broken[@]} != 0 ]] || failed+=("build wasm$W fixtures")
+}
+
+# A fixture's checks run when it is selected and its module was built in this run.
+built() { # fixture
+  [[ " ${selected[*]} " == *" $1 "* && " ${broken[*]} " != *" $1 "* ]]
+}
 
 path_checks() {
   rm -rf "$WORK/conf$W"; mkdir -p "$WORK/conf$W/box" "$WORK/conf$W/outside" "$WORK/conf$W/pbox"
@@ -104,130 +127,160 @@ for W in "${widths[@]}"; do
   cd "$WORK/cwd$W" || exit 1
 
   case $group in
-    libuv-tests)
-      check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" "$W" "$build" "$WORK/libuv-tests-$W"
-      continue ;;
     fs) fixtures=(file-mapping fs-event-nowait) ;;
     child-output|pipe-relay|signal-exit) fixtures=("$group") ;;
     signals) fixtures=(t17-signals) ;;
     paths) fixtures=(t10-paths) ;;
     spawn-fds) fixtures=(t16-spawn-fds) ;;
-    all) fixtures=(child-output pipe-relay file-mapping fs-event-nowait t16-spawn-fds process-limits
+    all|libuv-tests) fixtures=(child-output pipe-relay file-mapping fs-event-nowait t16-spawn-fds process-limits
       t1-loop t2-fs t3-tty t4-net t5-spawn t6-abi t7-module t7-two t8-modes t9-dup t10-paths
       t11-teardown t12-interrupt t13-exepath t14-suspend t15-sockets t17-signals t18-output) ;;
   esac
-  if ! make -j4 -C "$build/cli" "${fixtures[@]/#/wasm-fixture-}" \
-      WASI_FIXTURE_ARCH="wasm$W" WASI_FIXTURE_DIR="$modules" WASI_NODE="$NODE"; then
-    failed+=("build wasm$W $group")
-    continue
+  build_fixtures "${fixtures[@]}"
+  if built signal-exit; then
+    check "wasm$W signal exit" oks 16 python3 "$HERE/signal-exit.py" \
+      --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$modules/signal-exit.wasm"
   fi
-  case $group in
-    signal-exit)
-      check "wasm$W signal exit" oks 16 python3 "$HERE/signal-exit.py" \
-        --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$modules/signal-exit.wasm"
-      continue ;;
-    paths) path_checks; continue ;;
-    signals) signal_checks; continue ;;
-  esac
-  if [[ $group == all || $group == child-output ]]; then
+  if built child-output; then
     check "wasm$W child-output" oks 49 timeout 150 "$NODE" "$HOST" "$modules/child-output.wasm"
   fi
-  [[ $group == child-output ]] && continue
-  if [[ $group == all || $group == pipe-relay ]]; then
+  if built pipe-relay; then
     check "wasm$W pipe-relay" oks 111 timeout --foreground -k 4 180 "$NODE" "$HOST" "$modules/pipe-relay.wasm"
   fi
-  [[ $group == pipe-relay ]] && continue
-  if [[ $group == all || $group == fs ]]; then
-    rm -f mapping.bin mapping-alias.bin replacement.bin watch-before watch-after
+  rm -f mapping.bin mapping-alias.bin replacement.bin watch-before watch-after
+  if built file-mapping; then
     check "wasm$W file mapping" oks 4 timeout 30 "$NODE" "$HOST" "$modules/file-mapping.wasm"
     check "wasm$W file mapping exit" timeout 30 "$NODE" "$HOST" "$modules/file-mapping.wasm" exit
     check "wasm$W file mapping exit contents" oks 1 timeout 30 "$NODE" "$HOST" "$modules/file-mapping.wasm" verify-exit
     check "wasm$W file mapping exit conflict" mapping_exit_conflict "$modules/file-mapping.wasm"
+  fi
+  if built fs-event-nowait; then
     check "wasm$W file watch nowait" oks 2 timeout 30 "$NODE" "$HOST" "$modules/fs-event-nowait.wasm"
   fi
-  [[ $group == fs ]] && continue
-  check "wasm$W t16-spawn-fds" oks 6 timeout 30 "$NODE" "$HOST" "$modules/t16-spawn-fds.wasm"
-  check "wasm$W t16-spawn-fds with --self-spawn" oks 6 timeout 30 "$NODE" "$HOST" --self-spawn "$modules/t16-spawn-fds.wasm"
-  [[ $group == spawn-fds ]] && continue
-  check "wasm$W process-limits" oks 1 "$NODE" "$HOST" "$modules/process-limits.wasm"
-  check "wasm$W t1-loop" "$NODE" "$HERE/driver.mjs" "$modules/t1-loop.wasm"
-  check "wasm$W t2-fs" "$NODE" "$HOST" "$modules/t2-fs.wasm"
-  check "wasm$W t3-tty on a pty" python3 "$HERE/pty-run.py" 60 "$NODE" "$HOST" "$modules/t3-tty.wasm" tty tty
-  seq 1 20000 > in.txt
-  check "wasm$W t3-tty from and to files" bash -c \
-    "'$NODE' '$HOST' '$modules/t3-tty.wasm' file file < in.txt > out.txt; s=\$?; cat out.txt; [ \$s = 0 ] && grep -q 'read 108894 bytes' out.txt"
-  check "wasm$W t3-tty from and to pipes" bash -c \
-    "set -o pipefail; seq 1 20000 | '$NODE' '$HOST' '$modules/t3-tty.wasm' pipe pipe | tee out.txt && grep -q 'read 108894 bytes' out.txt"
-  check "wasm$W t4-net" "$NODE" "$HOST" "$modules/t4-net.wasm"
-  check "wasm$W t5-spawn" timeout 30 "$NODE" "$HOST" "$modules/t5-spawn.wasm"
-  for mode in nowait stack capacity steal restart waiters tcpclose; do
-    check "wasm$W t6-abi $mode" bash -c \
-      "set -o pipefail; printf 'x\\n' | '$NODE' '$HERE/abi-driver.mjs' '$HERE/..' '$modules/t6-abi.wasm' $mode"
-  done
-  check "wasm$W t6-abi stdout to a pipe nobody reads yet" \
-    python3 "$HERE/backpressure.py" "$NODE" "$HERE/.." "$modules/t6-abi.wasm"
-  check "wasm$W t7-module: the host module's name is the module's" bash -c \
-    "set -o pipefail; '$NODE' '$HOST' '$modules/t7-module.wasm' | tee out.txt && grep -q 'ok module name' out.txt"
-  check "wasm$W t7-module: a module that names two host modules is refused" bash -c \
-    "! '$NODE' '$HOST' '$modules/t7-two.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
-  check "wasm$W t7-module: --module-name must match the module" bash -c \
-    "! '$NODE' '$HOST' --module-name=$MODULE '$modules/t7-module.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
-  check "wasm$W t8-modes with startup HOME" oks 9 "$NODE" "$HOST" \
-    --dir="$PWD" --env=HOME=/startup-homedir --env=TEST_UID --env=TEST_UMASK "$modules/t8-modes.wasm"
-  check "wasm$W t8-modes without startup HOME" oks 9 "$NODE" "$HOST" \
-    --dir="$PWD" --env=TEST_UID --env=TEST_UMASK "$modules/t8-modes.wasm"
-  check "wasm$W ownership round trip" oks 2 timeout 30 "$NODE" "$HERE/ownership-check.mjs" "$W"
-  check "wasm$W t9-dup" oks 6 "$NODE" "$HOST" "$modules/t9-dup.wasm" < /dev/null
-  path_checks
-  for mode in exit trap; do
-    check "wasm$W t11-teardown: $mode, then nothing left" bash -c \
-      "timeout 30 '$NODE' '$HERE/teardown-driver.mjs' '$HERE/..' '$modules/t11-teardown.wasm' $mode \
-         < <(sleep 40) > td.out 2> td.err; s=\$?; cat td.out td.err; [ \$s = 0 ] && grep -q '^ok teardown' td.out"
-  done
-  IR="python3 $HERE/interrupt-run.py"
-  T12="'$NODE' '$HOST' '$modules/t12-interrupt.wasm'"
-  check "wasm$W t12-interrupt: SIGINT while waiting" bash -c \
-    "$IR signal - 30 $T12 respond | tee out.txt && grep -q interrupted out.txt && grep -qx 'status 0' out.txt"
-  check "wasm$W t12-interrupt: a second SIGINT within 1 s ends a module that ignores the first" bash -c \
-    "$IR signal 0.3 30 $T12 ignore | tee out.txt && grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
-  check "wasm$W t12-interrupt: SIGINTs 1.5 s apart are interrupts" bash -c \
-    "$IR signal 1.5,0.3 30 $T12 ignore | tee out.txt && [ \$(grep -c 'ignored an interrupt' out.txt) = 2 ] && grep -qx 'status 130' out.txt"
-  check "wasm$W t12-interrupt: SIGINT while computing ends a module that never yields" bash -c \
-    "$IR signal - 30 $T12 busy | tee out.txt && grep -qx 'signal 2' out.txt"
-  check "wasm$W t12-interrupt: SIGINT while computing reaches a module that yields" bash -c \
-    "$IR signal - 30 $T12 yield | tee out.txt && grep -q 'interrupted while computing' out.txt && grep -qx 'status 0' out.txt"
-  check "wasm$W t12-interrupt: a second SIGINT ends a yielding module that ignores the first" bash -c \
-    "$IR signal 0.3 30 $T12 yieldignore | tee out.txt && grep -q 'ignored an interrupt while computing' out.txt &&
-     grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
-  check "wasm$W t12-interrupt: a waiting preview1 read ends with EINTR" bash -c \
-    "$IR signal - 30 $T12 read | tee out.txt && grep -q 'read: EINTR' out.txt && grep -qx 'status 0' out.txt"
-  check "wasm$W t12-interrupt: a waiting preview1 poll ends with EINTR" bash -c \
-    "$IR signal - 30 $T12 poll | tee out.txt && grep -q 'poll: EINTR' out.txt && grep -qx 'status 0' out.txt"
-  check "wasm$W t12-interrupt: a second SIGINT ends the run though nobody reads its output" bash -c \
-    "$IR stalled 0.3 15 $T12 flood | tee out.txt && grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
-  check "wasm$W t12-interrupt: ^C in raw mode, standard input not read, is not input" bash -c \
-    "$IR char 30 $T12 raw | tee out.txt && grep -q interrupted out.txt && ! grep -q 'also input' out.txt &&
-     grep -qx 'status 0' out.txt"
-  check "wasm$W t12-interrupt: ^C in raw mode is data while standard input is read" bash -c \
-    "$IR char 30 $T12 rawread | tee out.txt && grep -q 'read the interrupt character' out.txt && grep -qx 'status 0' out.txt"
-  rm -rf "$WORK/launch$W"; mkdir -p "$WORK/launch$W/bin" "$WORK/launch$W/other"
-  cp "$modules/t13-exepath.wasm" "$WORK/launch$W/bin/prog.wasm"
-  ln -s "$HERE/../launcher.sh" "$WORK/launch$W/hop"
-  ln -s ../hop "$WORK/launch$W/bin/prog"
-  cp "$HERE/../launcher.sh" "$WORK/launch$W/other/prog"
-  check "wasm$W t13-exepath: through the launcher, linked through a relative link" bash -c \
-    "cd '$WORK/launch$W' && TEST_LAUNCHER='$WORK/launch$W/bin/prog' NODE='$NODE' bin/prog > out.txt 2>&1; s=\$?; cat out.txt;
-     [ \$s = 0 ] && [ \$(grep -c '^ok ' out.txt) = 4 ]"
-  check "wasm$W t13-exepath: through a copy of the launcher, module and loader by option" bash -c \
-    "cd '$WORK/launch$W' && TEST_LAUNCHER='$WORK/launch$W/other/prog' NODE='$NODE' WASM_HOST='$HOST' \
-     WASM_MODULE='$WORK/launch$W/bin/prog.wasm' other/prog > out.txt 2>&1; s=\$?; cat out.txt;
-     [ \$s = 0 ] && [ \$(grep -c '^ok ' out.txt) = 4 ]"
-  rm -f fifo; mkfifo fifo
-  check "wasm$W t14-suspend: waiting imports from both kinds of entry" \
-    oks 20 bash -c "timeout 60 '$NODE' '$HERE/suspend-driver.mjs' '$HERE/..' '$modules/t14-suspend.wasm' fifo 0<> fifo"
-  check "wasm$W t15-sockets" oks 8 "$NODE" "$HOST" "$modules/t15-sockets.wasm"
-  signal_checks
-  check "wasm$W t18-output" oks 9 timeout 300 "$NODE" "$HOST" "$modules/t18-output.wasm"
+  if built t16-spawn-fds; then
+    check "wasm$W t16-spawn-fds" oks 6 timeout 30 "$NODE" "$HOST" "$modules/t16-spawn-fds.wasm"
+    check "wasm$W t16-spawn-fds with --self-spawn" oks 6 timeout 30 "$NODE" "$HOST" --self-spawn "$modules/t16-spawn-fds.wasm"
+  fi
+  if built process-limits; then
+    check "wasm$W process-limits" oks 1 "$NODE" "$HOST" "$modules/process-limits.wasm"
+  fi
+  if built t1-loop; then
+    check "wasm$W t1-loop" "$NODE" "$HERE/driver.mjs" "$modules/t1-loop.wasm"
+  fi
+  if built t2-fs; then
+    check "wasm$W t2-fs" "$NODE" "$HOST" "$modules/t2-fs.wasm"
+  fi
+  if built t3-tty; then
+    check "wasm$W t3-tty on a pty" python3 "$HERE/pty-run.py" 60 "$NODE" "$HOST" "$modules/t3-tty.wasm" tty tty
+    seq 1 20000 > in.txt
+    check "wasm$W t3-tty from and to files" bash -c \
+      "'$NODE' '$HOST' '$modules/t3-tty.wasm' file file < in.txt > out.txt; s=\$?; cat out.txt; [ \$s = 0 ] && grep -q 'read 108894 bytes' out.txt"
+    check "wasm$W t3-tty from and to pipes" bash -c \
+      "set -o pipefail; seq 1 20000 | '$NODE' '$HOST' '$modules/t3-tty.wasm' pipe pipe | tee out.txt && grep -q 'read 108894 bytes' out.txt"
+  fi
+  if built t4-net; then
+    check "wasm$W t4-net" "$NODE" "$HOST" "$modules/t4-net.wasm"
+  fi
+  if built t5-spawn; then
+    check "wasm$W t5-spawn" timeout 30 "$NODE" "$HOST" "$modules/t5-spawn.wasm"
+  fi
+  if built t6-abi; then
+    for mode in nowait stack capacity steal restart waiters tcpclose; do
+      check "wasm$W t6-abi $mode" bash -c \
+        "set -o pipefail; printf 'x\\n' | '$NODE' '$HERE/abi-driver.mjs' '$HERE/..' '$modules/t6-abi.wasm' $mode"
+    done
+    check "wasm$W t6-abi stdout to a pipe nobody reads yet" \
+      python3 "$HERE/backpressure.py" "$NODE" "$HERE/.." "$modules/t6-abi.wasm"
+  fi
+  if built t7-module; then
+    check "wasm$W t7-module: the host module's name is the module's" bash -c \
+      "set -o pipefail; '$NODE' '$HOST' '$modules/t7-module.wasm' | tee out.txt && grep -q 'ok module name' out.txt"
+  fi
+  if built t7-two; then
+    check "wasm$W t7-module: a module that names two host modules is refused" bash -c \
+      "! '$NODE' '$HOST' '$modules/t7-two.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'several modules' err.txt"
+  fi
+  if built t7-module; then
+    check "wasm$W t7-module: --module-name must match the module" bash -c \
+      "! '$NODE' '$HOST' --module-name=$MODULE '$modules/t7-module.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
+  fi
+  if built t8-modes; then
+    check "wasm$W t8-modes with startup HOME" oks 9 "$NODE" "$HOST" \
+      --dir="$PWD" --env=HOME=/startup-homedir --env=TEST_UID --env=TEST_UMASK "$modules/t8-modes.wasm"
+    check "wasm$W t8-modes without startup HOME" oks 9 "$NODE" "$HOST" \
+      --dir="$PWD" --env=TEST_UID --env=TEST_UMASK "$modules/t8-modes.wasm"
+  fi
+  if [[ $group == all || $group == libuv-tests ]]; then
+    check "wasm$W ownership round trip" oks 2 timeout 30 "$NODE" "$HERE/ownership-check.mjs" "$W"
+  fi
+  if built t9-dup; then
+    check "wasm$W t9-dup" oks 6 "$NODE" "$HOST" "$modules/t9-dup.wasm" < /dev/null
+  fi
+  built t10-paths && path_checks
+  if built t11-teardown; then
+    for mode in exit trap; do
+      check "wasm$W t11-teardown: $mode, then nothing left" bash -c \
+        "timeout 30 '$NODE' '$HERE/teardown-driver.mjs' '$HERE/..' '$modules/t11-teardown.wasm' $mode \
+           < <(sleep 40) > td.out 2> td.err; s=\$?; cat td.out td.err; [ \$s = 0 ] && grep -q '^ok teardown' td.out"
+    done
+  fi
+  if built t12-interrupt; then
+    IR="python3 $HERE/interrupt-run.py"
+    T12="'$NODE' '$HOST' '$modules/t12-interrupt.wasm'"
+    check "wasm$W t12-interrupt: SIGINT while waiting" bash -c \
+      "$IR signal - 30 $T12 respond | tee out.txt && grep -q interrupted out.txt && grep -qx 'status 0' out.txt"
+    check "wasm$W t12-interrupt: a second SIGINT within 1 s ends a module that ignores the first" bash -c \
+      "$IR signal 0.3 30 $T12 ignore | tee out.txt && grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
+    check "wasm$W t12-interrupt: SIGINTs 1.5 s apart are interrupts" bash -c \
+      "$IR signal 1.5,0.3 30 $T12 ignore | tee out.txt && [ \$(grep -c 'ignored an interrupt' out.txt) = 2 ] && grep -qx 'status 130' out.txt"
+    check "wasm$W t12-interrupt: SIGINT while computing ends a module that never yields" bash -c \
+      "$IR signal - 30 $T12 busy | tee out.txt && grep -qx 'signal 2' out.txt"
+    check "wasm$W t12-interrupt: SIGINT while computing reaches a module that yields" bash -c \
+      "$IR signal - 30 $T12 yield | tee out.txt && grep -q 'interrupted while computing' out.txt && grep -qx 'status 0' out.txt"
+    check "wasm$W t12-interrupt: a second SIGINT ends a yielding module that ignores the first" bash -c \
+      "$IR signal 0.3 30 $T12 yieldignore | tee out.txt && grep -q 'ignored an interrupt while computing' out.txt &&
+       grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
+    check "wasm$W t12-interrupt: a waiting preview1 read ends with EINTR" bash -c \
+      "$IR signal - 30 $T12 read | tee out.txt && grep -q 'read: EINTR' out.txt && grep -qx 'status 0' out.txt"
+    check "wasm$W t12-interrupt: a waiting preview1 poll ends with EINTR" bash -c \
+      "$IR signal - 30 $T12 poll | tee out.txt && grep -q 'poll: EINTR' out.txt && grep -qx 'status 0' out.txt"
+    check "wasm$W t12-interrupt: a second SIGINT ends the run though nobody reads its output" bash -c \
+      "$IR stalled 0.3 15 $T12 flood | tee out.txt && grep -q 'host: interrupted' out.txt && grep -qx 'status 130' out.txt"
+    check "wasm$W t12-interrupt: ^C in raw mode, standard input not read, is not input" bash -c \
+      "$IR char 30 $T12 raw | tee out.txt && grep -q interrupted out.txt && ! grep -q 'also input' out.txt &&
+       grep -qx 'status 0' out.txt"
+    check "wasm$W t12-interrupt: ^C in raw mode is data while standard input is read" bash -c \
+      "$IR char 30 $T12 rawread | tee out.txt && grep -q 'read the interrupt character' out.txt && grep -qx 'status 0' out.txt"
+  fi
+  if built t13-exepath; then
+    rm -rf "$WORK/launch$W"; mkdir -p "$WORK/launch$W/bin" "$WORK/launch$W/other"
+    cp "$modules/t13-exepath.wasm" "$WORK/launch$W/bin/prog.wasm"
+    ln -s "$HERE/../launcher.sh" "$WORK/launch$W/hop"
+    ln -s ../hop "$WORK/launch$W/bin/prog"
+    cp "$HERE/../launcher.sh" "$WORK/launch$W/other/prog"
+    check "wasm$W t13-exepath: through the launcher, linked through a relative link" bash -c \
+      "cd '$WORK/launch$W' && TEST_LAUNCHER='$WORK/launch$W/bin/prog' NODE='$NODE' bin/prog > out.txt 2>&1; s=\$?; cat out.txt;
+       [ \$s = 0 ] && [ \$(grep -c '^ok ' out.txt) = 4 ]"
+    check "wasm$W t13-exepath: through a copy of the launcher, module and loader by option" bash -c \
+      "cd '$WORK/launch$W' && TEST_LAUNCHER='$WORK/launch$W/other/prog' NODE='$NODE' WASM_HOST='$HOST' \
+       WASM_MODULE='$WORK/launch$W/bin/prog.wasm' other/prog > out.txt 2>&1; s=\$?; cat out.txt;
+       [ \$s = 0 ] && [ \$(grep -c '^ok ' out.txt) = 4 ]"
+  fi
+  if built t14-suspend; then
+    rm -f fifo; mkfifo fifo
+    check "wasm$W t14-suspend: waiting imports from both kinds of entry" \
+      oks 20 bash -c "timeout 60 '$NODE' '$HERE/suspend-driver.mjs' '$HERE/..' '$modules/t14-suspend.wasm' fifo 0<> fifo"
+  fi
+  if built t15-sockets; then
+    check "wasm$W t15-sockets" oks 8 "$NODE" "$HOST" "$modules/t15-sockets.wasm"
+  fi
+  built t17-signals && signal_checks
+  if built t18-output; then
+    check "wasm$W t18-output" oks 9 timeout 300 "$NODE" "$HOST" "$modules/t18-output.wasm"
+  fi
+  if [[ $group == libuv-tests ]]; then
+    check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" "$W" "$build" "$WORK/libuv-tests-$W"
+  fi
   cd "$WORK"
 done
 
