@@ -107,7 +107,7 @@ if Sys.iswindows() || Sys.KERNEL === :WASI
     end
 else
     function cd(f::Function, dir::AbstractString)
-        fd = ccall(:open, Int32, (Cstring, Int32, UInt32...), :., 0)
+        fd = ccall(:open, Int32, (Cstring, Int32, UInt32...), :., JL_O_RDONLY)
         systemerror(:open, fd == -1)
         try
             cd(dir)

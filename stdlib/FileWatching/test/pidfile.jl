@@ -26,6 +26,9 @@ Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
 
 @testset "Pidfile.jl" begin
 old_umask = umask(0o002)
+if old_umask == -1
+    @test Libc.errno() == Libc.ENOSYS
+end
 try
     mktempdir() do dir
         cd(dir) do
@@ -90,8 +93,8 @@ end
     try
         # check that f is open and read-writable
         @test isfile("pidfile")
-        @test filemode("pidfile") & 0o777 == 0o444
-        @test filemode(f) & 0o777 == 0o444
+        @test filemode("pidfile") & 0o777 == 0o444 skip=old_umask == -1
+        @test filemode(f) & 0o777 == 0o444 skip=old_umask == -1
         @test filesize(f) == 0
         @test write(f, "a") == 1
         @test filesize(f) == 1
@@ -122,7 +125,7 @@ end
         if t > 6
             println("INFO: watch_file optimization appears to have NOT succeeded")
         end
-        @test filemode(f2) & 0o777 == 0o444
+        @test filemode(f2) & 0o777 == 0o444 skip=old_umask == -1
         @test filesize(f2) == 0
         @test write(f2, "bc") == 2
         @test read(seekstart(f2), String) == "bc"
@@ -154,7 +157,7 @@ end
     try
         @test deleted
         @test isfile("pidfile")
-        @test filemode(f2) & 0o777 == (iswindows() ? 0o666 : 0o775)
+        @test filemode(f2) & 0o777 == (iswindows() ? 0o666 : 0o775) skip=old_umask == -1
         @test write(f2, "def") == 3
         @test read(seekstart(f2), String) == "def"
         @test t > 7
@@ -381,7 +384,7 @@ end
 
 end; end # cd(tempdir)
 finally
-    umask(old_umask)
+    old_umask == -1 || umask(old_umask)
 end; end # testset
 
 end # with_logger
