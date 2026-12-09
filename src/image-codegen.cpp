@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdlib>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -671,9 +672,33 @@ SmallVector<char, 0> emitHeapMember(MemoryBufferRef sysimg, StringRef heap, uint
     return std::move(check(emitImageMember(M, machine, optlevel, false, true, false)).obj);
 }
 
+struct BodyPolicy {
+    unsigned alternatives = (1u << JL_WASM_SHRINK_COUNT) - 1;
+    uint64_t limit = JL_WASM_MAX_FUNCTION_SIZE;
+};
+
+json::Object bodyRecord(StringRef member, const WasmBodyRecord &record, uint64_t limit)
+{
+    json::Array tried;
+    for (const auto &how : record.tried)
+        tried.push_back(how);
+    json::Object entry{{"member", member}, {"symbol", record.symbol}, {"size", record.size},
+                       {"final_size", record.final_size}, {"limit", limit}, {"locals", record.locals},
+                       {"tried", std::move(tried)}, {"helpers", record.helpers}};
+    if (record.helpers)
+        entry["largest_helper"] = record.largest_helper;
+    return entry;
+}
+
+void logBody(StringRef what, const json::Object &entry)
+{
+    errs() << "julia-image: oversized body " << what << ": " << json::Value(json::Object(entry)) << '\n';
+}
+
 void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsigned optlevel,
                  unsigned debuglevel, StringRef input, StringRef directory,
-                 StringRef layoutFile, StringRef heapFile, bool bitcode, bool object, bool assembly)
+                 StringRef layoutFile, StringRef heapFile, bool bitcode, bool object, bool assembly,
+                 const BodyPolicy &bodyPolicy)
 {
     const bool wasm = triple.isWasm();
     const Triple host(sys::getProcessTriple());
@@ -786,7 +811,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
     check(errorCodeToError(sys::fs::createUniqueDirectory(Twine(destination) + ".tmp", stagingDirectory)));
 
     json::Value manifestHeader = nullptr;
-    json::Array manifestMembers;
+    json::Array manifestMembers, sizeRetries;
     if (wasm) {
         manifestHeader = json::Object{
             {"version", manifestVersion}, {"triple", triple.str()},
@@ -804,16 +829,26 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
         currentMember = buffer.getBufferIdentifier();
         LLVMContext context;
         configureContext(context);
-        auto module = check(parseBitcodeFile(buffer, context));
         std::string binding;
+        if (wasm)
+            binding = memberBinding(manifestHeader, index, count);
+        auto module = check(parseBitcodeFile(buffer, context));
         if (wasm) {
             applyJuliaWasmTargetProfile(*module, getJuliaWasmTargetProfile(*module));
-            binding = memberBinding(manifestHeader, index, count);
             addBindingSection(*module, binding);
             addMemberRegistration(*module, index, count, checksums[index], digest);
         }
-
-        auto outputs = check(emitImageMember(*module, *machine, optlevel, bitcode, object, assembly));
+        WasmBodyLimit bodies;
+        bodies.alternatives = bodyPolicy.alternatives;
+        bodies.limit = bodyPolicy.limit;
+        auto outputs = check(wasm ? emitImageMember(*module, *machine, optlevel, bitcode, object, assembly, bodies)
+                                  : emitImageMember(*module, *machine, optlevel, bitcode, object, assembly));
+        for (const auto &record : bodies.records) {
+            auto entry = bodyRecord(currentMember, record, bodies.limit);
+            logBody(record.fits(bodies.limit) ? "brought within the limit" : "still over the limit", entry);
+            if (record.fits(bodies.limit))
+                sizeRetries.push_back(std::move(entry));
+        }
         if (bitcode) {
             auto [role, shard] = StringRef(stem).split('#');
             writeOutput(stagingDirectory, (role + "_opt" + (shard.empty() ? Twine() : "#" + Twine(shard)) + ".bc").str(),
@@ -852,8 +887,10 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                                                {"heap_size", member.size}, {"heap_sha256", member.sha256},
                                                {"heap_alignment", member.alignment}});
         writeOutput(stagingDirectory, filename, objBytes);
-        json::Value manifest = json::Object{{"header", std::move(manifestHeader)}, {"members", std::move(manifestMembers)}};
-        writeOutput(stagingDirectory, manifestName, formatv("{0:2}\n", manifest).str());
+        json::Object manifest{{"header", std::move(manifestHeader)}, {"members", std::move(manifestMembers)}};
+        if (!sizeRetries.empty())
+            manifest["size_retries"] = std::move(sizeRetries);
+        writeOutput(stagingDirectory, manifestName, formatv("{0:2}\n", json::Value(std::move(manifest))).str());
     }
     check(errorCodeToError(sys::fs::rename(stagingDirectory, destination)));
     stagingDirectory.clear();
@@ -887,12 +924,40 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
     }
     if (argc >= 10 && StringRef(argv[1]) == "emit") {
         StringRef layoutFile, heapFile;
+        BodyPolicy bodyPolicy;
         for (;;) {
             StringRef option(argv[2]);
-            if (option != "--runtime-layout" && option != "--heap")
+            if (option.consume_front("--oversize-alternatives=")) {
+                bodyPolicy.alternatives = 0;
+                SmallVector<StringRef, 4> names;
+                option.split(names, ',', -1, false);
+                for (StringRef name : names) {
+                    unsigned how = 0;
+                    while (how < JL_WASM_SHRINK_COUNT && name != jl_wasm_shrink_name(how))
+                        how++;
+                    require(how < JL_WASM_SHRINK_COUNT, "unknown oversize alternative: " + name);
+                    bodyPolicy.alternatives |= 1u << how;
+                }
+                ++argv;
+                --argc;
+                continue;
+            }
+            // A lower size to aim for than the engines', to test the alternatives on small functions.
+            if (option.consume_front("--oversize-limit=")) {
+                require(!option.getAsInteger(10, bodyPolicy.limit) && bodyPolicy.limit > 0 &&
+                        bodyPolicy.limit <= JL_WASM_MAX_FUNCTION_SIZE,
+                        "--oversize-limit takes a byte count of at most " + Twine(JL_WASM_MAX_FUNCTION_SIZE));
+                ++argv;
+                --argc;
+                continue;
+            }
+            StringRef *file = StringSwitch<StringRef *>(option)
+                .Case("--runtime-layout", &layoutFile).Case("--heap", &heapFile)
+                .Default(nullptr);
+            if (!file)
                 break;
             require(argc >= 12, "expected " + option + " FILE followed by emission arguments");
-            (option == "--heap" ? heapFile : layoutFile) = argv[3];
+            *file = argv[3];
             argv += 2;
             argc -= 2;
         }
@@ -915,10 +980,11 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
                 require(false, "unknown output kind: " + kind);
         }
         emitArchive(triple, cpu, features == "-" ? StringRef() : features, optlevel, debuglevel,
-                    argv[7], argv[8], layoutFile, heapFile, bitcode, object, assembly);
+                    argv[7], argv[8], layoutFile, heapFile, bitcode, object, assembly, bodyPolicy);
         return 0;
     }
-    errs() << "usage: julia-image emit [--runtime-layout FILE --heap FILE] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
+    errs() << "usage: julia-image emit [--runtime-layout FILE --heap FILE] [--oversize-alternatives=minsize,outline,split]\n"
+              "                        [--oversize-limit=BYTES] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
               "{object|bitcode|assembly}...\n"
               "       julia-image verify OUTPUT-DIR/manifest.json [ARCH RUNTIME-LAYOUT]\n"
               "       julia-image limits WASM-FILE...\n";

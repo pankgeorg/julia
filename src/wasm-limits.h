@@ -36,6 +36,7 @@
 
 #ifdef __cplusplus
 namespace llvm {
+template <typename T> class SmallVectorImpl;
 class Function;
 class FunctionType;
 class Type;
@@ -43,6 +44,26 @@ namespace wasm { struct WasmFunction; }
 }
 // The encoded body, including the local declarations and excluding the length field.
 uint64_t jl_wasm_function_body_size(const llvm::wasm::WasmFunction &F);
+// The alternatives that bring an optimized function whose body is over
+// JL_WASM_MAX_FUNCTION_SIZE within it, in the order they are tried.
+enum jl_wasm_shrink_t {
+    JL_WASM_SHRINK_MINSIZE, // the backend's size-oriented choices for the function
+    JL_WASM_SHRINK_OUTLINE, // single-entry regions moved into helper functions
+    JL_WASM_SHRINK_SPLIT,   // long blocks cut at instruction boundaries into helper functions
+    JL_WASM_SHRINK_COUNT
+};
+const char *jl_wasm_shrink_name(unsigned how);
+// Applies alternative `how` to F, whose body was `size` bytes, aiming for
+// bodies of at most `limit` bytes (at most JL_WASM_MAX_FUNCTION_SIZE), adding
+// the functions it creates to `helpers`. Returns false if it leaves F unchanged.
+// A helper carries jl_wasm_part_md, calls F's linear-stack check first if F
+// has one, and is kept within JL_WASM_MAX_FUNCTION_LOCALS; code moves into it
+// only if every handler it enters is left in it (wasm-limits.cpp). Frame
+// sizing counts a helper's engine frame in the record of the function that
+// calls it (wasm-frames.cpp).
+bool jl_wasm_shrink_function(llvm::Function &F, unsigned how, uint64_t size, uint64_t limit,
+                             llvm::SmallVectorImpl<llvm::Function*> &helpers);
+inline constexpr char jl_wasm_part_md[] = "julia.wasm_part";
 // The number of WebAssembly values a value of type T lowers to, for a target
 // with or without the simd128 feature.
 uint64_t jl_wasm_lowered_values(llvm::Type *T, bool simd128);

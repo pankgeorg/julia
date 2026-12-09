@@ -59,6 +59,9 @@ using namespace llvm;
 #if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
 #include "wasm-limits.h"
 #endif
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include <llvm/Object/Wasm.h>
+#endif
 #include "processor.h"
 
 #ifdef _OS_WINDOWS_
@@ -1625,11 +1628,97 @@ static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
 }
 #endif
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+// The state of a function shrink_wasm_bodies changes: its record, the next
+// alternative to try, and the last applied and the body it was applied to.
+struct WasmShrinkState {
+    size_t index;
+    unsigned next = 0;
+    unsigned last = JL_WASM_SHRINK_COUNT;
+    uint64_t applied_at = 0;
+};
+
+// Applies to each function of M whose body in `obj` is over `bodies.limit`
+// the first alternative of jl_wasm_shrink_function, from the one it reached,
+// that changes it. Outlining and splitting are applied again while the last
+// application made the body smaller, and M changes at most
+// JL_WASM_SHRINK_ROUNDS times. A function outlined from another is recorded
+// with that one. Returns whether M changed.
+static bool shrink_wasm_bodies(Module &M, const object::WasmObjectFile &obj, WasmBodyLimit &bodies,
+                               StringMap<WasmShrinkState> &state)
+{
+    StringMap<std::pair<uint64_t, uint64_t>> measured; // body bytes, locals with parameters
+    for (const auto &fn : obj.functions()) {
+        uint64_t locals = obj.types()[fn.SigIndex].Params.size();
+        for (const auto &l : fn.Locals)
+            locals += l.Count;
+        measured[fn.SymbolName] = {jl_wasm_function_body_size(fn), locals};
+    }
+    for (auto &record : bodies.records) {
+        record.final_size = measured.lookup(record.symbol).first;
+        record.largest_helper = 0;
+        record.locals = 0;
+    }
+    for (auto &[name, st] : state) {
+        auto &record = bodies.records[st.index];
+        auto [size, locals] = measured.lookup(name);
+        if (name != record.symbol)
+            record.largest_helper = std::max(record.largest_helper, size);
+        record.locals = std::max(record.locals, locals);
+    }
+    if (bodies.rounds >= JL_WASM_SHRINK_ROUNDS)
+        return false;
+    bool changed = false;
+    for (const auto &fn : obj.functions()) {
+        uint64_t size = jl_wasm_function_body_size(fn);
+        if (size <= bodies.limit)
+            continue;
+        Function *F = M.getFunction(fn.SymbolName);
+        if (!F || F->isDeclaration())
+            continue;
+        auto [it, inserted] = state.try_emplace(fn.SymbolName, WasmShrinkState{bodies.records.size()});
+        if (inserted) {
+            WasmBodyRecord record;
+            record.symbol = fn.SymbolName.str();
+            record.size = record.final_size = size;
+            bodies.records.push_back(std::move(record));
+        }
+        auto &st = it->second;
+        if (st.last == st.next && st.applied_at && size >= st.applied_at)
+            st.next++;
+        for (; st.next < JL_WASM_SHRINK_COUNT; st.next++) {
+            if (!(bodies.alternatives & (1u << st.next)))
+                continue;
+            SmallVector<Function*, 4> helpers;
+            if (!jl_wasm_shrink_function(*F, st.next, size, bodies.limit, helpers))
+                continue;
+            auto &record = bodies.records[st.index];
+            record.tried.push_back(jl_wasm_shrink_name(st.next));
+            record.helpers += helpers.size();
+            for (Function *G : helpers)
+                state.try_emplace(G->getName(), WasmShrinkState{st.index});
+            st.last = st.next;
+            st.applied_at = size;
+            if (st.next == JL_WASM_SHRINK_MINSIZE)
+                st.next++;
+            changed = true;
+            break;
+        }
+    }
+    bodies.rounds += changed;
+    return changed;
+}
+#endif
+
 // Perform the actual optimization and emission of the output files.
 // Unoptimized bitcode needs no target machine: SourceTM is null when that is the only output.
 static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp, ShardTimers &timers,
         bool unopt, bool opt, bool obj, bool asm_, int optlevel,
-        const OptimizationOptions &options, bool standalone) {
+        const OptimizationOptions &options, bool standalone
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        , WasmBodyLimit *bodies = nullptr
+#endif
+        ) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
     if (unopt) {
@@ -1742,9 +1831,13 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
     if (M.getTargetTriple().isWasm()) {
         timers.obj.startTimer();
         SmallVector<char, 0> sized_obj;
+        StringMap<WasmShrinkState> shrink_state;
+        auto shrink = [&](Module &C, const object::WasmObjectFile &o) {
+            return shrink_wasm_bodies(C, o, *bodies, shrink_state);
+        };
         if (auto error = size_wasm_frames(M, sized_obj, [&](Module &C, SmallVectorImpl<char> &buf) {
                 return emit_native(C, *TM, buf, false, standalone);
-            }))
+            }, nullptr, bodies ? function_ref<bool(Module &, const object::WasmObjectFile &)>(shrink) : nullptr))
             return std::move(error);
         if (obj)
             out.obj = std::move(sized_obj);
@@ -1797,6 +1890,16 @@ Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
     return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
                            OptimizationOptions::defaults(true, true), true);
 }
+
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
+                                    bool bitcode, bool object, bool assembly, WasmBodyLimit &bodies)
+{
+    ShardTimers timers;
+    return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
+                           OptimizationOptions::defaults(true, true), true, &bodies);
+}
+#endif
 
 // serialize module to bitcode
 static auto serializeModule(const Module &M) {
