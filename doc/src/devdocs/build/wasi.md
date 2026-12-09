@@ -171,7 +171,9 @@ paths.
   without `XC_HOST` and built with `make julia-image`. This is also the host
   tool that emits objects and a manifest from target-produced bitcode and a
   serialized heap. For WebAssembly emission, the native LLVM build must
-  include the WebAssembly backend.
+  include the WebAssembly backend. If the native build uses source
+  dependencies (`USE_BINARYBUILDER=0`) and an installed host linker, set
+  `USE_SYSTEM_LLD=1` to skip the bundled LLD build.
 
 If the manifest path points to a file that has yet to be created, Make reports
 `No rule to make target '…/manifest.json', needed by '…/cli/wasm-release/image.o'`
@@ -191,11 +193,43 @@ linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
 ### Optional code generation
 
 For the image-production guest, configure another build directory as above
-with `JULIACODEGEN := LLVM` and set `LLVM_HOST_TABLEGEN` in its `Make.user` to
-the path of a native `llvm-tblgen` 23.1.4. The fallback is a matching tool in
-the build's `usr/host/tools`, the toolchain binary directory, or `PATH`.
-The dependency recipe cross-compiles the pinned LLVM IR libraries using the
-host TableGen and no LLVM backend. From the LLVM build directory,
+with `JULIACODEGEN := LLVM`. The default dependency recipe cross-compiles the
+pinned LLVM IR libraries without a backend. It uses a native `llvm-tblgen`
+23.1.4. Set `LLVM_HOST_TABLEGEN` to its path in `Make.user` or provide a
+matching tool in `usr/host/tools`, the toolchain binary directory, or `PATH`.
+
+To reuse a target LLVM, set `WASI_LLVM_PREFIX := /path/to/target-llvm` in
+the new build directory's `Make.user`. Use an absolute path containing only
+ASCII letters, digits, underscores, dots, slashes, plus signs and hyphens.
+A source build stages a reusable prefix at `$build/usr`
+as part of the build, or you can stage LLVM alone with
+`make -j4 -C "$build/deps" install-llvm` from a configuration without
+`WASI_LLVM_PREFIX`. The prefix contains `lib/libLLVM*.a` and LLVM's
+public and generated headers under `include/llvm` and `include/llvm-c`.
+When staging an existing LLVM build tree, use its `llvm-headers` install
+component and copy its static component archives into `lib/`.
+
+Use the pinned fork and the WASI patches and settings in `deps/llvm.mk`.
+The generated `include/llvm/Support/VCSRevision.h` records the reported fork
+revision. Build LLVM with RTTI, C++ exceptions, assertions and ABI-breaking
+checks disabled, and leave `LLVM_ASSERTIONS=0` in Julia's configuration.
+Use the matching WASI SDK and libc++ ABI and the same standard WebAssembly
+exception-handling and setjmp/longjmp flags as Julia, including
+`-mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false`.
+Keep sibling-call optimization disabled with `-fno-optimize-sibling-calls`.
+
+Before compiling or linking against the prefix, Make reads the version,
+target triples and requested backend from installed headers and checks that
+the expected static archives are readable and nonempty. The check samples
+the headers and trusts the archives. The prefix provider must supply all
+generated headers, including `llvm/IR/Attributes.inc`, and ensure the archive
+objects match the headers, assertion mode, C++ ABI and exception model.
+For the image producer a prefix with no backend is sufficient. The runtime
+compiler needs a prefix built with the WebAssembly backend and its additional
+static libraries. Reusing target LLVM requires neither TableGen nor
+`llvm-config`. Use a fresh build directory when changing the LLVM prefix.
+
+From the Julia build directory configured with `JULIACODEGEN := LLVM`,
 `make -j4 PYTHON="$python" julia-wasm-build` builds `usr/bin/julia-build.wasm`.
 The build module can start without an image when invoked for image output.
 Set `WASI_JULIA_IMAGE` in `Make.user` to the native emitter, then run
@@ -205,7 +239,8 @@ seed contains a partial Base.
 
 To build the experimental runtime compiler and linker into the command
 module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
-and the same TableGen setting. This selects LLVM with the WebAssembly backend.
+and either the TableGen setting for a source build or a compatible
+`WASI_LLVM_PREFIX` with the WebAssembly backend.
 `make -j4 PYTHON="$python" julia-wasm` links `usr/bin/julia.wasm`, still
 requiring a target image, and exports a growable function table. The Node host
 supplies the service that installs generated code. Only C++ test fixtures
@@ -274,9 +309,10 @@ make -j4 -C "$build/cli" check-wasm-sockets
 make -j4 -C "$build/cli" check-wasm-gc-ceiling
 ```
 
-`make -j4 PYTHON="$python" check-wasm-seed` runs from the top level of the LLVM
-build directory with `WASI_JULIA_IMAGE` set as above. It uses the seed image
-and also checks rejection of mismatched image members.
+`make -j4 PYTHON="$python" check-wasm-seed` runs from the top level of that
+Julia build directory with `WASI_JULIA_IMAGE` set as above. Run it at each
+target width when checking a reused LLVM prefix. It loads the seed image and
+checks rejection of mismatched image members.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,

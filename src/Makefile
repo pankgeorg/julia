@@ -179,15 +179,14 @@ PUBLIC_HEADERS += $(addprefix $(SRCDIR)/,julia_gcext.h)
 PUBLIC_HEADER_TARGETS := $(addprefix $(build_includedir)/julia/,$(notdir $(PUBLIC_HEADERS)) $(UV_HEADERS))
 
 ifeq ($(USE_LLVM)_$(OS),1_WASI)
-# No llvm-config describes the target's LLVM: deps installs its headers and archives
-# under the build prefix.
-LLVM_LDFLAGS := -L$(build_libdir)
-LLVM_CXXFLAGS := -isystem $(build_includedir) -fno-exceptions -fno-rtti \
+wasi_llvm_safe_prefix := $(wasi_llvm_make_path)
+LLVM_LDFLAGS := -L$(WASI_LLVM_LIBDIR)
+LLVM_CXXFLAGS := -isystem $(WASI_LLVM_INCDIR) -fno-exceptions -fno-rtti \
 	-D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
 ifneq ($(LLVM_ASSERTIONS),1)
 LLVM_CXXFLAGS += -DNDEBUG
 endif
-LLVM_CFLAGS := -isystem $(build_includedir)
+LLVM_CFLAGS := -isystem $(WASI_LLVM_INCDIR)
 else ifneq ($(OS),WASI)
 LLVM_LDFLAGS := $(shell $(LLVM_CONFIG_HOST) --ldflags)
 LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG_HOST) --cxxflags)
@@ -367,7 +366,13 @@ $(BUILDDIR):
 ifneq ($(OS),WASI)
 LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
 else ifeq ($(USE_LLVM),1)
-LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
+LLVM_CONFIG_ABSOLUTE := $(wildcard $(WASI_LLVM_INCDIR)/llvm/Config/llvm-config.h)
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+$(OBJS) $(DOBJS) $(STATIC_OBJS) $(STATIC_DOBJS) \
+	$(CODEGEN_OBJS) $(CODEGEN_DOBJS) $(CODEGEN_STATIC_OBJS) $(CODEGEN_STATIC_DOBJS) \
+	$(BUILDDIR)/jl_codegen_hash.inc $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT) \
+	regenerate-compile_commands: | $(WASI_LLVM_PREFIX_CHECK)
+endif
 endif
 
 # Generate the DTrace header file, while also renaming the macros from
