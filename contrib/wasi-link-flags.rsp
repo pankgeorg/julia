@@ -1,3 +1,4 @@
 --wrap=mmap
 --wrap=munmap
 --wrap=close
+--wrap=raise

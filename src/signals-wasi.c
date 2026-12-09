@@ -167,21 +167,85 @@ JL_DLLEXPORT void jl_wasm_loop_poll(void)
     jl_wasm_take_interrupt(ptls, 1);
 }
 
+static uv_signal_t *jl_wasi_signal_handles[JL_MAX_WATCHED_SIGNAL + 1];
+
+int __real_raise(int sig);
+
+int __wrap_raise(int sig)
+{
+    if (sig <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (sig < NSIG && sig != SIGINT && sig != SIGKILL && sig != SIGSTOP &&
+            jl_wasi_signal_handles[sig] == NULL) {
+        // Explicit C handlers still use libc's in-process delivery.
+        void (*handler)(int) = signal(sig, SIG_DFL);
+        if (handler == SIG_ERR)
+            return -1;
+        if (handler != SIG_DFL) {
+            signal(sig, handler);
+            return __real_raise(sig);
+        }
+    }
+    int err = uv_kill(uv_os_getpid(), sig);
+    if (err == 0)
+        return 0;
+    errno = -err;
+    return -1;
+}
+
+static void jl_wasi_signal_cb(uv_signal_t *handle, int sig)
+{
+    if (jl_notify_signal_watchers(sig))
+        return;
+    // Let the host apply the saved disposition without queuing this signal again.
+    uv_signal_stop(handle);
+    uv_kill(uv_os_getpid(), sig);
+    int err = uv_signal_start(handle, jl_wasi_signal_cb, sig);
+    if (err)
+        jl_safe_printf("could not resume watching signal %d: %s\n", sig, uv_strerror(err));
+}
+
+static void jl_wasi_signal_free(uv_handle_t *handle)
+{
+    free(handle);
+}
+
 static int jl_signal_watch_install(int sig)
 {
-    (void)sig;
-    return -ENOSYS;
+    // SIGINT already notifies watchers at safepoints and compiled loop polls.
+    if (sig == SIGINT)
+        return 0;
+    uv_signal_t *handle = (uv_signal_t*)malloc(sizeof(uv_signal_t));
+    if (handle == NULL)
+        return UV_ENOMEM;
+    int err = uv_signal_init(jl_io_loop, handle);
+    if (err) {
+        free(handle);
+        return err;
+    }
+    err = uv_signal_start(handle, jl_wasi_signal_cb, sig);
+    if (err) {
+        uv_close((uv_handle_t*)handle, jl_wasi_signal_free);
+        return err;
+    }
+    uv_unref((uv_handle_t*)handle);
+    jl_wasi_signal_handles[sig] = handle;
+    return 0;
 }
 
 static void jl_signal_watch_uninstall(int sig)
 {
-    (void)sig;
+    if (sig != SIGINT) {
+        uv_close((uv_handle_t*)jl_wasi_signal_handles[sig], jl_wasi_signal_free);
+        jl_wasi_signal_handles[sig] = NULL;
+    }
 }
 
 JL_DLLEXPORT int jl_signal_is_reserved(int sig)
 {
-    (void)sig;
-    return 0;
+    return sig <= 0 || sig == SIGKILL || sig == SIGSTOP || sig == SIGCHLD;
 }
 
 JL_DLLEXPORT int jl_sigrtmin(void)
