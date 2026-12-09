@@ -18,27 +18,71 @@ module for task switching and asynchronous libuv operations (`task_switch`,
   `HOSTCC` and `HOSTCXX`. Python 3.11 or later is needed for dependency staging
   (`tomllib`) and also suffices for the WASI link tools. The dependency
   recipes fetch their sources during the build.
-* The tested toolchain is Clang/LLVM and LLD 23.1.4 from the
-  `julia-23.1.4-2` LLVM revision (`998dcd33`). The LLVM binaries, including
+* The tested toolchain is Clang/LLVM and LLD 23.1.4 from
+  `JuliaLang/llvm-project`, tag `julia-23.1.4-2` (revision
+  `998dcd33d849921c6d45fba9ae02d89401bc51b3`). The LLVM binaries, including
   `wasm-ld` and the LLVM archive and object utilities, run on the build host.
   Clang must support WASI at the selected width and use the standard
   WebAssembly exception-handling encoding for SjLj. Make supplies the
   target and exception-handling flags.
-* Supply a matching sysroot with the command CRT, libc and libm, `libsetjmp`,
-  `libdl`, the WASI signal, mmap, process clock, and getpid emulation archives,
-  and single-threaded libc++ and libc++abi (ABI v1, with libunwind support).
-  Clang must also be able to find the compiler-rt builtins for the target in
-  its resource directory. A working wasm32 configuration uses wasi-libc
-  from wasi-sdk 34 (`2e6fb9d8`). The tested wasm64 configuration uses the
-  memory64 port at `33983baf` with the upstream setjmp runtime and corrected
-  64-bit integer macros in its headers. The C++ libraries and builtins come
-  from the matching LLVM revision. Install the SDK separately before
-  configuring Julia.
 * Use Node.js 24 or later with JavaScript Promise Integration (JSPI,
   `WebAssembly.Suspending` and `WebAssembly.promising`). The engine also
   needs standard WebAssembly exception handling and tail calls. For
   `wasm64-wasip1` it needs Memory64, including 64-bit tables. Node.js
   24.22.1 supports these features without feature flags.
+
+### WASI SDK
+
+Provision the SDK separately before configuring Julia. The sysroot supplies
+the command CRT, libc, libm, `libsetjmp`, `libdl`, the WASI signal, mmap,
+process-clock and getpid emulation archives, and the static C++ runtime. A
+sysroot can contain both target widths in separate `include/<triple>` and
+`lib/<triple>` directories.
+
+* The wasm32 SDK uses `WebAssembly/wasi-libc` at wasi-sdk 34 (revision
+  `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`), built statically with setjmp
+  and dlmalloc enabled.
+* The wasm64 SDK uses the memory64 port in `trcrsired/wasi-libc` at
+  `33983baf671eaa50da2ec0f7c9e9eeceb1f089b1`. The tested build applies
+  `wasi-libc64-setjmp-rt.patch`, which takes the setjmp runtime from the
+  wasm32 pin above with its 32-bit label and `__c_longjmp` tag, and
+  `wasi-libc64-int64-constants.patch`, which corrects the types of the
+  64-bit constants and their format macros in `<stdint.h>` and `<inttypes.h>`
+  for `int64_t` and `uint64_t`. At wasm64 the single-thread pthread stubs are
+  in the separate `libwasi-emulated-pthread.a` archive. At wasm32 the
+  requisite stubs are in `libc.a`.
+* At both widths the tested libc++, libc++abi and libunwind use the LLVM
+  revision above and ABI version 1 for libc++. The libraries enable RTTI,
+  filesystem, localization and wide characters, with serial parallel
+  algorithms and the pthread backend over the single-thread stubs. The
+  libc++ configuration leaves `LIBCXX_HAS_MUSL_LIBC` off. It uses standard
+  WebAssembly exception handling (`-fwasm-exceptions` and
+  `-mllvm -wasm-use-legacy-eh=false`) and
+  `-fno-optimize-sibling-calls`. The members of `libunwind.a` are included
+  in `libc++abi.a`. A libc++ patch restricts the z/OS locale fallback in
+  `libcxx/include/__locale_dir/locale_base_api.h` to `__MVS__`.
+
+The Julia tree does not yet carry these libc and libc++ patches or build the
+SDK. Use compiler-rt builtins from the same LLVM revision. Clang looks for
+`libclang_rt.builtins.a` under `lib/<target>` in its resource directory.
+Check that it finds a readable archive for each width in the SDK you intend
+to use.
+
+```sh
+toolchain=/path/to/llvm/bin
+sysroot=/path/to/wasi-sysroot
+
+for sdk_width in 64 32; do
+    target=wasm${sdk_width}-wasip1
+    builtins=$("$toolchain/clang" --target="$target" --sysroot="$sysroot" \
+        -print-libgcc-file-name) || exit 1
+    printf '%s: %s\n' "$target" "$builtins"
+    test -f "$builtins" && test -r "$builtins" || exit 1
+done
+```
+
+The output should name the archives under `wasm64-unknown-wasip1` and
+`wasm32-unknown-wasip1`, respectively.
 
 ## Compiling Julia
 
