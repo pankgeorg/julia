@@ -3262,21 +3262,25 @@ void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world)
     free(env.prev);
 }
 
+#ifdef _OS_WASI_
 // For an image that compiles both the template of a method (its unspecialized
 // MethodInstance) and specializations of it: end the method-cache entries that send a
 // call of a compiled specialization's signature to the template, as adding code to the
 // JIT does (jl_add_codeinsts_to_jit), so that dispatch in the image finds the
-// specialization. A run without compilation (--compile=min) records such entries
-// (jl_compile_method_very_internal). `codeinfos` is the list of code instances and
-// sources compiled into the image (jl_collect_and_infer_code).
-void jl_drop_template_dispatch(jl_array_t *codeinfos) JL_CANSAFEPOINT
+// specialization. A runtime without a JIT writes such images: it runs without compilation
+// (--compile=min), which records such entries (jl_compile_method_very_internal), and the
+// image's code is emitted from its bitcode elsewhere. `codeinfos` is the list of code
+// instances and sources collected for the image (jl_collect_and_infer_code); with
+// `external_linkage`, those from another image are not compiled into it (jl_create_native).
+void jl_drop_template_dispatch(jl_array_t *codeinfos, int external_linkage) JL_CANSAFEPOINT
 {
     size_t i, n = jl_array_nrows(codeinfos);
     htable_t templates;
     htable_new(&templates, 0);
     for (i = 0; i < n; i++) {
         jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
-        if (!jl_is_code_instance(item))
+        if (!jl_is_code_instance(item) || (external_linkage &&
+                (jl_atomic_load_relaxed(&((jl_code_instance_t*)item)->flags) & JL_CI_FLAGS_FROM_IMAGE)))
             continue;
         jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)item);
         if (jl_is_method(mi->def.method) && mi == jl_atomic_load_relaxed(&mi->def.method->unspecialized))
@@ -3288,7 +3292,8 @@ void jl_drop_template_dispatch(jl_array_t *codeinfos) JL_CANSAFEPOINT
         pairs = jl_alloc_vec_any(0);
         for (i = 0; i < n; i++) {
             jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
-            if (!jl_is_code_instance(item))
+            if (!jl_is_code_instance(item) || (external_linkage &&
+                    (jl_atomic_load_relaxed(&((jl_code_instance_t*)item)->flags) & JL_CI_FLAGS_FROM_IMAGE)))
                 continue;
             jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)item);
             if (!jl_is_method(mi->def.method))
@@ -3305,6 +3310,7 @@ void jl_drop_template_dispatch(jl_array_t *codeinfos) JL_CANSAFEPOINT
     JL_GC_POP();
     htable_free(&templates);
 }
+#endif
 
 struct disable_mt_env {
     jl_method_t *replaced;
