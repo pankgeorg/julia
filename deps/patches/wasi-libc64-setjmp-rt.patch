@@ -1,0 +1,69 @@
+Use the preview 1 setjmp runtime from wasi-libc 2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13.
+The dispatch label is i32 at either pointer width and longjmp needs its exception tag.
+
+Applies to wasi-libc 33983baf671eaa50da2ec0f7c9e9eeceb1f089b1.
+
+diff --git a/libc-top-half/musl/src/setjmp/wasm/rt.c b/libc-top-half/musl/src/setjmp/wasm/rt.c
+index 85c4bf4..83fa310 100644
+--- a/libc-top-half/musl/src/setjmp/wasm/rt.c
++++ b/libc-top-half/musl/src/setjmp/wasm/rt.c
+@@ -10,8 +10,8 @@
+ /*
+  * function prototypes
+  */
+-void __wasm_setjmp(void *env, size_t label, void *func_invocation_id);
+-size_t __wasm_setjmp_test(void *env, void *func_invocation_id);
++void __wasm_setjmp(void *env, uint32_t label, void *func_invocation_id);
++uint32_t __wasm_setjmp_test(void *env, void *func_invocation_id);
+ void __wasm_longjmp(void *env, int val);
+
+ /*
+@@ -20,7 +20,7 @@ void __wasm_longjmp(void *env, int val);
+  */
+ struct jmp_buf_impl {
+         void *func_invocation_id;
+-        size_t label;
++        uint32_t label;
+
+         /*
+          * this is a temorary storage used by the communication between
+@@ -35,7 +35,7 @@ struct jmp_buf_impl {
+ };
+
+ void
+-__wasm_setjmp(void *env, size_t label, void *func_invocation_id)
++__wasm_setjmp(void *env, uint32_t label, void *func_invocation_id)
+ {
+         struct jmp_buf_impl *jb = env;
+         if (label == 0) { /* ABI contract */
+@@ -48,7 +48,7 @@ __wasm_setjmp(void *env, size_t label, void *func_invocation_id)
+         jb->label = label;
+ }
+
+-size_t
++uint32_t
+ __wasm_setjmp_test(void *env, void *func_invocation_id)
+ {
+         struct jmp_buf_impl *jb = env;
+@@ -81,3 +81,21 @@ __wasm_longjmp(void *env, int val)
+         arg->val = val;
+         __builtin_wasm_throw(1, arg); /* 1 == C_LONGJMP */
+ }
++
++// The `__builtin_wasm_throw` invocation above will reference this symbol which
++// refers to a WebAssembly tag. The tag can't be defined in C but we can define
++// it with inline assembly, so do so here.
++//
++// Note that the means of defining this symbol changed historically, so this
++// is only done on LLVM 22+ where it's required.
++#if __clang_major__ >= 22
++__asm__(".globl __c_longjmp\n"
++#if defined(__wasm32__)
++        ".tagtype __c_longjmp i32\n"
++#elif defined(__wasm64__)
++        ".tagtype __c_longjmp i64\n"
++#else
++#error "Unsupported Wasm architecture"
++#endif
++        "__c_longjmp:\n");
++#endif
