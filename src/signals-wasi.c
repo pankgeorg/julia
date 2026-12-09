@@ -195,6 +195,12 @@ static uv_signal_t *jl_wasi_signal_handles[JL_MAX_WATCHED_SIGNAL + 1];
 
 int __real_raise(int sig);
 
+JL_NORETURN void __wrap___gmp_divide_by_zero(void);
+JL_NORETURN void __wrap___gmp_divide_by_zero(void)
+{
+    jl_throw(jl_diverror_exception);
+}
+
 int __wrap_raise(int sig)
 {
     if (sig <= 0) {

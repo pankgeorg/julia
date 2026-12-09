@@ -85,6 +85,19 @@ export const unsigned = (v) => {
   return v < 0 ? v + 4294967296 : v;
 };
 
+// A byte string has one code unit per byte, so slash and dot can be tested
+// directly without decoding the components of a path.
+export function byteString(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 4096)
+    s += String.fromCharCode(...bytes.subarray(i, i + 4096));
+  return s;
+}
+export const byteText = (s) => byteString(new TextEncoder().encode(s));
+export const stringBytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+export const environmentBytes = (env) => Array.isArray(env) ? env
+  : Object.entries(env).map(([k, v]) => byteText(`${k}=${v}`));
+
 // Linear memory at either width. Pointer and size arguments of imports are
 // BigInt on wasm64 and Number on wasm32; `size_t` and pointers stored in
 // memory are 8 or 4 bytes. Records are little-endian. Every address taken
@@ -116,12 +129,13 @@ export class Memory {
   setF64(p, v) { this.dv.setFloat64(unsigned(p), v, true); }
   setSize(p, v) { if (this.is64) this.setU64(p, v); else this.setU32(p, v); }
   str(p, n) { return new TextDecoder().decode(this.bytes(p, n)); }
+  path(p, n) { return byteString(this.bytes(p, n)); }
   cstr(p) {
     const u8 = this.u8;
     const b = unsigned(p);
     let e = b;
     while (u8[e] !== 0) e++;
-    return new TextDecoder().decode(u8.subarray(b, e));
+    return byteString(u8.subarray(b, e));
   }
   // An array of {pointer, size} pairs.
   iovecs(p, count) {
@@ -264,7 +278,7 @@ export class Kernel {
   preopen(guest, desc, from = 3) {
     const fd = this.alloc(desc, from);
     this.prestat[fd] = guest;
-    this.preopens.push({ guest, desc, fd });
+    this.preopens.push({ guest: byteText(guest), desc, fd });
     this.preopens.sort((a, b) => b.guest.length - a.guest.length);
     return fd;
   }

@@ -2,3 +2,4 @@
 --wrap=munmap
 --wrap=close
 --wrap=raise
+--wrap=__gmp_divide_by_zero

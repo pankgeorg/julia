@@ -32,7 +32,7 @@
 // while any disposition bit is set (except for SIGPIPE), and for SIGUSR1
 // because Node has its own action for it.
 
-import { E, POLL, KIND, SIG, PipeEnd, Terminated, unsigned, errnoOf } from './kernel.mjs';
+import { E, POLL, KIND, SIG, PipeEnd, Terminated, unsigned, errnoOf, stringBytes, environmentBytes } from './kernel.mjs';
 import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
 
 const OP = {
@@ -109,11 +109,13 @@ function ipv6String(b) {
   return `${hex(w.slice(0, best))}::${hex(w.slice(best + len))}`;
 }
 
-export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd = '/' }) {
+export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
   const k = kernel;
   const S = mem.S;
   const { uid: hostUid, gid: hostGid } = sys.identity();
-  const home = new TextEncoder().encode(env.HOME ?? '/');
+  const byteEnv = environmentBytes(env);
+  const home = stringBytes(byteEnv.find((v) => v.startsWith('HOME='))?.slice(5) ?? '/');
+  const cwd = byteEnv.find((v) => v.startsWith('PWD='))?.slice(4) ?? '/';
   const queue = [];                // events for loop polls, not yet returned
   const watches = new Map();       // fd -> UV__WASI_POLL_* bits
   const leases = new Map();
@@ -160,7 +162,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     const a = { family, port: mem.u16(p + 2), flowinfo: mem.u32(p + 4), scope_id: mem.u32(p + 8) };
     if (family === 'inet') a.address = Array.from(mem.bytes(p + 12, 4)).join('.');
     else if (family === 'inet6') a.address = ipv6String(mem.bytes(p + 12, 16));
-    else if (family === 'local') a.path = mem.str(p + 32, Math.min(mem.u32(p + 28), 112));
+    else if (family === 'local') a.path = mem.path(p + 32, Math.min(mem.u32(p + 28), 112));
     return a;
   };
   const addrBytes = (a) => {
@@ -169,7 +171,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     if (!a || !a.family) return out;
     v.setUint16(0, AF_WIRE[a.family], true);
     if (a.family === 'local') {
-      const path = new TextEncoder().encode(a.path ?? '').subarray(0, 111);
+      const path = stringBytes(a.path ?? '').subarray(0, 111);
       v.setUint32(28, path.length, true);
       out.set(path, 32);
       return out;
@@ -198,7 +200,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     const flags = mem.u32(req + 4);
     if (flags & PATH_EMPTY) return { desc: d };
     follow = follow || (flags & PATH_FOLLOW) !== 0;
-    const path = resolveAt(sys, d, mem.str(mem.size(req + 8), mem.size(req + 8 + S)), follow);
+    const path = resolveAt(sys, d, mem.path(mem.size(req + 8), mem.size(req + 8 + S)), follow);
     return typeof path === 'number' ? path : { path, follow };
   };
   const PATH_HDR = 8 + 2 * S;
@@ -455,7 +457,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       const spec = {
         file: mem.cstr(ptr(0)),
         argv: mem.cstrs(ptr(1), argc),
-        env: (flags & 2) ? mem.cstrs(ptr(3), envc) : Object.entries(env).map(([key, v]) => `${key}=${v}`),
+        env: (flags & 2) ? mem.cstrs(ptr(3), envc) : byteEnv,
         cwd: dir,
         stdio,
         detached: (flags & 1) !== 0, hide: (flags & 4) !== 0, verbatim: (flags & 8) !== 0,
@@ -601,7 +603,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     // A recursive watch is refused below a preopen narrower than "/": the
     // host's recursive watcher follows links out of it.
     [OP.FS_WATCH](req, res, token) {
-      const guest = mem.str(mem.size(req), mem.size(Number(req) + S));
+      const guest = mem.path(mem.size(req), mem.size(Number(req) + S));
       const recursive = (mem.u32(Number(req) + 2 * S) & 1) !== 0;
       const path = resolveGuest(k, sys, guest, true);
       if (typeof path === 'number') return path;
@@ -740,7 +742,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
       const pflags = mem.u32(req + 4);
       if (pflags & PATH_EMPTY) return -E.INVAL;
       const f = mem.u32(req + PATH_HDR), mode = mem.u32(req + PATH_HDR + 4) & 0o7777;
-      const r = openAt(sys, d, mem.str(mem.size(req + 8), mem.size(req + 8 + S)), {
+      const r = openAt(sys, d, mem.path(mem.size(req + 8), mem.size(req + 8 + S)), {
         read: (f & OPEN.READ) !== 0, write: (f & OPEN.WRITE) !== 0,
         creat: (f & OPEN.CREAT) !== 0, excl: (f & OPEN.EXCL) !== 0, trunc: (f & OPEN.TRUNC) !== 0,
         directory: (f & OPEN.DIRECTORY) !== 0, append: (f & OPEN.APPEND) !== 0,
