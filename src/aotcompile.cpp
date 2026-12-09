@@ -60,6 +60,8 @@ using namespace llvm;
 #include "wasm-limits.h"
 #endif
 #if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Object/Wasm.h>
 #endif
 #include "processor.h"
@@ -906,6 +908,77 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
 }
 
+#ifdef _OS_WASI_
+static std::string wasm_image_signature(jl_method_instance_t *mi)
+{
+    alignas(8) ios_t signature;
+    ios_mem(&signature, 0);
+    jl_static_show((JL_STREAM *)&signature, mi->specTypes);
+    std::string result(signature.buf, signature.size);
+    ios_close(&signature);
+    return result;
+}
+
+static bool wasm_image_method_has_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    auto *mi = jl_get_ci_mi(ci);
+    return ci->owner == jl_nothing && jl_is_method(mi->def.method) &&
+        !mi->def.method->is_for_opaque_closure && mi->def.method->source &&
+        mi->def.method->source != jl_nothing;
+}
+
+static bool wasm_image_method_is_interpretable(jl_method_instance_t *mi) JL_CANSAFEPOINT
+{
+    auto *m = mi->def.method;
+    auto *src = jl_is_code_info(m->source) ? (jl_code_info_t*)m->source : jl_uncompress_ir(m, nullptr, m->source);
+    JL_GC_PUSH1(&src);
+    const bool interpretable = !jl_code_requires_compiler(src, 0);
+    JL_GC_POP();
+    return interpretable;
+}
+
+// Leaves codeinst, just emitted, without code if the image emitter asked for
+// one of its functions by name: a reproducible producer gives every function
+// the same name on every run, so the names of an earlier run identify the
+// method. Both of its entry points go, and every requested name they have is
+// taken from `requested`. Its callers in the image reach it through jl_invoke
+// (aot_link_output), and it runs as dispatch finds it without code: from its
+// method's template if that has code, else interpreted. Returns the omission's
+// record, "symbol<TAB>name<TAB>signature".
+static std::string wasm_image_omit(jl_codegen_output_t &out, jl_code_instance_t *codeinst,
+                                   StringSet<> &requested) JL_CANSAFEPOINT
+{
+    auto it = out.ci_funcs.find(codeinst);
+    if (it == out.ci_funcs.end())
+        return {};
+    SmallSetVector<Function*, 2> emitted;
+    for (Function *F : {it->second.invoke, it->second.specptr})
+        if (F)
+            emitted.insert(F);
+    std::string symbol;
+    for (Function *F : emitted) {
+        if (requested.erase(F->getName()) && symbol.empty())
+            symbol = F->getName().str();
+    }
+    if (symbol.empty())
+        return {};
+    if (!wasm_image_method_has_source(codeinst))
+        jl_errorf("cannot leave %s without code: its method has no source", symbol.c_str());
+    auto *mi = jl_get_ci_mi(codeinst);
+    if (!wasm_image_method_is_interpretable(mi))
+        jl_errorf("cannot leave %s without code: its method requires the compiler", symbol.c_str());
+    out.ci_funcs.erase(it);
+    for (Function *F : emitted)
+        F->deleteBody();
+    for (Function *F : emitted)
+        if (!F->use_empty())
+            jl_errorf("cannot leave %s without code: it is referenced", symbol.c_str());
+    for (Function *F : emitted)
+        F->eraseFromParent();
+    return symbol + "\t" + jl_symbol_name(mi->def.method->name) + "\t" + wasm_image_signature(mi);
+}
+#endif
+
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
                                       const jl_cgparams_t *cgparams,
                                       int external_linkage) JL_CANSAFEPOINT
@@ -924,6 +997,27 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
     bool safepoint_on_entry = out.safepoint_on_entry;
     JL_GC_PUSH3(&out.temporary_roots, &method_roots.list, &method_roots.keyset);
+#ifdef _OS_WASI_
+    // The image emitter's request: one symbol per line in OUTPUT.omissions.
+    StringSet<> omission_request;
+    std::string omission_records;
+    SmallPtrSet<jl_code_instance_t*, 4> omitted;
+    if (out.TargetTriple.isOSWASI() && !external_linkage && jl_options.outputunoptbc) {
+        auto path = Twine(jl_options.outputunoptbc) + ".omissions";
+        auto file = MemoryBuffer::getFile(path.str());
+        if (file) {
+            SmallVector<StringRef, 4> lines;
+            (*file)->getBuffer().split(lines, '\n', -1, false);
+            for (StringRef line : lines)
+                omission_request.insert(line.trim());
+        }
+        else if (file.getError() != std::errc::no_such_file_or_directory) {
+            jl_errorf("cannot read %s: %s", path.str().c_str(), file.getError().message().c_str());
+        }
+    }
+    if (!omission_request.empty() && (jl_options.strip_ir || jl_options.trim))
+        jl_error("cannot leave image methods without code when their source is stripped");
+#endif
     size_t i, l;
     for (i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
         // each item in this list is either a CodeInstance followed by a CodeInfo indicating something
@@ -946,10 +1040,24 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                 out.safepoint_on_entry = false; // ensure we don't block ExpandAtomicModifyPass from inlining this code if applicable
             if (out.ci_funcs.contains(codeinst))
                 continue;       // TODO: make this an error
+#ifdef _OS_WASI_
+            if (omitted.contains(codeinst))
+                continue;
+#endif
             if (!(out.params->force_emit_all) && jl_atomic_load_relaxed(&codeinst->invoke) == jl_fptr_const_return_addr)
                 out.ci_funcs[codeinst] = {JL_INVOKE_CONST};
             else
                 jl_emit_codeinst(out, codeinst, src);
+#ifdef _OS_WASI_
+            if (!omission_request.empty()) {
+                JL_GC_PROMISE_ROOTED(codeinst);
+                auto record = wasm_image_omit(out, codeinst, omission_request);
+                if (!record.empty()) {
+                    omission_records += record + "\n";
+                    omitted.insert(codeinst);
+                }
+            }
+#endif
             out.safepoint_on_entry = safepoint_on_entry;
             JL_GC_PROMISE_ROOTED(codeinst);
             record_method_roots(method_roots, jl_get_ci_mi(codeinst));
@@ -964,11 +1072,37 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
         }
     }
 
+#ifdef _OS_WASI_
+    if (!omission_request.empty()) {
+        std::string names;
+        for (auto &entry : omission_request)
+            names += (names.empty() ? "" : ", ") + entry.getKey().str();
+        jl_errorf("cannot leave without code functions that are no entry point of the image's code instances: %s",
+                  names.c_str());
+    }
+    if (!omission_records.empty())
+        out.get_module().addModuleFlag(Module::Error, jl_wasm_image_omissions_flag,
+                                       MDString::get(out.get_context(), omission_records));
+#endif
+#ifdef _OS_WASI_
+    // An omitted code instance is not emitted again for inlining, so the calls
+    // to it are linked to jl_invoke.
+    emit_always_inline(out, [&](jl_code_instance_t *ci) {
+        return omitted.contains(ci) ? nullptr : ci_infos.lookup(ci);
+    });
+#else
     emit_always_inline(out,
                        [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
+#endif
     emit_llvmcall_modules(out);
     // finally, make sure all referenced methods get fixed up, particularly if the user declined to compile them
     aot_link_output(out);
+#ifdef _OS_WASI_
+    for (jl_code_instance_t *ci : omitted)
+        if (out.ci_funcs.contains(ci))
+            jl_errorf("an image method left without code has code: %s",
+                      jl_symbol_name(jl_get_ci_mi(ci)->def.method->name));
+#endif
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots);

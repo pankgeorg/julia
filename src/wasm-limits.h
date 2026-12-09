@@ -64,6 +64,9 @@ const char *jl_wasm_shrink_name(unsigned how);
 bool jl_wasm_shrink_function(llvm::Function &F, unsigned how, uint64_t size, uint64_t limit,
                              llvm::SmallVectorImpl<llvm::Function*> &helpers);
 inline constexpr char jl_wasm_part_md[] = "julia.wasm_part";
+// The module flag of an image member whose producer left methods without
+// code: one line per method, "symbol<TAB>name<TAB>signature".
+inline constexpr char jl_wasm_image_omissions_flag[] = "julia.wasm.image.omissions";
 // The number of WebAssembly values a value of type T lowers to, for a target
 // with or without the simd128 feature.
 uint64_t jl_wasm_lowered_values(llvm::Type *T, bool simd128);
