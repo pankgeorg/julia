@@ -337,8 +337,7 @@ void verifyEngineLimits(const object::WasmObjectFile &object, StringRef name)
         if (locals > JL_WASM_MAX_FUNCTION_LOCALS)
             violation(describeFunction(function), Twine(locals) + " locals (parameters included), more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_LOCALS) + " WebAssembly engines accept");
-        // Size counts the body's encoded length too, which CodeOffset is.
-        uint64_t body = function.Size - function.CodeOffset;
+        uint64_t body = jl_wasm_function_body_size(function);
         if (body > JL_WASM_MAX_FUNCTION_SIZE)
             violation(describeFunction(function), "a body of " + Twine(body) + " bytes, more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_SIZE) + " WebAssembly engines accept");

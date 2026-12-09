@@ -39,7 +39,10 @@ namespace llvm {
 class Function;
 class FunctionType;
 class Type;
+namespace wasm { struct WasmFunction; }
 }
+// The encoded body, including the local declarations and excluding the length field.
+uint64_t jl_wasm_function_body_size(const llvm::wasm::WasmFunction &F);
 // The number of WebAssembly values a value of type T lowers to, for a target
 // with or without the simd128 feature.
 uint64_t jl_wasm_lowered_values(llvm::Type *T, bool simd128);

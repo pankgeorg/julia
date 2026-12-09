@@ -4,6 +4,7 @@
 // within, the limits of wasm-limits.h.
 
 #include "llvm-version.h"
+#include <llvm/BinaryFormat/Wasm.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
@@ -15,6 +16,11 @@
 #include "wasm-limits.h"
 
 using namespace llvm;
+
+uint64_t jl_wasm_function_body_size(const wasm::WasmFunction &F)
+{
+    return F.Size - F.CodeOffset;
+}
 
 // One per scalar and one per 64 bits of a wider integer or float, and one per
 // element of an aggregate. Without SIMD, one per element of a vector, which the
