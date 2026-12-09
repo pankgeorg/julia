@@ -34,6 +34,8 @@ struct CompileStats {
 };
 
 const Entry *lookup(jl_code_instance_t *ci, size_t world) JL_NOTSAFEPOINT;
+// A request is running: from its capability probe until its entry is published or rolled back.
+bool compiler_busy() JL_NOTSAFEPOINT;
 extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
                                         Entry *entry, CompileStats *stats) JL_CANSAFEPOINT;
 
