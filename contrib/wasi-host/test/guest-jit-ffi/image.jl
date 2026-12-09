@@ -23,8 +23,35 @@ function img_apply(@nospecialize(f), x::Int64)
     cf = @cfunction(img_trampoline, Int64, (Int64,))
     return ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), cf, x)
 end
-# A function pointer that no library lists: the image's own @cfunction wrapper.
+# The image's own @cfunction wrapper.
 img_cfunction_pointer() = @cfunction(img_trampoline, Int64, (Int64,))
+# Pointer calls in image code: of its own wrapper, of a pointer it is given, and in loops
+# through one pointer and two alternating ones.
+img_call_own(x::Int64) = ccall(img_cfunction_pointer(), Int64, (Int64,), x)
+img_call_ptr(p::Ptr{Cvoid}, x::Int64) = ccall(p, Int64, (Int64,), x)
+function img_ptr_loop(p::Ptr{Cvoid}, n::Int64)
+    s = Int64(0)
+    i = Int64(1)
+    while i <= n
+        s = ccall(p, Int64, (Int64, Int64), s, i)
+        i += Int64(1)
+    end
+    return s
+end
+function img_ptr_alt_loop(p::Ptr{Cvoid}, q::Ptr{Cvoid}, n::Int64)
+    s = Int64(0)
+    i = Int64(1)
+    while i <= n
+        r = (i & Int64(1)) == Int64(0) ? p : q
+        s = ccall(r, Int64, (Int64, Int64), s, i)
+        i += Int64(1)
+    end
+    return s
+end
+# Named calls of functions the image's producer does not link: checked when the image
+# first finds them in the module it runs in. The second has the wrong type.
+img_tick_drop() = (t = ccall(:jf_tick, Cint, ()); ccall(:jf_tick, Cvoid, ()); ccall(:jf_tick, Cint, ()) - t)
+img_bad_named(x::Int32) = ccall(:jf_add, Int32, (Int32,), x)
 function img_catch(@nospecialize(f), x::Int64)
     try
         return f(x)
@@ -38,7 +65,10 @@ end
 const compile_list = Any[Tuple{typeof(img_add), Int64, Int64}, Tuple{typeof(img_add_loop), Int64},
     Tuple{typeof(img_big), Int64, Int64}, Tuple{typeof(img_trampoline), Int64},
     Tuple{typeof(img_apply), Any, Int64}, Tuple{typeof(img_catch), Any, Int64},
-    Tuple{typeof(img_cfunction_pointer)}]
+    Tuple{typeof(img_cfunction_pointer)}, Tuple{typeof(img_call_own), Int64},
+    Tuple{typeof(img_call_ptr), Ptr{Cvoid}, Int64}, Tuple{typeof(img_ptr_loop), Ptr{Cvoid}, Int64},
+    Tuple{typeof(img_ptr_alt_loop), Ptr{Cvoid}, Ptr{Cvoid}, Int64}, Tuple{typeof(img_tick_drop)},
+    Tuple{typeof(img_bad_named), Int32}]
 function collect_listed(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool,
                         newmodules, mod_array, all::Bool, init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
     mis = Any[]

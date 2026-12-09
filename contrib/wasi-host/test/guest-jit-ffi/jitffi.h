@@ -60,5 +60,12 @@ int64_t jf_frames_left(void);
 uintptr_t jf_stack_pointer(void);
 int64_t jf_suspend(int64_t *p);
 int64_t jf_apply_loop(int64_t (*f)(int64_t), int64_t n);
+// A function of jf_add's type at another address; one with no parameters and a
+// scalar result; and a vector of four float, which wasm without SIMD passes as
+// four f32.
+int64_t jf_add_alt(int64_t a, int64_t b);
+int jf_tick(void);
+typedef float jf_v4 __attribute__((vector_size(16)));
+float jf_v4sum(jf_v4 v);
 
 #endif

@@ -23,6 +23,7 @@ struct Big; a::Int64; b::Int64; c::Int64; d::Float64; end
 struct L128; a::Int64; b::Int128; end
 struct Pad; a::Int8; b::Int64; c::Int8; end
 struct Mpz; alloc::Cint; size::Cint; d::Ptr{Cvoid}; end
+struct V4; v::NTuple{4, VecElement{Float32}}; end
 
 # ---- the cases ----
 # Named calls: the fixture's library, libc, the runtime, the linked providers.
@@ -97,6 +98,26 @@ c_llvm_module(x::Int64) = Core.Intrinsics.llvmcall(("define i64 @entry(i64 %a) a
 # Callbacks: a static @cfunction and a closure.
 cb_sq(x::Int64) = x * x
 c_cfunc(x::Int64) = ccall(:jf_apply, Int64, (Ptr{Cvoid}, Int64), @cfunction(cb_sq, Int64, (Int64,)), x)
+# Calls the image emitter took before the checks and still takes: a zero-argument
+# scalar callee declared Cvoid, by name and through a pointer; a SIMD vector
+# argument; a scalar result through a pointer declared Cvoid; and pointer calls of
+# @cfunction wrappers of run-time code and of the image.
+const ALT_PTR = Base.RefValue{Ptr{Cvoid}}(C_NULL)
+const TICK_PTR = Base.RefValue{Ptr{Cvoid}}(C_NULL)
+function set_ptrs()
+    ADD_PTR[] = cglobal(:jf_add)
+    ALT_PTR[] = cglobal(:jf_add_alt)
+    TICK_PTR[] = cglobal(:jf_tick)
+    return nothing
+end
+c_tick_drop(x::Int64) = (t = ccall(:jf_tick, Cint, ()); ccall(:jf_tick, Cvoid, ()); ccall(:jf_tick, Cint, ()) - t)
+c_tick_drop_ptr(x::Int64) = (p = TICK_PTR[]; t = ccall(p, Cint, ()); ccall(p, Cvoid, ()); ccall(p, Cint, ()) - t)
+c_v4sum(x::Float32) = ccall(:jf_v4sum, Float32, (V4,),
+    V4((VecElement(x), VecElement(x + 1.0f0), VecElement(x + 2.0f0), VecElement(x + 3.0f0))))
+c_ptr_dropped(x::Int64) = ccall(ADD_PTR[], Cvoid, (Int64, Int64), x, x)
+c_rt_cfunc_ptr(x::Int64) = ccall(@cfunction(cb_sq, Int64, (Int64,)), Int64, (Int64,), x)
+rt_cfunction_pointer() = @cfunction(cb_sq, Int64, (Int64,))
+c_img_cfunc_ptr(x::Int64) = (IMG_F[] = cb_sq; ccall(img_cfunction_pointer(), Int64, (Int64,), x))
 c_cfunc_dd(x::Float64) = ccall(:jf_apply_dd, Float64, (Ptr{Cvoid}, Float64, Float64), @cfunction(Core.Intrinsics.add_float, Float64, (Float64, Float64)), x, 1.5)
 c_closure(x::Int64) = begin
     k = x + 1
@@ -155,6 +176,12 @@ const CASES = Any[
     ("@cfunction: static", c_cfunc, (Int64(6),), Int64(37)),
     ("@cfunction: static intrinsic", c_cfunc_dd, (1.0,), 5.0),
     ("@cfunction: closure", c_closure, (Int64(3),), Int64(13)),
+    ("named: zero-argument scalar declared Cvoid", c_tick_drop, (Int64(0),), Int32(2)),
+    ("pointer: zero-argument scalar declared Cvoid", c_tick_drop_ptr, (Int64(0),), Int32(2)),
+    ("pointer: a scalar result declared Cvoid", c_ptr_dropped, (Int64(1),), nothing),
+    ("SIMD vector argument", c_v4sum, (1.0f0,), 10.0f0),
+    ("pointer call of a run-time @cfunction", c_rt_cfunc_ptr, (Int64(7),), Int64(49)),
+    ("pointer call of the image's @cfunction", c_img_cfunc_ptr, (Int64(7),), Int64(49)),
     ("diagnostic: missing symbol", c_missing, (Int64(1),), :error),
     ("diagnostic: signature mismatch", c_mismatch, (Int32(1),), :error),
     ("diagnostic: data called", c_data_call, (Int64(1),), :error),
@@ -168,7 +195,7 @@ end
 # One line per case: the compile status (and symbol), the tier that ran the call, the
 # result, and whether it is the oracle's.
 function survey(first::Int, compile::Bool=true)
-    ADD_PTR[] = cglobal(:jf_add)
+    set_ptrs()
     i = 0
     for case in CASES
         i += 1
@@ -229,7 +256,7 @@ end
 
 # Julia calling C: every case of the survey that is not a diagnostic, compiled and right.
 function calls()
-    ADD_PTR[] = cglobal(:jf_add)
+    set_ptrs()
     for case in CASES
         label, f, args, expected = case
         expected === :error && continue
@@ -239,6 +266,20 @@ function calls()
         r = calls_result(f, args)
         check((expected === nothing ? !(r isa Exception) : same(r, expected)) && jf_failures() == failures,
               "the oracle's result")
+    end
+    Core.println("image code: pointer calls and names its producer did not link")
+    compiled(rt_cfunction_pointer, ())
+    rt_ptr = rt_cfunction_pointer()
+    IMG_F[] = cb_sq
+    for (label, f, args, expected) in Any[
+            ("image code: its own @cfunction through its pointer", img_call_own, (Int64(7),), Int64(49)),
+            ("image code: a run-time @cfunction through its pointer", img_call_ptr, (rt_ptr, Int64(7)), Int64(49)),
+            ("image code: a linked function through its pointer", img_ptr_loop, (ADD_PTR[], Int64(10)), Int64(55)),
+            ("image code: two linked functions alternating", img_ptr_alt_loop, (ADD_PTR[], ALT_PTR[], Int64(10)), Int64(55)),
+            ("image code: a deferred name declared Cvoid drops its result", img_tick_drop, (), Int32(2))]
+        Core.println(label)
+        check(jf_tier(sig(f, args)) == 1, "runs image code")
+        check(same(calls_result(f, args), expected), "the oracle's result")
     end
     Core.println("GC preservation across collections inside the call")
     compiled(c_gc_keep, (Int64(10),))
@@ -492,17 +533,27 @@ function throws()
 end
 
 # ---- diagnostics ----
-struct V4; v::NTuple{4, VecElement{Float32}}; end
 d_missing_lib(x::Int64) = ccall((:jf_add, "libnosuch"), Int64, (Int64, Int64), x, x)
 d_mismatch_lib(x::Int32) = ccall((:jf_add, "libjitffi"), Int32, (Int32,), x)
 d_data_lib(x::Int64) = ccall((:jf_counter, "libjitffi"), Int64, (Int64,), x)
 d_variadic_fixed(x::Int64) = ccall(:jf_vsum, Int64, (Ptr{UInt8}, Int64), "j", x)
 d_fixed_variadic(x::Int64) = @ccall jf_add(x::Int64; x::Int64)::Int64
 d_layout(x::Float32) = ccall(:jf_halve, Float32, (V4,), V4((VecElement(x), VecElement(x), VecElement(x), VecElement(x))))
-const RUNTIME_PTR = Base.RefValue{Ptr{Cvoid}}(C_NULL)
-d_ptr_unknown(x::Int64) = ccall(RUNTIME_PTR[], Int64, (Int64,), x)
+const UNKNOWN_PTR = Base.RefValue{Ptr{Cvoid}}(C_NULL)
+d_ptr_unknown(x::Int64) = ccall(UNKNOWN_PTR[], Int64, (Int64,), x)
 d_ptr_null(x::Int64) = ccall(Ptr{Cvoid}(C_NULL), Int64, (Int64,), x)
-d_ptr_dropped(x::Int64) = ccall(ADD_PTR[], Cvoid, (Int64, Int64), x, x)
+interp_ptr_null(x::Int64) = ccall(Ptr{Cvoid}(C_NULL), Int64, (Int64,), x)
+# llvmcall modules the code generator refuses: an entry with no body, of another arity,
+# of another result type.
+d_llvm_decl(k::Int64) = Core.Intrinsics.llvmcall(("declare i64 @entry(i64)", "entry"), Int64, Tuple{Int64}, k)
+d_llvm_arity(k::Int64) = Core.Intrinsics.llvmcall(("define i64 @entry(i64 %a, i64 %b) {\nret i64 %a\n}", "entry"),
+    Int64, Tuple{Int64}, k)
+d_llvm_rettype(k::Int64) = Core.Intrinsics.llvmcall(("define i32 @entry(i64 %a) {\nret i32 0\n}", "entry"),
+    Int64, Tuple{Int64}, k)
+# One whose function sets target features the run-time compiler's profile does not have.
+d_llvm_features(k::Int64) = Core.Intrinsics.llvmcall((
+    "define i64 @entry(i64 %a) #0 {\nret i64 %a\n}\nattributes #0 = { \"target-features\"=\"+simd128\" }", "entry"),
+    Int64, Tuple{Int64}, k)
 d_dropped(x::Int64) = ccall(:jf_add, Cvoid, (Int64, Int64), x, x)
 
 const DIAGNOSTICS = Any[
@@ -514,16 +565,20 @@ const DIAGNOSTICS = Any[
     ("data called, library given", d_data_lib, (Int64(1),), ("jf_counter", "data, not a function")),
     ("variadic callee called with fixed arguments", d_variadic_fixed, (Int64(1),), ("jf_vsum", "the call has")),
     ("fixed callee called as variadic", d_fixed_variadic, (Int64(1),), ("jf_add",)),
-    ("unsupported layout", d_layout, (1.0f0,), ("jf_halve",)),
+    ("a SIMD vector argument of another type", d_layout, (1.0f0,), ("jf_halve", "wasm type ff", "the call has fffff")),
     ("pointer: wrong type", c_ptr_mismatch, (Int64(1),), ("function pointer", "wasm type jjj", "the call has dd")),
     ("pointer: not a function the module knows", d_ptr_unknown, (Int64(1),), ("function pointer", "cannot be checked")),
     ("pointer: null (Julia's null-pointer check)", d_ptr_null, (Int64(1),), (:undefref,)),
-    ("pointer: a result declared as nothing", d_ptr_dropped, (Int64(1),), ("function pointer", "the call has vjj")),
+    ("image code: a name its producer did not link, of another type", img_bad_named, (Int32(1),),
+     ("jf_add", "wasm type jjj", "the call has ii")),
+    ("llvmcall: an entry with no body", d_llvm_decl, (Int64(1),), ("entry function has no body",)),
+    ("llvmcall: an entry of another arity", d_llvm_arity, (Int64(1),), ("the call passes 1 arguments",)),
+    ("llvmcall: an entry of another result type", d_llvm_rettype, (Int64(1),), ("does not match declared return type",)),
 ]
 
 function diagnostics()
-    ADD_PTR[] = cglobal(:jf_add)
-    RUNTIME_PTR[] = img_cfunction_pointer()
+    set_ptrs()
+    UNKNOWN_PTR[] = cglobal(:jf_counter)
     for (label, f, args, parts) in DIAGNOSTICS
         Core.println(label)
         tt = sig(f, args)
@@ -550,6 +605,15 @@ function diagnostics()
         check(r isa ErrorException && jf_contains(r.msg, part), "an error when the method is defined")
         compiled(c_add, (Int64(1), Int64(2)))
     end
+    Core.println("a null function pointer, interpreted")
+    check(calls_result(interp_ptr_null, (Int64(1),)) isa UndefRefError, "the exception compiled code raises")
+    check(jf_tier(sig(interp_ptr_null, (Int64(1),))) != 2, "interp_ptr_null is interpreted")
+    Core.println("llvmcall: a function with target features the compiler's profile does not have")
+    tt = sig(d_llvm_features, (Int64(1),))
+    check(jf_compile(tt) == STATUS_UNSUPPORTED, "refused before the profile is applied")
+    check(jf_tier(tt) != 2, "left to the interpreter")
+    compiled(c_add, (Int64(1), Int64(2)))
+    check(same(c_add(Int64(40), Int64(2)), Int64(42)), "the next request compiles and runs")
     Core.println("a call of a scalar result declared as nothing drops it")
     compiled(d_dropped, (Int64(1),))
     check(d_dropped(Int64(1)) === nothing, "named callee")
@@ -586,6 +650,20 @@ function rt_ptr_loop(n::Int64)
     end
     return s
 end
+function rt_ptr_alt_loop(n::Int64)
+    s = Int64(0)
+    i = Int64(1)
+    p = ADD_PTR[]
+    q = ALT_PTR[]
+    while i <= n
+        r = (i & Int64(1)) == Int64(0) ? p : q
+        s = ccall(r, Int64, (Int64, Int64), s, i)
+        i += Int64(1)
+    end
+    return s
+end
+m_img_ptr(n::Int64) = img_ptr_loop(ADD_PTR[], n)
+m_img_ptr_alt(n::Int64) = img_ptr_alt_loop(ADD_PTR[], ALT_PTR[], n)
 hrtime() = ccall(:jl_hrtime, UInt64, ())
 function per_call_ns(@nospecialize(f), n::Int64)
     f(Int64(10))
@@ -599,21 +677,26 @@ function per_call_ns(@nospecialize(f), n::Int64)
     return Core.Intrinsics.div_float(Core.Intrinsics.sitofp(Float64, best % Int64), Core.Intrinsics.sitofp(Float64, n))
 end
 function measure()
-    ADD_PTR[] = cglobal(:jf_add)
+    set_ptrs()
     Core.println("a first compile, then rt_add_loop's (stats on the compile line)")
     compiled(c_add, (Int64(1), Int64(2)))
     compiled(rt_add_loop, (Int64(1),))
     compiled(rt_ptr_loop, (Int64(1),))
+    compiled(rt_ptr_alt_loop, (Int64(1),))
     compiled(c_loop_cb, (Int64(1),))
     compiled(cb_sq, (Int64(1),))
     n = Int64(200000)
     check(rt_add_loop(n) == img_add_loop(n) && rt_ptr_loop(n) == img_add_loop(n) &&
+          rt_ptr_alt_loop(n) == img_add_loop(n) && m_img_ptr(n) == img_add_loop(n) && m_img_ptr_alt(n) == img_add_loop(n) &&
           interp_add_loop(Int64(1000)) == rt_add_loop(Int64(1000)), "the loops agree")
     for round in 1:3
         Core.println("ns per call: run-time ", per_call_ns(rt_add_loop, n))
         Core.println("ns per call: image ", per_call_ns(img_add_loop, n))
         Core.println("ns per call: interpreter ", per_call_ns(interp_add_loop, Int64(20000)))
         Core.println("ns per call: run-time, through a pointer ", per_call_ns(rt_ptr_loop, n))
+        Core.println("ns per call: run-time, through two alternating pointers ", per_call_ns(rt_ptr_alt_loop, n))
+        Core.println("ns per call: image, through a pointer ", per_call_ns(m_img_ptr, n))
+        Core.println("ns per call: image, through two alternating pointers ", per_call_ns(m_img_ptr_alt, n))
         Core.println("ns per callback: run-time @cfunction from C ", per_call_ns(c_loop_cb, Int64(20000)))
     end
     check(jf_tier(sig(interp_add_loop, (Int64(1),))) != 2, "interp_add_loop is interpreted")

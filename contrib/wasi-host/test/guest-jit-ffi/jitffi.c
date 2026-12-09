@@ -18,6 +18,10 @@ static void want(int ok)
 }
 
 int64_t jf_add(int64_t a, int64_t b) { return a + b; }
+int64_t jf_add_alt(int64_t a, int64_t b) { return a + b; }
+static int jf_ticks = 0;
+int jf_tick(void) { return ++jf_ticks; }
+float jf_v4sum(jf_v4 v) { return v[0] + v[1] + v[2] + v[3]; }
 double jf_fma(double a, double b, double c) { return a * b + c; }
 float jf_halve(float x) { return x / 2; }
 int32_t jf_i32(int32_t x) { return x * 3; }
