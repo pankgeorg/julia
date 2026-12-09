@@ -1207,28 +1207,29 @@ function buffer_writes(s::LibuvStream, bufsize)
     return s
 end
 
-@static if Sys.KERNEL === :WASI
+@static if Sys.isunix()
     function _flush_atexit_buffer(io::IO)
-        while io isa IOContext
-            io = io.io
+        while io isa Union{IOContext,AbstractPipe}
+            io = (io isa IOContext ? io.io : pipe_writer(io))::IO
         end
-        io isa LibuvStream && io.sendbuf !== nothing || return nothing
+        io isa LibuvStream && hasfield(typeof(io), :sendbuf) || return nothing
         iolock_begin()
-        request = C_NULL
-        local data
         try
-            buf = io.sendbuf
-            if buf !== nothing && bytesavailable(buf) > 0 && isopen(io)
-                data = take!(buf)
-                GC.@preserve data request = uv_write_async(io, pointer(data), UInt(length(data)))
+            handle = io.handle
+            status = io.status
+            if handle != C_NULL && (status == StatusOpen || status == StatusActive ||
+                                   status == StatusEOF || status == StatusPaused)
+                buf = io.sendbuf
+                if buf !== nothing && bytesavailable(buf) > 0
+                    data = buf.data
+                    written = GC.@preserve io data ccall(:jl_uv_write_at_exit, Csize_t,
+                        (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Csize_t),
+                        handle, pointer(data, buf.ptr), bytesavailable(buf), MAX_OS_WRITE)
+                    skip(buf, Int(written))
+                end
             end
-        catch ex
-            ex isa IOError || rethrow()
         finally
-            request == C_NULL && iolock_end()
-        end
-        if request != C_NULL
-            GC.@preserve data uv_write_wait(request)
+            iolock_end()
         end
         return nothing
     end
