@@ -238,11 +238,12 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	terminfo cpufeatures
 ifeq ($(OS),WASI)
 DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) pureblas
-ifeq ($(USE_SYSTEM_WASI_SDK),0)
-DEP_LIBS_STAGED_ALL += wasi-sdk
-endif
 endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
+ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
+DEP_LIBS_STAGED := $(filter-out wasi-sdk,$(DEP_LIBS_STAGED))
+DEP_LIBS_ALL += wasi-sdk
+endif
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
 DEP_LIBS_ALL := $(filter-out lapack,$(DEP_LIBS_ALL))
@@ -338,6 +339,8 @@ include $(SRCDIR)/terminfo.mk
 
 ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
 include $(SRCDIR)/wasi-sdk.mk
+stage: stage-wasi-sdk
+uninstall: uninstall-wasi-sdk
 endif
 
 include $(SRCDIR)/tools/uninstallers.mk
