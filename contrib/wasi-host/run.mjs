@@ -15,6 +15,8 @@
 //   --self-spawn         start only the invoking command (another instance of
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
+//   --reproducible-image use logical clocks and reproducible entropy for image production
+//   --image-sources=FILE hash the newline-separated build inputs listed in FILE
 //   --trace              log each call of that module to standard error
 //
 // Two configurations. Without --dir the module is trusted: it sees the
@@ -83,6 +85,7 @@ import { ExitStatus, SIG } from './kernel.mjs';
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
+import { imageInputKey, seedInputs } from './seed-inputs.mjs';
 
 export { hostModuleName, guestPath, deliverInterrupts, INTERRUPT_GRACE } from './instance.mjs';
 
@@ -101,10 +104,11 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
   preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true, inherited = [], self = null,
-  held = [] }) {
+  held = [], imageKey = null }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const sys = nodeSystem({ self, held });
+  if (imageKey !== null) Object.assign(sys, seedInputs(imageKey, env.SOURCE_DATE_EPOCH));
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
   const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode,
     inherited, is64, sys, trace: log });
@@ -121,7 +125,8 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 }
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
-  + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace] [--] module.wasm [args...]\n';
+  + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace]\n'
+  + '              [--reproducible-image [--image-sources=FILE]] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
 // ending it: {fds, env, ancestors}, the descriptor map, the module's
@@ -187,6 +192,8 @@ async function main(argv) {
   let control = null;
   let controlFd = null;
   let selfOnly = false;
+  let reproducibleSeed = false;
+  let imageSources;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
   const vars = [];
@@ -199,6 +206,8 @@ async function main(argv) {
     else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
     else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
     else if (a === '--self-spawn') selfOnly = true;
+    else if (a === '--reproducible-image') reproducibleSeed = true;
+    else if (a.startsWith('--image-sources=')) imageSources = a.slice('--image-sources='.length);
     else if (a.startsWith('--inherit=')) {
       try {
         controlFd = Number(a.slice('--inherit='.length));
@@ -284,11 +293,15 @@ async function main(argv) {
       arguments: (fd, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
         `--inherit=${fd}`, '--', moduleFile, ...args],
     };
+    const bytes = readFileSync(moduleFile);
+    const args = [command, ...argv.slice(1)];
+    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources) : null;
     instantiated = true;
-    inst = instantiate(readFileSync(moduleFile), {
-      args: [command, ...argv.slice(1)], env, moduleName, trace, preopens, inherited, self,
+    inst = instantiate(bytes, {
+      args, env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
       held: controlFd === null ? [] : [controlFd],
+      imageKey,
     });
     inst.kernel.onTerminate = (signum) => finish(128 + signum, signum);
   } catch (e) {

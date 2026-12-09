@@ -273,12 +273,6 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     return store(events, [ev]);
   };
 
-  // Resolves when something may have changed or `deadline` passed.
-  const until = (deadline) => {
-    if (deadline === FOREVER) return k.until(Infinity);
-    return k.until(Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6)));
-  };
-
   // The events there are now: a loop poll's (token 0) or a synchronous
   // operation's. Loop events are not taken while a loop poll other than
   // the `owner` is blocked.
@@ -307,7 +301,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {}, cwd
     return (async () => {
       try {
         for (;;) {
-          await until(deadline);
+          await k.untilDeadline(deadline === FOREVER ? null : deadline, sys);
           const m = own();
           if (m > 0 || (deadline !== FOREVER && sys.monotonicNs() >= deadline)) return m;
         }

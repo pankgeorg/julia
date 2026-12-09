@@ -364,7 +364,7 @@ export class Kernel {
   }
   // Resolves at the next notify() or after `ms` milliseconds (Infinity: no
   // limit), whichever comes first; neither outlives the promise.
-  until(ms) {
+  until(ms, onTimeout = null) {
     if (this.closed) return new Promise(() => {});
     return new Promise((resolve) => {
       let timer = null;
@@ -375,8 +375,16 @@ export class Kernel {
       };
       done.cancel = () => { if (timer !== null) clearTimeout(timer); };
       this.waiters.add(done);
-      if (ms !== Infinity) timer = setTimeout(done, ms);
+      if (ms !== Infinity) timer = setTimeout(() => {
+        onTimeout?.();
+        done();
+      }, ms);
     });
+  }
+  untilDeadline(deadline, sys) {
+    if (deadline === null) return this.until(Infinity);
+    if (sys.advanceClock) return this.until(0, () => sys.advanceClock(deadline));
+    return this.until(Math.max(0, Math.ceil(Number(deadline - sys.monotonicNs()) / 1e6)));
   }
   // Calls `attempt` until it returns something other than -E.AGAIN, waiting
   // for a change between attempts. Returns the value or a promise of it.
