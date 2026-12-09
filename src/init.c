@@ -68,7 +68,10 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     // by default at address 0. A task whose stack starts at NULL counts as
     // exited, so the lowest 16 bytes are left out of the root task's stack.
     extern char __stack_low[], __stack_high[];
-    *stack_lo = __stack_low + 16;
+    // Where a run-time compiler is linked in, the part of the stack below the root task's
+    // is the compiler's own (wasm-jit.cpp).
+    extern const size_t jl_wasm_compiler_stack_size __attribute__((weak));
+    *stack_lo = __stack_low + 16 + (&jl_wasm_compiler_stack_size ? jl_wasm_compiler_stack_size : 0);
     *stack_hi = __stack_high;
 #else // !_OS_WINDOWS_
     // Only use pthread_*_np functions to get stack address for non-master

@@ -22,7 +22,7 @@ inline constexpr uint32_t SlotBudget = 65536;
 enum class Status : int32_t {
     Ok, Unavailable, BadObject, WrongWidth, ChunkLimit, Relocation,
     Unresolved, Signature, TableFull, Compile, Instantiate, Protocol,
-    OutOfMemory, NoIR, Unsupported, World, Busy
+    OutOfMemory, NoIR, Unsupported, World, Busy, Stack
 };
 
 struct Symbol {
