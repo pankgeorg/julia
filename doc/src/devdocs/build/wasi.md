@@ -405,15 +405,18 @@ Runtime source literals remain in the stripped copy.
 
 The three-run target reuses one compiled runtime and stages the sources
 and candidate outputs in fresh host directories. The third run also adds
-the build directory as a runner preopen.
+the build directory as a caller preopen option.
 
 `WASI_RUNNER` sets the runner command prefix. The recipe appends its
-filesystem mappings with `--image-dir` and passes guest environment options.
-The producer mappings take precedence when translating the host working
-directory to a guest path. A caller's `--dir` may include the build directory
-on the host, but mapping any directory to `/julia` or below it is an error
-during image production. Use `WASI_IMAGE_RUNNER_FLAGS` for additional
-producer options.
+filesystem mappings with `--image-dir`. These mappings define the complete
+set of guest preopens and determine the guest working directory. Guest libc
+allocates memory for the preopen table during startup, and the image
+preserves the identity hashes of objects allocated in that process.
+The runner ignores caller `--dir` entries during image production and
+reports an error if their guest names are `/julia` or below it. Use
+`WASI_IMAGE_RUNNER_FLAGS` for additional producer options, including explicit
+environment entries passed with `--env`. `--host-env` applies to ordinary
+runs only.
 
 `contrib/wasi-host/test/run-checks.sh [--libuv-tests | --spawn-fds | --fs] WORKDIR`
 builds and runs Node host and libuv fixtures for both widths using Bash,

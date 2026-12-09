@@ -8,7 +8,7 @@
 //                        same name); repeatable.
 //   --allow-processes    let the module start host processes and signal
 //                        processes it did not start
-//   --host-env           give the module the host's environment
+//   --host-env           give ordinary runs the host's environment
 //   --env=NAME[=VALUE]   give the module NAME, with VALUE or the host's
 //                        value; repeatable
 //   --argv0=NAME         the module's argv[0] (default: module.wasm)
@@ -16,8 +16,8 @@
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --reproducible-image use logical clocks and reproducible entropy for image production
-//   --image-dir=HOST::GUEST  producer preopen with priority over --dir;
-//                        the first reserves its guest subtree for these mounts
+//   --image-dir=HOST::GUEST  set the producer's preopens; the first reserves
+//                        its guest subtree for these mounts
 //   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
 //   --image-sources=FILE hash the newline-separated guest paths listed in FILE
 //   --trace              log each call of that module to standard error
@@ -208,7 +208,7 @@ async function main(argv) {
   let imageSources;
   let signalExitGrace = SIGNAL_EXIT_GRACE;
   let allowProcesses = false, hostEnv = false;
-  const preopens = [];
+  const callerPreopens = [];
   const imagePreopens = [];
   const vars = [];
   while (argv.length > 0 && argv[0].startsWith('--')) {
@@ -263,13 +263,18 @@ async function main(argv) {
       const childPath = host.equals(Buffer.from(text)) ? text :
         dir.startsWith('/') ? dir : `${process.cwd()}/${dir}`;
       if (imageDir) imagePreopens.push({ host, guest: posix.resolve(guest), childPath, option: a });
-      else preopens.push({ host, guest, childPath, option: a });
+      else callerPreopens.push({ host, guest, childPath, option: a });
     } else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
   if (!file) { process.stderr.write(USAGE); return 2; }
-  if (imagePreopens.length > 0) {
+  const managedImage = imagePreopens.length > 0;
+  if (managedImage) {
+    if (control !== null) {
+      process.stderr.write('host: --image-dir cannot be used with inherited descriptors\n');
+      return 2;
+    }
     const root = imagePreopens[0].guest;
     const inImage = (guest) => root === '/' || guest === root || guest.startsWith(root + '/');
     const seen = new Set([root]);
@@ -280,17 +285,18 @@ async function main(argv) {
       }
       seen.add(guest);
     }
-    for (const { guest, option } of preopens) {
+    for (const { guest, option } of callerPreopens) {
       if (inImage(posix.resolve(guest))) {
         process.stderr.write(`host: ${option} conflicts with the reserved image root ${root}\n`);
         return 2;
       }
     }
-    preopens.unshift(...imagePreopens);
   }
+  // The image preopens define the producer's entire guest filesystem.
+  const preopens = managedImage ? imagePreopens : callerPreopens;
   const trusted = preopens.length === 0;
   if (trusted) preopens.push({ host: Buffer.from('/'), guest: '/' });
-  const env = trusted || hostEnv ? { ...process.env } : {};
+  const env = trusted || (hostEnv && !managedImage) ? { ...process.env } : {};
   for (const v of vars) {
     const i = v.indexOf('=');
     if (i > 0) env[v.slice(0, i)] = v.slice(i + 1);
