@@ -18,7 +18,7 @@ fixture_uv_host := $(fixture_uv)/src/unix/wasi-host.h
 fixture_host_module := $(shell sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' $(JULIAHOME)/src/wasm-host.h)
 fixture_uv_flags := -I$(dir $(fixture_uv_host)) -DUV_WASI_HOST_MODULE=\"$(fixture_host_module)\"
 fixture_cflags := $(LOADER_CFLAGS) $(CFLAGS) $(JL_CFLAGS) -O2
-fixture_julia_flags := -Wno-nullability-completeness -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_LIBRARY_STATIC -DJL_DISABLE_LIBUNWIND
+fixture_julia_flags := -Wno-nullability-completeness -DJL_LIBRARY_STATIC -DJL_DISABLE_LIBUNWIND
 fixture_inputs := $(build_includedir)/uv.h
 fixture_libuv := $(call wasi_archives,uv)
 
@@ -56,9 +56,11 @@ wasm-fixture-libuv-source:
 	@printf '%s\n' "$(fixture_uv)"
 $(fixture_goals): wasm-fixture-%: $(fixture_dir)/%.wasm
 
+fixture_config_vars := ARCH JULIACODEGEN CC CXX fixture_cflags fixture_jit_cxxflags WASI_FIXTURE_SOURCE \
+	WASI_BASELINE_HEADERS WASI_LLVM_INCDIR wasi_command_flags wasi_emulated_flags
 $(fixture_dir)/config: wasm-link-config-force
 	@mkdir -p "$(@D)"
-	@printf '%s\n' $(foreach v,ARCH CC CXX fixture_cflags fixture_jit_cxxflags WASI_FIXTURE_SOURCE WASI_BASELINE_HEADERS WASI_LLVM_INCDIR wasi_command_flags wasi_emulated_flags,$(call shell_escape,$($v))) > "$@.tmp"
+	@printf '%s\n' $(foreach v,$(fixture_config_vars),$(call shell_escape,$($v))) > "$@.tmp"
 	@cmp -s "$@.tmp" "$@" && rm -f "$@.tmp" || mv "$@.tmp" "$@"
 
 fixture_mains := $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_names)))
@@ -72,19 +74,19 @@ $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_io) $(fixture_mapping) 
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_uv_mains))): $(fixture_uv_host) $(JULIAHOME)/src/wasm-host.h
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_uv_mains))): fixture_flags = $(fixture_uv_flags)
 $(fixture_dir)/obj/t7-two.o: fixture_flags := -DSECOND_MODULE='"third_host"'
-$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core)): fixture_flags := $(fixture_julia_flags) -DJL_NO_LLVM
-$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags = $(fixture_julia_flags) $(if $(wasi_codegen),,-DJL_NO_LLVM)
+$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core)): fixture_flags := $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_NO_LLVM
+$(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags = $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL $(if $(wasi_codegen),,-DJL_NO_LLVM)
 $(fixture_dir)/obj/jit-methods.o: fixture_flags += -DCHECK_RUNTIME_CODEGEN
-$(fixture_dir)/obj/jit-baseline.o: fixture_cflags := -I$(WASI_BASELINE_HEADERS) $(fixture_cflags)
+$(fixture_dir)/obj/jit-baseline.o: fixture_cflags := $(addprefix -I,$(WASI_BASELINE_HEADERS)) $(fixture_cflags)
 
 fixture_jit_cxxflags := $(JCPPFLAGS) $(JCXXFLAGS) $(CXXFLAGS) $(JL_CXXFLAGS) \
 	$(addprefix -I,$(BUILDROOT)/src $(wasi_src) $(wasi_src)/support $(wasi_src)/flisp $(build_includedir) $(WASI_LLVM_INCDIR)) \
-	$(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_CODEGEN -DJL_NO_JIT -std=c++17 -O2
+	$(fixture_julia_flags) -Wno-return-type-c-linkage -DJL_LIBRARY_EXPORTS_CODEGEN -DJL_NO_JIT -std=c++17 -O2
 $(fixture_dir)/obj/methods.o: $(fixture_src)/guest-jit-link/methods.cpp
 $(fixture_dir)/obj/worlds.o: $(fixture_src)/guest-jit-worlds/worlds.cpp
 $(addprefix $(fixture_dir)/obj/,methods.o worlds.o): $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
 	@mkdir -p "$(@D)"
-	@$(call PRINT_CC,$(CXX) $(filter-out -DJL_LIBRARY_EXPORTS_INTERNAL,$(fixture_jit_cxxflags)) -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
+	@$(call PRINT_CC,$(CXX) $(fixture_jit_cxxflags) -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
 
 fixture_control := $(fixture_src)/guest-jit-link
 fixture_control_dir := $(fixture_dir)/control
@@ -145,7 +147,7 @@ $(fixture_dir)/obj/test-%.result: $(fixture_uv)/test/test-%.c $(fixture_dir)/con
 		: > "$@"; \
 	else \
 		rm -f "$(@:.result=.o)"; \
-		sed -n 's/.*error: /$*: compile: /p' "$@.tmp" | head -n 1 > "$@"; \
+		sed -n 's/.*error: /test-$*: compile: /p' "$@.tmp" | head -n 1 > "$@"; \
 	fi
 	@rm -f "$@.tmp"
 $(fixture_dir)/libuv-test-objects: wasm-link-config-force
