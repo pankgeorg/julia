@@ -111,7 +111,8 @@ constexpr size_t MemoryHeadroom = 8 * 1024 * 1024;
 // unwound, and a request that could fail in it is refused before it starts.
 [[noreturn]] void out_of_memory(const char *prefix, const char *reason)
 {
-    jl_safe_printf("fatal: %s: out of memory during WASI runtime compilation\n%s\n", prefix, reason);
+    const char *work = jl_wasm_allocation_failure_fatal ? jl_wasm_allocation_failure_fatal : "WASI runtime compilation";
+    jl_safe_printf("fatal: %s: out of memory during %s\n%s\n", prefix, work, reason);
     abort();
 }
 
