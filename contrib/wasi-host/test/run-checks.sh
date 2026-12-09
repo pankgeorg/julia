@@ -104,7 +104,7 @@ for W in 32 64; do
   fi
   if [ "$SPAWN_FDS_ONLY" = 1 ]; then continue; fi
   for t in t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-paths t11-teardown \
-           t12-interrupt t13-exepath t14-suspend t15-sockets; do
+           t12-interrupt t13-exepath t14-suspend t15-sockets t17-signals t18-output; do
     $CC --target=wasm$W-wasip1 $CFLAGS -I"$LIBUV_SRC/include" "${HOSTINC[@]}" "$HERE/$t.c" \
       -o "$WORK/$t-$W.wasm" "$lib" $LDFLAGS -Wl,--export=__stack_pointer $LIBS || failed+=("build $t-$W")
   done
@@ -201,6 +201,13 @@ for W in 32 64; do
   check "wasm$W t14-suspend: waiting imports from both kinds of entry" \
     oks 20 bash -c "timeout 60 '$NODE' '$HERE/suspend-driver.mjs' '$HERE/..' '$WORK/t14-suspend-$W.wasm' fifo 0<> fifo"
   check "wasm$W t15-sockets" oks 8 "$NODE" "$HOST" "$WORK/t15-sockets-$W.wasm"
+  check "wasm$W t17-signals" oks 21 timeout 240 "$NODE" "$HOST" "$WORK/t17-signals-$W.wasm"
+  check "wasm$W t17-signals, confined" oks 2 \
+    timeout 30 "$NODE" "$HOST" --dir="$WORK/cwd$W::/work" "$WORK/t17-signals-$W.wasm" policy
+  check "wasm$W t18-output" oks 9 timeout 300 "$NODE" "$HOST" "$WORK/t18-output-$W.wasm"
+  check "wasm$W t17-signals: the module's stdout read by head -n 1" timeout 30 bash -c \
+    "'$NODE' '$HOST' '$WORK/t17-signals-$W.wasm' spam | head -n 1 > out.txt; s=\"\${PIPESTATUS[*]}\";
+     cat out.txt; echo \"status \$s\"; [ \"\$s\" = '141 0' ] && [ \"\$(cat out.txt)\" = y ]"
   if [ $LIBUV_TESTS = 1 ]; then
     check "wasm$W libuv's own tests" "$HERE/libuv-tests.sh" $W "$LIBUV_SRC" "$lib" "$WORK/libuv-tests-$W"
   fi
