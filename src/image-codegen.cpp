@@ -11,6 +11,8 @@
 #include <array>
 #include <cstdlib>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSet.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -337,8 +339,7 @@ void verifyEngineLimits(const object::WasmObjectFile &object, StringRef name)
         if (locals > JL_WASM_MAX_FUNCTION_LOCALS)
             violation(describeFunction(function), Twine(locals) + " locals (parameters included), more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_LOCALS) + " WebAssembly engines accept");
-        // Size counts the body's encoded length too, which CodeOffset is.
-        uint64_t body = function.Size - function.CodeOffset;
+        uint64_t body = jl_wasm_function_body_size(function);
         if (body > JL_WASM_MAX_FUNCTION_SIZE)
             violation(describeFunction(function), "a body of " + Twine(body) + " bytes, more than the " +
                       Twine(JL_WASM_MAX_FUNCTION_SIZE) + " WebAssembly engines accept");
@@ -672,9 +673,72 @@ SmallVector<char, 0> emitHeapMember(MemoryBufferRef sysimg, StringRef heap, uint
     return std::move(check(emitImageMember(M, machine, optlevel, false, true, false)).obj);
 }
 
+struct BodyPolicy {
+    unsigned alternatives = (1u << JL_WASM_SHRINK_COUNT) - 1;
+    uint64_t limit = JL_WASM_MAX_FUNCTION_SIZE;
+    StringRef report;
+    StringRef omissions;
+};
+
+json::Object bodyRecord(StringRef member, const WasmBodyRecord &record, uint64_t limit)
+{
+    json::Array tried;
+    for (const auto &how : record.tried)
+        tried.push_back(how);
+    json::Object entry{{"member", member}, {"symbol", record.symbol}, {"size", record.size},
+                       {"final_size", record.final_size}, {"limit", limit}, {"locals", record.locals},
+                       {"tried", std::move(tried)}, {"helpers", record.helpers}};
+    if (record.helpers)
+        entry["largest_helper"] = record.largest_helper;
+    return entry;
+}
+
+void logBody(StringRef what, const json::Object &entry)
+{
+    errs() << "julia-image: oversized body " << what << ": " << json::Value(json::Object(entry)) << '\n';
+}
+
+// The approved omissions: the entries of an earlier run's report, which the
+// producer was asked to leave without code.
+json::Array loadOmissions(StringRef file)
+{
+    if (file.empty())
+        return {};
+    auto bytes = check(errorOrToExpected(MemoryBuffer::getFile(file)));
+    auto data = check(json::parse(bytes->getBuffer()));
+    auto *entries = data.getAsArray();
+    require(entries && !entries->empty(), "expected a nonempty image omission report");
+    StringSet<> symbols;
+    for (const auto &entry : *entries) {
+        const auto *fields = entry.getAsObject();
+        auto symbol = fields ? fields->getString("symbol") : std::nullopt;
+        require(symbol && symbols.insert(*symbol).second, "image omission report: expected distinct symbols");
+    }
+    return std::move(*entries);
+}
+
+// The producer's record of a member's omissions, by symbol: name and signature.
+StringMap<std::pair<std::string, std::string>> producerOmissions(const Module &M, StringRef name)
+{
+    StringMap<std::pair<std::string, std::string>> result;
+    auto *flag = dyn_cast_or_null<MDString>(M.getModuleFlag(jl_wasm_image_omissions_flag));
+    if (!flag)
+        return result;
+    SmallVector<StringRef, 4> lines;
+    flag->getString().split(lines, '\n', -1, false);
+    for (StringRef line : lines) {
+        SmallVector<StringRef, 3> fields;
+        line.split(fields, '\t', 2);
+        require(fields.size() == 3 && result.try_emplace(fields[0], fields[1].str(), fields[2].str()).second,
+                name + ": malformed producer omission record");
+    }
+    return result;
+}
+
 void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsigned optlevel,
                  unsigned debuglevel, StringRef input, StringRef directory,
-                 StringRef layoutFile, StringRef heapFile, bool bitcode, bool object, bool assembly)
+                 StringRef layoutFile, StringRef heapFile, bool bitcode, bool object, bool assembly,
+                 const BodyPolicy &bodyPolicy)
 {
     const bool wasm = triple.isWasm();
     const Triple host(sys::getProcessTriple());
@@ -687,6 +751,10 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                                               "--runtime-layout is only supported for WASI emission");
     require(wasm == !heapFile.empty(), wasm ? "WASI emission requires --heap FILE" :
                                             "--heap is only supported for WASI emission");
+    require((bodyPolicy.report.empty() && bodyPolicy.omissions.empty()) || (wasm && object),
+            "image body reports and omissions require WASI object emission");
+    auto omissions = loadOmissions(bodyPolicy.omissions);
+    StringMap<std::pair<std::string, std::string>> omitted;
     uint64_t fingerprint = wasm ? readFingerprint(layoutFile) : 0;
     if (wasm) {
         SmallVector<StringRef, 16> flags;
@@ -754,6 +822,9 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                     name + ": target profile disagrees with requested CPU or features");
             applyJuliaWasmTargetProfile(*module, profile);
             checkInputBinding(*module, name);
+            for (auto &entry : producerOmissions(*module, name))
+                require(omitted.try_emplace(entry.getKey(), entry.getValue()).second,
+                        name + ": producer omitted " + entry.getKey() + " twice");
             checksums.push_back(heapChecksum(*module, name));
             if (index == inputs.size() - 1) {
                 auto *heap = dyn_cast_or_null<ConstantInt>(initializer(*module, "jl_system_image_checksum"));
@@ -787,7 +858,7 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
     check(errorCodeToError(sys::fs::createUniqueDirectory(Twine(destination) + ".tmp", stagingDirectory)));
 
     json::Value manifestHeader = nullptr;
-    json::Array manifestMembers;
+    json::Array manifestMembers, sizeRetries, pendingOmissions;
     if (wasm) {
         manifestHeader = json::Object{
             {"version", manifestVersion}, {"triple", triple.str()},
@@ -800,21 +871,54 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                 {"debug_level", debuglevel}, {"relocation_model", "static"},
                 {"code_model", "small"}, {"exception_handling", "standard"}, {"sjlj", true}}}};
     }
+    // Every method the producer left without code is one the emitter asked for.
+    require(omitted.size() == omissions.size(), "the producer's omissions disagree with the image omission report");
+    for (auto &entry : omissions) {
+        auto &fields = *entry.getAsObject();
+        auto it = omitted.find(*fields.getString("symbol"));
+        require(it != omitted.end(), "the producer did not omit " + *fields.getString("symbol"));
+        fields["name"] = it->second.first;
+        fields["signature"] = it->second.second;
+        fields["action"] = "interpreted";
+        logBody("left without code", fields);
+    }
+    if (!omissions.empty())
+        (*manifestHeader.getAsObject())["omitted_methods"] = std::move(omissions);
     for (auto [index, buffer] : llvm::enumerate(inputs)) {
         auto stem = memberStem(index, inputs.size());
         currentMember = buffer.getBufferIdentifier();
         LLVMContext context;
         configureContext(context);
-        auto module = check(parseBitcodeFile(buffer, context));
         std::string binding;
+        if (wasm)
+            binding = memberBinding(manifestHeader, index, count);
+        auto module = check(parseBitcodeFile(buffer, context));
         if (wasm) {
             applyJuliaWasmTargetProfile(*module, getJuliaWasmTargetProfile(*module));
-            binding = memberBinding(manifestHeader, index, count);
             addBindingSection(*module, binding);
             addMemberRegistration(*module, index, count, checksums[index], digest);
         }
-
-        auto outputs = check(emitImageMember(*module, *machine, optlevel, bitcode, object, assembly));
+        WasmBodyLimit bodies;
+        bodies.alternatives = bodyPolicy.alternatives;
+        bodies.limit = bodyPolicy.limit;
+        auto outputs = check(wasm ? emitImageMember(*module, *machine, optlevel, bitcode, object, assembly, bodies)
+                                  : emitImageMember(*module, *machine, optlevel, bitcode, object, assembly));
+        bool fits = true;
+        for (const auto &record : bodies.records) {
+            auto entry = bodyRecord(currentMember, record, bodies.limit);
+            if (record.fits(bodies.limit)) {
+                logBody("brought within the limit", entry);
+                sizeRetries.push_back(std::move(entry));
+            }
+            else {
+                logBody("still over the limit", entry);
+                pendingOmissions.push_back(std::move(entry));
+                fits = false;
+            }
+        }
+        // The producer is asked to leave the remaining methods without code.
+        if (!fits && !bodyPolicy.report.empty())
+            continue;
         if (bitcode) {
             auto [role, shard] = StringRef(stem).split('#');
             writeOutput(stagingDirectory, (role + "_opt" + (shard.empty() ? Twine() : "#" + Twine(shard)) + ".bc").str(),
@@ -835,6 +939,13 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
             writeOutput(stagingDirectory, filename, bytes);
         }
     }
+    if (!pendingOmissions.empty() && !bodyPolicy.report.empty()) {
+        std::string contents = formatv("{0:2}\n", json::Value(std::move(pendingOmissions))).str();
+        auto report = check(FileOutputBuffer::create(bodyPolicy.report, contents.size()));
+        llvm::copy(contents, report->getBufferStart());
+        check(report->commit());
+        std::exit(3);
+    }
     if (wasm && object) {
         size_t index = count - 1;
         StringRef bytes = heap->getBuffer();
@@ -853,8 +964,10 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
                                                {"heap_size", member.size}, {"heap_sha256", member.sha256},
                                                {"heap_alignment", member.alignment}});
         writeOutput(stagingDirectory, filename, objBytes);
-        json::Value manifest = json::Object{{"header", std::move(manifestHeader)}, {"members", std::move(manifestMembers)}};
-        writeOutput(stagingDirectory, manifestName, formatv("{0:2}\n", manifest).str());
+        json::Object manifest{{"header", std::move(manifestHeader)}, {"members", std::move(manifestMembers)}};
+        if (!sizeRetries.empty())
+            manifest["size_retries"] = std::move(sizeRetries);
+        writeOutput(stagingDirectory, manifestName, formatv("{0:2}\n", json::Value(std::move(manifest))).str());
     }
     check(errorCodeToError(sys::fs::rename(stagingDirectory, destination)));
     stagingDirectory.clear();
@@ -888,12 +1001,41 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
     }
     if (argc >= 10 && StringRef(argv[1]) == "emit") {
         StringRef layoutFile, heapFile;
+        BodyPolicy bodyPolicy;
         for (;;) {
             StringRef option(argv[2]);
-            if (option != "--runtime-layout" && option != "--heap")
+            if (option.consume_front("--oversize-alternatives=")) {
+                bodyPolicy.alternatives = 0;
+                SmallVector<StringRef, 4> names;
+                option.split(names, ',', -1, false);
+                for (StringRef name : names) {
+                    unsigned how = 0;
+                    while (how < JL_WASM_SHRINK_COUNT && name != jl_wasm_shrink_name(how))
+                        how++;
+                    require(how < JL_WASM_SHRINK_COUNT, "unknown oversize alternative: " + name);
+                    bodyPolicy.alternatives |= 1u << how;
+                }
+                ++argv;
+                --argc;
+                continue;
+            }
+            // A lower size to aim for than the engines', to test the alternatives on small functions.
+            if (option.consume_front("--oversize-limit=")) {
+                require(!option.getAsInteger(10, bodyPolicy.limit) && bodyPolicy.limit > 0 &&
+                        bodyPolicy.limit <= JL_WASM_MAX_FUNCTION_SIZE,
+                        "--oversize-limit takes a byte count of at most " + Twine(JL_WASM_MAX_FUNCTION_SIZE));
+                ++argv;
+                --argc;
+                continue;
+            }
+            StringRef *file = StringSwitch<StringRef *>(option)
+                .Case("--runtime-layout", &layoutFile).Case("--heap", &heapFile)
+                .Case("--oversize-report", &bodyPolicy.report).Case("--oversize-omissions", &bodyPolicy.omissions)
+                .Default(nullptr);
+            if (!file)
                 break;
             require(argc >= 12, "expected " + option + " FILE followed by emission arguments");
-            (option == "--heap" ? heapFile : layoutFile) = argv[3];
+            *file = argv[3];
             argv += 2;
             argc -= 2;
         }
@@ -916,10 +1058,12 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_image_main(int argc, char **argv)
                 require(false, "unknown output kind: " + kind);
         }
         emitArchive(triple, cpu, features == "-" ? StringRef() : features, optlevel, debuglevel,
-                    argv[7], argv[8], layoutFile, heapFile, bitcode, object, assembly);
+                    argv[7], argv[8], layoutFile, heapFile, bitcode, object, assembly, bodyPolicy);
         return 0;
     }
-    errs() << "usage: julia-image emit [--runtime-layout FILE --heap FILE] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
+    errs() << "usage: julia-image emit [--runtime-layout FILE --heap FILE] [--oversize-alternatives=minsize,outline,split]\n"
+              "                        [--oversize-limit=BYTES]\n"
+              "                        [--oversize-report FILE] [--oversize-omissions FILE] TRIPLE CPU FEATURES OPT DEBUG INPUT.a OUTPUT-DIR "
               "{object|bitcode|assembly}...\n"
               "       julia-image verify OUTPUT-DIR/manifest.json [ARCH RUNTIME-LAYOUT]\n"
               "       julia-image limits WASM-FILE...\n";
