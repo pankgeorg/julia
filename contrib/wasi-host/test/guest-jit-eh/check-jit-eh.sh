@@ -10,6 +10,6 @@ fi
 width=$1
 shift
 modes=("$@")
-if [[ ${#modes[@]} == 0 ]]; then modes=(eh eh-interrupt eh-compiler); fi
+if [[ ${#modes[@]} == 0 ]]; then modes=(eh eh-interrupt eh-compiler eh-stack-deep); fi
 here=$(cd "$(dirname "$0")" && pwd)
 exec "$here/../guest-jit-worlds/check-jit-worlds.sh" "$width" "${modes[@]}"
