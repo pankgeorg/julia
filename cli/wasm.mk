@@ -113,8 +113,8 @@ wasi_rules := $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc \
 wasi_functions := $(addprefix $(wasi_work)/,$(addsuffix .functions,$(wasi_libraries)))
 wasi_wanted := $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_libraries)))
 wasi_referenced_data := $(addprefix $(wasi_work)/,$(addsuffix .data,libc $(wasi_c_packages)))
-wasi_public_data_libc := environ
-wasi_public_data_gmp := __gmp_bits_per_limb __gmp_errno __gmp_version
+# Keep the public data entries that have no literal Julia lookup.
+wasi_public_data_gmp := __gmp_errno
 wasi_public_data_dSFMT := dsfmt_global_data dsfmt_global_mexp
 wasi_public_data_utf8proc := utf8proc_utf8class
 $(wasi_work)/julia.functions $(wasi_work)/julia.data: $(wasi_runtime) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
@@ -142,8 +142,7 @@ $(wasi_work)/roots.sources: wasm-link-config-force $(wildcard $(WASI_FFI_SOURCE_
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 # Julia source edits only reach the link when they change its generated FFI inputs.
 $(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
-	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources \
-		$(addprefix --public-data=,$(wasi_public_data_libc)) > $@.tmp
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) $(wasi_ffi) $(wasi_rules)
@@ -158,13 +157,8 @@ wasi_root_decl := $(wasi_libc_root_decl) $(addprefix $(wasi_work)/, \
 $(wasi_work)/mpfr-api.decl: $(wasi_work)/mpfr.decl $(wasi_rules)
 	awk '$$1 !~ /^mpfr_.*_ld(_|$$)/' $< > $@
 wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
-# These entry points must survive even when the link scans a stage-local source list.
-wasi_required_roots := jl_cpufeatures_nbytes jl_cpufeatures_host jl_cpufeatures_cross_nbytes \
-	jl_cpufeatures_cross_lookup jl_cpufeatures_cross_num_features jl_cpufeatures_cross_feature_name \
-	jl_cpufeatures_cross_feature_bit gethostname dsfmt_get_min_array_size $(wasi_public_data_libc)
-$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_numeric_sources) $(wasi_work)/roots.sources $(wasi_ffi)
-	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) --sources $(wasi_work)/roots.sources \
-		$(addprefix --require-symbol=,$(wasi_required_roots)) \
+$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_referenced_data) $(wasi_root_decl) $(wasi_julia_sources) $(wasi_numeric_sources) $(wasi_work)/roots.sources $(wasi_ffi)
+	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) $(wasi_referenced_data) --sources $(wasi_work)/roots.sources \
 		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(wasi_numeric_sources) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \

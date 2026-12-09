@@ -65,9 +65,41 @@ let name = Vector{UInt8}(undef, 256)
 end
 Core.println("image FFI: environ and weak gethostname")
 
-let minsize = linked_function("libdSFMT", "dsfmt_get_min_array_size"),
-    id = linked_function("libdSFMT", "dsfmt_get_idstring")
-    @assert ccall(minsize, Cint, ()) == 382
+let lib = "libdSFMT"
+    minsize = linked_function(lib, "dsfmt_get_min_array_size")
+    id = linked_function(lib, "dsfmt_get_idstring")
+    init = linked_function(lib, "dsfmt_init_gen_rand")
+    init_array = linked_function(lib, "dsfmt_init_by_array")
+    init_global = linked_function(lib, "dsfmt_gv_init_by_array")
+    close_open = linked_function(lib, "dsfmt_fill_array_close_open")
+    close1_open2 = linked_function(lib, "dsfmt_fill_array_close1_open2")
+    copy = linked_function("libc", "memcpy")
+    n = Int(ccall(minsize, Cint, ()))
+    @assert n == 382
     @assert ccall(id, Ptr{UInt8}, ()) != C_NULL
+    state_bytes = (n + 2) * sizeof(UInt64) + 2 * sizeof(Int32)
+    sample_offset = (state_bytes + 15) & -16
+    storage = ccall(:malloc, Ptr{Cvoid}, (Csize_t,), 15 + sample_offset + n * sizeof(Float64))
+    @assert storage != C_NULL
+    try
+        state = Ptr{Cvoid}((UInt(storage) + UInt(15)) & ~UInt(15))
+        sample = Ptr{Float64}(UInt(state) + UInt(sample_offset))
+        seed = UInt32[123, 456]
+        key = Ptr{UInt32}(sample)
+        @assert ccall(copy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), key, seed, 2 * sizeof(UInt32)) == key
+        ccall(init_global, Cvoid, (Ptr{UInt32}, Cint), key, 2)
+        ccall(init_array, Cvoid, (Ptr{Cvoid}, Ptr{UInt32}, Cint), state, key, 2)
+        ccall(close_open, Cvoid, (Ptr{Cvoid}, Ptr{Float64}, Int), state, sample, n)
+        for i in 1:n
+            @assert 0.0 <= unsafe_load(sample, i) < 1.0
+        end
+        ccall(init, Cvoid, (Ptr{Cvoid}, UInt32), state, seed[1])
+        ccall(close1_open2, Cvoid, (Ptr{Cvoid}, Ptr{Float64}, Int), state, sample, n)
+        for i in 1:n
+            @assert 1.0 <= unsafe_load(sample, i) < 2.0
+        end
+    finally
+        ccall(:free, Cvoid, (Ptr{Cvoid},), storage)
+    end
 end
 Core.println("image FFI: dSFMT (", 8 * sizeof(Ptr{Cvoid}), "-bit pointers)")

@@ -12,6 +12,11 @@ import sys
 C_TYPES = {'v': 'void', 'i': 'int32_t', 'j': 'int64_t', 'f': 'float', 'd': 'double'}
 WASM_TYPES = {0x7f: 'i', 0x7e: 'j', 0x7d: 'f', 0x7c: 'd'}
 VARIADIC_SECTION = b'julia.ccall.variadic'
+LITERAL_SYMBOL = r'(?::([A-Za-z_][A-Za-z_0-9]*)|"([A-Za-z_][A-Za-z_0-9]*)")'
+LITERAL_LOOKUP = re.compile(
+    r'\bcglobal\s*\(\s*\(?\s*' + LITERAL_SYMBOL + r'\s*[,)]'
+    r'|\bdlsym(?:_e)?\s*\(\s*(?:[^(),;"\n]|"[^"\n]*"|\([^()]*\))+?,\s*'
+    + LITERAL_SYMBOL + r'\s*[,;)]')
 
 
 class Section:
@@ -172,14 +177,20 @@ def write_symbols(args):
     print(*sorted(symbols), sep='\n')
 
 
+def literal_lookups(source):
+    return {name for match in LITERAL_LOOKUP.findall(source) for name in match if name}
+
+
+def julia_sources(inventory):
+    for path in Path(inventory).read_text().splitlines():
+        if path:
+            yield Path(path).read_text(encoding='utf-8')
+
+
 def write_referenced_data(args):
-    symbol = r'(?::([A-Za-z_][A-Za-z_0-9]*)|"([A-Za-z_][A-Za-z_0-9]*)")'
-    reference = re.compile(r'\bcglobal\s*\(\s*\(?\s*' + symbol +
-                           r'|\bdlsym(?:_e)?\s*\([^\n]*?,\s*' + symbol)
-    names = {name
-             for path in Path(args.sources).read_text().splitlines()
-             for match in reference.findall(Path(path).read_text(encoding='utf-8'))
-             for name in match if name}
+    names = set()
+    for source in julia_sources(args.sources):
+        names.update(literal_lookups(source))
     names.update(args.public_data)
     # llvm-nm reports weak wasm data and function symbols alike as W.
     result = subprocess.run([args.readobj, '--symbols', *args.archives],
@@ -215,21 +226,21 @@ def numeric_references(path, symbols):
 def write_link_flags(args):
     symbols = {name for path in args.symbols for name in lines(path)}
     symbol = r'([A-Za-z_][A-Za-z_0-9]*)'
-    call = re.compile(r'\bccall\s*\(\s*\(?\s*(?::' + symbol + r'|"'
-                      + symbol + r'")\s*[,)]|@ccall\s+(?:(?:\w+|"[^"\n]*")\.)?'
+    call = re.compile(r'\bccall\s*\(\s*\(?\s*' + LITERAL_SYMBOL
+                      + r'\s*[,)]|@ccall\s+(?:(?:\w+|"[^"\n]*")\.)?'
                       + symbol + r'\s*\(')
     irrational = re.compile(r'(?m)^[ \t]*(?:Base\.)?@irrational[ \t]+\S+[ \t]+' +
                             symbol + r'[ \t]*$')
     names = set()
-    for path in Path(args.sources).read_text().splitlines():
-        source = Path(path).read_text(encoding='utf-8')
+    for source in julia_sources(args.sources):
         names.update(name for match in call.findall(source) for name in match if name)
+        names.update(literal_lookups(source))
         names.update('mpfr_const_' + name for name in irrational.findall(source))
     for path in args.root_declarations:
         names.update(line.split()[0] for line in Path(path).read_text().splitlines() if line)
     for path in args.numeric_sources:
         names.update(numeric_references(path, symbols))
-    for name in sorted((names & symbols) | set(args.require_symbol)):
+    for name in sorted(names & symbols):
         print(f'--undefined={name}')
 
 
@@ -340,7 +351,6 @@ def main():
     flags.add_argument('symbols', nargs='+')
     flags.add_argument('--sources', required=True)
     flags.add_argument('--root-declarations', action='append', default=[])
-    flags.add_argument('--require-symbol', action='append', default=[])
     flags.add_argument('--numeric-sources', nargs='+', default=[])
     flags.set_defaults(run=write_link_flags)
     descriptor = commands.add_parser('descriptor')
