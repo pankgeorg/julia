@@ -192,7 +192,7 @@ wasi_stage_fixture_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_fixture_args := $(wasi_collect_guest_dir)/collector.jl
 $(eval $(call wasi_image_stage,fixture,$(wasi_fixture_dir),$(call wasi_stage_module,0),$(call wasi_stage_dir,0)/stage.ji))
 
-# Arguments: stage directory, goal, boot program and its arguments.
+# Arguments: stage directory, goal, boot program and its arguments, further commands.
 # The check boots the stage's image in a compiler-free command and has invalid member sets rejected.
 define wasi_stage_check
 $1/check/julia.wasm: $1/julia.wasm | $1/logs/$(ARCH)
@@ -206,7 +206,7 @@ $2-graph: $1/check/julia.wasm
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$1" "$1/logs/$(ARCH)/boot.log" \
 		$(SHELL) -ec $(call shell_escape,$(wasi_seed_boot_runner) "$1/check/julia.wasm" --compile=min -- $3; \
 		"$(WASI_NODE)" "$(wasi_test_dir)/seed-manifest.mjs" \
-		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$1/emitted/manifest.json")
+		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$1/emitted/manifest.json"$(if $4,; $4))
 	cat "$1/logs/$(ARCH)/boot.log"
 endef
 wasi_stage_boot := "$(wasi_test_dir)/image-stage.jl"
@@ -214,7 +214,10 @@ $(eval $(call wasi_stage_check,$(call wasi_stage_dir,1),check-wasm-lowered,$(was
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,2),check-wasm-kernel,$(wasi_stage_boot) kernel))
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,3),check-wasm-compiler,$(wasi_stage_boot) compiler \
 	"$(wasi_collect_dir)/kernel-roots.jl" "$(wasi_collect_dir)/collector.jl"))
-$(eval $(call wasi_stage_check,$(wasi_fixture_dir),check-wasm-image-fixture,"$(wasi_test_dir)/image-fixture-check.jl"))
+$(eval $(call wasi_stage_check,$(wasi_fixture_dir),check-wasm-image-fixture,"$(wasi_test_dir)/image-fixture-check.jl", \
+	$(WASI_PYTHON) "$(wasi_test_dir)/image-publish.py" "$(wasi_stage_helper)" "$(wasi_fixture_dir)" \
+	"$(JULIAHOME)" "$(wasi_seed_compiler)" "$(wasi_image_tool)" "$(wasi_layout)" $(ARCH) \
+	"$(WASI_IMAGE_FEATURES)" $(WASI_IMAGE_OPTLEVEL)))
 
 .PHONY: wasm-lowered-graph wasm-kernel-graph wasm-compiler-graph wasm-image-fixture-graph
 wasm-lowered-graph: $(call wasi_stage_module,1)

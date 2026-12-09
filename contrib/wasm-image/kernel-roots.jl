@@ -2,11 +2,11 @@
 
 # The roots of the kernel stage image (collect.jl kernel): the locations where an interpreted
 # Compiler spent the most time inferring its own code, hottest first. Each row is
-# (module, function, file, line) of a method definition. A row matches the one method of that
-# function in that module and file; the line picks among several. A function named by a type
-# alias, such as UInt, names the type the alias stands for at the target's width. When a source
-# edit moves a method that shares its file and name with others, the kernel stage fails and names
-# the row and the candidates' lines: correct the line here.
+# (module, function, file, line) of a method definition. A row matches the methods of that
+# function in that module and file at that line, or the only one in that file. A function named
+# by a type alias, such as UInt, names the type the alias stands for at the target's width. When
+# a source edit moves a method that shares its file and name with others, the kernel stage fails
+# and names the row and the candidates' lines: correct the line here.
 (
     ("Base", "length", "essentials.jl", 1296),
     ("Base", "getproperty", "Base_compiler.jl", 59),

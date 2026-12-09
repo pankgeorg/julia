@@ -95,9 +95,9 @@ function file_is(file::Symbol, name::String)
 end
 
 # The methods that `rows` select. A row is (module, function, file, line) of a method definition.
-# It matches the one method of that function defined in that module and file, or, among several,
-# the one at that line. A row that matches nothing is an error that names the row and the lines
-# of its candidates.
+# It matches the methods of that function defined in that module and file at that line, or the
+# only one defined in that file. A row that matches nothing is an error that names the row and
+# the lines of its candidates.
 function selected_methods(rows)
     methods = Any[]
     failures = 0
@@ -116,15 +116,12 @@ function selected_methods(rows)
                 push!(candidates, m)
             end
         end
-        chosen = nothing
-        if length(candidates) == 1
-            chosen = candidates[1]
-        else
-            for m in candidates
-                (m::Method).line == line && (chosen = m)
-            end
+        chosen = Any[]
+        for m in candidates
+            (m::Method).line == line && push!(chosen, m)
         end
-        if chosen === nothing
+        isempty(chosen) && length(candidates) == 1 && push!(chosen, candidates[1])
+        if isempty(chosen)
             failures += 1
             Core.print(Core.stderr, "collect: no method for ", row, "; candidates at lines:")
             for m in candidates
@@ -133,11 +130,13 @@ function selected_methods(rows)
             Core.println(Core.stderr)
             continue
         end
-        known = false
-        for m in methods
-            m === chosen && (known = true)
+        for c in chosen
+            known = false
+            for m in methods
+                m === c && (known = true)
+            end
+            known || push!(methods, c)
         end
-        known || push!(methods, chosen)
     end
     failures == 0 || fail(failures, " of ", length(rows), " roots select no method")
     return methods
