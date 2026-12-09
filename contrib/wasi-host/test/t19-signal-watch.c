@@ -147,6 +147,26 @@ static void exit_with_open_watcher(void) {
   OK("exit cleanup closed the open watcher");
 }
 
+static void close_before_poll(void) {
+  CHECK_EQ(watch(SIGHUP, 0), 0);
+  CHECK_EQ(uv_kill(uv_os_getpid(), SIGHUP), 0);
+  OK("queued an observed signal before close");
+  unwatch(SIGHUP, 0);
+  jl_process_events();
+  CHECK(!"closing a watcher dropped an observed signal's default action");
+}
+
+static void reopen_before_poll(void) {
+  CHECK_EQ(watch(SIGHUP, 1), 0);
+  CHECK_EQ(raise(SIGHUP), 0);
+  unwatch(SIGHUP, 1);
+  CHECK_EQ(watch(SIGHUP, 0), 0);
+  jl_process_events();
+  CHECK_EQ(deliveries[SIGHUP], 0);
+  unwatch(SIGHUP, 0);
+  OK("reopening as observer did not turn an intercepted signal fatal");
+}
+
 static void raw_signal_cb(uv_signal_t* handle, int sig) {
   (void) handle;
   (void) sig;
@@ -205,6 +225,10 @@ int main(int argc, char** argv) {
   } else if (argc == 2 && !strcmp(argv[1], "open-exit")) {
     exit_with_open_watcher();
     return 0;
+  } else if (argc == 2 && !strcmp(argv[1], "close-before-poll")) {
+    close_before_poll();
+  } else if (argc == 2 && !strcmp(argv[1], "reopen-before-poll")) {
+    reopen_before_poll();
   } else if (argc == 2 && !strcmp(argv[1], "terminal")) {
     terminal_signals();
   } else if (argc == 2 && !strcmp(argv[1], "ancestor")) {

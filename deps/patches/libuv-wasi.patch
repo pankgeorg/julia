@@ -102,10 +102,10 @@ index bc19426e..85d48401 100644
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
 new file mode 100644
-index 00000000..a00f38c8
+index 00000000..bb20cb0f
 --- /dev/null
 +++ b/include/uv/wasi.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,97 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -196,6 +196,11 @@ index 00000000..a00f38c8
 + * a UV_E* code. */
 +UV_EXTERN int uv_wasi_signal_ignore(int signum, int ignore);
 +UV_EXTERN int uv_wasi_signal_raise_default(int signum);
++/* Before changing a signal disposition, take the host's queued signals and
++ * dispatch deliveries already pending for this handle, if it is non-NULL.
++ * The handle must be active and its callback must leave it active. */
++struct uv_signal_s;
++UV_EXTERN void uv_wasi_signal_flush(struct uv_signal_s* handle);
 +
 +#endif /* UV_WASI_H */
 diff --git a/src/random.c b/src/random.c
@@ -4281,10 +4286,10 @@ index 00000000..11589b49
 +}
 diff --git a/src/unix/wasi.c b/src/unix/wasi.c
 new file mode 100644
-index 00000000..1ec62494
+index 00000000..b7ca44b2
 --- /dev/null
 +++ b/src/unix/wasi.c
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,1048 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4321,6 +4326,7 @@ index 00000000..1ec62494
 +
 +#include <assert.h>
 +#include <errno.h>
++#include <limits.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <time.h>
@@ -4373,6 +4379,46 @@ index 00000000..1ec62494
 +    uv__wasi_kept_size = n;
 +  }
 +  uv__wasi_kept[uv__wasi_kept_count++] = *ev;
++}
++
++
++void uv_wasi_signal_flush(uv_signal_t* handle) {
++  uv__wasi_event_t local[UV__WASI_EVENTS];
++  uv__wasi_event_t* events = local;
++  uint32_t cap = UV__WASI_EVENTS;
++  int i;
++  int n;
++
++  /* A full batch may contain level-triggered readiness. Increase capacity
++   * until the synchronous snapshot fits, even if those fds stay ready. */
++  for (;;) {
++    n = uv__wasi_host_wait(0, events, cap, 0);
++    if (n < 0)
++      abort();
++    for (i = 0; i < n; i++)
++      if (events[i].kind == UV__WASI_EV_WAKE && events[i].value != 0)
++        uv__wasi_signal_deliver((int) events[i].value);
++      else
++        uv__wasi_keep(&events[i]);
++    if (n < (int) cap)
++      break;
++    if (cap > INT_MAX / 2 || cap > SIZE_MAX / sizeof(*events) / 2)
++      abort();
++    cap *= 2;
++    if (events != local)
++      uv__free(events);
++    events = uv__malloc(cap * sizeof(*events));
++    if (events == NULL)
++      abort();
++  }
++  if (events != local)
++    uv__free(events);
++
++  if (handle != NULL)
++    while (handle->dispatched_signals != handle->caught_signals) {
++      handle->dispatched_signals++;
++      handle->signal_cb(handle, handle->signum);
++    }
 +}
 +
 +
@@ -4588,8 +4634,6 @@ index 00000000..1ec62494
 +
 +  switch (ev->kind) {
 +  case UV__WASI_EV_WAKE:
-+    if (ev->value != 0)
-+      uv__wasi_signal_deliver((int) ev->value);
 +    return 0;
 +
 +  case UV__WASI_EV_READY:
@@ -4760,6 +4804,11 @@ index 00000000..1ec62494
 +    }
 +
 +    SAVE_ERRNO(uv__update_time(loop));
++
++    /* Account for signals before any callback can change a disposition. */
++    for (k = 0; k < n; k++)
++      if (events[k].kind == UV__WASI_EV_WAKE && events[k].value != 0)
++        uv__wasi_signal_deliver((int) events[k].value);
 +
 +    /* A callback may run another loop, whose poll dispatches its own
 +     * batch. */
