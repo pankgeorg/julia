@@ -162,6 +162,8 @@ static void expect_not_dispatch(const char *call_tuple, size_t w, const Compiled
 
 static jl_code_instance_t *pending_ci;
 static const char *redefine_during_install;
+static jl_code_instance_t *cap_during_install;
+static size_t cap_world;
 static bool fill_during_install;
 static int install_hooks;
 
@@ -231,6 +233,10 @@ extern "C" __attribute__((export_name("worlds_install_hook"))) int32_t worlds_in
     if (pending_ci && (jl_atomic_load_relaxed(&pending_ci->invoke) != nullptr ||
                        jl_atomic_load_relaxed(&pending_ci->specptr.fptr) != nullptr))
         return 1;
+    if (cap_during_install) {
+        jl_atomic_store_release(&cap_during_install->max_world, cap_world);
+        cap_during_install = nullptr;
+    }
     if (fill_during_install) {
         // The memory is already at its maximum: growing it here would detach the views
         // the host holds of the request and the reply.
@@ -482,6 +488,83 @@ static void timings()
            "direct calls %.2f us (direct calls %u)\n", li, lj, lt.stats.trampolines, lj2, ldirect, ld.stats.direct_calls);
 }
 
+static void expect_in_world(const char *call, size_t w, intptr_t expected)
+{
+    std::string source = "Base.invoke_in_world(UInt(" + std::to_string(w) + "), " + call + ")";
+    expect(source.c_str(), expected);
+}
+
+// Direct calls have no world check when they are made: a caller is published only while
+// every callee it binds directly is valid in its compile world, and invalidation caps
+// those callers with their callees.
+static void bound_callees()
+{
+    define("@noinline bound_leaf(x::Int) = x + 1\n"
+           "@noinline bound_callee(x::Int) = bound_leaf(x) * 2\n"
+           "bound_caller(x::Int) = bound_callee(x) + 1");
+    expect("bound_caller(40)", 83);
+    Compiled callee = compile_watched("bound_callee", "Tuple{typeof(bound_callee), Int}");
+    // The bound callee is invalidated while its caller is installed.
+    redefine_during_install = "@noinline bound_leaf(x::Int) = x + 2";
+    Compiled caller = compile_watched("bound_caller", "Tuple{typeof(bound_caller), Int}");
+    require(redefine_during_install == nullptr, "the install hook did not run");
+    require(caller.stats.direct_calls >= 1, "bound_caller does not call bound_callee directly");
+    size_t callee_end = jl_atomic_load_relaxed(&callee.entry.ci->max_world);
+    size_t caller_end = jl_atomic_load_relaxed(&caller.entry.ci->max_world);
+    printf("  bound callee valid through %zd, its caller through %zd, compiled in world %zu, now %zu\n",
+           (ssize_t)callee_end, (ssize_t)caller_end, caller.world, world());
+    require(callee_end == caller.world && caller_end == caller.world, "the callee's invalidation did not cap its caller");
+    check_published("bound_caller", caller);
+    expect_not_dispatch("(bound_caller, 40)", world(), caller);
+    expect_in_world("bound_caller, 40", caller.world, 83);
+    expect("bound_caller(40)", 85);
+
+    // The callee is invalidated after its caller is published.
+    define("@noinline bound_leaf2(x::Int) = x + 1\n"
+           "@noinline bound_callee2(x::Int) = bound_leaf2(x) * 2\n"
+           "bound_caller3(x::Int) = bound_callee2(x) + 1");
+    Compiled callee2 = compile_watched("bound_callee2", "Tuple{typeof(bound_callee2), Int}");
+    Compiled caller3 = compile_watched("bound_caller3", "Tuple{typeof(bound_caller3), Int}");
+    require(caller3.stats.direct_calls >= 1, "bound_caller3 does not call bound_callee2 directly");
+    size_t w = world();
+    define("@noinline bound_leaf2(x::Int) = x + 2");
+    require(jl_atomic_load_relaxed(&callee2.entry.ci->max_world) == w &&
+            jl_atomic_load_relaxed(&caller3.entry.ci->max_world) == w, "invalidation did not cap the direct caller");
+    expect_not_dispatch("(bound_caller3, 40)", world(), caller3);
+    expect_in_world("bound_caller3, 40", w, 83);
+    expect("bound_caller3(40)", 85);
+
+    // Bound callees outside the compile world. Invalidation caps a CodeInstance at the
+    // world before the change, which a compilation started in is never after; the
+    // fixture sets the caps itself. A callee capped while its caller is installed: the
+    // caller is not published.
+    define("@noinline forced_callee(x::Int) = x + 1\nforced_caller(x::Int) = forced_callee(x) + 1\n"
+           "forced_caller2(x::Int) = forced_callee(x) + 2");
+    Compiled forced = compile_watched("forced_callee", "Tuple{typeof(forced_callee), Int}");
+    size_t forced_end = jl_atomic_load_relaxed(&forced.entry.ci->max_world);
+    cap_during_install = forced.entry.ci;
+    cap_world = world() - 1;
+    Compiled rejected = compile_watched("forced_caller", "Tuple{typeof(forced_caller), Int}", Status::World);
+    require(cap_during_install == nullptr, "the install hook did not run");
+    require(rejected.entry.ci == nullptr, "a caller bound to a callee outside its world was published");
+    jl_atomic_store_release(&forced.entry.ci->max_world, forced_end);
+    // A caller whose inferred code names an installed callee already outside the compile
+    // world binds it neither as installed nor as published code.
+    jl_method_instance_t *mi = specialization("Tuple{typeof(forced_caller2), Int}");
+    JL_GC_PUSH1(&mi);
+    jl_code_instance_t *inferred = jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0);
+    JL_GC_POP();
+    require(inferred && jl_atomic_load_relaxed(&inferred->inferred) != jl_nothing, "forced_caller2 was not inferred");
+    jl_atomic_store_release(&forced.entry.ci->max_world, world() - 1);
+    Compiled unbound = compile_watched("forced_caller2", "Tuple{typeof(forced_caller2), Int}");
+    require(unbound.entry.ci == inferred, "forced_caller2 was inferred again");
+    require(unbound.stats.direct_calls == 0 && unbound.stats.image_calls == 0 && unbound.stats.trampolines >= 1,
+            "a callee outside the compile world was bound directly");
+    expect("forced_caller2(40)", 43);
+    jl_atomic_store_release(&forced.entry.ci->max_world, forced_end);
+    printf("bound callees: capped with their callers, never bound outside the compile world\n");
+}
+
 // Redefinitions while code is being installed. A caller whose callee is redefined is
 // invalidated through its backedge: its entry is published for the worlds it was valid in
 // and never chosen in later ones. A replaced method's own CodeInstance stays valid (only
@@ -515,6 +598,7 @@ static void late_publication()
     old = "Base.invoke_in_world(UInt(" + std::to_string(stale.world) + "), stale, 40)";
     expect(old.c_str(), 41);
     expect_dispatch("(stale, 40)", stale.world, stale);
+    bound_callees();
 }
 
 static void worlds()

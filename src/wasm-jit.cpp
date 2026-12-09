@@ -46,6 +46,9 @@ struct Job {
     std::unique_ptr<Module> module;
     std::unique_ptr<jl_codegen_output_t> output;
     WasmEngineSteps steps;
+    // The callees called directly, which must stay valid in the compile world until the
+    // entry is published: a direct call has no world check when it is made.
+    SmallVector<jl_code_instance_t *, 4> bound;
     bool invoke = false;
 };
 
@@ -126,13 +129,15 @@ std::unique_ptr<TargetMachine> target_machine()
     return std::move(*target);
 }
 
-// The entry a direct call to `ci` with `api` can take: code this compiler installed, or a
-// specialized entry the image published. An image entry's type is checked by the engine
-// when the module is instantiated.
+// The entry a direct call to `ci` with `api` can take in `world`: code this compiler
+// installed, or a specialized entry the image published. An image entry's type is checked
+// by the engine when the module is instantiated.
 std::optional<Symbol> callee_symbol(jl_code_instance_t *ci, jl_invoke_api_t api, size_t world,
                                     CompileStats &stats) JL_NOTSAFEPOINT
 {
-    if (auto *dependency = find_code(ci, world)) {
+    if (!valid_world(ci, world))
+        return std::nullopt;
+    if (auto *dependency = find_installed(ci)) {
         if (dependency->entry.api != api)
             return std::nullopt;
         ++stats.direct_calls;
@@ -159,6 +164,7 @@ void link_call_targets(Job &job, size_t world, CompileStats &stats)
             continue;
         if (auto symbol = callee_symbol(ci, jl_invoke_api_t(api), world, stats)) {
             job.symbols.entries.try_emplace(call.decl->getName(), *symbol);
+            job.bound.push_back(ci);
             continue;
         }
         ++stats.trampolines;
@@ -464,11 +470,15 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     const StringRef names[] = {SpecName, InvokeName};
     auto &pending = job->installed;
     jl_code_instance_t *ci = pending.entry.ci;
-    // The CodeInstance must still be valid in the compile world and have no entry: a
-    // CodeInstance invalidated while this ran keeps its validity up to the world it was
-    // invalidated in, so the code is published for those worlds only.
+    // The CodeInstance and the callees it calls directly must still be valid in the compile
+    // world, and it must have no entry: a CodeInstance invalidated while this ran keeps its
+    // validity up to the world it was invalidated in, so the code is published for those
+    // worlds only.
     status = link(job->object, job->symbols, ArrayRef(names).take_front(job->invoke ? 2 : 1),
                   pending.code, stats->link, [&] {
+                      for (auto *callee : job->bound)
+                          if (!valid_world(callee, world))
+                              return false;
                       return valid_world(ci, world) && jl_atomic_load_acquire(&ci->specptr.fptr) == nullptr;
                   });
     if (status != Status::Ok) {
