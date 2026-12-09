@@ -20,6 +20,7 @@ WASI_SDK_STAGE := $(WASI_SDK_BUILDDIR)/stage
 WASI_SDK_STAGE_RESOURCE := $(WASI_SDK_STAGE)/lib/clang-resource
 WASI_SDK_STAGE_BUILTINS := $(WASI_SDK_STAGE_RESOURCE)/lib/$(ARCH)-unknown-wasip1/libclang_rt.builtins.a
 WASI_SDK_JOBS ?= 4
+WASI_SDK_PATCH := patch -p1 -f --fuzz=0 --no-backup-if-mismatch
 
 ifeq ($(ARCH),wasm64)
 WASI_LIBC_PATCHES := $(addprefix $(SRCDIR)/patches/wasi-libc64-,setjmp-rt.patch int64-constants.patch)
@@ -42,21 +43,21 @@ $(WASI_SDK_LLVM)/source-fetched: $(SRCDIR)/llvm.version | $(WASI_SDK_SRCCACHE)
 	mv "$(WASI_SDK_LLVM).tmp" "$(WASI_SDK_LLVM)"
 	echo 1 > "$@"
 
-$(WASI_LIBC_SOURCE)/source-patched: $(WASI_LIBC_ARCHIVE) $(WASI_LIBC_PATCHES) $(SRCDIR)/wasi-sdk.version
+$(WASI_LIBC_SOURCE)/source-patched: $(WASI_LIBC_ARCHIVE) $(WASI_LIBC_PATCHES) $(SRCDIR)/wasi-sdk.version $(SRCDIR)/wasi-sdk.mk
 	$(JLCHECKSUM) "$<"
 	rm -rf "$(WASI_LIBC_SOURCE)"
 	mkdir -p "$(WASI_LIBC_SOURCE)"
 	$(TAR) -xf "$<" --strip-components=1 -C "$(WASI_LIBC_SOURCE)"
-	set -e; for patch in $(WASI_LIBC_PATCHES); do patch -d "$(WASI_LIBC_SOURCE)" -p1 -f < "$$patch"; done
+	set -e; for patch in $(WASI_LIBC_PATCHES); do $(WASI_SDK_PATCH) -d "$(WASI_LIBC_SOURCE)" < "$$patch"; done
 	echo 1 > "$@"
 
-$(WASI_SDK_RUNTIMES)/source-patched: $(WASI_SDK_LLVM)/source-fetched $(WASI_SDK_LOCALE_PATCH)
+$(WASI_SDK_RUNTIMES)/source-patched: $(WASI_SDK_LLVM)/source-fetched $(WASI_SDK_LOCALE_PATCH) $(SRCDIR)/wasi-sdk.mk
 	rm -rf "$(WASI_SDK_RUNTIMES)"
 	mkdir -p "$(WASI_SDK_RUNTIMES)/llvm/utils"
 	cp -R $(addprefix "$(WASI_SDK_LLVM)/",libcxx libcxxabi libunwind libc runtimes cmake third-party) "$(WASI_SDK_RUNTIMES)"
 	cp -R "$(WASI_SDK_LLVM)/llvm/cmake" "$(WASI_SDK_RUNTIMES)/llvm"
 	cp -R "$(WASI_SDK_LLVM)/llvm/utils/llvm-lit" "$(WASI_SDK_RUNTIMES)/llvm/utils"
-	patch -d "$(WASI_SDK_RUNTIMES)" -p1 -f < "$(WASI_SDK_LOCALE_PATCH)"
+	$(WASI_SDK_PATCH) -d "$(WASI_SDK_RUNTIMES)" < "$(WASI_SDK_LOCALE_PATCH)"
 	echo 1 > "$@"
 
 WASI_SDK_NM := $(WASI_TOOLCHAIN_PREFIX)llvm-nm

@@ -6,7 +6,7 @@ diff --git a/libcxx/include/__locale_dir/locale_base_api.h b/libcxx/include/__lo
 index f973d95e..87141d7c 100644
 --- a/libcxx/include/__locale_dir/locale_base_api.h
 +++ b/libcxx/include/__locale_dir/locale_base_api.h
-@@ -134,6 +134,8 @@
+@@ -134,8 +134,10 @@
  //       (by providing global non-reserved names) and the new API. As we move individual platforms
  //       towards the new way of defining the locale base API, this should disappear since each platform
  //       will define those directly.
@@ -16,3 +16,5 @@ index f973d95e..87141d7c 100644
 +#    endif
 
  #    include <__locale_dir/locale_base_api/bsd_locale_fallbacks.h>
+
+ #    include <__cstddef/size_t.h>
