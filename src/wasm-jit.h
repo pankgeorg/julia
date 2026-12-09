@@ -20,6 +20,16 @@ struct CompileStats {
     uint64_t ir_ns = 0;
     uint64_t passes_ns = 0;
     uint64_t emission_ns = 0;
+    uint64_t first_emission_ns = 0; // the first of the frame-sizing compiles
+    unsigned emission_rounds = 0;
+    uint64_t engine_step = 0;
+    uint64_t engine_step_out = 0;
+    uint64_t max_values = 0;        // most lowered values of a function, before the locals bound
+    uint64_t max_locals = 0;        // most locals of an emitted function, parameters included
+    uint64_t demoted_loads = 0;     // loads of values the locals bound keeps in the frame
+    unsigned direct_calls = 0;      // calls bound to code this compiler installed
+    unsigned image_calls = 0;       // calls bound to entries the image published
+    unsigned trampolines = 0;       // calls made through jl_invoke
     LinkStats link;
 };
 
