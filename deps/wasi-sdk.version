@@ -1,0 +1,2 @@
+WASI_LIBC32_REV := 2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13
+WASI_LIBC64_REV := 33983baf671eaa50da2ec0f7c9e9eeceb1f089b1

@@ -223,6 +223,9 @@ ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 endif
 DEP_LIBS += pureblas
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+DEP_LIBS += wasi-sdk
+endif
 endif
 
 DEP_LIBS_STAGED := $(DEP_LIBS)
@@ -235,6 +238,9 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	terminfo cpufeatures
 ifeq ($(OS),WASI)
 DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) pureblas
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+DEP_LIBS_STAGED_ALL += wasi-sdk
+endif
 endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
 
@@ -329,5 +335,9 @@ include $(SRCDIR)/libwhich.mk
 include $(SRCDIR)/p7zip.mk
 include $(SRCDIR)/libtracyclient.mk
 include $(SRCDIR)/terminfo.mk
+
+ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
+include $(SRCDIR)/wasi-sdk.mk
+endif
 
 include $(SRCDIR)/tools/uninstallers.mk
