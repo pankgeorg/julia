@@ -1,15 +1,30 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import { createHash } from 'node:crypto';
-import { createReadStream, readFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import { posix } from 'node:path';
+import { byteString, byteText } from './kernel.mjs';
+import { byteFileSystem, resolveIn } from './wasi.mjs';
+
+const pathBuffer = (p) => Buffer.from(p, 'latin1');
+const bytesFS = byteFileSystem(fs, pathBuffer);
+const bytesOf = (s) => typeof s === 'string' ? byteText(s) : byteString(s);
 
 async function fileDigest(path) {
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  for await (const chunk of fs.createReadStream(path)) hash.update(chunk);
   return hash.digest('hex');
 }
 
-export async function imageInputKey(moduleBytes, args, env, sourceList) {
+// Paths, arguments and environment entries are compared as byte strings.
+// `args` holds text or byte arrays, `env` is an object of text values or an
+// array of NAME=VALUE byte strings, and `preopens` maps byte-string host
+// directories to byte-string guest paths.
+export async function imageInputKey(moduleBytes, guestArgs, guestEnv, sourceList, preopens) {
+  const args = guestArgs.map(bytesOf);
+  const env = Array.isArray(guestEnv)
+    ? Object.fromEntries(guestEnv.map((e) => { const i = e.indexOf('='); return [e.slice(0, i), e.slice(i + 1)]; }))
+    : Object.fromEntries(Object.entries(guestEnv).map(([k, v]) => [byteText(k), byteText(v)]));
   const separator = args.indexOf('--', 1);
   const program = separator < 0 ? undefined : args[separator + 1];
   if (!program) throw new Error('--reproducible-image requires Julia options followed by -- PROGRAM [args...]');
@@ -29,11 +44,22 @@ export async function imageInputKey(moduleBytes, args, env, sourceList) {
     options.push(arg);
     if (arg === '-J' || arg === '--sysimage') options.push(args[++i]);
   }
-  const paths = sourceList ? readFileSync(sourceList, 'utf8').split('\n').filter(Boolean) : [];
+  const cwd = env.PWD ?? '/';
+  const mounts = preopens.map(({ host, guest }) => ({ host, guest: posix.resolve(guest) }))
+    .sort((a, b) => b.guest.length - a.guest.length);
+  function hostFile(path) {
+    const mount = mounts.find(({ guest }) => guest === '/' || path === guest || path.startsWith(guest + '/'));
+    if (!mount) throw new Error(`image input is outside the guest preopens: ${path}`);
+    const file = resolveIn(bytesFS, mount.host, mount.host, posix.relative(mount.guest, path), true);
+    if (typeof file !== 'string') throw new Error(`cannot resolve guest image input: ${path}`);
+    return pathBuffer(file);
+  }
+  const paths = sourceList ? byteString(fs.readFileSync(sourceList)).split('\n').filter(Boolean) : [];
   const files = [];
-  for (const path of [...new Set([program, ...paths])].sort()) files.push([path, await fileDigest(path)]);
+  const guestPaths = new Set([program, ...paths].map(path => posix.resolve(cwd, path)));
+  for (const path of [...guestPaths].sort()) files.push([path, await fileDigest(hostFile(path))]);
   const inputs = [options, args.slice(separator + 1), Object.entries(env).sort(), files,
-    heap === undefined ? null : await fileDigest(heap)];
+    heap === undefined ? null : await fileDigest(hostFile(posix.resolve(cwd, heap)))];
   const moduleDigest = createHash('sha256').update(moduleBytes).digest();
   return createHash('sha256').update('Julia WASI image inputs\0').update(moduleDigest)
     .update(JSON.stringify(inputs)).digest();

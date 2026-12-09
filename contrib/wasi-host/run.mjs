@@ -5,7 +5,7 @@
 //   node run.mjs [options] module.wasm [args...]
 //
 //   --dir=HOST[::GUEST]  preopen host directory HOST as GUEST (default: the
-//                        same name); repeatable. Without it, "/" is preopened.
+//                        same name); repeatable.
 //   --allow-processes    let the module start host processes and signal
 //                        processes it did not start
 //   --host-env           give the module the host's environment
@@ -16,14 +16,16 @@
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
 //   --reproducible-image use logical clocks and reproducible entropy for image production
+//   --image-dir=HOST::GUEST  producer preopen with priority over --dir;
+//                        the first reserves its guest subtree for these mounts
 //   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
-//   --image-sources=FILE hash the newline-separated build inputs listed in FILE
+//   --image-sources=FILE hash the newline-separated guest paths listed in FILE
 //   --trace              log each call of that module to standard error
 //
-// Two configurations. Without --dir the module is trusted: it sees the
+// With no explicit preopens the module is trusted: it sees the
 // whole host file system as "/", the host's environment, and may start and
-// signal processes, as the user running the host. With --dir it sees only
-// the preopened directories; it may not start processes or signal any but
+// signal processes, as the user running the host. With explicit preopens it
+// sees only those directories; it may not start processes or signal any but
 // its own children, and gets no host environment, unless --allow-processes
 // and --host-env say otherwise. A child runs natively with the authority of
 // the user running the host: its file, arguments and environment are not
@@ -79,6 +81,7 @@
 // EXIT_GRACE ms, saying what was left).
 
 import { readFileSync, readSync, writeSync, closeSync, realpathSync } from 'node:fs';
+import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
@@ -127,6 +130,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
   + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace]\n'
+  + '              [--image-dir=HOST::GUEST]...\n'
   + '              [--reproducible-image [--image-sources=FILE]] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
@@ -185,6 +189,13 @@ let usr1Early = false;
 let instantiated = false;
 const usr1Guard = () => { if (!instantiated) usr1Early = true; };
 
+// The text whose UTF-8 encoding is the byte string `s`, or null.
+function guestText(s) {
+  if (s === null) return null;
+  const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(stringBytes(s));
+  return byteText(text) === s ? text : null;
+}
+
 async function main(argv) {
   let moduleName = null;
   let trace = false;
@@ -198,6 +209,7 @@ async function main(argv) {
   let signalExitGrace = SIGNAL_EXIT_GRACE;
   let allowProcesses = false, hostEnv = false;
   const preopens = [];
+  const imagePreopens = [];
   const vars = [];
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
@@ -237,23 +249,47 @@ async function main(argv) {
       // process from now on.
       controlLine(controlFd, 'ready');
     }
-    else if (a.startsWith('--dir=')) {
-      const [dir, guest] = a.slice('--dir='.length).split('::');
+    else if (a.startsWith('--dir=') || a.startsWith('--image-dir=')) {
+      const imageDir = a.startsWith('--image-dir=');
+      const [dir, guest = imageDir ? '' : dir] = a.slice(a.indexOf('=') + 1).split('::');
+      if (!guest.startsWith('/')) {
+        process.stderr.write(`host: a preopen must be named by an absolute guest path: ${a}\n`);
+        return 2;
+      }
       let host;
       try { host = realpathSync.native(dir, { encoding: 'buffer' }); }
       catch (e) { process.stderr.write(`host: ${dir}: ${e.message}\n`); return 2; }
       const text = host.toString();
       const childPath = host.equals(Buffer.from(text)) ? text :
         dir.startsWith('/') ? dir : `${process.cwd()}/${dir}`;
-      preopens.push({ host, guest: guest ?? dir, childPath });
+      if (imageDir) imagePreopens.push({ host, guest: posix.resolve(guest), childPath, option: a });
+      else preopens.push({ host, guest, childPath, option: a });
     } else if (a === '--trace') trace = true;
     else { process.stderr.write(`host: unknown option ${a}\n`); return 2; }
   }
   const file = argv[0];
   if (!file) { process.stderr.write(USAGE); return 2; }
+  if (imagePreopens.length > 0) {
+    const root = imagePreopens[0].guest;
+    const inImage = (guest) => root === '/' || guest === root || guest.startsWith(root + '/');
+    const seen = new Set([root]);
+    for (const { guest, option } of imagePreopens.slice(1)) {
+      if (!inImage(guest) || seen.has(guest)) {
+        process.stderr.write(`host: invalid producer preopen under ${root}: ${option}\n`);
+        return 2;
+      }
+      seen.add(guest);
+    }
+    for (const { guest, option } of preopens) {
+      if (inImage(posix.resolve(guest))) {
+        process.stderr.write(`host: ${option} conflicts with the reserved image root ${root}\n`);
+        return 2;
+      }
+    }
+    preopens.unshift(...imagePreopens);
+  }
   const trusted = preopens.length === 0;
   if (trusted) preopens.push({ host: Buffer.from('/'), guest: '/' });
-  if (preopens.some((p) => !p.guest.startsWith('/'))) { process.stderr.write('host: a preopen must be named by an absolute path\n'); return 2; }
   const env = trusted || hostEnv ? { ...process.env } : {};
   for (const v of vars) {
     const i = v.indexOf('=');
@@ -267,8 +303,8 @@ async function main(argv) {
   const pwd = guestPath(mapped, byteString(realpathSync.native('.', { encoding: 'buffer' })));
   let guestEnv = control === null ? null : control.env.filter((s) => !s.startsWith('PWD='));
   if (pwd !== null) {
-    const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(stringBytes(pwd));
-    if (guestEnv === null && byteText(text) === pwd) env.PWD = text;
+    const text = guestText(pwd);
+    if (guestEnv === null && text !== null) env.PWD = text;
     else (guestEnv ??= environmentBytes(env)).push(`PWD=${pwd}`);
   }
   let done, cancelDrain;
@@ -305,7 +341,8 @@ async function main(argv) {
   const julia = juliaHost({ fail: failed });
   try {
     const moduleFile = realpathSync(file);
-    const command = argv0 ?? file;
+    const command = argv0 ?? (reproducibleSeed ? guestText(guestPath(mapped, byteString(realpathSync.native(file, { encoding: 'buffer' })))) : file);
+    if (command === null) throw new Error('--reproducible-image requires --argv0 for a module outside the preopens or not named in UTF-8');
     const childOptions = [`--argv0=${command}`];
     if (signalExitGrace !== SIGNAL_EXIT_GRACE) childOptions.push(`--signal-exit-grace-ms=${signalExitGrace}`);
     if (!trusted) for (const { childPath, guest } of preopens) childOptions.push(`--dir=${childPath}::${guest}`);
@@ -322,7 +359,7 @@ async function main(argv) {
     };
     const bytes = readFileSync(moduleFile);
     const args = [command, ...(control === null ? argv.slice(1) : control.args.map(stringBytes))];
-    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, env, imageSources) : null;
+    const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, guestEnv ?? env, imageSources, mapped) : null;
     instantiated = true;
     inst = instantiate(bytes, {
       args, env: guestEnv ?? env, moduleName, trace, preopens, inherited, self,
