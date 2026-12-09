@@ -120,9 +120,10 @@ check-wasm-seed:
 wasm-seed-graph: $(call wasi_stage_module,0)
 check-wasm-seed-graph: $(wasi_seed_check_module)
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$(wasi_seed_dir)" "$(wasi_seed_logs)/boot.log" \
-		$(SHELL) -ec '$(WASI_RUNNER) "$(wasi_seed_check_module)" --compile=min "$(wasi_contrib)/wasi-host/test/seed.jl"; \
+		$(SHELL) -ec $(call shell_escape,$(WASI_RUNNER) "$(wasi_seed_check_module)" \
+		--compile=min "$(wasi_contrib)/wasi-host/test/seed.jl"; \
 		"$(WASI_NODE)" "$(wasi_contrib)/wasi-host/test/seed-manifest.mjs" \
-		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_seed_manifest)"'
+		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_seed_manifest)")
 	cat "$(wasi_seed_logs)/boot.log"
 
 else
