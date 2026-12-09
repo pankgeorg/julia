@@ -5,6 +5,7 @@
 #include "aotcompile.h"
 #include "julia_gcext.h"
 #include "llvm-runtime-layout.h"
+#include "passes.h"
 #include "wasm-jit.h"
 #include "wasm-limits.h"
 #include "llvm/IR/InstIterator.h"
@@ -26,6 +27,8 @@ namespace jl_wasm_jit {
 namespace {
 constexpr StringLiteral SpecName("jl_runtime_spec");
 constexpr StringLiteral InvokeName("jl_runtime_invoke");
+constexpr StringLiteral TargetCPU("generic");
+constexpr StringLiteral TargetFeatures("+exception-handling,+tail-call");
 
 // An installed object. Its table slots, data and roots are kept for the life of
 // the process: a frame or a paused task of an older world may still run its code
@@ -121,8 +124,8 @@ std::unique_ptr<TargetMachine> target_machine()
 {
     static const bool initialized = (initialize_backend(), true);
     (void)initialized;
-    auto target = createAOTTargetMachine(jl_codegen_target_triple(), "generic",
-                                        "+exception-handling,+tail-call", TargetOptions{}, 2);
+    auto target = createAOTTargetMachine(jl_codegen_target_triple(), TargetCPU, TargetFeatures,
+                                        TargetOptions{}, 2);
     if (!target) {
         consumeError(target.takeError());
         return nullptr;
@@ -254,6 +257,10 @@ Status emit(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t world,
     Status status = generate_ir(job, ci, src, world, stats);
     if (status != Status::Ok)
         return status;
+    // The backend takes the target of each function from its attributes, as the image
+    // emitter sets them: setjmp, which a try lowers to, needs exception handling there.
+    const JuliaWasmTargetProfile profile{TargetCPU.str(), TargetFeatures.str()};
+    applyJuliaWasmTargetProfile(module, profile);
     if (verifyModule(module, &errs()) || module.getNamedGlobal("llvm.global_ctors"))
         return Status::BadObject;
     if (!valid_world(ci, world))
@@ -293,6 +300,7 @@ Status emit(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t world,
         jl_wasm_bound_locals(F);
         stats.demoted_loads += volatile_loads() - before;
     }
+    applyJuliaWasmTargetProfile(module, profile); // and on the functions the pipeline added
     if (verifyModule(module, &errs()))
         return Status::BadObject;
     const uint64_t passes_done = jl_hrtime();
