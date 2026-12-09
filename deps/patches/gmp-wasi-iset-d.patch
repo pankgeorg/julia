@@ -1,8 +1,7 @@
 diff --git a/mpf/iset_d.c b/mpf/iset_d.c
 --- a/mpf/iset_d.c
 +++ b/mpf/iset_d.c
-@@ -34,5 +34,9 @@ void
- mpf_init_set_d (mpf_ptr r, double val)
+@@ -35,4 +35,8 @@ mpf_init_set_d (mpf_ptr r, double val)
  {
    mp_size_t prec = __gmp_default_fp_limb_precision;
 +  DOUBLE_NAN_INF_ACTION (val,
