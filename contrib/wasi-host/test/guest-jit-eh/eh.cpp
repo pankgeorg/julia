@@ -714,6 +714,10 @@ void stack_deep()
     int i = 0;
     for (size_t h : headrooms) {
         std::string name = "sd_" + std::to_string(++i);
+        if (double(h) / frame >= double(lo - 1)) {
+            printf("  %s: %zu bytes is more than the stack has\n", name.c_str(), h);
+            continue;
+        }
         jl_method_instance_t *mi = specialization("Tuple{typeof(" + name + "), Int}");
         require(jl_type_infer(mi, world(), SOURCE_MODE_ABI, 0) != nullptr, "inference failed");
         size_t n = lo - 1 - size_t(double(h) / frame);

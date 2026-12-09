@@ -33,7 +33,7 @@ constexpr StringLiteral TargetCPU("generic");
 constexpr StringLiteral TargetFeatures("+exception-handling,+tail-call");
 // The stack, above the task's limit, that a request must have left when it starts to
 // generate code. Inference meters its stack as compiled code does; code generation, the
-// pipeline and emission do not, and take up to 46 KiB of linear stack for the largest
+// pipeline and emission do not: they take up to 45 KiB of linear stack for the largest
 // test functions at wasm32 and 64 KiB at wasm64, and engine stack within what that
 // headroom and the reserve below the limit leave (julia_internal.h).
 constexpr size_t EmitHeadroom = 128 * 1024;
