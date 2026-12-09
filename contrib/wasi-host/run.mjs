@@ -15,7 +15,7 @@
 //   --self-spawn         start only the invoking command (another instance of
 //                        the same module); other files fail with ENOSYS
 //   --module-name=NAME   check the name of the module's host import module
-//   --reproducible-image use logical clocks and reproducible entropy for image production
+//   --reproducible-image use logical clocks, reproducible entropy and empty stdin
 //   --image-dir=HOST::GUEST  set the producer's preopens; the first reserves
 //                        its guest subtree for these mounts
 //   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
@@ -111,7 +111,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
   held = [], imageKey = null }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
-  const sys = nodeSystem({ self, held });
+  const sys = nodeSystem({ self, held, emptyStdin: imageKey !== null });
   if (imageKey !== null) Object.assign(sys, seedInputs(imageKey, env.SOURCE_DATE_EPOCH));
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
   const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode,
