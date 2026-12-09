@@ -7,6 +7,8 @@
 // {bigint: true}). It has one owner (`uid`, `gid`) and checks only the
 // owner's permission bits, in accessSync. Nothing here uses a platform API.
 
+import { byteString, byteText, stringBytes } from './kernel.mjs';
+
 const S_IFMT = 0o170000, S_IFREG = 0o100000, S_IFDIR = 0o040000, S_IFLNK = 0o120000;
 const S_IFCHR = 0o020000, S_IFIFO = 0o010000, S_IFSOCK = 0o140000, S_IFBLK = 0o060000;
 
@@ -98,7 +100,7 @@ class Node {
   get type() { return this.mode & S_IFMT; }
   size() {
     if (this.type === S_IFREG) return this.length;
-    if (this.type === S_IFLNK) return new TextEncoder().encode(this.target).length;
+    if (this.type === S_IFLNK) return this.target.length;
     if (this.type === S_IFDIR) return BLOCK;
     return 0;
   }
@@ -142,7 +144,7 @@ export class MemFS {
 
   // Components of an absolute path.
   static split(path, call) {
-    if (typeof path !== 'string') path = new TextDecoder().decode(path);
+    path = typeof path === 'string' ? byteText(path) : byteString(path);
     if (!path.startsWith('/')) throw fail('ENOENT', call, path);
     if (path.includes('\0')) throw fail('EINVAL', call, path);
     return path.split('/').filter((c) => c !== '' && c !== '.');
@@ -170,7 +172,7 @@ export class MemFS {
         if (++links > MAX_LINKS) throw fail('ELOOP', call, path);
         const t = node.target;
         if (t.startsWith('/')) dir = this.root;
-        queue = MemFS.split(`/${t}`, call).concat(queue);
+        queue = MemFS.split(stringBytes(`/${t}`), call).concat(queue);
         if (queue.length === 0) return { dir: dir.parent, name: null, node: dir };
         continue;
       }
@@ -314,8 +316,10 @@ export class MemFS {
     const node = this.node(path, true, 'scandir');
     if (node.type !== S_IFDIR) throw fail('ENOTDIR', 'scandir', path);
     node.atime = nowNs();
-    const names = [...node.entries.keys()];
-    if (o.withFileTypes) return names.map((name) => new Dirent(name, node.entries.get(name).mode));
+    const nameValue = o.encoding === 'buffer' ? stringBytes
+      : (name) => new TextDecoder().decode(stringBytes(name));
+    const names = [...node.entries].map(([name, entry]) => o.withFileTypes
+      ? new Dirent(nameValue(name), entry.mode) : nameValue(name));
     return names;
   }
   mkdirSync(path, o = {}) {
@@ -324,8 +328,8 @@ export class MemFS {
       let p = '';
       for (const c of MemFS.split(path, 'mkdir')) {
         p += `/${c}`;
-        const { node } = this.walk(p, true, 'mkdir');
-        if (node === null) this.mkdirSync(p, { mode });
+        const { node } = this.walk(stringBytes(p), true, 'mkdir');
+        if (node === null) this.mkdirSync(stringBytes(p), { mode });
         else if (node.type !== S_IFDIR) throw fail('ENOTDIR', 'mkdir', path);
       }
       return undefined;
@@ -361,13 +365,14 @@ export class MemFS {
     const { dir, name, node } = this.walk(path, false, 'symlink');
     if (node !== null || name === null) throw fail('EEXIST', 'symlink', path);
     const l = new Node(this, S_IFLNK | 0o777);
-    l.target = typeof target === 'string' ? target : new TextDecoder().decode(target);
+    l.target = typeof target === 'string' ? byteText(target) : byteString(target);
     this.link(dir, name, l);
   }
   readlinkSync(path, o = {}) {
     const node = this.node(path, false, 'readlink');
     if (node.type !== S_IFLNK) throw fail('EINVAL', 'readlink', path);
-    return o.encoding === 'buffer' ? new TextEncoder().encode(node.target) : node.target;
+    const target = stringBytes(node.target);
+    return o.encoding === 'buffer' ? target : new TextDecoder().decode(target);
   }
   renameSync(from, to) {
     const a = this.walk(from, false, 'rename');
@@ -414,10 +419,13 @@ export class MemFS {
 // paths) to `fs` below the directory `at`. Returns {files, bytes}. File
 // contents are views of `tar`, not copies.
 export function addTar(fs, tar, at = '/') {
-  const dec = new TextDecoder();
-  const field = (o, n) => { const s = dec.decode(tar.subarray(o, o + n)); const z = s.indexOf('\0'); return z < 0 ? s : s.slice(0, z); };
+  const field = (o, n) => {
+    const bytes = tar.subarray(o, o + n);
+    const zero = bytes.indexOf(0);
+    return byteString(zero < 0 ? bytes : bytes.subarray(0, zero));
+  };
   const octal = (o, n) => parseInt(field(o, n).trim() || '0', 8);
-  const base = at.endsWith('/') ? at : `${at}/`;
+  const base = byteText(at.endsWith('/') ? at : `${at}/`);
   let p = 0, files = 0, bytes = 0;
   let longName = null, longLink = null;
   while (p + 512 <= tar.length) {
@@ -434,7 +442,7 @@ export function addTar(fs, tar, at = '/') {
     if (type === 'L') { longName = field(data, size); p = next; continue; }
     if (type === 'K') { longLink = field(data, size); p = next; continue; }
     if (type === 'x') {
-      for (const rec of dec.decode(tar.subarray(data, data + size)).split('\n')) {
+      for (const rec of byteString(tar.subarray(data, data + size)).split('\n')) {
         const m = /^\d+ (path|linkpath)=(.*)$/s.exec(rec);
         if (m && m[1] === 'path') longName = m[2];
         if (m && m[1] === 'linkpath') longLink = m[2];
@@ -445,18 +453,18 @@ export function addTar(fs, tar, at = '/') {
     if (longName !== null) { name = longName; longName = null; }
     if (longLink !== null) { link = longLink; longLink = null; }
     const path = base + name.replace(/^\.?\/+/, '').replace(/\/$/, '');
-    if (type === '5') { if (path !== base) fs.mkdirSync(path, { recursive: true, mode: mode || 0o755 }); }
+    if (type === '5') { if (path !== base) fs.mkdirSync(stringBytes(path), { recursive: true, mode: mode || 0o755 }); }
     else if (type === '2') {
       const dir = path.slice(0, path.lastIndexOf('/')) || '/';
-      fs.mkdirSync(dir, { recursive: true });
-      try { fs.unlinkSync(path); } catch {}
-      fs.symlinkSync(link, path);
+      fs.mkdirSync(stringBytes(dir), { recursive: true });
+      try { fs.unlinkSync(stringBytes(path)); } catch {}
+      fs.symlinkSync(stringBytes(link), stringBytes(path));
     } else if (type === '0' || type === '7') {
-      fs.addFile(path, tar.subarray(data, data + size), mode & 0o7777);
+      fs.addFile(stringBytes(path), tar.subarray(data, data + size), mode & 0o7777);
       files++;
       bytes += size;
     } else if (type === '1') {
-      fs.linkSync(base + link.replace(/^\.?\/+/, ''), path);
+      fs.linkSync(stringBytes(base + link.replace(/^\.?\/+/, '')), stringBytes(path));
     }
     p = next;
   }

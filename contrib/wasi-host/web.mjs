@@ -28,8 +28,8 @@
 //   sleepSync         only where Atomics.wait may block (a worker with
 //                     SharedArrayBuffer, i.e. cross-origin isolated)
 
-import { E, FT, POLL, KIND, Desc } from './kernel.mjs';
-import { FileDesc, fileId } from './wasi.mjs';
+import { E, FT, POLL, KIND, Desc, byteText, stringBytes } from './kernel.mjs';
+import { FileDesc, fileId, byteFileSystem } from './wasi.mjs';
 
 const S_IFCHR = 0o020000, S_IFIFO = 0o010000;
 const EAI = { NONAME: -1001, AGAIN: -1002, FAIL: -1003, FAMILY: -1004, SERVICE: -1005, NODATA: -1006 };
@@ -181,7 +181,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
   const deliver = (signum) => { const f = signals.get(signum); if (f) f(signum); };
 
   const sys = {
-    fs,
+    fs: byteFileSystem(fs, stringBytes),
     monotonicNs: () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)),
     cpuNs: () => BigInt(Math.round((performance.now() - t0) * 1e6)),
     now: () => performance.now(),
@@ -211,7 +211,8 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
     drainOutput: () => Promise.resolve(),
     preopen(kernel, path) {
       const nfd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-      const d = new FileDesc({ fs }, nfd, path, FT.DIR, path, fileId(fs.fstatSync(nfd, { bigint: true })));
+      const root = byteText(path);
+      const d = new FileDesc(sys, nfd, root, FT.DIR, root, fileId(fs.fstatSync(nfd, { bigint: true })));
       d.canWrite = false;
       return d;
     },

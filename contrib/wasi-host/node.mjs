@@ -15,8 +15,18 @@ import tty from 'node:tty';
 import child_process from 'node:child_process';
 import process from 'node:process';
 
-import { E, FT, POLL, KIND, Desc, PipeEnd, errnoOf } from './kernel.mjs';
-import { FileDesc, seekTo, fileId } from './wasi.mjs';
+import { E, FT, POLL, KIND, Desc, PipeEnd, errnoOf, byteString, byteText } from './kernel.mjs';
+import { FileDesc, seekTo, fileId, byteFileSystem } from './wasi.mjs';
+
+const pathBuffer = (p) => Buffer.from(p, 'latin1');
+const guestFS = byteFileSystem(fs, pathBuffer);
+
+// Node's process and socket APIs take text. Refuse a byte string if the
+// UTF-8 conversion would change it.
+function nativeText(bytes) {
+  const value = pathBuffer(bytes).toString('utf8');
+  return byteText(value) === bytes ? value : null;
+}
 
 const HIGH_WATER = 65536;
 const WRITE_CAPACITY = 1 << 20;
@@ -542,8 +552,10 @@ class StreamSocket extends Desc {
   bind(addr, done) {
     if (this.state !== 'new') return -E.INVAL;
     if (addr.family !== this.family) return -E.AFNOSUPPORT;
+    const host = this.family === 'local' ? nativeText(addr.host ?? addr.path) : null;
+    if (this.family === 'local' && host === null) return -E.ILSEQ;
     const server = this.server = this.makeServer();
-    const held = this.family === 'local' ? heldName(addr.host ?? addr.path) : null;
+    const held = this.family === 'local' ? heldName(host) : null;
     if (held) server.once('close', held.release);
     const onError = (e) => { this.server = null; held?.release(); done(-errnoOf(e)); };
     server.once('error', onError);
@@ -578,7 +590,9 @@ class StreamSocket extends Desc {
     if (addr.family !== this.family) return -E.AFNOSUPPORT;
     let options;
     if (this.family === 'local') {
-      options = { path: addr.host ?? addr.path };
+      const host = nativeText(addr.host ?? addr.path);
+      if (host === null) return -E.ILSEQ;
+      options = { path: host };
       this.peerPath = addr.path ?? '';
     } else {
       options = { host: addr.address, port: addr.port, family: this.family === 'inet6' ? 6 : 4 };
@@ -996,7 +1010,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   let raw = false;
   const sys = {
-    fs,
+    fs: guestFS,
     monotonicNs: () => process.hrtime.bigint(),
     cpuNs: () => { const u = process.cpuUsage(); return BigInt(u.user + u.system) * 1000n; },
     now: () => performance.now(),
@@ -1071,9 +1085,10 @@ export function nodeSystem({ self = null, held = [] } = {}) {
     // The host directory `path` as a directory descriptor whose paths
     // cannot leave it.
     preopen: (kernel, path) => {
-      const root = fs.realpathSync(path);
-      const nfd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-      const d = new FileDesc({ fs }, nfd, root, FT.DIR, root, fileId(fs.fstatSync(nfd, { bigint: true })));
+      const real = fs.realpathSync.native(path, { encoding: 'buffer' });
+      const root = byteString(real);
+      const nfd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+      const d = new FileDesc(sys, nfd, root, FT.DIR, root, fileId(fs.fstatSync(nfd, { bigint: true })));
       d.canWrite = false;
       return d;
     },
@@ -1088,8 +1103,14 @@ export function nodeSystem({ self = null, held = [] } = {}) {
     // started(status, pid) once, then exited(code, signum) if it started.
     spawn(kernel, req, started, exited) {
       const fail = (status) => queueMicrotask(() => started(status, 0));
-      const own = self !== null && req.file === self.command;
+      const own = self !== null && req.file === byteText(self.command);
       if (!own && self?.only) return fail(-E.NOSYS);
+      const file = own ? process.execPath : nativeText(req.file);
+      const argv = own ? [] : req.argv.map(nativeText);
+      const variables = own || req.env === null ? null : req.env.map(nativeText);
+      const cwd = nativeText(req.cwd);
+      if (file === null || argv.includes(null) || variables?.includes(null) ||
+          (cwd === null && process.platform !== 'linux')) return fail(-E.ILSEQ);
       if (own && [req.uid, req.gid].some((id) => id !== null && id !== WASI_ID))
         return fail(-E.PERM);
       const stdio = [];
@@ -1154,12 +1175,12 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       // the module's environment reaches it through the control stream.
       const control = own ? stdio.length : -1;
       if (own) stdio.push('pipe');
-      const env = own || req.env === null ? process.env : Object.fromEntries(req.env.map((kv) => {
+      const env = variables === null ? process.env : Object.fromEntries(variables.map((kv) => {
         const i = kv.indexOf('=');
         return i < 0 ? [kv, ''] : [kv.slice(0, i), kv.slice(i + 1)];
       }));
       const options = {
-        argv0: req.argv[0] ?? req.file, cwd: req.cwd, env, stdio,
+        argv0: own ? file : argv[0] ?? file, cwd, env, stdio,
         detached: req.detached, windowsHide: req.hide, windowsVerbatimArguments: req.verbatim,
       };
       if (!own && req.uid !== null) options.uid = req.uid;
@@ -1182,8 +1203,12 @@ export function nodeSystem({ self = null, held = [] } = {}) {
           stdio[i] = input.open();
           inputFds.push(stdio[i]);
         }
-        const argv = own ? self.arguments(control, req.argv.slice(1)) : req.argv.slice(1);
-        child = child_process.spawn(own ? process.execPath : req.file, argv, options);
+        if (cwd === null) {
+          const fd = fs.openSync(pathBuffer(req.cwd), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+          inputFds.push(fd);
+          options.cwd = `/proc/${process.pid}/fd/${fd}`;
+        }
+        child = child_process.spawn(file, own ? self.arguments(control, []) : argv.slice(1), options);
       } catch (e) {
         return fail(-errnoOf(e));
       } finally {
@@ -1200,7 +1225,8 @@ export function nodeSystem({ self = null, held = [] } = {}) {
         // The child's startup record must already have reached EOF.
         controlSent = inputs.size === 0;
         c.end(JSON.stringify({
-          fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`),
+          fds: mapping, args: req.argv.slice(1),
+          env: req.env ?? Object.entries(process.env).map(([k, v]) => byteText(`${k}=${v}`)),
           ancestors: [...ancestors, process.pid],
         }), () => {
           controlSent = true;
@@ -1517,7 +1543,9 @@ export function nodeSystem({ self = null, held = [] } = {}) {
 
     watch(path, recursive, cb) {
       try {
-        const w = fs.watch(path, { recursive, persistent: true, encoding: 'buffer' }, (type, name) => {
+        const name = recursive ? nativeText(path) : pathBuffer(path);
+        if (name === null) return -E.ILSEQ;
+        const w = fs.watch(name, { recursive, persistent: true, encoding: 'buffer' }, (type, name) => {
           cb(0, type === 'rename' ? 1 : 2, name ? u8of(name) : null);
         });
         w.on('error', (e) => cb(-errnoOf(e), 0, null));
