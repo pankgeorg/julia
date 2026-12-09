@@ -46,11 +46,16 @@
 // private stream, so that the parent instance sees the child ended by that
 // signal. A signal to an instance this one descends from (its getppid(),
 // and further up) travels up the private streams and is handled in that
-// instance as one from outside; no process is signalled.
-// SIGUSR1 never starts Node's inspector: a listener for it is installed
-// when the loader starts, before the module is compiled (Node's
-// --disable-sigusr1 would keep it from the module too). One that arrives
-// before the module runs ends the run as its default action would.
+// instance as one from outside; no process is signalled. A signal to a
+// child instance waits until the child's host has its listeners in place.
+// SIGUSR1 never starts Node's inspector while this loader runs: a listener
+// for it is installed when the loader starts, before the module is
+// compiled. SIGUSR1 from outside then has the module's disposition (by
+// default the run ends with status 138); one that arrives before the module
+// runs ends the run as its default action would, and one after the module
+// ended is ignored. instantiate() leaves the process's own SIGUSR1 action
+// alone outside the instance's lifetime: an embedder that wants no
+// inspector passes --disable-sigusr1 to Node.
 //
 // Interrupts: SIGINT, or the terminal's interrupt character in raw mode
 // when the module is not reading standard input (the character is then
@@ -146,10 +151,10 @@ function readControl(fd) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-// Writes a line to the parent instance on the control descriptor: "kill
-// PID N" (signal N to the ancestor instance whose host is PID) or "signal
-// N" (the default action of signal N ended this instance). Returns whether
-// it was written.
+// Writes a line to the parent instance on the control descriptor: "ready"
+// (this host's signal listeners are in place), "kill PID N" (signal N to
+// the ancestor instance whose host is PID) or "signal N" (the default
+// action of signal N ended this instance). Returns whether it was written.
 function controlLine(fd, line) {
   const bytes = Buffer.from(`${line}\n`);
   const pause = new Int32Array(new SharedArrayBuffer(4));
@@ -208,6 +213,9 @@ async function main(argv) {
         process.stderr.write('host: invalid inherited descriptors\n');
         return 2;
       }
+      // The SIGUSR1 listener is in place: the parent may signal this
+      // process from now on.
+      controlLine(controlFd, 'ready');
     }
     else if (a.startsWith('--dir=')) {
       const [dir, guest] = a.slice('--dir='.length).split('::');

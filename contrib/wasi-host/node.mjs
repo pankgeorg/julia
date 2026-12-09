@@ -795,9 +795,12 @@ export function nodeSystem({ self = null, held = [] } = {}) {
   // processes), nearest last: a signal to one is sent to that instance
   // over the control streams, never to the process.
   const ancestors = self?.ancestors ?? [];
-  // Sends signal signum to `child`: 0 or -errno.
+  // Sends signal signum to `child`: 0 or -errno. A child instance's signals
+  // wait until its host says it is ready (its signal listeners are in
+  // place), and are dropped if it exits first.
   const signalChild = (child, signum) => {
     if (signum === 0) return 0;
+    if (child.held) { child.held.push(signum); return 0; }
     let err = 0;
     const onError = (e) => { err = errnoOf(e); };
     child.on('error', onError);
@@ -989,15 +992,21 @@ export function nodeSystem({ self = null, held = [] } = {}) {
           fds: mapping, env: req.env ?? Object.entries(process.env).map(([k, v]) => `${k}=${v}`),
           ancestors: [...ancestors, process.pid],
         }));
-        // The child's host writes lines: "kill PID N" for signal N to the
-        // instance whose host is PID (this one or an ancestor), and "signal
-        // N" when the default action of signal N ended it.
+        child.held = [];
+        // The child's host writes lines: "ready" once its signal listeners
+        // are in place, "kill PID N" for signal N to the instance whose
+        // host is PID (this one or an ancestor), and "signal N" when the
+        // default action of signal N ended it.
         report = new Promise((resolve) => {
           let text = '';
           let ended = 0;
           const line = (l) => {
             let m;
-            if ((m = /^kill (\d+) (\d+)$/.exec(l))) {
+            if (l === 'ready') {
+              const held = child.held ?? [];
+              child.held = null;
+              if (live.has(child.pid)) for (const n of held) signalChild(child, n);
+            } else if ((m = /^kill (\d+) (\d+)$/.exec(l))) {
               const pid = Number(m[1]), n = Number(m[2]);
               if (!(n >= 1 && n <= 31)) return;
               if (pid === process.pid) kernel.receive(n);
@@ -1027,6 +1036,7 @@ export function nodeSystem({ self = null, held = [] } = {}) {
       child.once('error', (e) => { children.delete(child); if (!spawned) started(-errnoOf(e), 0); });
       child.once('exit', (code, signal) => {
         children.delete(child);
+        child.held = null;
         if (!spawned) return;
         const pid = child.pid;
         live.delete(pid);

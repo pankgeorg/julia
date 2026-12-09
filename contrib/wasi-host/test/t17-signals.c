@@ -199,6 +199,13 @@ static void usr1_timer_cb(uv_timer_t* t) {
   uv_close((uv_handle_t*) t, NULL);
 }
 
+static const uint64_t usr1_delays[] = { 0, 5, 10, 15, 20, 30, 40, 60, 80, 120, 160 };
+
+static void usr1_now_cb(uv_timer_t* t) {
+  CHECK_EQ(uv_process_kill(&((kid_t*) t->data)->proc, SIGUSR1), 0);
+  uv_close((uv_handle_t*) t, NULL);
+}
+
 static void test_usr1_to_child(void) {
   kid_t k;
   uv_timer_t t;
@@ -213,6 +220,24 @@ static void test_usr1_to_child(void) {
   CHECK_EQ(k.signal, SIGUSR1);
   check_no_inspector(&k);
   OK("SIGUSR1 to a child instance ends it by SIGUSR1; its host's inspector does not start");
+
+  /* While the child's host starts: some of these land after Node has its
+   * own SIGUSR1 action and before the host's listener. */
+  for (size_t i = 0; i < sizeof(usr1_delays) / sizeof(usr1_delays[0]); i++) {
+    child(&k, "wait", NULL, -1, -1);
+    if (usr1_delays[i] == 0) {
+      CHECK_EQ(uv_process_kill(&k.proc, SIGUSR1), 0);
+    } else {
+      CHECK_EQ(uv_timer_init(loop, &t), 0);
+      t.data = &k;
+      CHECK_EQ(uv_timer_start(&t, usr1_now_cb, usr1_delays[i], 0), 0);
+    }
+    run_until_done("SIGUSR1 to a starting child");
+    check_no_inspector(&k);
+    CHECK_EQ(k.signal, SIGUSR1);
+    CHECK_EQ(k.status, 0);
+  }
+  OK("SIGUSR1 to a child instance from the moment it is spawned ends it by SIGUSR1; no inspector starts");
 }
 
 /* An instance that a descendant signals ends by that signal, or catches
