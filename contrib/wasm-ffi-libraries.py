@@ -272,7 +272,8 @@ def write_descriptor(args):
                 name, signature, mask = line.split()
                 declarations.setdefault(name, set()).add(signature)
                 old = pointers.get(name, mask)
-                pointers[name] = ''.join('p' in pair and 'p' or '-' for pair in zip(old, mask))
+                pointers[name] = ''.join('p' if 'p' in pair else 'i' if pair == ('i', 'i') else '-'
+                                         for pair in zip(old, mask))
 
     libraries = [(aliases, set(lines(path)) & functions_by_name.keys()) for aliases, path in args.library]
     linked = set().union(*(functions for _, functions in libraries))
