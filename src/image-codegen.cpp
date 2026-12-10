@@ -772,14 +772,18 @@ void emitArchive(const Triple &triple, StringRef cpu, StringRef features, unsign
     InitializeAllTargetMCs();
     InitializeAllAsmPrinters();
     InitializeAllAsmParsers();
-    const char *args[] = {"julia-image", "-wasm-enable-sjlj", "-wasm-use-legacy-eh=false"};
+    // WebAssembly FastISel selects scalar compares for vector icmp/fcmp operands. Functions
+    // that run at -O0 inside an optimized module (optnone) select with FastISel unless the
+    // option disables it, so it is off for every WebAssembly function.
+    const char *args[] = {"julia-image", "-wasm-enable-sjlj", "-wasm-use-legacy-eh=false",
+                          "-fast-isel=false"};
 #ifdef _HAS_INT128_
     constexpr unsigned nativeFPConvertBits = 128;
 #else
     constexpr unsigned nativeFPConvertBits = 64;
 #endif
     jl_init_llvm_codegen_options(debuglevel, wasm ? 128 : nativeFPConvertBits,
-                                 ArrayRef(args).take_front(wasm ? 3 : 1), "JULIA_LLVM_ARGS");
+                                 ArrayRef(args).take_front(wasm ? 4 : 1), "JULIA_LLVM_ARGS");
     auto machine = check(createAOTTargetMachine(triple, cpu, features, TargetOptions(), optlevel));
     validateTargetFeatures(*machine, features);
     auto dataLayout = jl_create_datalayout(*machine);
