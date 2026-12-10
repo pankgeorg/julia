@@ -99,20 +99,24 @@ for i in range(n):
     print(f'j{i}:\n  %r{i} = phi ptr [ %a{i}v, %a{i} ], [ %b{i}v, %b{i} ]\n  call void @use(ptr %r{i})')
 print('  br label %done\ncatch:\n  br label %done\ndone:\n  ret void\n}')
 PY
+# Prints the count, or nothing and fails when the object cannot be built or read.
 stores() {
+    rm -f "$1.o" "$1.dis"
     "$bindir/llc" -O2 -mtriple=wasm$width-unknown-wasip1 -mattr=+exception-handling,+tail-call -wasm-enable-sjlj \
         -wasm-use-legacy-eh=false -filetype=obj "$1" -o "$1.o" &&
-    "$bindir/llvm-objdump" -d "$1.o" | grep -c "i$width\\.store"
+    "$bindir/llvm-objdump" -d "$1.o" > "$1.dis" || return 1
+    grep -c "i$width\\.store" "$1.dis" || true
 }
 count() { # name n_with_at_most n_without_at_least description
     at_width "$out/$1.in.ll" > "$out/$1.ll"
     "$out/driver" "$out/$1.ll" > "$out/$1.out.ll" || st=1
     local without with
-    without=$(stores "$out/$1.ll") with=$(stores "$out/$1.out.ll")
-    if [[ $with -le $2 && $without -ge $3 ]]; then
+    without=$(stores "$out/$1.ll") || without=
+    with=$(stores "$out/$1.out.ll") || with=
+    if [[ $with =~ ^[0-9]+$ && $without =~ ^[0-9]+$ && $with -le $2 && $without -ge $3 ]]; then
         echo "PASS $1 stores (wasm$width): $without without the pass, $with with it ($4)"
     else
-        echo "FAIL $1 stores (wasm$width): $without without the pass, $with with it ($4)"
+        echo "FAIL $1 stores (wasm$width): ${without:-no count} without the pass, ${with:-no count} with it ($4)"
         st=1
     fi
 }
