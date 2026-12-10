@@ -16,17 +16,20 @@
 // - an address with constant offsets from a static alloca of the entry block,
 //   which is recomputed at each such use, or
 // - kept in a slot of its own: stored once where it is defined, and loaded at
-//   each such use; its other uses keep the value.
+//   each such use; its other uses keep the value. A value defined by an invoke,
+//   which has no place after it in its block for the store, is demoted to a stack
+//   slot with DemoteRegToStack instead.
 // A longjmp back to a setjmp return point finds in the slot the value the last
 // execution of the definition stored. That definition executed before the setjmp
 // call (it dominated the use in the function as written), so this is the value
 // the use sees natively, where setjmp returns again with the frame as it was.
-// The static allocas of the entry block, which the lowering keeps in the entry
-// block, and the result of setjmp, which the lowering replaces, are left as they are.
+// Every alloca, static or not, and the result of setjmp, which the lowering
+// replaces, are left as they are.
 // The lowering also rebuilds a PHI operand that comes from outside the block that
 // ends the PHI's incoming edge once it splits blocks at calls, unless the operand
-// dominates the PHI's whole block; such an operand is first copied (freeze, of a
-// value that is not poison) at the end of its incoming block.
+// dominates the PHI's whole block; such an operand is first copied with a freeze at
+// the end of its incoming block. The freeze returns its operand unless that is
+// poison, where any value it returns refines the PHI's.
 
 #include "llvm-version.h"
 #include "wasm-setjmp.h"
