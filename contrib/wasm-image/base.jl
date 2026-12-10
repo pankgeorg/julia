@@ -160,7 +160,7 @@ function collect_base(c::Collector, worlds)
         front += 1
     end
     append!(roots, c.methods)
-    held = held_specializations(latest)
+    held = held_specializations(targets)
     append!(roots, held)
     Core.println("collect: base: ", ninvalidated, " specializations invalidated since the input compiler world, ",
                  front, " frontend specializations, ", length(c.methods), " frontend roots, ",
