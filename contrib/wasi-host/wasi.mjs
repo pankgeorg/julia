@@ -764,6 +764,14 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
     },
   };
 
+  // An event's error is what the C library reports as POLLERR: any errno
+  // but BADF (POLLNVAL) and PIPE (POLLHUP). A failed connect is one, so its
+  // caller reads SO_ERROR instead of taking writability for success.
+  const pollError = (d) => {
+    const e = d.soError || d.err || E.IO;
+    return e === E.BADF || e === E.PIPE ? E.IO : e;
+  };
+
   // poll_oneoff's subscriptions: check() lists the ready ones, emit()
   // writes them out; deadline() is the earliest clock's (null if none).
   function pollRequest(inp, outp, count, neventsp) {
@@ -795,7 +803,7 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
         if (!d) { ready.push([s, E.BADF, 0]); continue; }
         const want = s.tag === 1 ? POLL.IN : POLL.OUT;
         const bits = d.poll(want);
-        if (bits & (want | POLL.ERR | POLL.HUP)) ready.push([s, 0, (bits & POLL.HUP) ? 1 : 0]);
+        if (bits & (want | POLL.ERR | POLL.HUP)) ready.push([s, (bits & POLL.ERR) ? pollError(d) : 0, (bits & POLL.HUP) ? 1 : 0]);
       }
       return ready;
     };
