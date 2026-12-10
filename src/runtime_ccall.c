@@ -793,16 +793,15 @@ int jl_ffi_is_c_integer(jl_value_t *t)
 // - a C integer type of the call (`decl`, by position) where the callee's C
 //   declaration has a 32- or 64-bit integer: 32-bit values are zero-extended
 //   and 64-bit ones truncated, as native 64-bit C ABIs pass them in registers.
-// The wasm type alone does not tell a 64-bit integer from a pointer at wasm64;
-// the callee's declaration does (jl_linked_function_pointers), so a callee
-// without one, a callback or another function pointer, converts nothing.
+// The callee's declaration must identify an integer slot: the wasm type can
+// also be a pointer or a lowered aggregate or wide float.
 static int jl_ffi_compatible(void *f, const char *sig, const char *want, jl_value_t *const *decl, int dropped)
 {
     if (strcmp(sig, want) == 0)
         return 1;
     if (strlen(sig) != strlen(want))
         return 0;
-    const char *pointers = NULL;
+    const char *mask = NULL;
     int looked = 0;
     for (size_t k = 0; want[k]; k++) {
         if (sig[k] == want[k] || (k == 0 && dropped))
@@ -815,13 +814,13 @@ static int jl_ffi_compatible(void *f, const char *sig, const char *want, jl_valu
             return 0;
         if (!looked) {
 #ifdef _OS_WASI_
-            pointers = jl_linked_function_pointers(f);
+            mask = jl_linked_function_pointers(f);
 #else
             (void)f;
 #endif
             looked = 1;
         }
-        if (pointers == NULL || pointers[k] != '-')
+        if (mask == NULL || mask[k] != 'i')
             return 0;
     }
     return 1;
