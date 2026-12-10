@@ -253,8 +253,8 @@ producer. It uses Python 3.11 or later to check the staged library projects
 and verifies that the target dSFMT symbol used by Random is a linker root.
 The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
 for a smaller image with Test and Random. Both lists are in
-`contrib/wasm-image/`; their packages are loaded in dependency order from
-the target's staged standard-library directory.
+`contrib/wasm-image/`. The producer loads their packages in dependency
+order from the target's staged standard-library directory.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
