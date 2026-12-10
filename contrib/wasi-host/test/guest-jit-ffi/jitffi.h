@@ -68,4 +68,13 @@ int jf_tick(void);
 typedef float jf_v4 __attribute__((vector_size(16)));
 float jf_v4sum(jf_v4 v);
 
+typedef struct { int32_t value; } jf_width_i32;
+typedef struct { int64_t value; } jf_width_i64;
+jf_width_i32 jf_width_vector(int32_t x);
+jf_width_i64 jf_width_wrapped(jf_width_i64 x);
+void jf_width_wide(long double x);
+int64_t jf_width_integer(int64_t x);
+int jf_width_declared(void);
+int jf_width_calls(void);
+
 #endif
