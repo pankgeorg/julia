@@ -4868,7 +4868,12 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (mod_setting == JL_OPTIONS_COMPILE_OFF ||
             mod_setting == JL_OPTIONS_COMPILE_MIN)
             compile_option = mod_setting;
-#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+#if defined(_OS_WASI_) && defined(JL_NO_CODEGEN)
+        // Calls can reuse image code or interpret the body without inferring an ABI.
+        if (F && compile_option != JL_OPTIONS_COMPILE_OFF &&
+            ((def->source && def->source != jl_nothing) || def->generator))
+            compile_option = JL_OPTIONS_COMPILE_MIN;
+#elif defined(_OS_WASI_)
         // a run-time compiler that tiers (wasm-jit-tier.cpp) runs an interpretable method
         // in the interpreter first, which counts its entries
         if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(compile_option))
@@ -5354,6 +5359,20 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
         jl_push_newly_inferred((jl_value_t*)mi);
     }
     else {
+#if defined(_OS_WASI_) && defined(JL_NO_CODEGEN)
+        // An interpreter entry installed by a call does not answer a precompile request.
+        if (jl_is_method(mi->def.method) && !jl_method_is_macro(mi->def.method) &&
+            jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
+            jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN) {
+            int mod_setting = jl_get_module_compile(mi->def.method->module);
+            jl_code_instance_t *codeinst = jl_method_compiled(mi, world);
+            if (mod_setting != JL_OPTIONS_COMPILE_OFF && mod_setting != JL_OPTIONS_COMPILE_MIN &&
+                codeinst && jl_atomic_load_relaxed(&codeinst->invoke) == jl_fptr_interpret_call) {
+                (void)jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
+                return;
+            }
+        }
+#endif
         // Otherwise (this branch), assuming we are at runtime (normal JIT) and
         // we should generate the native code immediately in preparation for use.
         (void)jl_compile_method_internal(mi, world);
