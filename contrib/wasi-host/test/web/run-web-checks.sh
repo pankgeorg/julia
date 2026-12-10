@@ -46,11 +46,12 @@ inputs=()
 case $one in
   '') : "${INSTALL:?}" "${LOOP64:?}" "${FIXTURES64:?}" ;;
   hang) ;;
-  spin-compiled64) : "${LOOP64:?}" ;;
+  spin-compiled64|stack-canary64) : "${LOOP64:?}" ;;
   fatal-stack-task) : "${FIXTURES64:?}" ;;
 esac
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
-if [[ -n ${INSTALL:-} && $one != hang && $one != spin-compiled64 && $one != fatal-stack-task ]]; then
+if [[ -n ${INSTALL:-} && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
+      $one != fatal-stack-task ]]; then
   if [[ -z ${BUNDLE:-} || ! -f $BUNDLE ]]; then
     BUNDLE=${BUNDLE:-"$WORK/julia-share.tar"}
     tar --format=gnu --owner=0 --group=0 -cf "$BUNDLE" -C "$INSTALL" share/julia || exit 2
@@ -251,6 +252,10 @@ grep -q 'engineStack 4096: the runtime uses 65536 to 1073741824 bytes' "$WORK/st
 
 echo "== an interrupt ends a call-free loop compiled into the image, in a worker"
 serve spin spin-compiled64 worker || fail "spin: status $?"
+
+echo "== compiled recursion through 96 KiB frames: StackOverflowError, the canary below the stack limit intact, in a worker"
+serve canary stack-canary64 worker || fail "canary: status $?"
+grep -E '^(big|after big)' "$WORK/canary.out" | sed 's/^/  canary: /'
 
 echo "== cross-origin isolated: SharedArrayBuffer and Atomics.wait in a worker; the module unchanged"
 server probe-iso --map=t=. --isolate --timeout=300 /t/probe.html || fail "probe (isolated)"

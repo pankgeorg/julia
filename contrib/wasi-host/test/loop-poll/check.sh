@@ -12,8 +12,11 @@
 #   safety     heap values survive an interrupt, delivering one allocates nothing, and
 #              none is delivered in a GC-safe region or with signals deferred
 #   exit       with exit_on_sigint, an interrupt in a compiled loop exits with 130
+#   stack      recursion through 96 KiB frames ends in StackOverflowError, a canary
+#              64 to 16 KiB below the stack limit stays intact, and a compiled call
+#              returns afterwards
 #   cost       prints per-iteration and per-call costs (no check)
-# Default: ir vectorize results interrupt safety exit. POLL=none|memory|register passes
+# Default: ir vectorize results interrupt safety exit stack. POLL=none|memory|register passes
 # -julia-wasm-loop-poll to the emitter (default register; empty passes nothing)
 # for comparisons, OPT sets its optimization level (default 2), TIMEOUT bounds
 # the interrupt run in seconds (default 600). CLOSED_FORM=no, implied by OPT=0,
@@ -24,7 +27,7 @@ build=$(realpath "$1")
 out=$(realpath -m "$2")
 shift 2
 modes=("$@")
-[[ ${#modes[@]} -eq 0 ]] && modes=(ir vectorize results interrupt safety exit)
+[[ ${#modes[@]} -eq 0 ]] && modes=(ir vectorize results interrupt safety exit stack)
 here=$(realpath "$(dirname "$0")")
 tree=$(realpath "$here/../../../..")
 cli="$build/cli"
@@ -130,6 +133,8 @@ for mode in "${modes[@]}"; do
         expect "nest: polls (each loop)" "$(polls nest "$ir")" 2 || st=1
         expect "fib: loop polls" "$(polls fib "$ir")" 0 || st=1
         expect "fib: stack checks" "$(body fib "$ir" | grep -c 'call void @jl_wasm_stack_check()')" 1 || st=1
+        expect "big: 96 KiB frame" "$(body big "$ir" | grep -c 'alloca \[12288 x i64\]')" 1 || st=1
+        expect "big: stack checks" "$(body big "$ir" | grep -c 'call void @jl_wasm_stack_check()')" 1 || st=1
         if [[ $poll == register ]]; then
             # the inner loop of mix keeps the budget in a register: one load on entry and
             # one after the poll, one store at the exit
@@ -208,6 +213,15 @@ for mode in "${modes[@]}"; do
             "$main/julia.wasm" --startup-file=no --compile=min "$here/run.jl" exit | tee "$main/exit.log"
         expect "exit_on_sigint: the interrupted loop exits" "$(grep -c '^END exit' "$main/exit.log")" 0 || st=1
         expect "exit_on_sigint: status" "$(tail -n 1 "$main/exit.log")" "status 130" || st=1
+        ;;
+    stack)
+        run "$main/julia.wasm" --compile=min "$here/run.jl" stack | tee "$main/stack.log"
+        expect "big: StackOverflowError, canary bytes intact" \
+            "$(sed -nE 's/^big \(96 KiB frames\): (.*) at depth [0-9]+; canary .*: ([0-9]+ of [0-9]+) bytes intact$/\1, \2/p' "$main/stack.log")" \
+            "StackOverflowError, 49152 of 49152" || st=1
+        expect "a compiled call after the overflow" \
+            "$(sed -n 's/^after big, //p' "$main/stack.log" | sed -E 's/Int64\((-?[0-9]+)\)/\1/g')" \
+            "$(grep '^mix(1000) = ' "$here/results.txt")" || st=1
         ;;
     cost)
         run "$main/julia.wasm" --compile=min "$here/run.jl" cost "${flags[@]}" | tee "$main/cost.log"
