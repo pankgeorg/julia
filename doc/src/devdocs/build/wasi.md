@@ -284,7 +284,10 @@ for bodies the interpreter cannot run, such as `llvmcall`, and on explicit
 requests for a code instance's code (`jl_compile_codeinst`, as `invoke` with a
 code instance makes); so do `yes` and `all`. `--compile=yes`, the default,
 also interprets a method first and asks for it on its 30th interpreter entry. A method that has a loop or a
-force-compile marker, and is not in the image, is asked for on its first call.
+force-compile marker is asked for on its first call. Under `yes` this applies only to methods
+the image did not bring: the image's own methods keep the code the image gave them, because
+inferring one can mean inferring much of the image's uninferred code
+(`JULIA_WASM_TIER_IMAGE=1` counts them too).
 `--compile=all` asks for every method on its first call. These differ from a
 native build, where `yes` and `all` compile through inference at dispatch: here
 both go through the interpreter's entry, which also reuses code already
@@ -296,10 +299,15 @@ runs is not counted. Nothing is asked for while an image is being produced. A
 module's `Base.Experimental.@compiler_options compile=min`, the only value the
 macro accepts, applies `min` to its methods and those of its submodules.
 `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
-`_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK`, `_MAX_COUNTERS` and `_TRACE` adjust
+`_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK`, `_MAX_COUNTERS`, `_IMAGE` and `_TRACE` adjust
 the automatic policy. They are described in `src/wasm-jit-tier.h`.
 `contrib/wasi-host/test/guest-jit-tier/check-jit-tier.sh` checks these
 policies; it takes the width and inputs as the drivers below do.
+
+The command built without codegen also defaults to `--compile=yes`. Calls
+reuse compiled image code when available and interpret other supported bodies
+without inferring them for execution. Explicit requests for inference still
+run the inference engine.
 
 The `guest-jit-link/check-jit-link.sh` and
 `guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`
@@ -308,6 +316,15 @@ The standalone linker controls need the LLVM configuration and both SDK
 widths to produce a wrong-width input. The image fixtures need the
 runtime-codegen configuration and a compatible relocated seed image in
 `WASI_JULIA_IMAGE`. Set `WASI_JIT_OUTPUT` to the fixture output directory.
+
+`guest-jit-repl/check-jit-repl.sh` takes an image with Base, the standard
+libraries and REPL in `WASI_JULIA_IMAGE`. Through the `wasm-fixture-jit-repl`
+goal it links the ordinary command from that image in the runtime-codegen
+build (`WASI_JULIA_INPUTS`) and, if `WASI_JULIA_LEAN_INPUTS` names a build
+without codegen, the lean command too. It installs each beside the standard
+libraries of `WASI_JULIA_STDLIB` and runs scripts, `-e`, a package from the
+depot in `WASI_JIT_DEPOT`, and the REPL on a pseudo-terminal. It runs the lean
+command with the default compile setting.
 
 ## Running Julia
 
