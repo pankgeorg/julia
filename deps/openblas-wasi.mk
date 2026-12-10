@@ -25,6 +25,8 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR
 	$(PYTHON) -I $(SRCDIR)/tools/openblas-c-lapack-prototypes.py $(dir $@)
 	echo 1 > $@
 
+# Every call by name between the archive's objects has its callee's type;
+# calls through pointers are checked by the engine when made.
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-compiled: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured
 	$(MAKE) -C $(dir $<) $(OPENBLAS_BUILD_OPTS) libs netlib
 	$(WASI_NODE) $(JULIAHOME)/contrib/wasm-archive-functions.mjs --check $(dir $<)libopenblas.a > /dev/null

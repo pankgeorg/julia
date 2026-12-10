@@ -13,8 +13,10 @@ wasm type letter of a pointer (j for wasm64, i for wasm32).
 
 Each name libblastrampoline exports and the archive defines becomes a function
 NAME+SUFFIX with the type of the reference Fortran interface as gfortran compiles
-it: a subroutine returns nothing, and every CHARACTER argument is followed at the
-end of the list by its length as a size_t. It calls the archive's NAME, which
+it: a subroutine returns nothing, a LOGICAL function returns a blasint (gfortran's
+default LOGICAL has the width of its default INTEGER, whatever the archive's C
+definition returns), and every CHARACTER argument is followed at the end of the
+list by its length as a size_t. It calls the archive's NAME, which
 takes no lengths or declares them itself. A CBLAS function keeps its C
 declaration. Names whose interface cannot be established are left out and
 listed in REPORT.
@@ -52,13 +54,16 @@ def fortran_units(path):
             cont = stmts[-1].endswith('&')
             if cont:
                 stmts[-1] = stmts[-1][:-1]
-    header = re.compile(r'^\s*(?:[A-Z][A-Z0-9*()\s,=]*?\s)?(SUBROUTINE|FUNCTION)\s+([A-Z][A-Z0-9_]*)\s*\((.*?)\)', re.I)
+    header = re.compile(r'^\s*([A-Z][A-Z0-9*()\s,=]*?\s)?(SUBROUTINE|FUNCTION)\s+([A-Z][A-Z0-9_]*)\s*\((.*?)\)', re.I)
     unit = None
     for s in stmts:
         m = header.match(s)
         if m and not re.match(r'^\s*END\b', s, re.I):
-            unit = {'kind': m.group(1).upper(), 'name': m.group(2).lower(),
-                    'args': [a.strip().upper() for a in m.group(3).split(',') if a.strip()], 'chars': set()}
+            kind = m.group(2).upper()
+            if kind == 'FUNCTION' and re.search(r'\bLOGICAL\b', m.group(1) or '', re.I):
+                kind = 'LOGICAL FUNCTION'
+            unit = {'kind': kind, 'name': m.group(3).lower(),
+                    'args': [a.strip().upper() for a in m.group(4).split(',') if a.strip()], 'chars': set()}
             yield unit
             continue
         if unit is None:
@@ -187,7 +192,7 @@ def main():
         if any(p != ptr for p in params[:fixed]):
             skipped.append((name, f'definition {actual} passes an argument by value'))
             continue
-        ret = 'void' if kind == 'SUBROUTINE' else C_TYPE[result]
+        ret = {'SUBROUTINE': 'void', 'LOGICAL FUNCTION': 'blasint'}.get(kind, C_TYPE[result])
         args = [f'void *a{k}' for k in range(fixed)] + [f'size_t n{k}' for k in range(len(chars))]
         call_args = [f'a{k}' for k in range(fixed)]
         if lengths is not None:
