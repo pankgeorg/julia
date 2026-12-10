@@ -15,7 +15,7 @@ OPENBLAS_BUILD_OPTS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)" HOSTCC="$(HOSTCC
 	TARGET=WASM128_GENERIC BINARY=64 USE_THREAD=0 USE_OPENMP=0 NO_AFFINITY=1 \
 	NO_SHARED=1 NOFORTRAN=1 NO_LAPACKE=1 INTERFACE64=1 CFLAGS="$(OPENBLAS_WASI_CFLAGS)" MAKE_NB_JOBS=0
 
-OPENBLAS_WASI_PATCHES := openblas-winexit openblas-cancellation openblas-default-allocator openblas-wasi
+OPENBLAS_WASI_PATCHES := openblas-winexit openblas-cancellation openblas-default-allocator openblas-wasi openblas-sgelsd-prints
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted
 	cd $(dir $@) && $(foreach p,$(OPENBLAS_WASI_PATCHES),patch -p1 -f < $(SRCDIR)/patches/$p.patch &&) true
 	echo 1 > $@
