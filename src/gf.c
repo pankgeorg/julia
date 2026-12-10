@@ -4688,7 +4688,7 @@ JL_DLLIMPORT uint32_t jl_get_LLVM_VERSION(void);
 // Whether this command has no code generator. A command linked without libjulia-codegen
 // (JULIACODEGEN=none at link time) gets its weak fallbacks (codegen-stubs.c), whose LLVM
 // version is 0, even when this runtime was compiled for a build that has one.
-static int jl_wasi_without_codegen(void) JL_NOTSAFEPOINT
+static int jl_wasi_without_codegen(void)
 {
 #ifdef JL_NO_CODEGEN
     return 1;
