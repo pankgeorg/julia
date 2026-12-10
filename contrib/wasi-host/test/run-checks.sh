@@ -41,6 +41,8 @@ START=$PWD
 WORK=$(mkdir -p "$1" && cd "$1" && pwd) || exit 1
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
+if [[ $group == julia ]]; then : "${INSTALL:?Set INSTALL to an installed wasm64 Julia}"; fi
+if [[ -n ${INSTALL:-} ]]; then INSTALL=$(cd "$INSTALL" && pwd) || exit 1; fi
 export W3_NODE="$NODE" W3_HOST="$HOST"
 MODULE=$(sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' "$HERE/../../../src/wasm-host.h")
 [ -n "$MODULE" ] || { echo "src/wasm-host.h defines no JL_WASM_HOST_MODULE"; exit 1; }
@@ -301,8 +303,7 @@ for W in "${widths[@]}"; do
   cd "$WORK"
 done
 
-JULIA_ARGS=(--startup-file=no --history-file=no --compile=min --compiled-modules=existing
-  --pkgimages=existing --threads=1,0)
+JULIA_ARGS=(--startup-file=no --history-file=no)
 if [[ $group == signal-exit && -n ${INSTALL:-} ]]; then
   check "installed Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
     "$INSTALL/bin/julia" "${JULIA_ARGS[@]}" "$HERE/signal-exit.jl"
@@ -318,7 +319,6 @@ julia_script() {
   [ -z "$line" ] || printf '%s\n' "$out" | grep -qxF "$line" || { echo "no line: $line"; return 1; }
 }
 if [[ $group == julia ]]; then
-  : "${INSTALL:?Set INSTALL to an installed wasm64 Julia}"
   mkdir -p "$WORK/julia"
   export NODE JULIA_LOAD_PATH=@:@stdlib JULIA_DEPOT_PATH="$WORK/julia/depot" JULIA_PKG_OFFLINE=true
   check "Julia: child standard streams" julia_script 0 "child stdio and exit passed" "$HERE/spawn-stdio.jl"

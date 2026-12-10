@@ -1,0 +1,20 @@
+{
+ "config": {
+  "module": "/w3-64/fatal-stack-task.wasm",
+  "args": ["fatal-stack-task"]
+ },
+ "steps": [
+  {
+   "expect": "starting unchecked task\n",
+   "timeout": 30
+  },
+  {
+   "expect": "host: the engine's stack was exhausted \\(.*\\), which the runtime cannot recover from; exiting\n",
+   "timeout": 30
+  },
+  {
+   "exit": 1,
+   "timeout": 30
+  }
+ ]
+}
