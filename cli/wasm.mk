@@ -179,7 +179,7 @@ wasi_headers_pcre2-8 := pcre2.h
 wasi_headers_dSFMT := dSFMT.h
 wasi_headers_z := zlib.h
 wasi_headers_zstd := zstd.h zdict.h zstd_errors.h
-wasi_headers_git2 := git2.h
+wasi_headers_git2 := git2.h git2/sys/errors.h git2/sys/repository.h
 wasi_flags_utf8proc := -DUTF8PROC_STATIC
 wasi_flags_pcre2-8 := -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
 wasi_flags_dSFMT := -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB
