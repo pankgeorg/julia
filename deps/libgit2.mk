@@ -60,7 +60,7 @@ ifeq ($(OS),WASI)
 # Sockets and name lookup come from libuv's WASI port when it installs the POSIX
 # declarations in uv/wasi-posix; without them only a registered stream can connect.
 LIBGIT2_OPTS := $(CMAKE_COMMON) -DCMAKE_BUILD_TYPE=Release -DUSE_THREADS=OFF -DUSE_BUNDLED_ZLIB=OFF \
-	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=builtin \
+	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=HTTPS \
 	-DREGEX_BACKEND=pcre2 -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF \
 	-DOPENSSL_USE_STATIC_LIBS=TRUE \
 	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir)/uv/wasi-posix"
