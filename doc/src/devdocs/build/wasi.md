@@ -244,9 +244,13 @@ Compiler's inferred code, takes about an hour at either width.
 `julia-wasm-base` builds stage 4 on the compiler stage: the producer runs
 `base/sysimg.jl` with the native build's arguments and no standard libraries.
 The image compiles the Julia frontend's entry points listed in
-`contrib/wasm-image/frontend-roots-<arch>.txt`, and the Compiler's code for the
-world the image runs it in. The guest needs about 4.3 GB of linear memory at
-wasm64.
+`contrib/wasm-image/frontend-roots-<arch>.txt`, the Compiler's code for the
+world the image runs it in, and, with `WASI_IMAGE_HELD=1` (the default), every
+specialization the build called that no earlier stage compiled
+(`contrib/wasm-image/held.jl`): a native build compiles those because its JIT
+compiled them while it ran. `WASI_IMAGE_HELD=0` leaves them to boxed code and
+stages exactly the inputs the stage had without it. The guest needs about
+4.3 GB of linear memory at wasm64.
 
 `julia-wasm-image` builds stage 5 on the Base image in the same IR-only
 producer. It uses Python 3.11 or later to check the staged library projects
@@ -254,7 +258,13 @@ and verifies that the target dSFMT symbol used by Random is a linker root.
 The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
 for a smaller image with Test and Random. Both lists are in
 `contrib/wasm-image/`. The producer loads their packages in dependency
-order from the target's staged standard-library directory.
+order from the target's staged standard-library directory. The library stage
+does not collect held specializations yet. Collected there with a REPL
+workload (`contrib/wasm-image/repl-workload.jl`) on a wasm64 image with the
+full library set, they grew the command from 295 to 439 MB (69.6 to 106.0 MB
+compressed with gzip) and the producer's linear memory from 3.6 to 8.5 GB, and
+made typing a 70-character line with input highlighting four times faster and
+the first calls into Test and Dates six to eight times faster.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
