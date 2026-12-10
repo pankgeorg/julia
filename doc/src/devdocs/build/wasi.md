@@ -244,8 +244,10 @@ Compiler's inferred code, takes about an hour at either width.
 `julia-wasm-base` builds stage 4 on the compiler stage: the producer runs
 `base/sysimg.jl` with the native build's arguments and no standard libraries.
 The image compiles the Julia frontend's entry points listed in
-`contrib/wasm-image/frontend-roots-<arch>.txt`, and the Compiler's code for the
-world the image runs it in. The guest needs about 4.3 GB of linear memory at
+`contrib/wasm-image/frontend-roots-<arch>.txt`, the Compiler's code for the
+world the image runs it in, and every specialization the build called that no
+earlier stage compiled (`contrib/wasm-image/held.jl`): a native build compiles
+those because its JIT compiled them while it ran. The guest needs about 4.3 GB of linear memory at
 wasm64.
 
 From a WASI build directory, `make -j4 wasm-image-inputs` prepares an

@@ -24,6 +24,7 @@ Core.include(Main, Base.strcat(COLLECT_DIR, "collector.jl"))
 
 if length(Core.ARGS) >= 2 && Core.ARGS[2] === "base"
     Core.include(WasmImageCollect, Base.strcat(COLLECT_DIR, "base.jl"))
+    Core.include(WasmImageCollect, Base.strcat(COLLECT_DIR, "held.jl"))
 end
 
 let args = String[]

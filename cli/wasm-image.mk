@@ -196,7 +196,7 @@ wasi_base_compiler_sources := $(shell find $(wasi_seed_compiler)/src -type f -na
 wasi_base_roots := frontend-roots-$(ARCH).txt
 $(eval $(call wasi_collect_stage,4,base $(wasi_collect_guest_dir)/$(wasi_base_roots) $(WASI_IMAGE_BASE_BATCH) \
 	$(wasi_collect_guest_dir)/base-settings.jl $(WASI_IMAGE_SOURCE_ROOT)/base/sysimg.jl \
-	--buildroot ../../../build/base/ --dataroot ../../,base.jl $(wasi_base_roots) base-settings.jl))
+	--buildroot ../../../build/base/ --dataroot ../../,base.jl held.jl $(wasi_base_roots) base-settings.jl))
 wasi_stage_4_sources += $(wasi_base_sources) $(wasi_base_generated) $(wasi_base_compiler_sources) \
 	$(foreach p,$(wasi_frontend_names),$(call wasi_frontend_sources,$p))
 wasi_stage_4_guest_sources += $(patsubst $(JULIAHOME)/%,$(WASI_IMAGE_SOURCE_ROOT)/%,$(wasi_base_sources)) \
