@@ -25,7 +25,7 @@ interpreted_probe()
 const INTERPRETER = getfield(Base.method_instance(interpreted_probe, ()).cache, :invoke, :monotonic)
 compiled(ci::Core.CodeInstance) = (p = getfield(ci, :invoke, :monotonic); p != C_NULL && p != INTERPRETER)
 interpreted(ci::Core.CodeInstance) = getfield(ci, :invoke, :monotonic) == INTERPRETER
-valid_now(ci::Core.CodeInstance) = ci.min_world <= compiler_world() && ci.max_world >= latest()
+valid_at(ci::Core.CodeInstance, world::UInt) = ci.min_world <= world <= ci.max_world
 
 function foreach_entry(f, mi::Core.MethodInstance)
     ci = isdefined(mi, :cache) ? mi.cache : nothing
@@ -46,11 +46,10 @@ function foreach_specialization(f, m::Method)
 end
 in_compiler(m::Method) = (mod = m.module; while mod !== C && parentmodule(mod) !== mod; mod = parentmodule(mod); end; mod === C)
 
-# Inferred, compiled entries of a specialization valid in the compiler's world and the latest.
-function inferred_compiled(mi::Core.MethodInstance)
+function inferred_compiled(mi::Core.MethodInstance, world::UInt)
     n = 0
     foreach_entry(mi) do ci
-        ci.owner === nothing && compiled(ci) && valid_now(ci) && (n += 1)
+        ci.owner === nothing && compiled(ci) && valid_at(ci, world) && (n += 1)
     end
     return n
 end
@@ -107,44 +106,49 @@ println("base boot: Compiler.return_type(cg_sum, Tuple{Vector{Float64}}) = ", rt
 # The compiler's entry points have optimized code with its inferred source, compiled and valid in
 # the compiler's world and the latest, for the native interpreter.
 const NI = C.NativeInterpreter
-function optimized_entries(mi::Core.MethodInstance)
+function optimized_entries(mi::Core.MethodInstance, world::UInt; specialized::Bool=false)
     n = 0
     foreach_entry(mi) do ci
         src = isdefined(ci, :inferred) ? ci.inferred : nothing
-        (ci.owner === nothing && compiled(ci) && valid_now(ci) && (src isa String || src isa Core.CodeInfo)) && (n += 1)
+        (ci.owner === nothing && compiled(ci) && valid_at(ci, world) &&
+         (src isa String || src isa Core.CodeInfo)) || return
+        (!specialized || getfield(ci, :specptr, :monotonic) != C_NULL) && (n += 1)
     end
     return n
 end
-for sig in (Tuple{typeof(C.typeinf), NI, C.InferenceState{NI}},
-            Tuple{typeof(C.typeinf_local), NI, C.InferenceState{NI}, C.CurrentState},
-            Tuple{typeof(C.typeinf_ext), NI, Core.MethodInstance, UInt8})
-    mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, latest())
-    n = mi isa Core.MethodInstance && mi.specTypes === sig ? optimized_entries(mi) : 0
-    println("base boot: ", sig, ": ", n, " optimized entries with source valid now")
-    check(n > 0, "$sig has optimized code with source valid in the compiler's and the latest world")
-end
-for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize)
-    n = 0
-    for m in methods(f)
-        foreach_specialization(mi -> (n += inferred_compiled(mi)), m)
+for world in (compiler_world(), latest())
+    for sig in (Tuple{typeof(C.typeinf), NI, C.InferenceState{NI}},
+                Tuple{typeof(C.typeinf_local), NI, C.InferenceState{NI}, C.CurrentState},
+                Tuple{typeof(C.typeinf_ext), NI, Core.MethodInstance, UInt8})
+        mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, world)
+        n = mi isa Core.MethodInstance && mi.specTypes === sig ?
+            optimized_entries(mi, world; specialized=true) : 0
+        println("base boot: ", sig, ": ", n, " optimized entries with source in world ", world)
+        check(n > 0, "$sig has optimized code with source in world $world")
     end
-    println("base boot: ", f, ": ", n, " inferred compiled entries valid now")
-    check(n > 0, "$f has inferred compiled code valid in the compiler's and the latest world")
-end
-
-# The frontend roots of this width have inferred, compiled code valid now.
-let n = 0, missing = String[]
-    for line in eachline(ARGS[2])
-        isempty(line) && continue
-        mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), Core.eval(Main, Meta.parse(line)), latest())
-        if mi isa Core.MethodInstance && inferred_compiled(mi) > 0
-            n += 1
-        else
-            push!(missing, line)
+    for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize)
+        n = 0
+        for m in methods(f)
+            foreach_specialization(mi -> (n += inferred_compiled(mi, world)), m)
         end
+        println("base boot: ", f, ": ", n, " inferred compiled entries in world ", world)
+        check(n > 0, "$f has inferred compiled code in world $world")
     end
-    foreach(l -> println("base boot: frontend root without compiled code: ", l), missing)
-    println("base boot: ", n, " frontend roots with inferred compiled code")
-    check(isempty(missing), "every frontend root has inferred compiled code")
+
+    let n = 0, missing = String[]
+        for line in eachline(ARGS[2])
+            isempty(line) && continue
+            sig = Core.eval(Main, Meta.parse(line))
+            mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, world)
+            if mi isa Core.MethodInstance && mi.specTypes === sig && optimized_entries(mi, world) > 0
+                n += 1
+            else
+                push!(missing, line)
+            end
+        end
+        foreach(l -> println("base boot: frontend root without compiled code: ", l), missing)
+        println("base boot: ", n, " frontend roots with optimized code in world ", world)
+        check(isempty(missing), "every frontend root has optimized code in world $world")
+    end
 end
 println("base boot: ok")
