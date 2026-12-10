@@ -666,9 +666,13 @@ jl_code_instance_t *required_entry(Counter &t, jl_value_t *f, jl_value_t **args,
 
 } // namespace
 
+// An image producer infers at dispatch. A package's cache file is written without code, and
+// its precompile process runs as the command without a compiler does: interpreted, nothing
+// inferred at dispatch, nothing asked for.
 extern "C" JL_DLLEXPORT int jl_wasm_tier_interprets_first(int option)
 {
-    return !jl_generating_output() && (option == JL_OPTIONS_COMPILE_ON || option == JL_OPTIONS_COMPILE_ALL);
+    return (!jl_generating_output() || jl_options.incremental) &&
+           (option == JL_OPTIONS_COMPILE_ON || option == JL_OPTIONS_COMPILE_ALL);
 }
 
 extern "C" JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl_value_t **args, uint32_t nargs,

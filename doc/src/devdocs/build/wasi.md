@@ -383,6 +383,8 @@ closures and a method's unspecialized template stay interpreted under every
 setting; a template whose body the interpreter cannot run leads to a request
 for the specialization of the call. Code that runs while a request or inference
 runs is not counted. Nothing is asked for while an image is being produced. A
+process that writes a package's cache file runs as the command without a
+compiler does: calls are interpreted and not inferred at dispatch. A
 module's `Base.Experimental.@compiler_options compile=min`, the only value the
 macro accepts, applies `min` to its methods and those of its submodules.
 `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
