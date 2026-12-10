@@ -43,7 +43,7 @@ host=$(cd "$here/../.." && pwd)
 . "$here/../guest-jit-image.sh"
 jit_image_args 5
 if [[ -z ${WASI_JULIA_STDLIB:-} && -n ${jit_producer_dir:-} ]]; then
-    WASI_JULIA_STDLIB=$jit_producer_dir/usr/share/julia/stdlib/$(jit_setting VERSDIR)
+    WASI_JULIA_STDLIB=$jit_producer_dir/usr/share/julia/stdlib/v$(jit_setting JULIA_MAJOR_VERSION).$(jit_setting JULIA_MINOR_VERSION)
 fi
 : "${WASI_JULIA_STDLIB:?Set WASI_JULIA_STDLIB to the standard libraries directory}"
 node=$(command -v "${WASI_NODE:-node}")

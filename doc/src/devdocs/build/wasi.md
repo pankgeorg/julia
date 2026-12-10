@@ -594,7 +594,8 @@ browser fixture. It uses Bash, GNU `tar` and `pgrep`, Node for the local
 server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
 `NODE`, `WORK`, `INSTALL`, `BUNDLE`, `SMALL32`, `SMALL64`, `W3_32`, `W3_64` and
 `LOOP64` as described at the start of the script, even for one case. `SMALL32`
-to `W3_64` hold the image, overflow, and interrupt fixture modules, which the
-runtime build above does not produce. `LOOP64` holds the module that
+to `W3_64` hold the image, overflow, and interrupt fixture modules. The runtime
+build above does not produce those fixture modules or the full installation
+that `INSTALL` names, whose command the overflow cases run. `LOOP64` holds the module that
 `contrib/wasi-host/test/loop-poll/check.sh` links from the seed of an IR-only
 build at wasm64.

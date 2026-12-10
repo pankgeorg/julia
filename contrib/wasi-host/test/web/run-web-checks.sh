@@ -245,8 +245,10 @@ for w in 32 64; do
 done
 serve overflow overflow worker || fail "overflow: status $?"
 sed 's/^/  overflow: /' "$WORK/overflow.out"
-serve overflow-fatal-root overflow-fatal-root worker || fail "overflow-fatal-root: status $?"
-grep -q 'not reached' "$WORK/overflow-fatal-root.out" && fail "overflow-fatal-root: the module ran after the engine's stack was exhausted"
+for s in overflow-fatal-task overflow-fatal-root; do
+  serve $s $s worker || fail "$s: status $?"
+  grep -q 'not reached' "$WORK/$s.out" && fail "$s: the module ran after the engine's stack was exhausted"
+done
 serve stack-given w3-so64 worker --query="case=/h/test/web/cases/w3-so64.json&where=worker&engineStack=524288" \
   || fail "stack-given: status $?"
 grep -q 'engine stack 524288 bytes (given)' "$WORK/stack-given.log" || fail "stack-given: the given value was not passed"
