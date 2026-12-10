@@ -216,8 +216,9 @@ def session(s, jitstats, lean):
     s.line("JITStats.how(inner, (Int,))", "inner after the threshold", want=how(lean))
     s.line("outer(x) = inner(x) + 1", "define outer")
     seen, _ = s.line("outer(7)", "error from outer(7)", want=rb"ERROR: boom 7")
-    for frame in (rb"\binner\(", rb"\bouter\("):
-        if not re.search(frame, seen):
+    trace = seen.partition(b"Stacktrace:")[2]
+    for frame in (rb"(?m)^\s*\[\d+\] inner\(", rb"(?m)^\s*\[\d+\] outer\("):
+        if not re.search(frame, trace):
             raise Failure(f"backtrace has no frame matching {frame!r}:\n{seen.decode(errors='replace')}")
     print("step backtrace: inner and outer frames present", flush=True)
     s.line("JITStats.how(outer, (Int,))", "outer after one call", want=rb":interpreted")

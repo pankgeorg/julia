@@ -20,7 +20,7 @@ function stats()
         threshold = at(10), loop = at(11), required = at(12), force = at(13),
         ok = at(STATUS), never = at(46), refused_size = at(48), refused_budget = at(49),
         deferred_stack = at(50), promoted_calls = at(51), caught = at(53),
-        request_ms = at(54) / 1e6, max_request_ms = at(55) / 1e6, image = at(IMAGE),
+        request_ms = unsafe_load(p, 55) / 1e6, max_request_ms = unsafe_load(p, 56) / 1e6, image = at(IMAGE),
         disabled = unsafe_load(Ptr{Int32}(p + 8 * DISABLED)))
 end
 
