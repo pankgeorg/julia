@@ -91,6 +91,64 @@ function img_assign_catch(k::Int)
         return s * 1000000 + t[] * 10 + 1
     end
 end
+# Julia keeps every variable a `catch` reads, arguments too, in a PhiC slot it stores before
+# the `try`. What reaches a `catch` as an SSA value from before the `try`, live across the
+# handler's setjmp, which wasm keeps in memory for the catch (src/wasm-setjmp.cpp), is the
+# handler's own state (the task, the exception stack's depth) and what was loaded before it,
+# such as the address of a constant object. img_pre_catch's `catch` reads its argument after
+# a full collection; img_pre_catch_obj's reads an object through that address after a full
+# collection and more allocation; img_pre_loop does both in a loop with a nested `try`
+# (guest-jit-eh/eh.jl has the run-time copies).
+@noinline xs_val(k::Int) = k * 7 + 3
+@noinline function xs_churn(n::Int)
+    v = Any[]
+    for i in 1:n
+        push!(v, Base.RefValue{Int}(-i))
+    end
+    return length(v)
+end
+const XS_OBJS = ntuple(i -> Base.RefValue{Int}(i * 11 + 5), 4)
+function img_pre_catch(k::Int)
+    s = xs_val(k * k + 7)
+    try
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+        xs_raise(1, k)
+        return s
+    catch
+        return (k * k + 7) * 10 + 2
+    end
+end
+function img_pre_catch_obj(k::Int)
+    s = xs_val(XS_OBJS[k + 1][])
+    try
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+        xs_churn(1000)
+        xs_raise(1, k)
+        return s
+    catch
+        return XS_OBJS[k + 1][] * 10 + 2
+    end
+end
+function img_pre_loop(k::Int)
+    s = xs_val(k * k + 7) + xs_val(XS_OBJS[k + 1][])
+    for i in 1:xs_val(0) + 3
+        try
+            s += xs_val(i)
+            try
+                i == 2 && ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+                xs_raise(i % 3, k)
+                s += 1
+            catch
+                s += (k * k + 7) * 100 + XS_OBJS[k + 1][]
+            end
+            xs_raise(i % 4, k)
+            s += 2
+        catch
+            s += k * k + 7
+        end
+    end
+    return s
+end
 # A backtrace through every kind of frame: run-time, image, interpreted, run-time.
 @noinline interp_bt_mid(k::Int) = rt_raise(k) + 1
 @noinline img_bt_mid(k::Int) = interp_bt_mid(k) + 1
@@ -132,7 +190,9 @@ const compile_list = Any[Tuple{typeof(img_leaf), Int}, Tuple{typeof(img_loop), I
     Tuple{typeof(eh_kind), Any}, Tuple{typeof(img_raise), Int}, Tuple{typeof(img_catch_interp), Int},
     Tuple{typeof(img_catch_img), Int}, Tuple{typeof(img_catch_rt), Int}, Tuple{typeof(img_bt_mid), Int},
     Tuple{typeof(img_inl_outer), Int}, Tuple{typeof(img_suspend_mid), Int},
-    Tuple{typeof(xs_raise), Int, Int}, Tuple{typeof(img_assign_catch), Int}]
+    Tuple{typeof(xs_raise), Int, Int}, Tuple{typeof(img_assign_catch), Int},
+    Tuple{typeof(xs_val), Int}, Tuple{typeof(xs_churn), Int},
+    Tuple{typeof(img_pre_catch), Int}, Tuple{typeof(img_pre_catch_obj), Int}, Tuple{typeof(img_pre_loop), Int}]
 function collect_listed(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool,
                         newmodules, mod_array, all::Bool, init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
     mis = Any[]
