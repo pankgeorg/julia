@@ -74,7 +74,7 @@ wasi_image := $(wasi_work)/image.o
 wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
 wasi_image_dir := $(dir $(wasi_manifest))
 $(wasi_image): $(wasi_manifest) $(wasi_image_dir) $(wildcard $(wasi_image_dir)*.o) \
-		$(wasi_layout) $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
+		$(wasi_layout) $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool) $(wasi_work)/image-config
 	$(wasi_contrib)/link-wasm-image.sh "$(WASI_JULIA_IMAGE)" "$(LD)" $(ARCH) $(wasi_layout) $< $@
 else ifneq ($(and $(wasi_codegen),$(if $(wasi_image),,1)),)
 wasi_missing_image := $(wasi_work)/imageless.syms
