@@ -766,28 +766,60 @@ static int jl_ffi_is_signed(jl_datatype_t *s)
     return signed_type != NULL && jl_subtype((jl_value_t*)s, signed_type);
 }
 
-// Whether a value of class `c` is an integer scalar of one wasm value.
-static int jl_ffi_is_int(const jl_ffi_class_t *c)
+// Whether the declared type `t` is a C integer type: a primitive Integer type
+// (Bool and the C integer types) or an enum. Pointers, Ref, Cstring, structs
+// of one integer and floating-point types are not. Core.Integer is looked up
+// while boot.jl runs, before Base.
+static int jl_ffi_is_c_integer(jl_value_t *t)
 {
-    return c->kind == JL_FFI_SCALAR && (c->letter == 'i' || c->letter == 'j') &&
-           !jl_is_cpointer_type((jl_value_t*)c->scalar);
+    if (!jl_is_primitivetype(t) || jl_is_cpointer_type(t))
+        return 0;
+    jl_value_t *integer = jl_get_global(jl_core_module, jl_symbol("Integer"));
+    if (integer != NULL && jl_subtype(t, integer))
+        return 1;
+    jl_value_t *enums = jl_base_module ? jl_get_global(jl_base_module, jl_symbol("Enums")) : NULL;
+    jl_value_t *en = enums && jl_is_module(enums) ? jl_get_global((jl_module_t*)enums, jl_symbol("Enum")) : NULL;
+    return en != NULL && jl_subtype(t, en);
 }
 
-// Whether a call declared as `want` may call a callee of wasm type `sig`: the
-// same type, or one that differs only where the call has an integer (`ints`)
-// and the callee a 32- or 64-bit integer, or in a result the callee does not
-// return or the call drops. Native 64-bit C ABIs make such calls through
-// registers: a 32-bit integer is zero-extended, a 64-bit one truncated.
-static int jl_ffi_compatible(const char *sig, const char *want, const char *ints, int dropped)
+// Whether a call declared as `want` may call the function `f` of wasm type
+// `sig`: the same type, or one that differs only in
+// - a result the call drops;
+// - a result the callee does not produce, declared as a C integer type, which
+//   reads as zero;
+// - a C integer type of the call (`decl`, by position) where the callee's C
+//   declaration has a 32- or 64-bit integer: 32-bit values are zero-extended
+//   and 64-bit ones truncated, as native 64-bit C ABIs pass them in registers.
+// The wasm type alone does not tell a 64-bit integer from a pointer at wasm64;
+// the callee's declaration does (jl_linked_function_pointers), so a callee
+// without one, a callback or another function pointer, converts nothing.
+static int jl_ffi_compatible(void *f, const char *sig, const char *want, jl_value_t *const *decl, int dropped)
 {
+    if (strcmp(sig, want) == 0)
+        return 1;
     if (strlen(sig) != strlen(want))
         return 0;
+    const char *pointers = NULL;
+    int looked = 0;
     for (size_t k = 0; want[k]; k++) {
-        if (sig[k] == want[k] || (ints[k] && strchr("ij", sig[k]) && strchr("ij", want[k])))
+        if (sig[k] == want[k] || (k == 0 && dropped))
             continue;
-        if (k == 0 && (dropped || (ints[0] && sig[0] == 'v')))
+        if (decl[k] == NULL || !jl_ffi_is_c_integer(decl[k]))
+            return 0;
+        if (k == 0 && sig[0] == 'v')
             continue;
-        return 0;
+        if (!strchr("ij", sig[k]) || !strchr("ij", want[k]))
+            return 0;
+        if (!looked) {
+#ifdef _OS_WASI_
+            pointers = jl_linked_function_pointers(f);
+#else
+            (void)f;
+#endif
+            looked = 1;
+        }
+        if (pointers == NULL || pointers[k] != '-')
+            return 0;
     }
     return 1;
 }
@@ -1284,11 +1316,11 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     if (nwords > SIZE_MAX / 8)
         jl_error("ccall in interpreted code: the arguments of the call do not fit in memory");
     size_t total = jl_ffi_align16(nwords * 8);
+    total = jl_ffi_add(total, jl_ffi_align16(nletters * sizeof(jl_value_t*)));
     total = jl_ffi_add(total, jl_ffi_align16(vbuf));
     total = jl_ffi_add(total, mem);
     total = jl_ffi_add(total, nletters);
     total = jl_ffi_add(total, jl_ffi_add(siglen, 1));
-    total = jl_ffi_add(total, nletters);
     total = jl_ffi_add(total, 16);
 
     jl_value_t *heap = NULL, *result = NULL;
@@ -1304,14 +1336,14 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     }
     scratch = (char*)LLT_ALIGN((uintptr_t)scratch, 16);
     uint64_t *a = (uint64_t*)scratch;
-    char *buf = scratch + jl_ffi_align16(nwords * 8);
+    // the declared type of each value of the call that is a scalar
+    jl_value_t **decl = (jl_value_t**)(scratch + jl_ffi_align16(nwords * 8));
+    char *buf = (char*)decl + jl_ffi_align16(nletters * sizeof(jl_value_t*));
     char *copies = buf + jl_ffi_align16(vbuf);
     char *want = copies + mem;
     char *key = want + nletters;
-    // whether each value of the call is an integer (jl_ffi_is_int)
-    char *ints = key + siglen + 1;
+    memset(decl, 0, nletters * sizeof(jl_value_t*));
     memset(buf, 0, vbuf);
-    memset(ints, 0, nletters);
 
     size_t na = 0, nw = 0;
     void *sret = NULL;
@@ -1324,7 +1356,7 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
         want[nw++] = JL_FFI_PTR;
     }
     else if (rc.kind == JL_FFI_SCALAR) {
-        ints[nw] = jl_ffi_is_int(&rc);
+        decl[nw] = rt;
         want[nw++] = rc.letter;
     }
     else {
@@ -1342,7 +1374,7 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
         jl_ffi_classify(t, &c);
         if (i < nfixed) {
             if (c.kind == JL_FFI_SCALAR)
-                ints[nw] = jl_ffi_is_int(&c);
+                decl[nw] = t;
             jl_ffi_push_arg(&c, t, args[i], a, &na, want, &nw, &copies);
             continue;
         }
@@ -1372,11 +1404,12 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
 
     // The call is made with the callee's wasm type: a call of another type
     // traps. A result declared as nothing may be one the callee returns, which
-    // is then dropped, as C allows. An integer declared narrower or wider than
-    // the callee's is zero-extended (the slots and adapters hold 32-bit values
-    // so) or truncated; an integer result of a callee that returns nothing is 0.
+    // is then dropped, as C allows. A result the callee does not produce reads
+    // as zero. A C integer declared narrower or wider than the callee's
+    // integer is zero-extended (the slots and adapters hold 32-bit values so)
+    // or truncated (jl_ffi_compatible).
     int dropped = declared_void && strchr("ijfd", sig[0]) != NULL;
-    if (!jl_ffi_compatible(sig, want, ints, dropped))
+    if (!jl_ffi_compatible(f, sig, want, decl, dropped))
         jl_errorf("ccall: %s has the wasm type %s, the call has %s", what, sig, want);
     // the adapter is that of the callee's type, with the variable-argument
     // buffer as a pointer
