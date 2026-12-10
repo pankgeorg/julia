@@ -12,8 +12,8 @@ $(eval $(call git-external,openblas,OPENBLAS,,,$(BUILDDIR)))
 
 OPENBLAS_WASI_CFLAGS := -O2 -D_WASI_EMULATED_MMAN -DNO_SYSV_IPC
 OPENBLAS_BUILD_OPTS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)" HOSTCC="$(HOSTCC)" CROSS=1 \
-	TARGET=WASM128_GENERIC BINARY=64 USE_THREAD=0 USE_OPENMP=0 NO_AFFINITY=1 \
-	NO_SHARED=1 NOFORTRAN=1 NO_LAPACKE=1 INTERFACE64=1 CFLAGS="$(OPENBLAS_WASI_CFLAGS)" MAKE_NB_JOBS=0
+	TARGET=WASM128_GENERIC BINARY=$(BINARY) USE_THREAD=0 USE_OPENMP=0 NO_AFFINITY=1 \
+	NO_SHARED=1 NOFORTRAN=1 NO_LAPACKE=1 $(if $(filter 1,$(USE_BLAS64)),INTERFACE64=1) CFLAGS="$(OPENBLAS_WASI_CFLAGS)" MAKE_NB_JOBS=0
 
 OPENBLAS_WASI_PATCHES := openblas-winexit openblas-cancellation openblas-default-allocator openblas-wasi openblas-sgelsd-prints
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted
@@ -66,7 +66,7 @@ $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/build-configured: $(BUILDDIR)/$(BLASTRAMPO
 	$(WASI_NODE) $(JULIAHOME)/contrib/wasm-archive-functions.mjs $(build_libdir)/libopenblas.a > $(BLASTRAMPOLINE_BUILD_ROOT)/openblas.functions
 	$(PYTHON) -I $(BLASTRAMPOLINE_WASI)/adapters.py $(BLASTRAMPOLINE_BUILD_ROOT)/openblas.functions \
 		$(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/src/exported_funcs.inc $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-netlib \
-		$(build_includedir)/cblas.h 64_ $(if $(filter wasm64,$(ARCH)),j,i) \
+		$(build_includedir)/cblas.h '$(if $(filter 1,$(USE_BLAS64)),64_)' $(if $(filter wasm64,$(ARCH)),j,i) \
 		$(BLASTRAMPOLINE_BUILD_ROOT)/lbt_wasi_adapters.c $(BLASTRAMPOLINE_BUILD_ROOT)/lbt_wasi_adapters.h \
 		$(BLASTRAMPOLINE_BUILD_ROOT)/adapters.txt
 	echo 1 > $@
