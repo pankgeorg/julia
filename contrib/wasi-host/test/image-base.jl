@@ -103,28 +103,20 @@ end
 t4 = @elapsed rt4 = C.return_type(cg_sum, Tuple{Vector{Float64}})
 println("base boot: Compiler.return_type(cg_sum, Tuple{Vector{Float64}}) = ", rt4, " in ", t4, " s cold")
 
-# The compiler's entry points have optimized code with its inferred source, compiled and valid in
-# the compiler's world and the latest, for the native interpreter.
+# In the compiler's world and the latest, a call of each of the compiler's entry points for the
+# native interpreter runs optimized code with its inferred source through its specialized
+# signature; the entry checked is the one dispatch selects in that world.
+include("image-dispatch.jl")
 const NI = C.NativeInterpreter
-function optimized_entries(mi::Core.MethodInstance, world::UInt; specialized::Bool=false)
-    n = 0
-    foreach_entry(mi) do ci
-        src = isdefined(ci, :inferred) ? ci.inferred : nothing
-        (ci.owner === nothing && compiled(ci) && valid_at(ci, world) &&
-         (src isa String || src isa Core.CodeInfo)) || return
-        (!specialized || getfield(ci, :specptr, :monotonic) != C_NULL) && (n += 1)
-    end
-    return n
-end
 for world in (compiler_world(), latest())
     for sig in (Tuple{typeof(C.typeinf), NI, C.InferenceState{NI}},
                 Tuple{typeof(C.typeinf_local), NI, C.InferenceState{NI}, C.CurrentState},
                 Tuple{typeof(C.typeinf_ext), NI, Core.MethodInstance, UInt8})
-        mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, world)
-        n = mi isa Core.MethodInstance && mi.specTypes === sig ?
-            optimized_entries(mi, world; specialized=true) : 0
-        println("base boot: ", sig, ": ", n, " optimized entries with source in world ", world)
-        check(n > 0, "$sig has optimized code with source in world $world")
+        ci, defect = dispatch_defect(sig, world; specialized=true)
+        println("base boot: ", sig, " in world ", world, " dispatches to ",
+                ci === nothing ? "nothing" : "the entry for worlds $(ci.min_world):$(ci.max_world)",
+                ": ", something(defect, "optimized, specialized"))
+        check(defect === nothing, "$sig dispatches to optimized specialized code in world $world")
     end
     for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize)
         n = 0
@@ -135,19 +127,21 @@ for world in (compiler_world(), latest())
         check(n > 0, "$f has inferred compiled code in world $world")
     end
 
-    let n = 0, missing = String[]
+    let n = 0, nspec = 0, missing = String[]
         for line in eachline(ARGS[2])
             isempty(line) && continue
             sig = Core.eval(Main, Meta.parse(line))
-            mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, world)
-            if mi isa Core.MethodInstance && mi.specTypes === sig && optimized_entries(mi, world) > 0
+            ci, defect = dispatch_defect(sig, world; specialized=false)
+            if defect === nothing
                 n += 1
+                entry_defect(ci; specialized=true) === nothing && (nspec += 1)
             else
-                push!(missing, line)
+                push!(missing, "$line ($defect)")
             end
         end
         foreach(l -> println("base boot: frontend root without compiled code: ", l), missing)
-        println("base boot: ", n, " frontend roots with optimized code in world ", world)
+        println("base boot: ", n, " frontend roots dispatch to compiled code with source in world ", world,
+                ", ", nspec, " of them specialized")
         check(isempty(missing), "every frontend root has optimized code in world $world")
     end
 end

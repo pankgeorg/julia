@@ -1662,9 +1662,13 @@ JL_DLLEXPORT void jl_wasm_loop_poll(void);
 STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
 {
     char *lo = (char*)t->ctx.stkbuf;
+    size_t size = t->ctx.bufsz;
+    if (t->ctx.copy_stack) { // the thread's copy stack (task.c)
+        lo = (char*)ptls->stackbase - ptls->stacksize;
+        size = ptls->stacksize;
+    }
     char *limit = NULL;
     if (lo != NULL) {
-        size_t size = t->ctx.bufsz;
         limit = lo + JL_STACK_LIMIT_RESERVE;
         if (size > JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span)
             limit = lo + size - jl_wasm_stack_span;

@@ -2011,6 +2011,11 @@ static size_t rec_backtrace_task(jl_task_t *t, bt_context_t *c, int use_ctx,  jl
 #if defined(_CPU_WASM_)
     // one mutator: a task that is not current is suspended at a task switch
     (void)c; (void)use_ctx; (void)all_tasks_profiler;
+#if defined(JL_TASK_SWITCH_WASM)
+    // the frames of a suspended task on the copy stack are in its buffer, at other addresses
+    if (t->ctx.copy_stack && t->ptls == NULL)
+        return 0;
+#endif
     jl_gcframe_t *pgcstack = t->gcstack;
     size_t bt_size = 0, visited = 0;
     int noskip = 0;

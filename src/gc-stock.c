@@ -2839,7 +2839,7 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
                     gc_invoke_callbacks(jl_gc_cb_task_scanner_t, gc_cblist_task_scanner,
                                         (ta, tid >= 0 && tid < gc_n_threads && ta == gc_all_tls_states[tid]->root_task));
                 }
-        #ifdef COPY_STACKS
+        #if defined(COPY_STACKS) || defined(JL_TASK_SWITCH_WASM)
                 void *stkbuf = ta->ctx.stkbuf;
                 if (stkbuf && ta->ctx.copy_stack) {
                     gc_setmark_buf(ptls, stkbuf, bits, ta->ctx.bufsz);
@@ -2854,7 +2854,7 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
                 uintptr_t offset = 0;
                 uintptr_t lb = 0;
                 uintptr_t ub = (uintptr_t)-1;
-        #ifdef COPY_STACKS
+        #if defined(COPY_STACKS) || defined(JL_TASK_SWITCH_WASM)
                 if (stkbuf && ta->ctx.copy_stack && !ta->ptls) {
                     int16_t tid = jl_atomic_load_relaxed(&ta->tid);
                     assert(tid >= 0);
