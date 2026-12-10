@@ -217,7 +217,7 @@ ifeq ($(OS),WASI)
 # the network, version-control and archive libraries are left out; BLAS and LAPACK
 # come from elsewhere.
 DEP_LIBS := $(filter-out blastrampoline openblas lapack objconv csl lld lmdb \
-	libsuitesparse libgit2 libssh2 openssl nghttp2 p7zip libpicosat libwhich patchelf, \
+	libsuitesparse libgit2 libssh2 openssl nghttp2 p7zip libwhich patchelf, \
 	$(DEP_LIBS))
 ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
