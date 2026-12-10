@@ -98,11 +98,6 @@ ifeq ($(USE_BLAS64), 1)
 else
 	@printf "%s\n" "const USE_BLAS64 = false" >> $@
 endif
-ifeq ($(OS),WASI)
-ifneq ($(FIXED_BLAS_PROVIDER),)
-	@printf "%s\n" "@eval BuildSettings const FIXED_BLAS_PROVIDER = :$(FIXED_BLAS_PROVIDER)" >> $@
-endif
-endif
 ifeq ($(USE_GPL_LIBS), 1)
 	@printf "%s\n" "const USE_GPL_LIBS = true" >> $@
 else

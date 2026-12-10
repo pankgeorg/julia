@@ -1630,21 +1630,6 @@ ifneq (,$(filter $(ARCH),aarch64 powerpc64le))
 PATCHELF += --page-size 65536
 endif
 
-ifeq ($(OS),WASI)
-# The numerical library under LinearAlgebra: pureblas (BLAS and LAPACK in Julia, with
-# LinearAlgebra patched to call it) or openblas (OpenBLAS behind libblastrampoline).
-WASI_BLAS_PROVIDER ?= pureblas
-ifeq ($(WASI_BLAS_PROVIDER),pureblas)
-override FIXED_BLAS_PROVIDER := libpureblas
-else ifneq ($(WASI_BLAS_PROVIDER),openblas)
-$(error WASI_BLAS_PROVIDER must be pureblas or openblas)
-endif
-override USE_BLAS64 := 1
-override LIBBLAS :=
-override LIBBLASNAME :=
-override LIBLAPACK :=
-override LIBLAPACKNAME :=
-else
 # Use ILP64 BLAS interface when building openblas from source on 64-bit architectures
 ifeq ($(BINARY), 64)
 ifeq ($(USE_SYSTEM_BLAS), 1)
@@ -1682,8 +1667,6 @@ else
 LIBLAPACK := -L$(build_shlibdir) -llapack $(LIBBLAS)
 LIBLAPACKNAME := liblapack
 endif
-endif
-
 endif
 
 ifeq ($(USE_SYSTEM_LIBM), 1)
@@ -2087,7 +2070,6 @@ OSLIBS += -lssp
 endif
 endif
 
-ifneq ($(OS),WASI)
 # Renaming OpenBLAS symbols, see #4923 and #8734
 ifeq ($(USE_SYSTEM_BLAS), 0)
 ifeq ($(USE_BLAS64), 1)
@@ -2098,8 +2080,6 @@ LIBLAPACK := $(LIBBLAS)
 LIBBLASNAME := $(LIBBLASNAME)$(OPENBLAS_LIBNAMESUFFIX)
 LIBLAPACKNAME := $(LIBBLASNAME)
 endif
-endif
-
 endif
 
 # Custom libcxx
