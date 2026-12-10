@@ -3,7 +3,7 @@ include $(SRCDIR)/curl.version
 
 ifeq ($(OS),WASI)
 # Sockets and name lookup come from libuv's WASI port (deps/patches/libuv-wasi-posix.patch).
-CURL_WASI_TLS ?= none
+CURL_WASI_TLS ?= openssl
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/libuv $(build_prefix)/manifest/zlib
 ifeq ($(CURL_WASI_TLS),openssl)
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/openssl
@@ -85,7 +85,7 @@ CURL_WASI_LIBS := -luv -lwasi-emulated-signal -lwasi-emulated-process-clocks
 # versions, threads, threaded resolver (a lookup waits for the host) or multi
 # wakeup socket pair; no SSH, HTTP/2 or Unix-domain sockets. The C library
 # declares no sockets and has no <netdb.h>: libuv's WASI port installs both,
-# and its signal() is emulated. TLS: CURL_WASI_TLS=openssl.
+# and its signal() is emulated. TLS is OpenSSL; CURL_WASI_TLS=none leaves it out.
 CURL_CONFIGURE_FLAGS := $(filter-out --disable-static --enable-versioned-symbols --with-libssh2=% \
 	--with-zstd=% --with-nghttp2=% $(CURL_TLS_CONFIGURE_FLAGS),$(CURL_CONFIGURE_FLAGS)) \
 	--enable-static --disable-shared --disable-threaded-resolver --disable-socketpair --disable-unix-sockets \
