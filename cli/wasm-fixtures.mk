@@ -26,7 +26,7 @@ fixture_uv_mains := t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-pat
 	t12-interrupt t13-exepath t14-suspend t15-sockets t17-signals t18-output fs-event-nowait web-signals
 fixture_io := $(fixture_uv_mains) t6-abi t16-spawn-fds child-output pipe-relay
 fixture_mapping := file-mapping web-file-mapping
-fixture_libc := t7-module t7-two process-limits
+fixture_libc := t7-module t7-two process-limits fatal-stack-task
 fixture_core := sockets-core gc-ceiling signal-watch signal-exit task-memory
 fixture_jit := jit-methods jit-worlds jit-tier jit-ffi
 fixture_image := embed-image jit-lean $(fixture_jit)
@@ -42,6 +42,7 @@ fixture_source_gc-ceiling := $(fixture_src)/gc-ceiling/probe.c
 fixture_source_task-memory := $(fixture_src)/task-memory/probe.c
 fixture_source_web-signals := $(fixture_src)/web/signals.c
 fixture_source_web-file-mapping := $(fixture_src)/web/file-mapping.c
+fixture_source_fatal-stack-task := $(fixture_src)/web/fatal-stack-task.c
 fixture_source_libuv-tests := $(fixture_src)/libuv-runner.c
 fixture_source_embed-core = $(WASI_FIXTURE_SOURCE)
 fixture_source_embed-image = $(WASI_FIXTURE_SOURCE)
