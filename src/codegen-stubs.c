@@ -149,7 +149,16 @@ JL_DLLEXPORT void jl_jit_unregister_ci_fallback(jl_code_instance_t *ci)
 {
 }
 
+#ifdef _OS_WASI_
+JL_DLLEXPORT void *jl_create_native_fallback(jl_array_t *codeinfos, int external_linkage)
+{
+    if (external_linkage)
+        jl_error("Package precompilation requires a code generator");
+    jl_errorf("%s: not available in this build of Julia", __func__);
+}
+#else
 JL_DLLEXPORT void *jl_create_native_fallback(jl_array_t *codeinfos, int external_linkage) UNAVAILABLE
+#endif
 JL_DLLEXPORT void *jl_emit_native_fallback(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) UNAVAILABLE
 
 JL_DLLEXPORT void jl_dump_compiles_fallback(void *s)

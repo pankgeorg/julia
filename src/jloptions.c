@@ -86,6 +86,10 @@ uint64_t parse_heap_size_option(const char *optarg, const char *option_name, int
 
 static int jl_options_initialized = 0;
 
+#ifdef _OS_WASI_
+JL_DLLIMPORT uint32_t jl_get_LLVM_VERSION(void) JL_NOTSAFEPOINT;
+#endif
+
 JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
 {
     if (jl_options_initialized)
@@ -136,6 +140,9 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         JL_OPTIONS_HANDLE_SIGNALS_ON,
                         JL_OPTIONS_USE_EXPERIMENTAL_FEATURES_NO,
                         JL_OPTIONS_USE_SYSIMAGE_NATIVE_CODE_YES,
+#ifdef _OS_WASI_
+                        jl_get_LLVM_VERSION() == 0 ? JL_OPTIONS_USE_COMPILED_MODULES_EXISTING :
+#endif
                         JL_OPTIONS_USE_COMPILED_MODULES_YES,
                         JL_OPTIONS_USE_PKGIMAGES_YES,
                         NULL, // bind-to
@@ -196,8 +203,14 @@ static const char opts[]  =
     "                                               load `~/.julia/config/startup.jl`\n"
     " --handle-signals={yes*|no}                    Enable or disable Julia's default signal handlers\n"
     " --sysimage-native-code={yes*|no}              Use native code from system image if available\n"
+#ifdef _OS_WASI_
+    " --compiled-modules={yes|no|existing|strict}   Enable or disable incremental precompilation of\n"
+    "                                               modules. The default is `yes` with a code generator\n"
+    "                                               and `existing` without one. `existing` allows use of existing\n"
+#else
     " --compiled-modules={yes*|no|existing|strict}  Enable or disable incremental precompilation of\n"
     "                                               modules. The `existing` option allows use of existing\n"
+#endif
     "                                               compiled modules that were previously precompiled,\n"
     "                                               but disallows creation of new precompile files.\n"
     "                                               The `strict` option is similar, but will error if no\n"
