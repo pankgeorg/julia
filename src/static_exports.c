@@ -92,12 +92,15 @@ static const jl_static_symbol_t jl_static_exported_data_symbols[] = {
 // parameter, with 'v' none, 'i' i32, 'j' i64, 'f' f32, 'd' f64; a variadic
 // function ends in '.' in place of the parameter its variable arguments are
 // passed through, and one whose C declaration the link step did not find ends
-// in '?', since whether it is variadic is not known. The descriptor is absent
-// from a module linked without it.
+// in '?', since whether it is variadic is not known. A function's `pointers`,
+// NULL where its C declaration is not known, has a letter for each of the
+// signature's: 'p' where the C declaration has a pointer, '-' elsewhere. The
+// descriptor is absent from a module linked without it.
 typedef struct {
     const char *name;
     void *address;
     const char *signature;
+    const char *pointers;
 } jl_linked_symbol_t;
 typedef struct {
     const char *const *names;
@@ -186,6 +189,21 @@ const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT
         for (size_t k = 0; k < lib->nsymbols; k++) {
             if (lib->symbols[k].signature != NULL && lib->symbols[k].address == address)
                 return lib->symbols[k].signature;
+        }
+    }
+    return NULL;
+}
+
+// Which values of the linked function at `address` its C declaration has as
+// pointers (jl_linked_symbol_t), or NULL if that is not known.
+const char *jl_linked_function_pointers(void *address) JL_NOTSAFEPOINT
+{
+    size_t nlibs = jl_nlinked_libraries();
+    for (size_t i = 0; i < nlibs; i++) {
+        const jl_linked_library_t *lib = &jl_linked_libraries.libraries[i];
+        for (size_t k = 0; k < lib->nsymbols; k++) {
+            if (lib->symbols[k].signature != NULL && lib->symbols[k].address == address)
+                return lib->symbols[k].pointers;
         }
     }
     return NULL;

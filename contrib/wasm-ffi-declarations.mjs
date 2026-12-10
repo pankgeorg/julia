@@ -14,11 +14,12 @@
 // function declared only where it is defined is found. Headers passed with
 // --probe-include are added if they compile with the headers included so far.
 //
-// Prints "name type" for every name found, the type written as the runtime
-// reads it: the letter of the result ('v' none, 'i' i32, 'j' i64, 'f' f32,
-// 'd' f64), the letters of the parameters, and for a variadic function '.' after
-// the fixed ones, standing for the pointer the variable arguments are passed
-// through. A name is left out, its declaration not known, when nothing declares
+// Prints "name type pointers" for every name found, the type written as the
+// runtime reads it: the letter of the result ('v' none, 'i' i32, 'j' i64,
+// 'f' f32, 'd' f64), the letters of the parameters, and for a variadic function
+// '.' after the fixed ones, standing for the pointer the variable arguments are
+// passed through; `pointers` has a letter for each of the type's, 'p' where the
+// C declaration has a pointer and '-' elsewhere. A name is left out, its declaration not known, when nothing declares
 // it, when a header only defines a private inline copy, when a parameter has no wasm value type,
 // or when it is found with two different types. CFLAGS select the target
 // (--target=wasm32-* or wasm64-*) and the include paths and macros the headers
@@ -80,21 +81,26 @@ function letters(type) {
   return null;
 }
 const RESULT_TYPES = /^(void|ptr|float|double|i1|i8|i16|i32|i64|i128|fp128)$/;
-// the type of an IR function from the text before its name and its parameters;
-// the wasm backend returns a 128-bit result through a pointer before the
-// parameters
+// the type and pointers of an IR function from the text before its name and
+// its parameters; the wasm backend returns a 128-bit result through a pointer
+// before the parameters
+function pointers(type, l) { return (type === 'ptr' ? 'p' : '-').repeat(l.length); }
 function irType(before, params) {
   const rtype = before.trim().split(/\s+/).filter(t => RESULT_TYPES.test(t)).pop();
   if (rtype === undefined) return null;
-  let type = rtype === 'void' ? 'v' : rtype === 'i128' || rtype === 'fp128' ? 'v' + ptr : letters(rtype);
+  const wide = rtype === 'i128' || rtype === 'fp128';
+  let type = rtype === 'void' ? 'v' : wide ? 'v' + ptr : letters(rtype);
+  let mask = wide ? '-p' : pointers(rtype, type);
   let variadic = false;
   for (const p of split(params)) {
     if (p === '...') { variadic = true; continue; }
-    const l = letters(p.split(/\s+/)[0]);
+    const t = p.split(/\s+/)[0];
+    const l = letters(t);
     if (l === null) return null;
     type += l;
+    mask += pointers(t, l);
   }
-  return type + (variadic ? '.' : '');
+  return variadic ? [type + '.', mask + '-'] : [type, mask];
 }
 
 function externalDefinition(line) {
@@ -103,11 +109,14 @@ function externalDefinition(line) {
   return [m[3], irType(m[1], m[4].replace(/ %[\w.]+/g, ''))];
 }
 
+// a name found twice with one type is a pointer wherever either has one
 const found = new Map(), conflicting = new Set();
-function record(name, type) {
+function record(name, decl) {
   if (!wanted.has(name)) return;
-  if (type === null || (found.has(name) && found.get(name) !== type)) { conflicting.add(name); return; }
-  found.set(name, type);
+  const old = found.get(name);
+  if (decl === null || (old !== undefined && old[0] !== decl[0])) { conflicting.add(name); return; }
+  const mask = old === undefined ? decl[1] : [...decl[1]].map((c, k) => c === 'p' || old[1][k] === 'p' ? 'p' : '-').join('');
+  found.set(name, [decl[0], mask]);
 }
 
 const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'ffi-decl-'));
@@ -180,5 +189,5 @@ try {
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
-const out = names.filter(n => found.has(n) && !conflicting.has(n)).map(n => `${n} ${found.get(n)}`);
+const out = names.filter(n => found.has(n) && !conflicting.has(n)).map(n => `${n} ${found.get(n).join(' ')}`);
 process.stdout.write(out.join('\n') + (out.length ? '\n' : ''));
