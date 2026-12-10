@@ -3,7 +3,7 @@
 #
 #   run-checks.sh [--width 32|64] [--libuv-tests | --spawn-fds | --fs |
 #       --child-output | --pipe-relay | --signal-exit | --signals | --paths |
-#       --gmp-faults] WORKDIR
+#       --gmp-faults | --image-ffi | --julia] WORKDIR
 #
 # With no selection every host check runs; --libuv-tests adds libuv's own
 # tests to that. The other options select one group. NODE selects Node with
@@ -11,7 +11,11 @@
 # builds. Only the selected build is needed with --width. WORKDIR receives the
 # modules and test results. A fixture that fails to build fails the run and
 # skips only the checks that use it. --gmp-faults also needs
-# WASI_TOOLCHAIN_BINDIR and WASI_SYSROOT for check-gmp-faults.sh.
+# WASI_TOOLCHAIN_BINDIR and WASI_SYSROOT for check-gmp-faults.sh. --image-ffi
+# links the seed of an IR-only build (wasm-fixture-image-ffi, WASI_JULIA_PRODUCER)
+# and checks the foreign calls its code makes. INSTALL, an
+# installed wasm64 Julia, adds its signal exit to --signal-exit; --julia runs
+# the Julia scripts of the host services on it and needs no runtime build.
 
 set -u
 widths=(32 64)
@@ -24,7 +28,7 @@ while [[ ${1:-} == --* ]]; do
   case $1 in
     --width)
       case ${2:-} in 32|64) widths=("$2"); shift ;; *) usage ;; esac ;;
-    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults)
+    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--julia)
       [[ $group == all ]] || usage
       group=${1#--} ;;
     *) usage ;;
@@ -121,6 +125,7 @@ signal_checks() {
      cat out.txt; echo \"status \$s\"; [ \"\$s\" = '141 0' ] && [ \"\$(cat out.txt)\" = y ]"
 }
 
+[[ $group == julia ]] && widths=()
 for W in "${widths[@]}"; do
   build_var=RUNTIME_BUILD$W
   build=$(cd "$START" && cd "${!build_var:?"Set $build_var to the configured wasm$W build"}" && pwd) || exit 1
@@ -134,7 +139,7 @@ for W in "${widths[@]}"; do
   fi
   case $group in
     fs) fixtures=(file-mapping fs-event-nowait) ;;
-    child-output|pipe-relay|signal-exit) fixtures=("$group") ;;
+    child-output|pipe-relay|signal-exit|image-ffi) fixtures=("$group") ;;
     signals) fixtures=(t17-signals) ;;
     paths) fixtures=(t10-paths) ;;
     spawn-fds) fixtures=(t16-spawn-fds) ;;
@@ -146,6 +151,12 @@ for W in "${widths[@]}"; do
   if built signal-exit; then
     check "wasm$W signal exit" oks 16 python3 "$HERE/signal-exit.py" \
       --cwd "$HERE/../../../base" -- "$NODE" "$HOST" "$modules/signal-exit.wasm"
+  fi
+  if built image-ffi; then
+    check "wasm$W image foreign calls" bash -c "cd '$HERE/../../../base' &&
+      '$NODE' --stack-size=16384 --wasm-stack-switching-stack-size=16384 '$HOST' --dir=/ --env=JULIA_NUM_THREADS=1 \
+        '$modules/image-ffi/julia.wasm' --compile=min '$HERE/image-ffi.jl' > '$WORK/image-ffi-$W.out' 2>&1; s=\$?;
+      cat '$WORK/image-ffi-$W.out'; [ \$s = 0 ] && grep -qx 'image FFI: dSFMT ($W-bit pointers)' '$WORK/image-ffi-$W.out'"
   fi
   if built child-output; then
     check "wasm$W child-output" oks 49 timeout 150 "$NODE" "$HOST" "$modules/child-output.wasm"
@@ -290,10 +301,36 @@ for W in "${widths[@]}"; do
   cd "$WORK"
 done
 
-if [[ $group == signal-exit && -n ${SIGNAL_EXIT_JULIA:-} ]]; then
-  check "scaffolded Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
-    "$SIGNAL_EXIT_JULIA" --startup-file=no --history-file=no --compile=min \
-    --compiled-modules=existing --pkgimages=existing --threads=1,0 "$HERE/signal-exit.jl"
+JULIA_ARGS=(--startup-file=no --history-file=no --compile=min --compiled-modules=existing
+  --pkgimages=existing --threads=1,0)
+if [[ $group == signal-exit && -n ${INSTALL:-} ]]; then
+  check "installed Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
+    "$INSTALL/bin/julia" "${JULIA_ARGS[@]}" "$HERE/signal-exit.jl"
+fi
+
+# julia_script STATUS LINE SCRIPT [args...]: the script exits with STATUS and, unless LINE is
+# empty, prints LINE.
+julia_script() {
+  local want=$1 line=$2 out s; shift 2
+  out=$(cd "$WORK/julia" && timeout --kill-after=5s 1800 "$INSTALL/bin/julia" "${JULIA_ARGS[@]}" "$@" 2>&1); s=$?
+  printf '%s\n' "$out"
+  [ "$s" = "$want" ] || { echo "status $s, expected $want"; return 1; }
+  [ -z "$line" ] || printf '%s\n' "$out" | grep -qxF "$line" || { echo "no line: $line"; return 1; }
+}
+if [[ $group == julia ]]; then
+  : "${INSTALL:?Set INSTALL to an installed wasm64 Julia}"
+  mkdir -p "$WORK/julia"
+  export NODE JULIA_LOAD_PATH=@:@stdlib JULIA_DEPOT_PATH="$WORK/julia/depot" JULIA_PKG_OFFLINE=true
+  check "Julia: child standard streams" julia_script 0 "child stdio and exit passed" "$HERE/spawn-stdio.jl"
+  check "Julia: child descriptors" julia_script 0 "" "$HERE/spawn-fds.jl"
+  check "Julia: TCP echo with a task and a child" julia_script 0 "TCP task and child echo passed on 127.0.0.1" \
+    "$HERE/sockets-julia.jl"
+  check "Julia: signals" julia_script 0 "" "$HERE/signals.jl"
+  check "Julia: SignalCondition as the only event source" julia_script 0 "" "$HERE/signal-watch-wait.jl"
+  check "Julia: an observed SIGTERM ends the process" julia_script 143 "SIGTERM atexit status 143" \
+    "$HERE/signal-watch-term.jl"
+  check "Julia: file-backed Mmap" julia_script 0 "" "$HERE/mmap-wasi.jl"
+  check "Julia: file events polled without busy waiting" julia_script 0 "" "$HERE/fs-event-poll.jl"
 fi
 
 echo

@@ -23,6 +23,8 @@
 #   BUNDLE     the tar of INSTALL's share/julia (made if missing)
 #   W3_32, W3_64   directories holding instance.wasm built with the stack and
 #              interrupt checks of compiled code (the w3 fixture), per width
+#   LOOP64     the directory holding julia.wasm that ../loop-poll/check.sh links
+#              at wasm64 (its OUT/wasm64-O2-register)
 #   WEB_EXTENDED   set to 1 to run additional file, memory and signal cases.
 #              W3_32 and W3_64 must also contain gc-ceiling.wasm and signal-watch.wasm, and W3_64
 #              must contain file-mapping.wasm, file-watch.wasm and signals.wasm.
@@ -42,7 +44,7 @@ if [ "${1:-}" = --quick ]; then quick=1; shift
 elif [ "${1:-}" = --case ]; then one=$2; one_where=$3; shift 3
   one_n=1; if [[ "${1:-}" =~ ^[0-9]+$ ]]; then one_n=$1; shift; fi
 fi
-: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}" "${W3_32:?}" "${W3_64:?}"
+: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}" "${W3_32:?}" "${W3_64:?}" "${LOOP64:?}"
 mkdir -p "$WORK/profiles" "$WORK/pids"
 if [ ! -f "$BUNDLE" ]; then
   tar --format=gnu --owner=0 --group=0 -cf "$BUNDLE" -C "$INSTALL" share/julia || exit 2
@@ -126,7 +128,7 @@ server() {
 serve() {
   local n=$1 c=$2 where=$3; shift 3
   server "$n" --map=h=../.. --map=bin-cached="$INSTALL/bin" --file=/b/julia-share.tar="$BUNDLE" \
-    --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --out="$WORK/$n.out" \
+    --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --map=loop64="$LOOP64" --out="$WORK/$n.out" \
     --file=/base/boot.jl=../../../../base/boot.jl \
     --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
     --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
@@ -254,13 +256,8 @@ serve stack-unusable w3-so64 worker --query="case=/h/test/web/cases/w3-so64.json
 grep -q 'engineStack 4096: the runtime uses 65536 to 1073741824 bytes' "$WORK/stack-unusable.log" \
   || fail "stack-unusable: a value the runtime ignores was not refused"
 
-echo "== a loop compiled by the scaffold producer, which emits no back-edge poll, in a worker (expected failure: Ctrl-C cannot reach it; the page stays responsive and ends the worker)"
-serve spin repl-spin-compiled worker
-rc=$?
-if [ $rc -eq 0 ]; then fail "spin: the compiled loop is interruptible now: make it a check"
-elif grep -q 'expect "InterruptException": FAILED' "$WORK/spin.log" && grep -q 'worker terminated' "$WORK/spin.log"; then
-  echo "  EXPECTED FAILURE: no poll in a scaffold-compiled call-free loop (as on Node); the worker was terminated"
-else fail "spin: status $rc without the expected diagnostic"; fi
+echo "== an interrupt ends a call-free loop compiled into the image, in a worker"
+serve spin spin-compiled64 worker || fail "spin: status $?"
 
 echo "== cross-origin isolated: SharedArrayBuffer and Atomics.wait in a worker; the module unchanged"
 server probe-iso --map=t=. --isolate --timeout=300 /t/probe.html || fail "probe (isolated)"

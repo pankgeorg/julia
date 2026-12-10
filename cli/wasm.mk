@@ -40,7 +40,7 @@ wasi_emulated_flags := $(addprefix -l,$(wasi_emulated))
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
 wasi_printscan := $(wasi_sdk_dir)libc-printscan-long-double.a
 
-wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing
+wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT curl ssl crypto z zstd picosat target_parsing
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
 wasi_libraries := julia libc $(wasi_c_packages)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
@@ -74,7 +74,7 @@ wasi_image := $(wasi_work)/image.o
 wasi_manifest := $(abspath $(WASI_IMAGE_MANIFEST))
 wasi_image_dir := $(dir $(wasi_manifest))
 $(wasi_image): $(wasi_manifest) $(wasi_image_dir) $(wildcard $(wasi_image_dir)*.o) \
-		$(wasi_layout) $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool)
+		$(wasi_layout) $(wasi_contrib)/link-wasm-image.sh $(wasi_image_tool) $(wasi_work)/image-config
 	$(wasi_contrib)/link-wasm-image.sh "$(WASI_JULIA_IMAGE)" "$(LD)" $(ARCH) $(wasi_layout) $< $@
 else ifneq ($(and $(wasi_codegen),$(if $(wasi_image),,1)),)
 wasi_missing_image := $(wasi_work)/imageless.syms
@@ -179,6 +179,11 @@ wasi_headers_pcre2-8 := pcre2.h
 wasi_headers_dSFMT := dSFMT.h
 wasi_headers_z := zlib.h
 wasi_headers_zstd := zstd.h zdict.h zstd_errors.h
+wasi_headers_curl := curl/curl.h
+wasi_headers_picosat := stdio.h picosat.h
+# Every public OpenSSL header; each library's declarations are those of its own symbols.
+wasi_headers_crypto = $(patsubst $(build_includedir)/%,%,$(wildcard $(build_includedir)/openssl/*.h))
+wasi_headers_ssl = $(wasi_headers_crypto)
 wasi_flags_utf8proc := -DUTF8PROC_STATIC
 wasi_flags_pcre2-8 := -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
 wasi_flags_dSFMT := -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB

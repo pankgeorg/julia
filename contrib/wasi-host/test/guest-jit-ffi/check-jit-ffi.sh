@@ -16,10 +16,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "$here/../../../.." && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"
 : "${WASI_JIT_OUTPUT:?Set WASI_JIT_OUTPUT to the output directory}"
-: "${WASI_JULIA_SEED_MODULE:?Set WASI_JULIA_SEED_MODULE to the seed stage module}"
-: "${WASI_JULIA_SEED_HEAP:?Set WASI_JULIA_SEED_HEAP to the seed stage heap (stage.ji)}"
-: "${WASI_JULIA_IMAGE_TOOL:?Set WASI_JULIA_IMAGE_TOOL to the native julia-image}"
-: "${WASI_RUNTIME_LAYOUT:?Set WASI_RUNTIME_LAYOUT to the runtime layout of the IR build}"
+# The seed stage of the IR-only build WASI_JULIA_PRODUCER, unless WASI_JULIA_SEED_MODULE,
+# WASI_JULIA_SEED_HEAP, WASI_JULIA_IMAGE_TOOL and WASI_RUNTIME_LAYOUT give its parts.
+. "$here/../guest-jit-image.sh"
+jit_seed_inputs
 node=${WASI_NODE:-node}
 out=$(realpath -m "$WASI_JIT_OUTPUT")
 mkdir -p "$out"

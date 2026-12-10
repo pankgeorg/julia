@@ -1,6 +1,14 @@
 ## CURL ##
 include $(SRCDIR)/curl.version
 
+ifeq ($(OS),WASI)
+# Sockets and name lookup come from libuv's WASI port (deps/patches/libuv-wasi-posix.patch).
+CURL_WASI_TLS ?= openssl
+$(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/libuv $(build_prefix)/manifest/zlib
+ifeq ($(CURL_WASI_TLS),openssl)
+$(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/openssl
+endif
+else
 ifeq ($(USE_SYSTEM_OPENSSL), 0)
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/openssl
 endif
@@ -15,6 +23,7 @@ endif
 
 ifeq ($(USE_SYSTEM_NGHTTP2), 0)
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/nghttp2
+endif
 endif
 
 ifneq ($(USE_BINARYBUILDER_CURL),1)
@@ -68,6 +77,31 @@ else
 CURL_TLS_CONFIGURE_FLAGS := --with-openssl
 endif
 CURL_CONFIGURE_FLAGS += $(CURL_TLS_CONFIGURE_FLAGS)
+
+ifeq ($(OS),WASI)
+CURL_LDFLAGS := -L$(build_libdir)
+CURL_WASI_LIBS := -luv -lwasi-emulated-signal -lwasi-emulated-process-clocks
+# One static archive for a module with one thread: no shared library, symbol
+# versions, threads, threaded resolver (a lookup waits for the host) or multi
+# wakeup socket pair; no SSH, HTTP/2 or Unix-domain sockets. The C library
+# declares no sockets and has no <netdb.h>: libuv's WASI port installs both,
+# and its signal() is emulated. TLS is OpenSSL; CURL_WASI_TLS=none leaves it out.
+CURL_CONFIGURE_FLAGS := $(filter-out --disable-static --enable-versioned-symbols --with-libssh2=% \
+	--with-zstd=% --with-nghttp2=% $(CURL_TLS_CONFIGURE_FLAGS),$(CURL_CONFIGURE_FLAGS)) \
+	--enable-static --disable-shared --disable-threaded-resolver --disable-socketpair --disable-unix-sockets \
+	--without-libssh2 --without-zstd --without-nghttp2 --without-libuv --disable-docs \
+	ac_cv_header_pthread_h=no
+ifeq ($(CURL_WASI_TLS),openssl)
+CURL_CONFIGURE_FLAGS += --with-openssl=$(build_prefix) --with-ca-fallback
+CURL_WASI_LIBS += -lwasi-emulated-getpid
+else
+CURL_CONFIGURE_FLAGS += --without-ssl
+endif
+CURL_CONFIGURE_FLAGS += CPPFLAGS="-I$(build_includedir)/uv/wasi-posix -D_WASI_EMULATED_SIGNAL" \
+	LIBS="$(CURL_WASI_LIBS)"
+# The default CA roots (NetworkOptions.bundled_ca_roots) come from libgit2's recipe.
+install-curl: $(build_datarootdir)/julia/cert.pem
+endif
 
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: $(SRCCACHE)/curl-$(CURL_VER)/source-patched
 	mkdir -p $(dir $@)

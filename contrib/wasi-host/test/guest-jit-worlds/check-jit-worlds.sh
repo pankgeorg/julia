@@ -15,7 +15,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "$here/../../../.." && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"
 : "${WASI_JIT_OUTPUT:?Set WASI_JIT_OUTPUT to the output directory}"
-: "${WASI_JULIA_IMAGE:?Set WASI_JULIA_IMAGE to the seed image object}"
 node=${WASI_NODE:-node}
 out=$(realpath -m "$WASI_JIT_OUTPUT")
 link_fixture() {
@@ -27,18 +26,20 @@ link_fixture() {
     printf '%s raw_bytes=%s gzip_bytes=%s\n' "$(basename "$wasm" .wasm)" "$(stat -c %s "$wasm")" \
         "$(gzip -n -6 -c "$wasm" | wc -c)"
 }
+# The seed of the IR-only build WASI_JULIA_PRODUCER, or WASI_JIT_IMAGE (guest-jit-image.sh).
+. "$here/../guest-jit-image.sh"
+jit_image_args 0
 wasm=$out/worlds-$width.wasm
-link_fixture "$out/wasm$width" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$(realpath "$WASI_JULIA_IMAGE")"
+link_fixture "$out/wasm$width" "${jit_args[@]}"
 ln -sfn "wasm$width/jit-worlds.wasm" "$wasm"
 
 # A small image with compiled code (image.jl), written by the seed module's Julia and
-# emitted as its stages are (cli/wasm-image.mk).
+# emitted as its stages are (cli/wasm-image.mk). The seed stage's module, heap, emitter and
+# runtime layout are the producer's unless WASI_JULIA_SEED_MODULE, WASI_JULIA_SEED_HEAP,
+# WASI_JULIA_IMAGE_TOOL and WASI_RUNTIME_LAYOUT give them.
 image_modes=" ${modes[*]} "
 if [[ $image_modes == *" image "* || $image_modes == *" eh"* ]]; then
-    : "${WASI_JULIA_SEED_MODULE:?Set WASI_JULIA_SEED_MODULE to the seed stage module, for the image mode}"
-    : "${WASI_JULIA_SEED_HEAP:?Set WASI_JULIA_SEED_HEAP to the seed stage heap (stage.ji), for the image mode}"
-    : "${WASI_JULIA_IMAGE_TOOL:?Set WASI_JULIA_IMAGE_TOOL to the native julia-image, for the image mode}"
-    : "${WASI_RUNTIME_LAYOUT:?Set WASI_RUNTIME_LAYOUT to the runtime layout of the IR build, for the image mode}"
+    jit_seed_inputs
     stage=$out/image-stage-$width
     features=+exception-handling,+tail-call
 fi

@@ -59,7 +59,7 @@ function eager_mode()
     end
     dlopen(libcurl)
 end
-is_available() = Sys.KERNEL !== :WASI
+is_available() = true
 
 # JLLWrappers path compatibility accessor
 get_libcurl_path() = libcurl_path
