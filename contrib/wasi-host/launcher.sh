@@ -15,6 +15,9 @@
 #                      split at whitespace, without filename expansion (an
 #                      option cannot contain whitespace)
 #   NODE               Node 24 or later (default: node)
+#   HOME               the module's home directory (default: the user's home
+#                      directory in the password database, as for a native
+#                      program)
 #
 # Symbolic links to this script are followed with `ls -ld` (POSIX has no
 # readlink); a link whose name or target contains " -> " is not.
@@ -52,6 +55,11 @@ fi
 if [ -z "$host" ] || [ ! -f "$host" ]; then
   echo "$name: no loader (run.mjs) found; set WASM_HOST" >&2
   exit 127
+fi
+
+if [ -z "${HOME:-}" ] && command -v getent > /dev/null 2>&1; then
+  HOME=$(getent passwd "$(id -u)" | cut -d: -f6)
+  if [ -n "$HOME" ]; then export HOME; else unset HOME; fi
 fi
 
 set -f

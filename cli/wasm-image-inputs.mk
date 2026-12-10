@@ -31,8 +31,11 @@ wasi_producer_build_vars := XC_HOST HOSTCC HOSTCXX USE_SYSTEM_WASI_SDK WASI_TOOL
 ifeq ($(USE_SYSTEM_WASI_SDK),1)
 wasi_producer_build_vars += WASI_SYSROOT WASI_RESOURCE_DIR
 endif
-wasi_producer_vars = $(sort $(wasi_producer_build_vars) WASI_RUNNER WASI_IMAGE_FEATURES WASI_IMAGE_OPTLEVEL \
-	WASI_IMAGE_GUEST_FLAGS WASI_IMAGE_RUNNER_FLAGS VERBOSE)
+# Image settings (WASI_IMAGE_*) reach the stages; the image inputs and paths are the producer's own.
+wasi_producer_image_vars = $(filter-out WASI_IMAGE_MANIFEST WASI_IMAGE_OBJECTS WASI_IMAGE_STAGE_DIR \
+	WASI_IMAGE_ROOT WASI_IMAGE_SOURCE_ROOT,$(filter WASI_IMAGE_%,$(.VARIABLES)))
+wasi_producer_vars = $(sort $(wasi_producer_build_vars) WASI_RUNNER WASI_RUNNER_DEPENDENCIES \
+	WASI_IMAGE_FEATURES WASI_IMAGE_OPTLEVEL WASI_IMAGE_GUEST_FLAGS WASI_IMAGE_RUNNER_FLAGS $(wasi_producer_image_vars) VERBOSE)
 # Dependency Makefiles get their configured compiler and flags before environment defaults.
 wasi_target_env_vars := CPPFLAGS CFLAGS CXXFLAGS LDFLAGS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
 wasi_target_env = $(foreach v,$(wasi_target_env_vars),\
@@ -46,10 +49,11 @@ wasi_producer_options = MAKE_USER_FNAME=$(wasi_producer_user) JULIACODEGEN=LLVM 
 wasi_managed_emitter = $(WASI_JULIA_IMAGE)
 ifeq ($(wasi_default_image_tool),1)
 wasi_managed_emitter = $(wasi_image_host)/usr/bin/julia-image$(BUILD_EXE)
-wasm-image-inputs: | wasm-image-host-tool
+wasm-image-inputs wasm-image-full wasm-image-producer-goals: | wasm-image-host-tool
 endif
 
-wasi_input_goals := wasm-image-host-tool wasm-image-inputs wasm-image-base-files
+wasi_input_goals := wasm-image-host-tool wasm-image-inputs wasm-image-base-files wasm-image-full \
+	wasm-image-producer-goals
 .PHONY: $(wasi_input_goals) $(addsuffix -locked,$(wasi_input_goals)) wasm-image-layout \
 	wasm-image-producer-config wasm-image-producer-inputs wasm-image-producer-base-files
 
@@ -98,12 +102,35 @@ endif
 $(wasi_input_goals):
 	+$(if $(wasi_input_dry_run),, \
 		$(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-image-stage.py lock $(wasi_bootstrap)) \
-		$(MAKE) $(QUIET_MAKE) $@-locked
+		$(MAKE) $(QUIET_MAKE) $@-locked $(if $(filter wasm-image-producer-goals,$@),\
+		wasi_producer_goals=$(call shell_escape,$(wasi_producer_goals)))
 
 wasm-image-inputs-locked wasm-image-base-files-locked: | $(wasi_producer)/Makefile
 	+$(call wasi_unconfigured_dry_run,$(wasi_producer)) $(wasi_producer_make) $(QUIET_MAKE) \
 		-C $(wasi_producer) $(wasi_producer_options) \
 		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter)) $(@:wasm-image-%-locked=wasm-image-producer-%)
+
+wasi_producer_run = +$(call wasi_unconfigured_dry_run,$(wasi_producer)) $(wasi_producer_make) $(QUIET_MAKE) \
+	-C $(wasi_producer) $(wasi_producer_options) WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter)) $1
+
+# The full image's verified manifest, its members and the link source list.
+wasm-image-full-locked: | $(wasi_producer)/Makefile
+	$(call wasi_producer_run,julia-wasm-image-manifest)
+
+# The quick developer goals of a compiler-free build run in its producer.
+wasi_producer_goals ?= $(filter $(wasi_stage_top) julia-wasm-seed check-wasm-seed julia-wasm-build,$(MAKECMDGOALS))
+wasm-image-producer-goals-locked: | $(wasi_producer)/Makefile
+	$(call wasi_producer_run,$(wasi_producer_goals))
+
+# The command links the full image with the calling build's runtime.
+wasi_full_stage := $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage5
+.PHONY: wasm-image-command
+wasm-image-command: wasm-image-full
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$(JULIA_BUILD_MODE) \
+		$(if $(wasi_input_dry_run),-o "$(wasi_full_stage)/emitted/manifest.json" -o "$(wasi_full_stage)/emitted/") \
+		WASI_IMAGE_OBJECTS= WASI_IMAGE_MANIFEST="$(wasi_full_stage)/emitted/manifest.json" \
+		WASI_FFI_SOURCE_LIST="$(wasi_full_stage)/link.sources" \
+		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter))
 
 wasm-image-producer-inputs: julia-wasm-build $(build_datarootdir)/julia/Compiler
 	@tool=$$(command -v $(call shell_escape,$(WASI_JULIA_IMAGE))); \
