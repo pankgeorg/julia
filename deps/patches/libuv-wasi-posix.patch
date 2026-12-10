@@ -271,10 +271,10 @@ index 0000000..8d1b3fb
 +#endif /* UV_WASI_POSIX_SYS_SOCKET_H */
 diff --git a/src/unix/wasi-posix.c b/src/unix/wasi-posix.c
 new file mode 100644
-index 0000000..c3e125e
+index 0000000..5d7550d
 --- /dev/null
 +++ b/src/unix/wasi-posix.c
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,375 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -334,12 +334,58 @@ index 0000000..c3e125e
 +#define EAI_OVERFLOW   -12
 +
 +
++/* Each call below either does what it was asked or fails with errno set;
++ * it never reports success for an operation the host did not perform. */
++
++/* The socket type of fd, or -1 with errno EBADF or ENOTSOCK. */
++static int uv__posix_socktype(int fd) {
++  socklen_t n;
++  int type;
++
++  n = sizeof(type);
++  if (uv__wasi_getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n))
++    return -1;
++  return type;
++}
++
++
++/* Internet stream and datagram sockets and Unix-domain stream sockets; a
++ * nonzero protocol must be the one the type implies. */
 +int socket(int domain, int type, int protocol) {
++  int base;
++
++  base = type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
++  if (domain != AF_INET && domain != AF_INET6 && domain != AF_UNIX) {
++    errno = EAFNOSUPPORT;
++    return -1;
++  }
++  if (base != SOCK_STREAM && (base != SOCK_DGRAM || domain == AF_UNIX)) {
++    errno = EPROTOTYPE;
++    return -1;
++  }
++  if (protocol != 0 &&
++      (domain == AF_UNIX ||
++       protocol != (base == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))) {
++    errno = EPROTONOSUPPORT;
++    return -1;
++  }
 +  return uv__wasi_socket(domain, type, protocol);
 +}
 +
 +
++/* A stream connect returns EINPROGRESS and completes as writability with
++ * SO_ERROR. The host completes a datagram connect after the call would
++ * return, so datagram sockets are refused. */
 +int connect(int fd, const struct sockaddr* addr, socklen_t len) {
++  int type;
++
++  type = uv__posix_socktype(fd);
++  if (type < 0)
++    return -1;
++  if (type != SOCK_STREAM) {
++    errno = EOPNOTSUPP;
++    return -1;
++  }
 +  return uv__wasi_connect(fd, addr, len);
 +}
 +
@@ -349,7 +395,32 @@ index 0000000..c3e125e
 +}
 +
 +
++/* The host starts listening in bind, with its fixed backlog of 511, and
++ * reports bind's result; listen then only marks the socket. An unbound
++ * socket is refused, and backlog is not used. */
 +int listen(int fd, int backlog) {
++  struct sockaddr_storage ss;
++  socklen_t n;
++  int type;
++
++  (void) backlog;
++  type = uv__posix_socktype(fd);
++  if (type < 0)
++    return -1;
++  if (type != SOCK_STREAM) {
++    errno = EOPNOTSUPP;
++    return -1;
++  }
++  n = sizeof(ss);
++  if (uv__wasi_getsockname(fd, (struct sockaddr*) &ss, &n))
++    return -1;
++  if ((ss.ss_family == AF_INET &&
++       ((struct sockaddr_in*) &ss)->sin_port == 0) ||
++      (ss.ss_family == AF_INET6 &&
++       ((struct sockaddr_in6*) &ss)->sin6_port == 0)) {
++    errno = EDESTADDRREQ;
++    return -1;
++  }
 +  return uv__wasi_listen(fd, backlog);
 +}
 +
@@ -364,8 +435,37 @@ index 0000000..c3e125e
 +}
 +
 +
++/* Accepted on stream sockets only, with an int value: TCP_NODELAY and
++ * SO_KEEPALIVE, which the host applies at once or when the connection
++ * opens, and TCP_KEEPIDLE, applied with SO_KEEPALIVE. Every other option
++ * fails with ENOPROTOOPT. */
 +int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
-+  return uv__wasi_setsockopt(fd, level, name, value, len);
++  socklen_t n;
++  int keepalive;
++  int type;
++
++  type = uv__posix_socktype(fd);
++  if (type < 0)
++    return -1;
++  if (type != SOCK_STREAM ||
++      !((level == IPPROTO_TCP && (name == TCP_NODELAY || name == TCP_KEEPIDLE)) ||
++        (level == SOL_SOCKET && name == SO_KEEPALIVE))) {
++    errno = ENOPROTOOPT;
++    return -1;
++  }
++  if (value == NULL || len < sizeof(int)) {
++    errno = EINVAL;
++    return -1;
++  }
++  if (uv__wasi_setsockopt(fd, level, name, value, sizeof(int)))
++    return -1;
++  if (level == IPPROTO_TCP && name == TCP_KEEPIDLE) {
++    n = sizeof(keepalive);
++    if (uv__wasi_getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, &n) ||
++        uv__wasi_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, n))
++      return -1;
++  }
++  return 0;
 +}
 +
 +
@@ -375,12 +475,19 @@ index 0000000..c3e125e
 +}
 +
 +
++/* Sockets only, and no flags: the host's transfers take none. */
 +ssize_t sendto(int fd,
 +               const void* buf,
 +               size_t len,
 +               int flags,
 +               const struct sockaddr* addr,
 +               socklen_t addrlen) {
++  if (uv__posix_socktype(fd) < 0)
++    return -1;
++  if (flags != 0) {
++    errno = EOPNOTSUPP;
++    return -1;
++  }
 +  return uv__wasi_sendto(fd, buf, len, flags, addr, addrlen);
 +}
 +
@@ -391,6 +498,12 @@ index 0000000..c3e125e
 +                 int flags,
 +                 struct sockaddr* addr,
 +                 socklen_t* addrlen) {
++  if (uv__posix_socktype(fd) < 0)
++    return -1;
++  if (flags != 0) {
++    errno = EOPNOTSUPP;
++    return -1;
++  }
 +  return uv__wasi_recvfrom(fd, buf, len, flags, addr, addrlen);
 +}
 +
@@ -416,19 +529,48 @@ index 0000000..c3e125e
 +}
 +
 +
++/* The hints the host honours: these flags, a stream or datagram type, and
++ * a protocol that matches it. AI_CANONNAME is refused: the host has no
++ * canonical names. */
++#define UV__POSIX_AI_FLAGS (AI_PASSIVE | AI_NUMERICHOST | AI_NUMERICSERV | \
++                            AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL)
++
 +int getaddrinfo(const char* node,
 +                const char* service,
 +                const struct addrinfo* hints,
 +                struct addrinfo** res) {
++  struct addrinfo h;
 +  uv_getaddrinfo_t req;
 +  uv_loop_t* loop;
 +  int err;
 +
 +  *res = NULL;
++  if (node == NULL && service == NULL)
++    return EAI_NONAME;
++  memset(&h, 0, sizeof(h));
++  if (hints != NULL) {
++    if (hints->ai_flags & ~UV__POSIX_AI_FLAGS)
++      return EAI_BADFLAGS;
++    if (hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET &&
++        hints->ai_family != AF_INET6)
++      return EAI_FAMILY;
++    if (hints->ai_socktype != 0 && hints->ai_socktype != SOCK_STREAM &&
++        hints->ai_socktype != SOCK_DGRAM)
++      return EAI_SOCKTYPE;
++    h.ai_flags = hints->ai_flags;
++    h.ai_family = hints->ai_family;
++    h.ai_socktype = hints->ai_socktype;
++    if (hints->ai_protocol == IPPROTO_TCP && h.ai_socktype != SOCK_DGRAM)
++      h.ai_socktype = SOCK_STREAM;
++    else if (hints->ai_protocol == IPPROTO_UDP && h.ai_socktype != SOCK_STREAM)
++      h.ai_socktype = SOCK_DGRAM;
++    else if (hints->ai_protocol != 0)
++      return EAI_SOCKTYPE;
++  }
 +  loop = uv_default_loop();
 +  if (loop == NULL)
 +    return EAI_MEMORY;
-+  err = uv_getaddrinfo(loop, &req, NULL, node, service, hints);
++  err = uv_getaddrinfo(loop, &req, NULL, node, service, hints ? &h : NULL);
 +  if (err == 0)
 +    *res = req.addrinfo;
 +  return uv__wasi_eai(err);
@@ -459,6 +601,9 @@ index 0000000..c3e125e
 +}
 +
 +
++/* NI_DGRAM is accepted only with NI_NUMERICSERV: the host looks services
++ * up for TCP. At least one of host and serv must be requested, and both
++ * are checked to fit before either is written. */
 +int getnameinfo(const struct sockaddr* addr,
 +                socklen_t addrlen,
 +                char* host,
@@ -468,27 +613,40 @@ index 0000000..c3e125e
 +                int flags) {
 +  uv_getnameinfo_t req;
 +  uv_loop_t* loop;
-+  size_t n;
++  size_t nhost;
++  size_t nserv;
++  int want_host;
++  int want_serv;
 +  int err;
 +
-+  (void) addrlen;
++  if (flags & ~(NI_NUMERICHOST | NI_NUMERICSERV | NI_NOFQDN | NI_NAMEREQD |
++                NI_DGRAM))
++    return EAI_BADFLAGS;
++  if ((flags & NI_DGRAM) && !(flags & NI_NUMERICSERV))
++    return EAI_BADFLAGS;
++  if (addr == NULL ||
++      !((addr->sa_family == AF_INET &&
++         addrlen >= sizeof(struct sockaddr_in)) ||
++        (addr->sa_family == AF_INET6 &&
++         addrlen >= sizeof(struct sockaddr_in6))))
++    return EAI_FAMILY;
++  want_host = host != NULL && hostlen > 0;
++  want_serv = serv != NULL && servlen > 0;
++  if (!want_host && !want_serv)
++    return EAI_NONAME;
 +  loop = uv_default_loop();
 +  if (loop == NULL)
 +    return EAI_MEMORY;
-+  err = uv_getnameinfo(loop, &req, NULL, addr, flags);
++  err = uv_getnameinfo(loop, &req, NULL, addr, flags & ~NI_DGRAM);
 +  if (err != 0)
 +    return uv__wasi_eai(err);
-+  if (host != NULL && hostlen > 0) {
-+    n = strlen(req.host);
-+    if (n >= hostlen)
-+      return EAI_OVERFLOW;
-+    memcpy(host, req.host, n + 1);
-+  }
-+  if (serv != NULL && servlen > 0) {
-+    n = strlen(req.service);
-+    if (n >= servlen)
-+      return EAI_OVERFLOW;
-+    memcpy(serv, req.service, n + 1);
-+  }
++  nhost = strlen(req.host);
++  nserv = strlen(req.service);
++  if ((want_host && nhost >= hostlen) || (want_serv && nserv >= servlen))
++    return EAI_OVERFLOW;
++  if (want_host)
++    memcpy(host, req.host, nhost + 1);
++  if (want_serv)
++    memcpy(serv, req.service, nserv + 1);
 +  return 0;
 +}
