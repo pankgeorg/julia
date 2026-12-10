@@ -182,6 +182,21 @@ endif
 # command's manifest verification or its relocated-object input.
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): fixture_image_args := \
 	WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS= wasi_image_error=
+# Without either, an image fixture links the manifest of a bootstrap stage of the IR-only build
+# WASI_JULIA_PRODUCER: the seed, or for jit-repl the library image. That build's stage goal builds
+# it. The producer defaults to this build if it is the IR-only one, else to its managed producer.
+WASI_JULIA_PRODUCER ?= $(if $(filter LLVM_0,$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)),$(BUILDROOT), \
+	$(BUILDROOT)/wasm-bootstrap/$(ARCH)/$(JULIA_BUILD_MODE)/producer)
+fixture_stage_manifest = $(abspath $(WASI_JULIA_PRODUCER))/cli/wasm-$(WASI_MODE)/stage$1/emitted/manifest.json
+fixture_stage_goal_0 := julia-wasm-seed
+fixture_stage_goal_5 := julia-wasm-image
+ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
+fixture_stage_image = WASI_IMAGE_MANIFEST="$(call fixture_stage_manifest,$1)" WASI_IMAGE_OBJECTS=
+fixture_stage_check = @test -f "$(call fixture_stage_manifest,$2)" || { printf '%s\n' \
+	"$1 links $(call fixture_stage_manifest,$2), which make $(fixture_stage_goal_$2) builds." \
+	"Build it, or set WASI_JULIA_PRODUCER, WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS." >&2; exit 1; }
+endif
+$(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_image))): fixture_image_args = $(call fixture_stage_image,0)
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): $(fixture_dir)/obj/core-image.o
 $(fixture_dir)/jit-tier.wasm: $(fixture_dir)/obj/tier.o
 $(fixture_dir)/jit-methods.wasm: $(fixture_dir)/obj/methods.o
@@ -208,7 +223,7 @@ $(fixture_ffi_work)/jitffi.decl: $(fixture_ffi_work)/jitffi.functions $(fixture_
 $(fixture_dir)/jit-ffi.wasm: $(fixture_dir)/obj/ffi.o $(fixture_dir)/obj/jitffi.o $(fixture_ffi_described)
 $(fixture_dir)/jit-ffi.wasm: fixture_libraries := jitffi
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embedding))): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o wasm-link-config-force
-	$(if $(filter $(fixture_image),$*),$(if $(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),,$(error $* requires an image manifest or object)))
+	$(if $(filter $(fixture_image),$*),$(call fixture_stage_check,$*,0))
 	$(if $(filter-out $(fixture_image),$*),$(if $(filter none,$(JULIACODEGEN)),,$(error $* requires JULIACODEGEN=none)))
 	$(if $(filter $(fixture_jit),$*),$(if $(filter 1,$(WASM_RUNTIME_CODEGEN)),,$(error $* requires WASM_RUNTIME_CODEGEN=1)))
 	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(fixture_dir)/$*" \
@@ -216,12 +231,21 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embeddin
 		wasi_fixture_objects="$(filter-out $(fixture_dir)/obj/$*.o,$(filter %.o,$^)) $(WASI_FIXTURE_OBJECTS)" wasi_fixture_wrap="$(WASI_FIXTURE_WRAP)" \
 		wasi_fixture_libraries="$(fixture_libraries)"
 
+# The command itself with the seed, for the foreign calls of an image's code (image-ffi.jl,
+# run-checks.sh --image-ffi).
+.PHONY: wasm-fixture-image-ffi
+wasm-fixture-image-ffi: wasm-link-config-force
+	$(call fixture_stage_check,image-ffi,0)
+	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(fixture_dir)/image-ffi" \
+		$(call fixture_stage_image,0)
+
 # The command itself, with the given image: the compiler profile in a runtime-codegen build
 # and the lean command in a build without codegen (guest-jit-repl/check-jit-repl.sh).
 .PHONY: wasm-fixture-jit-repl
 wasm-fixture-jit-repl: wasm-link-config-force
-	$(if $(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),,$(error jit-repl requires an image manifest or object))
-	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(fixture_dir)/jit-repl"
+	$(call fixture_stage_check,jit-repl,5)
+	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(fixture_dir)/jit-repl" \
+		$(call fixture_stage_image,5)
 
 check-wasm-sockets: wasm-fixture-sockets-core
 	ln -sfn "$(fixture_dir)/sockets-core.wasm" "$(fixture_dir)/julia.wasm"
