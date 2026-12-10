@@ -303,9 +303,12 @@ reuse compiled image code when available and interpret other supported bodies
 without inferring them for execution. Explicit requests for inference still
 run the inference engine.
 
-The `guest-jit-link/check-jit-link.sh` and
-`guest-jit-worlds/check-jit-worlds.sh` drivers under `contrib/wasi-host/test/`
-take the width and use `WASI_JULIA_INPUTS` to locate the configured build.
+The `guest-jit-link/check-jit-link.sh`,
+`guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-ffi/check-jit-ffi.sh`
+drivers under `contrib/wasi-host/test/` take the width and use
+`WASI_JULIA_INPUTS` to locate the configured build. The foreign-call fixture,
+`wasm-fixture-jit-ffi`, links its C test library as a library of the module, so
+the linked-library descriptor lists it with the runtime's libraries.
 The standalone linker controls need the LLVM configuration and both SDK
 widths to produce a wrong-width input. The image fixtures need the
 runtime-codegen configuration and a compatible relocated seed image in
@@ -319,6 +322,18 @@ without codegen, the lean command too. It installs each beside the standard
 libraries of `WASI_JULIA_STDLIB` and runs scripts, `-e`, a package from the
 depot in `WASI_JIT_DEPOT`, and the REPL on a pseudo-terminal. It runs the lean
 command with the default compile setting.
+
+A Julia callback called from C that throws transfers control to the Julia
+handler selected for the exception, through the C frames between them, as
+`longjmp` does. A C frame's own `setjmp` is bypassed, its code after the call
+does not run, and resources held by C are not released. This is the same as
+on native platforms. The callback runs on the stack of its task.
+
+Before a call of a C function pointer, compiled code checks that the callee's
+wasm type is the call's: a function of a linked library, a callback, or a
+`@cfunction` of generated code has a known type. A call of another type, of
+data or of an unknown address raises an error instead of trapping. A null
+function pointer raises `UndefRefError`.
 
 ## Running Julia
 
