@@ -79,7 +79,8 @@ endif
 CURL_CONFIGURE_FLAGS += $(CURL_TLS_CONFIGURE_FLAGS)
 
 ifeq ($(OS),WASI)
-CURL_LDFLAGS :=
+CURL_LDFLAGS := -L$(build_libdir)
+CURL_WASI_LIBS := -luv -lwasi-emulated-signal -lwasi-emulated-process-clocks
 # One static archive for a module with one thread: no shared library, symbol
 # versions, threads, threaded resolver (a lookup waits for the host) or multi
 # wakeup socket pair; no SSH, HTTP/2 or Unix-domain sockets. The C library
@@ -92,11 +93,14 @@ CURL_CONFIGURE_FLAGS := $(filter-out --disable-static --enable-versioned-symbols
 	ac_cv_header_pthread_h=no
 ifeq ($(CURL_WASI_TLS),openssl)
 CURL_CONFIGURE_FLAGS += --with-openssl=$(build_prefix) --with-ca-fallback
+CURL_WASI_LIBS += -lwasi-emulated-getpid
 else
 CURL_CONFIGURE_FLAGS += --without-ssl
 endif
 CURL_CONFIGURE_FLAGS += CPPFLAGS="-I$(build_includedir)/uv/wasi-posix -D_WASI_EMULATED_SIGNAL" \
-	LIBS="-L$(build_libdir) -luv -lwasi-emulated-signal -lwasi-emulated-process-clocks"
+	LIBS="$(CURL_WASI_LIBS)"
+# The default CA roots (NetworkOptions.bundled_ca_roots) come from libgit2's recipe.
+install-curl: $(build_datarootdir)/julia/cert.pem
 endif
 
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: $(SRCCACHE)/curl-$(CURL_VER)/source-patched
