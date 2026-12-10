@@ -523,6 +523,12 @@ jl_code_instance_t *request(jl_value_t *key, jl_method_instance_t *mi, size_t wo
     return code;
 }
 
+// The system image is the first image loaded; a package's cache file is another.
+bool in_system_image(jl_method_t *def) JL_NOTSAFEPOINT
+{
+    return jl_object_in_image((jl_value_t *)def) && jl_external_blob_index((jl_value_t *)def) == 0;
+}
+
 // The counter of `ci` on its first entry: null if it is not counted.
 Counter *first_entry(jl_code_instance_t *ci, jl_task_t *ct)
 {
@@ -563,7 +569,7 @@ Counter *first_entry(jl_code_instance_t *ci, jl_task_t *ct)
         init.state = JL_WASM_TIER_UNCOUNTED;
     }
     else if (policy == Policy::Automatic && !init.required && !config.image_methods &&
-             jl_object_in_image((jl_value_t *)def)) {
+             in_system_image(def)) {
         // Inferring a method of the image can mean inferring much of the image's code, which
         // the image may hold uninferred: it keeps the code the image gave it.
         init.state = JL_WASM_TIER_UNCOUNTED;
@@ -573,7 +579,7 @@ Counter *first_entry(jl_code_instance_t *ci, jl_task_t *ct)
         init.statements = uint32_t(jl_array_nrows(src->code));
         // A loop in a method the image brought is compiled at the threshold like any other
         // body: the image's methods are many, and their inference costs the most.
-        bool loops = config.eager_loops > 1 || (config.eager_loops == 1 && !jl_object_in_image((jl_value_t *)def));
+        bool loops = config.eager_loops > 1 || (config.eager_loops == 1 && !in_system_image(def));
         if ((loops && has_backward_branch(src->code)) || jl_has_meta(src->code, jl_force_compile_sym))
             init.shape = Eager;
     }

@@ -374,7 +374,8 @@ also interprets a method first and asks for it on its 30th interpreter entry. A 
 force-compile marker is asked for on its first call. Under `yes` this applies only to methods
 the image did not bring: the image's own methods keep the code the image gave them, because
 inferring one can mean inferring much of the image's uninferred code
-(`JULIA_WASM_TIER_IMAGE=1` counts them too).
+(`JULIA_WASM_TIER_IMAGE=1` counts them too). A package's methods are counted whether
+they were loaded from source or from its cache file.
 `--compile=all` asks for every method on its first call. These differ from a
 native build, where `yes` and `all` compile through inference at dispatch: here
 both go through the interpreter's entry, which also reuses code already
