@@ -58,6 +58,8 @@ ifeq ($(OS),WASI)
 STDLIBS_EXT := $(filter-out SuiteSparse SparseArrays,$(STDLIBS_EXT))
 ifeq ($(WASI_BLAS_PROVIDER),pureblas)
 wasi_stdlib_patch_LinearAlgebra := linearalgebra-fixed-blas.patch
+else
+wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch
 endif
 wasi_stdlib_patch_Pkg := pkg-wasi.patch
 endif
