@@ -127,14 +127,15 @@ the runner reads, such as a script passed to an interpreter, in
 
 ## Building the WASI bootstrap stages
 
-Three optional goals build stage images in turn, each with the linked producer of the previous
-stage:
+Five goals build stage images in turn, each with the linked producer of the previous stage:
 
 | Goal | Directory | Program | Compiled code |
 |---|---|---|---|
 | `julia-wasm-lowered` | `stage1` | `collect.jl lowered` | a boxed entry for each method |
 | `julia-wasm-kernel` | `stage2` | `collect.jl kernel kernel-roots.jl` | also the inferred closure of the kernel roots |
 | `julia-wasm-compiler` | `stage3` | `collect.jl compiler 500` | also the inferred closure of every non-macro method |
+| `julia-wasm-base` | `stage4` | `collect.jl base` running `base/sysimg.jl` | also Base and the frontend entry points in `frontend-roots-<arch>.txt` |
+| `julia-wasm-image` | `stage5` | `stdlib.jl` with `stdlib-full.txt` or `stdlib-minimum.txt` | also the selected standard libraries, each resident |
 
 The program and its library `collector.jl` are in `contrib/wasm-image`. Each stage loads the
 previous stage's heap with `-J`, runs the program and installs a collector that the runtime
@@ -169,9 +170,25 @@ fails it keeps both builds and prints their paths.
 With `JULIACODEGEN=LLVM` these goals need `WASI_LLVM_PREFIX`. They stop before building
 anything when it is empty.
 
-The seed and the stages are bootstrap images with a partial Base. A full command installation
-requires the final system image. The compiler-free WASI link and install rules
-accept a manifest via `WASI_IMAGE_MANIFEST` in a separate `JULIACODEGEN=none` build.
+The seed and stages 1 to 3 are bootstrap images with a partial Base. Stage 5 is the full
+image. `julia-wasm-image` also links it into `stage5/command/julia.wasm` with
+`JULIACODEGEN=none`, and `check-wasm-image` boots that command.
+
+## The full image in a compiler-free build
+
+In a `JULIACODEGEN=none` wasm64 build directory, `make` builds the full image and links the
+command. The build directory holds a managed `JULIACODEGEN=LLVM` producer build in
+`wasm-bootstrap/<arch>/<mode>/producer`, configured with its own target settings, and a native
+`julia-image` build in the sibling `host` directory unless `WASI_JULIA_IMAGE` names one. The
+producer runs stages 0 to 5 and stops at stage 5's verified manifest, its members and the list
+of Julia sources its link reads (`stage5/link.sources`). The build directory's own command link
+then verifies the manifest against its own runtime layout, relocates the members and links them
+with its runtime, using that source list for the foreign-call roots. `make install` copies that
+command. The stage goals above, `julia-wasm-seed` and `julia-wasm-build` run in the producer
+when requested from the compiler-free build. `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS`
+replaces the stages with an image built elsewhere. At wasm32 the default goal still requires
+one of them. `make julia-wasm-image` builds the stages, and its manifest can be passed as
+`WASI_IMAGE_MANIFEST`.
 
 ## Temporary directories and user lookup on WASI
 
