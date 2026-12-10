@@ -4,13 +4,14 @@
 # that stage only.
 #
 # Base's own image program, base/sysimg.jl, runs first (run_base). It ends by moving the compiler
-# to the latest world (Compiler.set_typeinf_world!), which infers there the compiled code of the
-# input image that Base's definitions invalidated, and the image runs the compiler in that world.
-# So this stage compiles that code with its closure, and the frontend roots (signatures of the
-# Julia-written parser and lowerer, one per line of ROOTS), inferred in the latest world; then the
-# input image's compiled code that is still valid in the latest world, again from its kept
-# source; then the boxed entries. The input image's compiler runs the inference in its own
-# world, where all of its code is compiled.
+# to the latest world (Compiler.set_typeinf_world!), and the image runs the compiler in that hook
+# world. Base's definitions invalidated part of the input image's compiled code, the compiler's
+# own included: what that code covers ends before the hook world. So this stage infers for the
+# hook world and the latest one that code with its closure, the frontend's specializations the
+# image holds and the frontend roots (signatures of the Julia-written parser and lowerer, one per
+# line of ROOTS); then it carries the input image's compiled code that is valid in both worlds,
+# again from its kept source; then the boxed entries. The input image's compiler runs the
+# inference in its own world, where all of its code is compiled.
 
 const INTERPRETER = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}), 1, 1)
 
@@ -25,15 +26,15 @@ end
 
 compiled(ci::Core.CodeInstance) = (p = getfield(ci, :invoke, :monotonic); p != C_NULL && p != INTERPRETER)
 
-# Every entry of the image's own code that has compiled code valid in `world` and kept its
-# inferred source, as (CodeInstance, inferred source) pairs, and the number of such entries
-# without source. An entry with a constant result has no code to compile.
-function carried(world::UInt)
+# Every entry of the image's own code that has compiled code valid in every world from `lo` to
+# `hi` and kept its inferred source, as (CodeInstance, inferred source) pairs, and the number of
+# such entries without source. An entry with a constant result has no code to compile.
+function carried(lo::UInt, hi::UInt)
     pairs = Any[]; nosource = 0
     foreach_method() do m
         foreach_specialization(m) do mi
             foreach_entry(mi) do ci
-                (ci.owner === nothing && compiled(ci) && ci.min_world <= world <= ci.max_world) || return
+                (ci.owner === nothing && compiled(ci) && ci.min_world <= lo && hi <= ci.max_world) || return
                 src = isdefined(ci, :inferred) ? ci.inferred : nothing
                 if src isa String || src isa Core.CodeInfo
                     src = ccall(:jl_uncompress_ir, Any, (Any, Any, Any), m, ci, src)
@@ -83,17 +84,69 @@ function resolve_roots(file::String)
     return roots
 end
 
+# The frontend modules, Base.JuliaSyntax and Base.JuliaLowering, once Base defines them.
+const FRONTEND = Any[]
+
+function in_frontend(mod::Module)
+    while true
+        for f in FRONTEND
+            mod === f && return true
+        end
+        parent = ccall(:jl_module_parent, Any, (Any,), mod)::Module
+        parent === mod && return false
+        mod = parent
+    end
+end
+
+function mentions_frontend(@nospecialize(t), depth::Int)
+    depth > 8 && return false
+    t isa Union && return mentions_frontend(t.a, depth + 1) || mentions_frontend(t.b, depth + 1)
+    t isa UnionAll && return mentions_frontend(t.body, depth + 1)
+    t isa DataType || return false
+    in_frontend(t.name.module) && return true
+    for p in t.parameters
+        mentions_frontend(p, depth + 1) && return true
+    end
+    return false
+end
+
+# The frontend's specializations the image holds, normalized for compilation in `world`: those of
+# the frontend's own methods and those of other methods over its types. Base's build lowers with
+# the frontend once it is active and runs the frontend's own build workload, which covers
+# generated functions, so these are the specializations a native build compiles for it.
+function frontend_specializations(world::UInt)
+    mis = Any[]
+    foreach_method() do m
+        own = in_frontend(m.module)
+        foreach_specialization(m) do mi
+            (own || mentions_frontend(mi.specTypes, 0)) || return
+            mi = Compiler.process_method_instance_for_compilation(mi, world)
+            mi === nothing || push!(mis, mi)
+        end
+    end
+    return mis
+end
+
+# The image runs the compiler in the world Base's program moved it to (the hook world) and its
+# callers in the latest one. Its code must be compiled for both: the input image's compiled code
+# that Base's definitions invalidated, the frontend's specializations and the frontend roots are
+# inferred again for both worlds, by the input image's compiler in its own world.
 function collect_base(c::Collector, worlds)
     latest = worlds[end]
+    hook = IMAGE_COMPILER_WORLD[]
+    targets = hook == latest ? UInt[latest] : UInt[hook, latest]
     roots = invalidated(INPUT_COMPILER_WORLD)
     ninvalidated = length(roots)
+    front = frontend_specializations(latest)
+    append!(roots, front)
     append!(roots, c.methods)
     Core.println("collect: base: ", ninvalidated, " specializations invalidated since the input compiler world, ",
-                 length(c.methods), " frontend roots")
+                 length(front), " frontend specializations, ", length(c.methods), " frontend roots; worlds ",
+                 hook, " and ", latest)
     set_compiler_world(INPUT_COMPILER_WORLD)
-    pairs, inferred = infer(roots, UInt[latest], c.batch, INPUT_COMPILER_WORLD)
+    pairs, inferred = infer(roots, targets, c.batch, INPUT_COMPILER_WORLD)
     set_compiler_world(latest)
-    carry, nosource = carried(latest)
+    carry, nosource = carried(hook, latest)
     Core.println("collect: base: ", div(length(carry), 2), " compiled entries carried, ", nosource,
                  " without source dropped")
     have = IdSet{Any}()
@@ -129,7 +182,10 @@ function run_base(args::Vector{String})
         push!(Core.ARGS, args[i])
     end
     Core.include(Main, program)
-    roots = Core.invoke_in_world(ccall(:jl_get_world_counter, UInt, ()), resolve_roots, args[2])
+    latest = ccall(:jl_get_world_counter, UInt, ())
+    push!(FRONTEND, Core.invoke_in_world(latest, getglobal, Base, :JuliaSyntax))
+    push!(FRONTEND, Core.invoke_in_world(latest, getglobal, Base, :JuliaLowering))
+    roots = Core.invoke_in_world(latest, resolve_roots, args[2])
     Core.println("collect: base: ", length(roots), " frontend roots resolve")
     install_collector(Collector(:base, roots, batch), true)
     return nothing

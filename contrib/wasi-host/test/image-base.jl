@@ -86,9 +86,46 @@ end
 check(length(after) == length(before), "inference ran no Compiler code in the interpreter")
 check(t < 1.0, "the first inference took under a second")
 
-# The Compiler's entry points have inferred, compiled code valid in the compiler's world and the latest.
-for f in (C.typeinf_ext_toplevel, C.typeinf, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize,
-          C.typeinf_type, C._findall_matches)
+# The generated-function path lowers the generator's body with the frontend (jl_lower).
+t3 = @elapsed rts3 = Base.return_types(ntuple, (Returns{Bool}, Val{1}))
+println("base boot: Base.return_types(ntuple, (Returns{Bool}, Val{1})) = ", rts3, " in ", t3, " s")
+check(rts3 == Any[Tuple{Bool}], "Base.return_types(ntuple, (Returns{Bool}, Val{1})) == [Tuple{Bool}]")
+check(t3 < 1.0, "the generated-function query took under a second")
+
+# A cold query of a loop over a vector, reported only.
+cg_inc(x) = x + 1
+function cg_sum(v)
+    s = zero(eltype(v))
+    for x in v
+        s += cg_inc(x)
+    end
+    return s
+end
+t4 = @elapsed rt4 = C.return_type(cg_sum, Tuple{Vector{Float64}})
+println("base boot: Compiler.return_type(cg_sum, Tuple{Vector{Float64}}) = ", rt4, " in ", t4, " s cold")
+
+# The compiler's entry points have optimized code with its inferred source, compiled and valid in
+# the compiler's world and the latest, for the native interpreter.
+const NI = C.NativeInterpreter
+function optimized_entries(mi::Core.MethodInstance)
+    n = 0
+    foreach_entry(mi) do ci
+        src = isdefined(ci, :inferred) ? ci.inferred : nothing
+        (ci.owner === nothing && compiled(ci) && valid_now(ci) && (src isa String || src isa Core.CodeInfo)) && (n += 1)
+    end
+    return n
+end
+for sig in (Tuple{typeof(C.typeinf), NI, C.InferenceState{NI}},
+            Tuple{typeof(C.typeinf_local), NI, C.InferenceState{NI}, C.CurrentState},
+            Tuple{typeof(C.typeinf_ext), NI, Core.MethodInstance, UInt8},
+            Tuple{typeof(C.typeinf_type), NI, Core.MethodInstance},
+            Tuple{typeof(C._return_type), NI, DataType})
+    mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, latest())
+    n = mi isa Core.MethodInstance && mi.specTypes === sig ? optimized_entries(mi) : 0
+    println("base boot: ", sig, ": ", n, " optimized entries with source valid now")
+    check(n > 0, "$sig has optimized code with source valid in the compiler's and the latest world")
+end
+for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize, C._findall_matches)
     n = 0
     for m in methods(f)
         foreach_specialization(mi -> (n += inferred_compiled(mi)), m)
