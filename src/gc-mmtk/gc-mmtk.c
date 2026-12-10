@@ -693,6 +693,9 @@ JL_DLLEXPORT void jl_gc_scan_vm_specific_roots(RootsWorkClosure* closure)
     }
     add_node_to_roots_buffer(closure, &buf, &len, _jl_debug_method_invalidation);
     add_node_to_roots_buffer(closure, &buf, &len, jl_ext_backinterferences);
+    // the callables the runtime calls back into: the setters store any object
+    add_node_to_roots_buffer(closure, &buf, &len, jl_typeinf_func);
+    add_node_to_roots_buffer(closure, &buf, &len, jl_collect_and_infer_func);
 
     // constants
     add_node_to_roots_buffer(closure, &buf, &len, jl_emptytuple_type);
