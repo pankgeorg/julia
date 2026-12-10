@@ -303,7 +303,7 @@ specialization the build called that no earlier stage compiled
 (`contrib/wasm-image/held.jl`): a native build compiles those because its JIT
 compiled them while it ran. `WASI_IMAGE_HELD=0` leaves them to boxed code and
 stages exactly the inputs the stage had without it. The guest needs about
-4.3 GB of linear memory at wasm64.
+5.3 GB of linear memory at wasm64.
 
 `julia-wasm-image` builds stage 5 on the Base image in the same IR-only
 producer. It uses Python 3.11 or later to check the staged library projects
@@ -311,13 +311,17 @@ and verifies that the target dSFMT symbol used by Random is a linker root.
 The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
 for a smaller image with Test and Random. Both lists are in
 `contrib/wasm-image/`. The producer loads their packages in dependency
-order from the target's staged standard-library directory. The library stage
-does not collect held specializations yet. Collected there with a REPL
-workload (`contrib/wasm-image/repl-workload.jl`) on a wasm64 image with the
-full library set, they grew the command from 295 to 439 MB (69.6 to 106.0 MB
-compressed with gzip) and the producer's linear memory from 3.6 to 8.5 GB, and
-made typing a 70-character line with input highlighting four times faster and
-the first calls into Test and Dates six to eight times faster.
+order from the target's staged standard-library directory. With
+`WASI_IMAGE_HELD=1` the library stage also compiles every specialization its
+build called that the Base stage did not, inferred in the stage's own worlds,
+and, when the set includes the REPL, first types a few lines through it with
+input highlighting on (`contrib/wasm-image/repl-workload.jl`) so that the
+keystroke path is among them. `WASI_IMAGE_HELD=0` stages exactly the inputs
+the stage has without it. At wasm64 with the full library set, the guest needs
+about 9.1 GB of linear memory and the command without a compiler is 444 MB
+(119 MB compressed with gzip); on it, a 70-character line with input
+highlighting is typed in 1.3 s and the first calls into Test and Dates return
+in about 50 ms.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
