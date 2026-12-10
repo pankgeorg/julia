@@ -234,7 +234,9 @@ be Node 24 or later. The command uses code from the linked image and
 the interpreter by default. This target does not support dynamic library
 loading. C calls can use libraries and symbols linked into the module. The
 runtime build omits several native dependencies, including OpenBLAS,
-libblastrampoline and libgit2. `umask`, `getrlimit` and `setrlimit` fail with
+libblastrampoline and libssh2. libgit2 is built without threads or SSH, with
+HTTPS over OpenSSL; preview 1 has no permission bits, so repositories it
+creates have `core.filemode` false. `umask`, `getrlimit` and `setrlimit` fail with
 `errno` set to `ENOSYS`. The Node host delivers guest interrupts cooperatively
 at suspension points. The default linear stack is 8 MiB, and the default
 linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
