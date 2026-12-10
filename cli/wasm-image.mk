@@ -186,6 +186,13 @@ $(eval $(call wasi_image_stage,3,$(call wasi_stage_dir,3),$(call wasi_stage_modu
 # files at build/base and the frontend packages beside Compiler, where those arguments name them.
 # The base collector then compiles the frontend roots of this width (frontend-roots-ARCH.txt).
 WASI_IMAGE_BASE_BATCH ?= 8
+# 1: stage 4 also compiles every specialization its build called that no earlier stage compiled
+# (contrib/wasm-image/held.jl); 0: those keep the boxed code.
+WASI_IMAGE_HELD ?= 1
+ifeq (,$(filter 0 1,$(WASI_IMAGE_HELD)))
+$(error WASI_IMAGE_HELD must be 0 or 1)
+endif
+wasi_held_sources := $(if $(filter 1,$(WASI_IMAGE_HELD)),held.jl)
 wasi_base_generated := $(addprefix $(BUILDROOT)/base/,build_h.jl version_git.jl pcre_h.jl errno_h.jl \
 	features_h.jl file_constants.jl uv_constants.jl)
 wasi_frontend_names := JuliaSyntax JuliaLowering
@@ -197,7 +204,7 @@ wasi_base_compiler_sources := $(shell find $(wasi_seed_compiler)/src -type f -na
 wasi_base_roots := frontend-roots-$(ARCH).txt
 $(eval $(call wasi_collect_stage,4,base $(wasi_collect_guest_dir)/$(wasi_base_roots) $(WASI_IMAGE_BASE_BATCH) \
 	$(wasi_collect_guest_dir)/base-settings.jl $(WASI_IMAGE_SOURCE_ROOT)/base/sysimg.jl \
-	--buildroot ../../../build/base/ --dataroot ../../,base.jl held.jl $(wasi_base_roots) base-settings.jl))
+	--buildroot ../../../build/base/ --dataroot ../../,base.jl $(wasi_held_sources) $(wasi_base_roots) base-settings.jl))
 wasi_stage_4_sources += $(wasi_base_sources) $(wasi_base_generated) $(wasi_base_compiler_sources) \
 	$(foreach p,$(wasi_frontend_names),$(call wasi_frontend_sources,$p))
 wasi_stage_4_guest_sources += $(patsubst $(JULIAHOME)/%,$(WASI_IMAGE_SOURCE_ROOT)/%,$(wasi_base_sources)) \
@@ -208,6 +215,9 @@ wasi_stage_4_guest_sources += $(patsubst $(JULIAHOME)/%,$(WASI_IMAGE_SOURCE_ROOT
 wasi_stage_4_source_dirs += $(foreach f,$(wasi_base_generated),"--copy=$f::build/base/$(notdir $f)") \
 	$(foreach p,$(wasi_frontend_names),"--copy=$(call wasi_frontend_dir,$p)::share/julia/$p")
 wasi_stage_4_mounts += $(wasi_stage_0_mounts)
+ifneq (,$(wasi_held_sources))
+wasi_stage_4_mounts += --env=WASI_IMAGE_HELD=1
+endif
 $(eval $(call wasi_image_stage,4,$(call wasi_stage_dir,4),$(call wasi_stage_module,3),$(call wasi_stage_dir,3)/stage.ji))
 
 # The image fixture: a few methods of a program run in the seed producer, boxed or inferred
