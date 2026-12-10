@@ -9041,6 +9041,10 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         outboxed = true;
     }
     else {
+#ifdef _OS_WASI_
+        if (ctx.emission_context.TargetTriple.isWasm())
+            emit_wasm_register_function(ctx, cast<Function>(F));
+#endif
         F = ctx.builder.CreatePtrToInt(F, ctx.types().T_size);
         outboxed = (output_type != (jl_value_t*)jl_voidpointer_type);
         if (outboxed) {

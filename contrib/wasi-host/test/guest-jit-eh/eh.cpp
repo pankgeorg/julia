@@ -570,15 +570,15 @@ void compiler_failures()
                "a new method compiled after each, the same method compiled next\n", failures, f);
     }
 
-    // An unsupported form: the llvmcall.
+    // A request the linker refuses: the llvmcall's function is defined nowhere.
     jl_method_instance_t *mi = specialization("Tuple{typeof(cf_unsupported), Int}");
     Outcome o = attempt("cf_unsupported", mi);
-    require(!o.raised && o.compiled.status == Status::Unsupported, "cf_unsupported was not refused");
+    require(!o.raised && o.compiled.status == Status::Unresolved, "cf_unsupported was not refused");
     require_unpublished("cf_unsupported", mi);
     expect("cf_unsupported(4)", 5);
     compile("cf_after");
     expect("cf_after(4)", 44);
-    printf("unsupported form: refused, still interpreted, the compiler usable next\n");
+    printf("unresolved function: refused, still interpreted, the compiler usable next\n");
 
     // The engine refuses the module.
     mi = specialization("Tuple{typeof(cf_refused), Int}");

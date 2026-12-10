@@ -28,7 +28,7 @@ fixture_io := $(fixture_uv_mains) t6-abi t16-spawn-fds child-output pipe-relay
 fixture_mapping := file-mapping web-file-mapping
 fixture_libc := t7-module t7-two process-limits
 fixture_core := sockets-core gc-ceiling signal-watch signal-exit task-memory
-fixture_jit := jit-methods jit-worlds jit-tier
+fixture_jit := jit-methods jit-worlds jit-tier jit-ffi
 fixture_image := embed-image jit-lean $(fixture_jit)
 fixture_embedding := embed-core $(fixture_image)
 fixture_standalone := $(fixture_io) $(fixture_mapping) $(fixture_libc) libuv-tests
@@ -49,6 +49,7 @@ fixture_source_jit-tier := $(fixture_src)/guest-jit-tier/main.c
 fixture_source_jit-lean := $(fixture_src)/guest-jit-link/main.c
 fixture_source_jit-methods := $(fixture_source_jit-lean)
 fixture_source_jit-worlds := $(fixture_src)/guest-jit-worlds/main.c
+fixture_source_jit-ffi := $(fixture_src)/guest-jit-ffi/main.c
 
 fixture_goals := $(addprefix wasm-fixture-,$(fixture_names))
 .PHONY: $(fixture_goals) check-wasm-sockets check-wasm-gc-ceiling wasm-fixture-libuv-test-objects wasm-fixture-libuv-source
@@ -90,7 +91,8 @@ $(fixture_dir)/obj/tier.o: $(fixture_src)/guest-jit-tier/tier.cpp $(fixture_dir)
 $(fixture_dir)/obj/methods.o: $(fixture_src)/guest-jit-link/methods.cpp
 $(fixture_dir)/obj/worlds.o: $(fixture_src)/guest-jit-worlds/worlds.cpp
 $(fixture_dir)/obj/eh.o: $(fixture_src)/guest-jit-eh/eh.cpp
-$(addprefix $(fixture_dir)/obj/,methods.o worlds.o eh.o): $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
+$(fixture_dir)/obj/ffi.o: $(fixture_src)/guest-jit-ffi/ffi.cpp
+$(addprefix $(fixture_dir)/obj/,methods.o worlds.o eh.o ffi.o): $(fixture_dir)/config $(fixture_rules) $(fixture_inputs) | $(WASI_LLVM_PREFIX_CHECK)
 	@mkdir -p "$(@D)"
 	@$(call PRINT_CC,$(CXX) $(fixture_jit_cxxflags) -MMD -MP -MF "$(@:.o=.d)" -c "$(firstword $(filter %.cpp,$^))" -o "$@")
 
@@ -184,13 +186,35 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): $(fi
 $(fixture_dir)/jit-tier.wasm: $(fixture_dir)/obj/tier.o
 $(fixture_dir)/jit-methods.wasm: $(fixture_dir)/obj/methods.o
 $(fixture_dir)/jit-worlds.wasm: $(fixture_dir)/obj/worlds.o $(fixture_dir)/obj/eh.o
+
+# The foreign-call fixture links its C oracles as a library of the module, libjitffi, with
+# the driver entry points its Julia code calls (driver.h).
+fixture_ffi := $(fixture_src)/guest-jit-ffi
+fixture_ffi_work := $(fixture_dir)/jit-ffi
+fixture_ffi_described := $(addprefix $(fixture_ffi_work)/jitffi.,functions data decl)
+$(fixture_dir)/obj/jitffi.o: $(fixture_ffi)/jitffi.c $(fixture_ffi)/jitffi.h $(fixture_rules) $(fixture_dir)/config
+	@mkdir -p "$(@D)"
+	@$(call PRINT_CC,$(CC) $(fixture_cflags) -c "$<" -o "$@")
+$(fixture_ffi_work)/jitffi.functions: $(fixture_dir)/obj/jitffi.o $(fixture_dir)/obj/ffi.o $(wasi_ffi)
+	@mkdir -p "$(@D)"
+	{ $(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $<; \
+	  $(wasi_nm) --defined-only --format=just-symbols $(word 2,$^) | grep '^jitffi_'; } | LC_ALL=C sort -u > $@
+$(fixture_ffi_work)/jitffi.data: $(fixture_dir)/obj/jitffi.o $(fixture_ffi)/ffi.jl $(fixture_ffi)/image.jl $(wasi_ffi)
+	@mkdir -p "$(@D)"
+	printf '%s\n' $(fixture_ffi)/ffi.jl $(fixture_ffi)/image.jl > $@.sources
+	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $@.sources > $@
+$(fixture_ffi_work)/jitffi.decl: $(fixture_ffi_work)/jitffi.functions $(fixture_ffi)/jitffi.h $(fixture_ffi)/driver.h $(wasi_declare)
+	$(wasi_declarations) --include jitffi.h --include driver.h -- $(wasi_cc_args) -I$(fixture_ffi) > $@
+$(fixture_dir)/jit-ffi.wasm: $(fixture_dir)/obj/ffi.o $(fixture_dir)/obj/jitffi.o $(fixture_ffi_described)
+$(fixture_dir)/jit-ffi.wasm: fixture_libraries := jitffi
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embedding))): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o wasm-link-config-force
 	$(if $(filter $(fixture_image),$*),$(if $(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),,$(error $* requires an image manifest or object)))
 	$(if $(filter-out $(fixture_image),$*),$(if $(filter none,$(JULIACODEGEN)),,$(error $* requires JULIACODEGEN=none)))
 	$(if $(filter $(fixture_jit),$*),$(if $(filter 1,$(WASM_RUNTIME_CODEGEN)),,$(error $* requires WASM_RUNTIME_CODEGEN=1)))
 	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(fixture_dir)/$*" \
 		WASI_COMMAND_OBJECT="$(fixture_dir)/obj/$*.o" wasi_output="$@" $(fixture_image_args) \
-		wasi_fixture_objects="$(filter-out $(fixture_dir)/obj/$*.o,$(filter %.o,$^)) $(WASI_FIXTURE_OBJECTS)" wasi_fixture_wrap="$(WASI_FIXTURE_WRAP)"
+		wasi_fixture_objects="$(filter-out $(fixture_dir)/obj/$*.o,$(filter %.o,$^)) $(WASI_FIXTURE_OBJECTS)" wasi_fixture_wrap="$(WASI_FIXTURE_WRAP)" \
+		wasi_fixture_libraries="$(fixture_libraries)"
 
 # The command itself, with the given image: the compiler profile in a runtime-codegen build
 # and the lean command in a build without codegen (guest-jit-repl/check-jit-repl.sh).
