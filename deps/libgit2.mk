@@ -10,10 +10,10 @@ ifneq ($(OS),WASI)
 ifeq ($(USE_SYSTEM_LIBSSH2), 0)
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libssh2
 endif
+endif
 
 ifeq ($(USE_SYSTEM_OPENSSL), 0)
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/openssl
-endif
 endif
 
 ifeq ($(USE_SYSTEM_PCRE), 0)
@@ -56,13 +56,15 @@ endif
 LIBGIT2_SRC_PATH := $(SRCCACHE)/$(LIBGIT2_SRC_DIR)
 
 ifeq ($(OS),WASI)
-# A static archive for one thread. WASI preview 1 has no child processes, so no SSH,
-# and no sockets of its own: the HTTPS setting is the switch for the network transports.
-LIBGIT2_WASI_HTTPS ?= OFF
+# A static archive for one thread, without SSH: WASI preview 1 has no child processes.
+# Sockets and name lookup come from libuv's WASI port when it installs the POSIX
+# declarations in uv/wasi-posix; without them only a registered stream can connect.
 LIBGIT2_OPTS := $(CMAKE_COMMON) -DCMAKE_BUILD_TYPE=Release -DUSE_THREADS=OFF -DUSE_BUNDLED_ZLIB=OFF \
-	-DUSE_SSH=OFF -DUSE_HTTPS=$(LIBGIT2_WASI_HTTPS) -DUSE_SHA1=CollisionDetection -DUSE_SHA256=builtin \
+	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=builtin \
 	-DREGEX_BACKEND=pcre2 -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF \
-	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN"
+	-DOPENSSL_USE_STATIC_LIBS=TRUE \
+	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir)/uv/wasi-posix"
+$(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libuv
 
 # The patched source is a copy of the shared extraction, made again when the patch changes.
 LIBGIT2_SRC_PATH := $(abspath $(BUILDDIR)/$(LIBGIT2_SRC_DIR)-wasi-src)
