@@ -75,7 +75,7 @@ link() {
         "$(gzip -n -6 -c "$p/bin/julia.wasm" | wc -c)"
 }
 for profile in "${profiles[@]}"; do
-    [[ -e $(prefix "$profile")/bin/julia.wasm && " ${cases[*]} " != *" commands "* ]] || link "$profile"
+    link "$profile"
 done
 
 expect() { # expect NAME PATTERN FILE: the case passes when FILE has a line matching PATTERN
