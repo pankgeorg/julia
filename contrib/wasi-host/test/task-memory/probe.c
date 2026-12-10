@@ -170,7 +170,10 @@ static void churn(jl_value_t *body, size_t n)
     jl_gc_collect(JL_GC_FULL);
     mark("collected", n);
     assert(jl_get_num_stack_mappings() <= stacks + 1);
-    assert(__builtin_wasm_memory_size(0) - pages <= 512);
+    // On wasm64 the per-task exception buffers use malloc-backed GC allocations.
+    // Round the 43.75 MiB default collection interval up to sbrk's 16 MiB growth quantum.
+    size_t budget = sizeof(void*) == 8 ? 3 * 256 : 512;
+    assert(__builtin_wasm_memory_size(0) - pages <= budget);
     JL_GC_POP();
 }
 
