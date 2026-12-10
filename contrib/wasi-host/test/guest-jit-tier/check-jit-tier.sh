@@ -11,8 +11,9 @@
 #                             (off, min, auto, force); isolated counts Main's methods only
 #   boot                      start under BOOT_COMPILE and evaluate 1 + 1
 #   probe EXPR...             evaluate and show each expression
-# WASI_JULIA_IMAGE is the relocated image object: the seed's, or a staged image's with compiled
-# code; WASI_JIT_TAG names the output (default "tier").
+# The image is the seed of the IR-only build WASI_JULIA_PRODUCER, or the relocated image object
+# WASI_JIT_IMAGE, for example a staged image's with compiled code (guest-jit-image.sh);
+# WASI_JIT_TAG names the output (default "tier").
 set -euo pipefail
 
 if [[ $# -lt 1 || ( $1 != 64 && $1 != 32 ) ]]; then
@@ -29,14 +30,14 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"
 : "${WASI_JIT_OUTPUT:?Set WASI_JIT_OUTPUT to the output directory}"
-: "${WASI_JULIA_IMAGE:?Set WASI_JULIA_IMAGE to the image object}"
 node=${WASI_NODE:-node}
 out=$(realpath -m "$WASI_JIT_OUTPUT")
 tag=${WASI_JIT_TAG:-tier}
 dir=$out/$tag-wasm$width
+. "$here/../guest-jit-image.sh"
+jit_image_args 0
 make -j4 -C "$WASI_JULIA_INPUTS/cli" wasm-fixture-jit-tier WASI_FIXTURE_ARCH="wasm$width" \
-    WASI_FIXTURE_DIR="$dir" WASI_NODE="$node" WASI_IMAGE_MANIFEST= \
-    WASI_IMAGE_OBJECTS="$(realpath "$WASI_JULIA_IMAGE")"
+    WASI_FIXTURE_DIR="$dir" WASI_NODE="$node" "${jit_args[@]}"
 wasm=$out/$tag-$width.wasm
 ln -sfn "$tag-wasm$width/jit-tier.wasm" "$wasm"
 printf '%s raw_bytes=%s gzip_bytes=%s\n' "$tag-$width" "$(stat -L -c %s "$wasm")" \

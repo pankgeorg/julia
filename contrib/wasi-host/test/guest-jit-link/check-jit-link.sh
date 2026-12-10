@@ -22,13 +22,15 @@ ln -sfn "wasm$width/jit-control-fixed.wasm" "$out/control-fixed-$width.wasm"
 "${host[@]}" "$out/control-fixed-$width.wasm" control exhausted
 "$node" "$here/host-shape.mjs" "$width"
 
-if [[ -z ${WASI_JULIA_IMAGE:-} ]]; then
+# The image checks link the seed of WASI_JULIA_PRODUCER, or WASI_JIT_IMAGE (guest-jit-image.sh).
+if [[ -z ${WASI_JIT_IMAGE:-} && -z ${WASI_JULIA_PRODUCER:-} ]]; then
     exit 0
 fi
 : "${WASI_JULIA_LEAN_INPUTS:?Set WASI_JULIA_LEAN_INPUTS to the compiler-free runtime build directory}"
 : "${WASI_BASELINE_HEADERS:?Set WASI_BASELINE_HEADERS to the baseline Julia source directory}"
-image=$(realpath "$WASI_JULIA_IMAGE")
-image_args=(WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$image")
+. "$here/../guest-jit-image.sh"
+jit_image_args 0
+image_args=("${jit_args[@]}")
 "${make_fixture[@]}" WASI_FIXTURE_DIR="$stage" wasm-fixture-jit-methods "${image_args[@]}"
 lean_make=(make -j4 -C "$WASI_JULIA_LEAN_INPUTS/cli" WASI_FIXTURE_ARCH="wasm$width" WASI_NODE="$node")
 "${lean_make[@]}" WASI_FIXTURE_DIR="$stage/lean" wasm-fixture-jit-lean "${image_args[@]}"
