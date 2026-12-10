@@ -145,22 +145,58 @@ target also selects the WASI command link.
 To stage Base sources and standard libraries separately from the command link,
 run `make -j4 -C "$build" PYTHON="$python" julia-base julia-stdlib`.
 
-The full image for this target is not yet produced by `make`. From the
-configuration above, both commands below stop at the `wasi-image-error`
-target with this message.
+At wasm64, `make` (or `julia-wasm`, `release`) also builds the full image
+and links it into `usr/bin/julia.wasm`. It configures an IR-only producer
+build in `wasm-bootstrap/wasm64/release/producer` inside the build directory
+and runs the bootstrap stages there: the Compiler seed, the lowered, kernel
+and compiler stages, Base, and the standard libraries (see "Optional code
+generation" below). The command is then linked from the verified manifest of
+the last stage with this build's runtime. The producer needs a target LLVM:
+add `WASI_LLVM_PREFIX` to `Make.user` (or the TableGen setting for a source
+build of LLVM). It also needs the native emitter: set `WASI_JULIA_IMAGE`, or
+leave it unset to build it in the sibling `host` directory. The producer
+takes the target settings of this build and records them on first use.
 
 ```sh
-make -j4 -C "$build" PYTHON="$python" julia-wasm
+cat >> "$build/Make.user" <<EOF_CONFIG
+WASI_LLVM_PREFIX := /path/to/target-llvm
+WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
+EOF_CONFIG
+
+make -j4 -C "$build" PYTHON="$python"
 make -j4 -C "$build" PYTHON="$python" install prefix="$prefix"
 ```
 
-```text
-The compiler-free WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
-```
+The image reads Base, the standard libraries and the startup file at
+`../share` and `../etc` relative to `bin`, so `make install` stops with an
+error if `datarootdir`, `sysconfdir` or `bindir` places them elsewhere; set
+`prefix` and `DESTDIR` only. The installation can be moved as a whole.
 
-If you already have a compatible target image, pass one of the following
-as a Make variable to both goals, or set it in `Make.user`. Use absolute
-paths.
+From an empty build directory, with a prebuilt target LLVM and emitter,
+`make -j4` took 2 hours 43 minutes on a 4-core AArch64 Linux host, most of it in the
+compiler stage's guest and the native emission of the Base and library
+stages. A second `make` with nothing changed does not run a guest, emitter
+or link and took 20 seconds. A new commit changes Base's version
+information, so the next `make` runs the Base and library stages again,
+about an hour, as a native build rebuilds its system image. The image holds the 16 libraries listed in
+`contrib/wasm-image/stdlib-full.txt`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
+for the 12 in `stdlib-minimum.txt`. Other `WASI_IMAGE_*` settings
+also reach the producer's stages. `WASI_IMAGE_STDLIB_SOURCE` and
+`WASI_IMAGE_STDLIB_ROOTS` build a variant of the library stage in
+`stage5-variant`. They apply to `julia-wasm-image` only. `make` and `install`
+reject them, since the command links stage 5.
+
+The stage goals stop earlier. From the same build directory,
+`julia-wasm-build`, `julia-wasm-seed`, `julia-wasm-lowered`,
+`julia-wasm-kernel`, `julia-wasm-compiler`, `julia-wasm-base` and
+`julia-wasm-image` build the producer module and stages 0 to 5 in the
+producer, and the `check-wasm-*` goals boot them. The seed is ready about
+seven minutes after a clean start and is the quickest image to boot.
+
+`WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` replaces the stages with an
+image you already have. Pass one of them as a Make variable to `make` and
+`install`, or set it in `Make.user`, with an absolute path. They are
+mutually exclusive.
 
 * `WASI_IMAGE_OBJECTS` names a single already-relocated WebAssembly image
   object.
@@ -179,13 +215,28 @@ If the manifest path points to a file that has yet to be created, Make reports
 `No rule to make target '…/manifest.json', needed by '…/cli/wasm-release/image.o'`
 for the release link.
 
+At wasm32 the default goal does not build the image yet. `julia-wasm` and
+`install` stop with this message:
+
+```text
+The compiler-free WASI command for wasm32-wasip1 requires an image. Build one with make julia-wasm-image, then set WASI_IMAGE_MANIFEST to the manifest it names, or set WASI_IMAGE_OBJECTS.
+```
+
+`make julia-wasm-image` writes the manifest to
+`wasm-bootstrap/wasm32/release/producer/cli/wasm-release/stage5/emitted/manifest.json`.
+
 Installation puts the module in `bin/julia.wasm`, a shell launcher in
-`bin/julia`, the JavaScript host in `share/wasi-host`, and Julia's sources and
-staged data in `share/julia`. The command uses code from the linked image and
+`bin/julia`, the JavaScript host in `share/wasi-host`, Julia's sources and
+staged data, including the standard libraries' sources, in `share/julia`, and
+the startup file in `etc/julia`. The installation does not refer to the
+build directory. The launcher runs `NODE`, or `node` from `PATH`, which must
+be Node 24 or later. The command uses code from the linked image and
 the interpreter by default. This target does not support dynamic library
 loading. C calls can use libraries and symbols linked into the module. The
 runtime build omits several native dependencies, including OpenBLAS,
-libblastrampoline and libgit2. `umask`, `getrlimit` and `setrlimit` fail with
+libblastrampoline and libssh2. libgit2 is built without threads or SSH, with
+HTTPS over OpenSSL; preview 1 has no permission bits, so repositories it
+creates have `core.filemode` false. `umask`, `getrlimit` and `setrlimit` fail with
 `errno` set to `ENOSYS`. The Node host delivers guest interrupts cooperatively
 at suspension points. The default linear stack is 8 MiB, and the default
 linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
@@ -275,7 +326,9 @@ and frontend code.
 The command without a compiler cannot interpret a body that calls `llvmcall`.
 Stages 4 and 5 therefore compile every method that does and whose signature
 names its only specialization, whether or not the build called it
-(`llvmcall_specializations` in `contrib/wasm-image/base.jl`). With the full
+(`llvmcall_specializations` in `contrib/wasm-image/base.jl`). A type argument
+gives a second specialization, `Core.TypeEgal{T}` in place of `Type{T}`, which
+is the one an interpreted call reaches; both are compiled. With the full
 library set these are Random's SIMD helpers, which `rand(1000)` reaches, and
 three `Base.FastMath.pow_fast` methods. A method with type variables that
 calls `llvmcall`, such as one in a package loaded at run time, is compiled
@@ -602,10 +655,10 @@ browser_work=/path/to/browser-checks
 `contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
 browser fixture. It uses Bash, GNU `tar` and `pgrep`, Node for the local
 server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
-`NODE`, `WORK`, `INSTALL`, `BUNDLE`, `SMALL32`, `SMALL64`, `W3_32`, `W3_64` and
-`LOOP64` as described at the start of the script, even for one case. `SMALL32`
-to `W3_64` hold the image, overflow, and interrupt fixture modules. The runtime
-build above does not produce those fixture modules or the full installation
-that `INSTALL` names, whose command the overflow cases run. `LOOP64` holds the module that
+`NODE` and `WORK`. The standard suite uses `INSTALL` for the installed Julia
+command and standard libraries, `FIXTURES64` for the output of the
+`build-fixtures.sh` command above, and `LOOP64` for the module that
 `contrib/wasi-host/test/loop-poll/check.sh` links from the seed of an IR-only
-build at wasm64.
+build at wasm64. A single case uses only its own inputs. The
+`WEB_EXTENDED=1` run also takes the wasm32 output of `build-fixtures.sh` as
+`FIXTURES32`.

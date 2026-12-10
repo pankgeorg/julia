@@ -6,7 +6,7 @@ WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size
 
 wasi_image_stage_goals := wasm-lowered wasm-kernel wasm-compiler wasm-base wasm-image-fixture \
 	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-base check-wasm-image-fixture \
-	wasm-image check-wasm-image
+	wasm-image wasm-image-manifest check-wasm-image
 
 ifdef wasi_output
 WASI_IMAGE_RUNNER_FLAGS ?= --reproducible-image
@@ -280,8 +280,8 @@ wasm-compiler-graph: $(call wasi_stage_module,3)
 wasm-base-graph: $(call wasi_stage_module,4)
 wasm-image-fixture-graph: $(wasi_fixture_dir)/julia.wasm
 
-ifneq (,$(filter wasm-image check-wasm-image wasm-image-graph check-wasm-image-graph \
-		wasm-image-preflight-graph wasm-image-emit-graph,$(MAKECMDGOALS)))
+ifneq (,$(filter wasm-image wasm-image-manifest check-wasm-image wasm-image-graph wasm-image-manifest-graph \
+		check-wasm-image-graph wasm-image-preflight-graph wasm-image-emit-graph,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm-image-stdlib.mk
 endif
 
@@ -306,7 +306,7 @@ endif
 $(wasi_stage_top): julia-wasm-image-stages
 # Base reads Make's generated Base files and the frontend packages; its check finds the staged
 # standard libraries.
-ifneq (,$(filter julia-wasm-base check-wasm-base julia-wasm-image check-wasm-image,$(MAKECMDGOALS)))
+ifneq (,$(filter julia-wasm-base check-wasm-base julia-wasm-image julia-wasm-image-manifest check-wasm-image,$(MAKECMDGOALS)))
 julia-wasm-image-stages: julia-base $(TOP_LEVEL_PKG_LINK_TARGETS) julia-stdlib
 endif
 # Each request takes the build directory's lock, so seed goals requested alongside run first.
@@ -345,6 +345,10 @@ $(wasi_stage_repro): julia-wasm-build $(build_datarootdir)/julia/Compiler \
 		fi; \
 	done; \
 	printf '%s\n' 'WASI stage 0 to 3 artifacts match byte for byte'
+else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
+$(wasi_stage_top): wasm-image-producer-goals
+$(wasi_stage_repro):
+	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
 else
 $(wasi_stage_top) $(wasi_stage_repro):
 	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
@@ -357,6 +361,8 @@ julia-wasm-seed: julia-wasm-build $(build_datarootdir)/julia/Compiler
 check-wasm-seed: julia-wasm-seed
 	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli $@ \
 		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
+else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
+julia-wasm-seed check-wasm-seed: wasm-image-producer-goals
 else
 julia-wasm-seed check-wasm-seed:
 	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1

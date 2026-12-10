@@ -171,13 +171,37 @@ julia-wasm-build: julia-$(JULIA_BUILD_MODE)
 julia-wasm:
 	@echo "julia-wasm requires a build directory with JULIACODEGEN=none" >&2; exit 1
 else
-julia-wasm-build:
-	@echo "julia-wasm-build requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
+# The managed producer builds it (cli/wasm-image-inputs.mk).
+julia-wasm-build: wasm-image-producer-goals
 julia-wasm: julia-$(JULIA_BUILD_MODE)
 endif
+ifeq ($(wasi_image_stages),1)
+# A library stage built with extra sources or roots is a variant in its own directory, which
+# the command does not link.
+ifneq ($(strip $(WASI_IMAGE_STDLIB_SOURCE) $(WASI_IMAGE_STDLIB_ROOTS)),)
+ifneq ($(if $(MAKECMDGOALS),$(filter default all release debug julia-release julia-debug julia-wasm install \
+		wasm-image-command,$(MAKECMDGOALS)),default),)
+$(error WASI_IMAGE_STDLIB_SOURCE and WASI_IMAGE_STDLIB_ROOTS select a variant of the library stage, \
+	which the command does not link. Unset them, or build the variant with make julia-wasm-image)
+endif
+endif
+# The image finds Base, the standard libraries and the startup file at the default places
+# relative to bin, which an installation must keep.
+ifneq ($(filter install,$(MAKECMDGOALS)),)
+ifneq ($(call normalize_path,$(datarootdir_rel)) $(call normalize_path,$(sysconfdir_rel)),../share ../etc)
+$(error The image built here needs datarootdir and sysconfdir at ../share and ../etc relative to \
+	bindir. Set prefix (and DESTDIR) only, or install an image from WASI_IMAGE_MANIFEST)
+endif
+endif
+# The managed producer of the mode builds the image (cli/wasm-image-inputs.mk). The command's
+# Base sources and standard libraries are staged with it, as installation copies them.
+julia-debug julia-release: julia-%: julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
+	+@$(MAKE) $(QUIET_MAKE) wasm-image-command JULIA_BUILD_MODE=$*
+else
 julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$* \
 		WASI_IMAGE_OBJECTS="$(abspath $(WASI_IMAGE_OBJECTS))" WASI_IMAGE_MANIFEST="$(abspath $(WASI_IMAGE_MANIFEST))"
+endif
 include $(JULIAHOME)/cli/wasm-image.mk
 include $(JULIAHOME)/cli/wasm-image-inputs.mk
 else
@@ -368,12 +392,14 @@ endef
 
 .PHONY: install
 ifeq ($(OS),WASI)
-ifneq ($(wasi_image_error),)
+ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
 install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
-	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base
+	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
+		$(DESTDIR)$(sysconfdir)/julia
 	$(INSTALL_F) $(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+	$(INSTALL_F) $(build_sysconfdir)/julia/startup.jl $(DESTDIR)$(sysconfdir)/julia/
 	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(JULIAHOME)/contrib/wasi-host/launcher.sh > $(DESTDIR)$(bindir)/julia
 	chmod 755 $(DESTDIR)$(bindir)/julia
 	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/

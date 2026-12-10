@@ -288,11 +288,15 @@ typedef struct {
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
 int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
 const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
+const char *jl_linked_function_pointers(void *address) JL_NOTSAFEPOINT;
 void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
 int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
 int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_wasm_ccall_type_matches(const char *signature, const char *call) JL_NOTSAFEPOINT;
+typedef uint64_t (*jl_wasm_ccall_adapter_t)(void *f, const uint64_t *args) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_wasm_ccall_check(void *f, const char *call, int drops, const char *name);
+JL_DLLEXPORT jl_wasm_ccall_adapter_t jl_wasm_ccall_adapter(void *f, const char *call, const char *kinds, const char *name);
+int jl_ffi_is_c_integer(jl_value_t *t);
 JL_DLLEXPORT void jl_wasm_register_function(void *f, const char *sig) JL_NOTSAFEPOINT;
 const char *jl_wasm_function_signature(void *f) JL_NOTSAFEPOINT;
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;

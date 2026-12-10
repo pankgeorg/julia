@@ -26,6 +26,15 @@ double jf_fma(double a, double b, double c) { return a * b + c; }
 float jf_halve(float x) { return x / 2; }
 int32_t jf_i32(int32_t x) { return x * 3; }
 
+static int width_calls;
+jf_width_i32 jf_width_vector(int32_t x) { ++width_calls; return (jf_width_i32){x}; }
+jf_width_i64 jf_width_wrapped(jf_width_i64 x) { ++width_calls; return x; }
+void jf_width_wide(long double x) { ++width_calls; }
+int64_t jf_width_integer(int64_t x) { ++width_calls; return x; }
+int jf_width_declared(void) { return ++width_calls; }
+int jf_width_undeclared(void) { return ++width_calls; }
+int jf_width_calls(void) { return width_calls; }
+
 // A narrow argument arrives extended to 32 bits as its type says; the result is returned
 // the same way and the caller must use only its low bits.
 int8_t jf_neg8(int8_t x)

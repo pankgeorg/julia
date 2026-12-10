@@ -71,7 +71,7 @@ endif
 $(eval $(call wasi_image_stage,5,$(wasi_full_dir),$(call wasi_stage_module,4),$(wasi_base_dir)/stage.ji))
 
 .PHONY: wasm-image-preflight-graph wasm-image-emit-graph wasm-image-publish-graph \
-	wasm-image-graph check-wasm-image-graph
+	wasm-image-graph wasm-image-manifest-graph check-wasm-image-graph
 # The imageless command and the Base producer use the same default root inventory.
 wasm-image-preflight-graph: $(wasi_work)/roots.rsp $(wasi_work)/dSFMT.functions
 	$(WASI_PYTHON) "$(wasi_collect_dir)/stdlib-preflight.py" "$(wasi_stdlib_list)" "$(wasi_stdlib_root)" $^
@@ -79,6 +79,10 @@ wasm-image-preflight-graph: $(wasi_work)/roots.rsp $(wasi_work)/dSFMT.functions
 wasm-image-emit-graph: $(wasi_full_manifest) $(wasi_full_dir)/emitted/members.list $(wasi_full_dir)/link.sources
 
 wasm-image-graph check-wasm-image-graph: wasm-image-publish-graph
+# The verified manifest, its members and link source list, without the producer's own command.
+wasm-image-manifest-graph:
+	+$(MAKE) $(QUIET_MAKE) wasm-image-preflight-graph WASI_FFI_SOURCE_LIST=
+	+$(MAKE) $(QUIET_MAKE) wasm-image-emit-graph
 wasm-image-publish-graph:
 	+$(MAKE) $(QUIET_MAKE) wasm-image-preflight-graph WASI_FFI_SOURCE_LIST=
 	+$(MAKE) $(QUIET_MAKE) wasm-image-emit-graph

@@ -21,7 +21,7 @@ $$(BUILDDIR)/$$($2_INSTALL_DIR)/build-compiled: $$(BUILDDIR)/$$($2_SRC_DIR)/sour
 	mkdir -p $$(@D).tmp
 	cp -R $$(dir $$<). $$(@D).tmp
 	rm -rf $$(@D).tmp/.git
-	rm -f $$(@D).tmp/source-extracted
+	rm -f $$(@D).tmp/source-extracted $$(@D).tmp/build-compiled
 	$$(PYTHON) "$$(JULIAHOME)/deps/tools/verify-git-tree.py" "$$(@D).tmp" "$$$$(cat '$3.tree')" $1
 	cd $$(@D).tmp && patch --batch --forward --fuzz=0 --no-backup-if-mismatch -p1 < $3
 	echo 1 > $$(@D).tmp/build-compiled

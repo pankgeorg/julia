@@ -265,12 +265,15 @@ def write_descriptor(args):
     functions_by_name, intptr, variadic_calls = linked_functions(args.module)
     roots = {line.split('=', 1)[1] for line in lines(args.roots)}
     data = {aliases: set(lines(path)) for aliases, path in args.library_data}
-    declarations = {}
+    declarations, pointers = {}, {}
     for path in args.declarations:
         for line in Path(path).read_text().splitlines():
             if line:
-                name, signature = line.split()
+                name, signature, mask = line.split()
                 declarations.setdefault(name, set()).add(signature)
+                old = pointers.get(name, mask)
+                pointers[name] = ''.join('p' if 'p' in pair else 'i' if pair == ('i', 'i') else '-'
+                                         for pair in zip(old, mask))
 
     libraries = [(aliases, set(lines(path)) & functions_by_name.keys()) for aliases, path in args.library]
     linked = set().union(*(functions for _, functions in libraries))
@@ -299,7 +302,7 @@ def write_descriptor(args):
 
     print('''#include <stddef.h>
 #include <stdint.h>
-typedef struct { const char *name; void *address; const char *signature; } jl_linked_symbol_t;
+typedef struct { const char *name; void *address; const char *signature; const char *pointers; } jl_linked_symbol_t;
 typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
 typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
     counts = []
@@ -320,10 +323,12 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
         print(f'static const char *const names{index}[] = {{ {names}, NULL }};')
         print(f'static const jl_linked_symbol_t symbols{index}[] = {{')
         for number, name in enumerate(symbols):
-            signature = 'NULL'
+            signature = mask = 'NULL'
             if name in functions:
                 signature = json.dumps(signatures.get(name, functions_by_name[name] + '?'))
-            print(f'    {{ "{name}", (void *)&ffi_{index}_{number}, {signature} }},')
+                if name in signatures:
+                    mask = json.dumps(pointers[name])
+            print(f'    {{ "{name}", (void *)&ffi_{index}_{number}, {signature}, {mask} }},')
         print('};')
     print('static const jl_linked_library_t libraries[] = {')
     for index, count in enumerate(counts):

@@ -59,11 +59,12 @@ endif
 # patch changes.
 LIBUV_WASI_SRCDIR := $(BUILDDIR)/$(LIBUV_SRC_DIR)-wasi-src
 
-$(LIBUV_WASI_SRCDIR)/source-patched: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted $(SRCDIR)/patches/libuv-wasi.patch
+$(LIBUV_WASI_SRCDIR)/source-patched: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted $(SRCDIR)/patches/libuv-wasi.patch $(SRCDIR)/patches/libuv-wasi-posix.patch
 	rm -rf $(dir $@)
 	mkdir -p $(dir $@)
 	cp -R $(SRCCACHE)/$(LIBUV_SRC_DIR)/. $(dir $@)
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libuv-wasi.patch
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libuv-wasi-posix.patch
 	echo 1 > $@
 
 $(LIBUV_BUILDDIR)/build-configured: $(LIBUV_WASI_SRCDIR)/source-patched

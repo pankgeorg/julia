@@ -281,6 +281,7 @@ function calls()
         check(jf_tier(sig(f, args)) == 1, "runs image code")
         check(same(calls_result(f, args), expected), "the oracle's result")
     end
+    image_widths()
     Core.println("GC preservation across collections inside the call")
     compiled(c_gc_keep, (Int64(10),))
     check(same(c_gc_keep(Int64(10)), Int64(20 * 55)), "a preserved array read by C after full collections")
@@ -703,9 +704,37 @@ function measure()
     return FAILED[] == 0
 end
 
+function image_widths()
+    for (f, args, expected) in ((img_width_arg, (Cint(-5),), Int64(4294967292)),
+                                (img_width_variadic, (Int64(10),), Cint(15)))
+        check(jf_tier(sig(f, args)) == 1, "width conversion runs image code")
+        check(same(calls_result(f, args), expected), "the oracle's result")
+    end
+    pico = ccall((:picosat_init, "libpicosat"), Ptr{Cvoid}, ())
+    try
+        ccall((:picosat_add, "libpicosat"), Cint, (Ptr{Cvoid}, Cint), pico, 1)
+        ccall((:picosat_add, "libpicosat"), Cint, (Ptr{Cvoid}, Cint), pico, 0)
+        args = (pico, Cint(-1))
+        check(jf_tier(sig(img_width_void, args)) == 1, "picosat_assume runs image code")
+        check(same(calls_result(img_width_void, args), Cint(0)), "picosat_assume returns zero")
+        check(ccall((:picosat_sat, "libpicosat"), Cint, (Ptr{Cvoid}, Cint), pico, -1) == 20,
+              "picosat_assume made the instance unsatisfiable")
+    finally
+        ccall((:picosat_reset, "libpicosat"), Cvoid, (Ptr{Cvoid},), pico)
+    end
+    width_regressions(false, true)
+    return FAILED[] == 0
+end
+
+const WIDTH_LIBCRYPTO = "libcrypto"
+Base.include(Main, "/ffi/widths.jl")
+
 function ffi_main(mode::String, arg::Int)
     mode == "survey" && return survey(arg)
     mode == "interp" && return survey(arg, false)
+    mode == "widths" && return widths(true)
+    mode == "widths-interp" && return widths(false)
+    mode == "image-widths" && return image_widths()
     mode == "calls" && return calls()
     mode == "callbacks" && return callbacks()
     mode == "throws" && return throws()
