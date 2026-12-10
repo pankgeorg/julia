@@ -111,11 +111,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0,    // color
                         JL_OPTIONS_HISTORYFILE_ON, // history file
                         0,    // startup file
-#if defined(_OS_WASI_) && defined(JL_NO_CODEGEN)
-                        JL_OPTIONS_COMPILE_MIN, // compile_enabled
-#else
                         JL_OPTIONS_COMPILE_DEFAULT, // compile_enabled
-#endif
                         0,    // code_coverage
                         JL_COVERAGE_MODE_HIT, // code_coverage_mode
                         0,    // malloc_log
