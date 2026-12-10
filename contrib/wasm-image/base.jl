@@ -11,9 +11,11 @@
 # image holds and the frontend roots (signatures of the Julia-written parser and lowerer, one per
 # line of ROOTS); then it carries the input image's compiled code that is valid in both worlds,
 # again from its kept source; then the boxed entries. The input image's compiler runs the
-# inference in its own world, where all of its code is compiled. Code of a method that is not
-# visible in both worlds (method_visible), such as the bootstrap Pair constructor Base deletes,
-# is neither inferred nor kept.
+# inference in its own world, where all of its code is compiled. A root is inferred for each of
+# the two worlds in which its method is visible (method_visible), and an entry is kept only if its
+# method is visible in every one of them in which the entry is valid: code of a method Base
+# deletes, such as the bootstrap Pair constructor, is not kept, and code of a method defined after
+# the hook world, such as a standard library's, is kept for the latest world only.
 
 const INTERPRETER = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}), 1, 1)
 
@@ -140,6 +142,41 @@ function visible(@nospecialize(x), worlds::Vector{UInt})
     return true
 end
 
+# Whether the method of entry `ci` is visible in every world of `worlds` in which `ci` is valid.
+function visible_where_valid(ci::Core.CodeInstance, worlds::Vector{UInt})
+    m = Base.get_ci_mi(ci).def
+    m isa Method || return true
+    for w in worlds
+        ci.min_world <= w <= ci.max_world || continue
+        method_visible(m, w) || return false
+    end
+    return true
+end
+
+# Append to `pairs` and `inferred` the entries of `p` and `i` that they do not hold yet.
+function append_new!(pairs, inferred, p, i)
+    seen = IdSet{Any}()
+    for x in pairs
+        x isa Core.CodeInstance && push!(seen, x)
+    end
+    k = 1
+    while k <= length(p)
+        x = p[k]
+        step = x isa Core.CodeInstance ? 2 : 1
+        if !(x isa Core.CodeInstance && x in seen)
+            for j in k:(k + step - 1)
+                push!(pairs, p[j])
+            end
+        end
+        k += step
+    end
+    seenci = IdSet{Any}(inferred)
+    for ci in i
+        ci in seenci || push!(inferred, ci)
+    end
+    return nothing
+end
+
 # The image runs the compiler in the world Base's program moved it to (the hook world) and its
 # callers in the latest one. Its code must be compiled for both: the input image's compiled code
 # that Base's definitions invalidated, the frontend's specializations and the frontend roots are
@@ -168,8 +205,23 @@ function collect_base(c::Collector, worlds)
         append!(roots, held)
         Core.println("collect: base: ", length(held), " held specializations")
     end
+    # A root whose method is visible only in the latest world (one defined after the hook world)
+    # is inferred for that world alone.
+    both = Any[]; late = Any[]
+    for mi in roots
+        if visible(mi, targets)
+            push!(both, mi)
+        elseif visible(mi, UInt[latest])
+            push!(late, mi)
+        end
+    end
+    Core.println("collect: base: ", length(both), " roots for both worlds, ", length(late), " for the latest only")
     set_compiler_world(INPUT_COMPILER_WORLD)
-    pairs, inferred = infer(roots, targets, c.batch, INPUT_COMPILER_WORLD)
+    pairs, inferred = infer(both, targets, c.batch, INPUT_COMPILER_WORLD)
+    if !isempty(late)
+        p, i = infer(late, UInt[latest], c.batch, INPUT_COMPILER_WORLD)
+        append_new!(pairs, inferred, p, i)
+    end
     set_compiler_world(latest)
     carry, nosource = carried(hook, latest)
     Core.println("collect: base: ", div(length(carry), 2), " compiled entries carried, ", nosource,
@@ -188,13 +240,14 @@ function collect_base(c::Collector, worlds)
         i += 2
     end
     # Inference and the carried caches can hold code of a method Base deleted (the bootstrap Pair
-    # constructor) that is still valid in these worlds; the image holds no entry for it.
+    # constructor) that is still valid in a world where it is not visible; the image holds no
+    # entry for it.
     kept = Any[]; dropped = 0
     i = 1
     while i <= length(pairs)
         x = pairs[i]
         step = x isa Core.CodeInstance ? 2 : 1
-        if !(x isa Core.CodeInstance) || visible(x, targets)
+        if !(x isa Core.CodeInstance) || visible_where_valid(x, targets)
             for j in i:(i + step - 1)
                 push!(kept, pairs[j])
             end
@@ -205,9 +258,9 @@ function collect_base(c::Collector, worlds)
     end
     keptci = Any[]
     for ci in inferred
-        visible(ci, targets) && push!(keptci, ci)
+        visible_where_valid(ci, targets) && push!(keptci, ci)
     end
-    Core.println("collect: base: ", dropped, " entries of methods not visible in both worlds dropped")
+    Core.println("collect: base: ", dropped, " entries valid in a world where their method is not visible dropped")
     return kept, keptci
 end
 
