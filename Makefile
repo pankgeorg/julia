@@ -176,8 +176,9 @@ julia-wasm-build: wasm-image-producer-goals
 julia-wasm: julia-$(JULIA_BUILD_MODE)
 endif
 ifeq ($(wasi_image_stages),1)
-# The managed producer of the mode builds the image (cli/wasm-image-inputs.mk).
-julia-debug julia-release: julia-%: julia-src-%
+# The managed producer of the mode builds the image (cli/wasm-image-inputs.mk). The command's
+# Base sources and standard libraries are staged with it, as installation copies them.
+julia-debug julia-release: julia-%: julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
 	+@$(MAKE) $(QUIET_MAKE) wasm-image-command JULIA_BUILD_MODE=$*
 else
 julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
