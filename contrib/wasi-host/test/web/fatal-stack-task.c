@@ -24,6 +24,8 @@ int main(void)
 {
     puts("starting unchecked task");
     fflush(stdout);
+    // The host finds its import module by wait, wake or io, as the runtime imports them.
+    jl_wasm_host_wait(0, NULL, 0, JL_WASM_HOST_NO_OPERATION);
     jl_wasm_host_task_switch((void *)&root, (void *)&task, 1);
     puts("unexpected task return");
     return 0;
