@@ -374,12 +374,14 @@ endef
 
 .PHONY: install
 ifeq ($(OS),WASI)
-ifneq ($(wasi_image_error),)
+ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
 install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
-	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base
+	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
+		$(DESTDIR)$(sysconfdir)/julia
 	$(INSTALL_F) $(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+	$(INSTALL_F) $(build_sysconfdir)/julia/startup.jl $(DESTDIR)$(sysconfdir)/julia/
 	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(JULIAHOME)/contrib/wasi-host/launcher.sh > $(DESTDIR)$(bindir)/julia
 	chmod 755 $(DESTDIR)$(bindir)/julia
 	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
