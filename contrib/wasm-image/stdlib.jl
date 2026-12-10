@@ -3,13 +3,14 @@
 Core.include(Main, joinpath(@__DIR__, "collector.jl"))
 Core.include(WasmImageCollect, joinpath(@__DIR__, "base.jl"))
 
-function load_image_stdlibs(profile)
+let profile = ARGS[1]
     Base.__init_build()
     atexit(Base.__uninit_build)
     push!(empty!(LOAD_PATH), "@stdlib")
     Base._track_dependencies[] = true
-    names = String.(split(read(profile, String)))
-    for name in names
+    names = split(read(profile, String))
+    for entry in names
+        name = String(entry)
         started = ccall(:jl_clock_now, Float64, ())
         id = Base.identify_package(name)
         id isa Base.PkgId || error("could not identify staged library ", name, " in ", Sys.STDLIB)
@@ -26,11 +27,10 @@ function load_image_stdlibs(profile)
     Base._track_dependencies[] = false
     ccall(:jl_clear_implicit_imports, Cvoid, (Any,), Main)
     Core.println("collect: stdlib: ", length(names), " resident libraries")
-    return nothing
 end
 
-load_image_stdlibs(ARGS[1])
 # The Base collector refreshes invalidated code in the hook and latest worlds.
-const image_frontend_roots = WasmImageCollect.resolve_roots(ARGS[2])
-WasmImageCollect.install_collector(WasmImageCollect.Collector(:base, image_frontend_roots,
-    WasmImageCollect.parse_count(ARGS[3])), true)
+let roots = WasmImageCollect.resolve_roots(ARGS[2])
+    batch = WasmImageCollect.parse_count(ARGS[3])
+    WasmImageCollect.install_collector(WasmImageCollect.Collector(:base, roots, batch), true)
+end
