@@ -177,6 +177,73 @@ function append_new!(pairs, inferred, p, i)
     return nothing
 end
 
+const LLVMCALL = Core.Intrinsics.llvmcall
+
+# Whether statement `x` of lowered `code` calls llvmcall: the intrinsic, or ccall with the
+# llvmcall convention.
+function calls_llvmcall(code::Vector{Any}, @nospecialize(x))
+    x isa Expr || return false
+    if x.head === :call && !isempty(x.args)
+        f = x.args[1]
+        f isa Core.SSAValue && (f = code[f.id])
+        f isa GlobalRef && isdefined(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+        f === LLVMCALL && return true
+    elseif x.head === :foreigncall && length(x.args) >= 5
+        c = x.args[5]
+        c isa QuoteNode && (c = c.value)
+        (c === :llvmcall || (c isa Tuple && !isempty(c) && c[1] === :llvmcall)) && return true
+    end
+    for a in x.args
+        calls_llvmcall(code, a) && return true
+    end
+    return false
+end
+
+# The signature of the specialization a call of a method of concrete signature `sig` reaches:
+# dispatch matches a type argument by egality, so each `Type{T}` parameter becomes `Core.TypeEgal{T}`.
+# Compiled callers reach the specialization of `sig` itself.
+function call_signature(sig::DataType)
+    ps = Any[Base.isType(p) ? Core.TypeEgal{p.parameters[1]} : p for p in sig.parameters]
+    return Tuple{ps...}
+end
+
+# Whether every call of `m` specializes on `m.sig` itself: no type variables, and each argument
+# type is a leaf type or the type of one type.
+function single_specialization(m::Method)
+    sig = m.sig
+    sig isa DataType || return false
+    for p in sig.parameters
+        (isconcretetype(p) || (Base.isType(p) && !Base.has_free_typevars(p))) || return false
+    end
+    return true
+end
+
+# The interpreter cannot run a body that calls llvmcall, so a command without a compiler runs such
+# a method only from code the image holds for it. Each such method visible in world `latest`
+# whose signature names its only specialization has that specialization compiled, whether or not
+# the build called it. A method with type variables is compiled only for the specializations its
+# compiled callers or the stage's other roots reach.
+function llvmcall_specializations(latest::UInt)
+    roots = Any[]
+    foreach_method() do m
+        (has_lowered_source(m) && single_specialization(m) && method_visible(m, latest)) || return
+        code = Base.uncompressed_ast(m).code
+        found = false
+        for x in code
+            found = calls_llvmcall(code, x)
+            found && break
+        end
+        found || return
+        sig = call_signature(m.sig)
+        for tt in (sig === m.sig ? (sig,) : (m.sig, sig))
+            mi = Compiler.specialize_method(m, tt, Core.svec())
+            mi = Compiler.process_method_instance_for_compilation(mi, latest)
+            mi === nothing || push!(roots, mi)
+        end
+    end
+    return roots
+end
+
 # The image runs the compiler in the world Base's program moved it to (the hook world) and its
 # callers in the latest one. Its code must be compiled for both: the input image's compiled code
 # that Base's definitions invalidated, the frontend's specializations and the frontend roots are
@@ -205,6 +272,9 @@ function collect_base(c::Collector, worlds)
         append!(roots, held)
         Core.println("collect: base: ", length(held), " held specializations")
     end
+    llvm = llvmcall_specializations(latest)
+    append!(roots, llvm)
+    Core.println("collect: base: ", length(llvm), " specializations of methods that call llvmcall")
     # A root whose method is visible only in the latest world (one defined after the hook world)
     # is inferred for that world alone.
     both = Any[]; late = Any[]
