@@ -1631,7 +1631,14 @@ PATCHELF += --page-size 65536
 endif
 
 ifeq ($(OS),WASI)
+# The numerical library under LinearAlgebra: pureblas (BLAS and LAPACK in Julia, with
+# LinearAlgebra patched to call it) or openblas (OpenBLAS behind libblastrampoline).
+WASI_BLAS_PROVIDER ?= pureblas
+ifeq ($(WASI_BLAS_PROVIDER),pureblas)
 override FIXED_BLAS_PROVIDER := libpureblas
+else ifneq ($(WASI_BLAS_PROVIDER),openblas)
+$(error WASI_BLAS_PROVIDER must be pureblas or openblas)
+endif
 override USE_BLAS64 := 1
 override LIBBLAS :=
 override LIBBLASNAME :=
@@ -1835,7 +1842,7 @@ endif
 # Goals that only download or repackage sources never run the fortran compiler and are exempt.
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
-# WASI builds neither OpenBLAS nor SuiteSparse.
+# WASI needs no Fortran compiler: its OpenBLAS uses LAPACK's C translation, and it builds no SuiteSparse.
 ifneq ($(OS),WASI)
 ifeq ($(FC_VERSION),)
 ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
