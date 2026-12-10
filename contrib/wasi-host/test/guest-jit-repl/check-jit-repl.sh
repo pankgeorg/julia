@@ -165,11 +165,6 @@ EOF
         done
         ;;
     repl)
-        # Scaffolding: highlighting typed input overflows the stack of the REPL's keymap task
-        # on the image this check was written against; set WASI_JIT_REPL_STYLE=1 to keep it.
-        repl_options=()
-        [[ ${WASI_JIT_REPL_STYLE:-0} == 1 ]] ||
-            repl_options=(-i -e 'atreplinit(r -> (r.options.style_input = false))')
         for profile in "${profiles[@]}"; do
             log=$out/$profile-$width-repl.log
             lean=()
@@ -178,7 +173,7 @@ EOF
             JULIA_HISTORY=$out/$profile-$width-repl.history \
             python3 "$here/repl-pty.py" "${lean[@]}" --scale "${WASI_JIT_SCALE:-1}" \
                 --transcript "$out/$profile-$width-repl.transcript" "$here/jitstats.jl" \
-                "$(prefix "$profile")/bin/julia" --startup-file=no "${repl_options[@]}" \
+                "$(prefix "$profile")/bin/julia" --startup-file=no \
                 | tee "$log" || fail=1
             expect "$profile repl" '^repl: pass$' "$log"
         done
