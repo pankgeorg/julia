@@ -257,12 +257,16 @@ $(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
 		$(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config | $(WASI_LLVM_PREFIX_CHECK)
 	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
-$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) $(wasi_ffi) $(wasi_work)/roots.rsp
+# A fixture's own libraries (wasi_fixture_libraries) are described from the functions, data
+# and declarations it writes to the work directory as <name>.functions, .data and .decl.
+wasi_fixture_described := $(foreach l,$(wasi_fixture_libraries),$(addprefix $(wasi_work)/$l.,functions data decl))
+$(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi_referenced_data) $(wasi_functions) $(wasi_wanted) \
+		$(wasi_fixture_described) $(wasi_ffi) $(wasi_work)/roots.rsp
 	$(WASI_PYTHON) $(wasi_ffi) descriptor $< --roots $(wasi_work)/roots.rsp \
 		--library-data $(call wasi_lib_aliases,julia) $(wasi_work)/julia.data \
-		$(foreach l,libc $(wasi_c_packages),--library-data $(call wasi_lib_aliases,$l) $(wasi_work)/$l.data) \
-		$(foreach l,$(wasi_libraries),--library $(call wasi_lib_aliases,$l) $(wasi_work)/$l.functions) \
-		--declarations $(wasi_wanted) > $@
+		$(foreach l,libc $(wasi_c_packages) $(wasi_fixture_libraries),--library-data $(call wasi_lib_aliases,$l) $(wasi_work)/$l.data) \
+		$(foreach l,$(wasi_libraries) $(wasi_fixture_libraries),--library $(call wasi_lib_aliases,$l) $(wasi_work)/$l.functions) \
+		--declarations $(wasi_wanted) $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_fixture_libraries))) > $@
 
 $(wasi_work)/adapters.o $(wasi_work)/libraries.o: $(wasi_work)/%.o: $(wasi_work)/%.c $(wasi_rules)
 	@$(call PRINT_CC,$(CC) $(wasi_generator_flags) -fno-builtin -c $< -o $@)

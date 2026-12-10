@@ -187,9 +187,12 @@ function eh_suspend_body()
 end
 
 # Requests that fail inside the compiler (eh-compiler). Each method runs interpreted until
-# it is compiled; cf_unsupported's llvmcall, which the compiler does not take, is never run.
+# it is compiled; cf_unsupported's llvmcall, whose function no library defines, is never run.
+const CF_IR = Int === Int64 ?
+    "declare i64 @cf_no_such_function(i64)\ndefine i64 @entry(i64 %a) {\n%b = call i64 @cf_no_such_function(i64 %a)\nret i64 %b\n}" :
+    "declare i32 @cf_no_such_function(i32)\ndefine i32 @entry(i32 %a) {\n%b = call i32 @cf_no_such_function(i32 %a)\nret i32 %b\n}"
 Core.eval(Main, :(cf_unsupported(k::Int) =
-    k > 1000 ? Core.Intrinsics.llvmcall($(Int === Int64 ? "ret i64 %0" : "ret i32 %0"), Int, Tuple{Int}, k) : k + 1))
+    k > 1000 ? Core.Intrinsics.llvmcall(($CF_IR, "entry"), Int, Tuple{Int}, k) : k + 1))
 function cf_oom(k::Int)
     v = Any[k, k + 1]
     return v[1]::Int * 10 + v[2]::Int

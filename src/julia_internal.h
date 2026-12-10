@@ -291,6 +291,10 @@ const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
 void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
 int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
 int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_wasm_ccall_type_matches(const char *signature, const char *call) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_wasm_ccall_check(void *f, const char *call, int drops, const char *name);
+JL_DLLEXPORT void jl_wasm_register_function(void *f, const char *sig) JL_NOTSAFEPOINT;
+const char *jl_wasm_function_signature(void *f) JL_NOTSAFEPOINT;
 void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
 #endif
 #if defined(_OS_WASI_)
@@ -1658,9 +1662,13 @@ JL_DLLEXPORT void jl_wasm_loop_poll(void);
 STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
 {
     char *lo = (char*)t->ctx.stkbuf;
+    size_t size = t->ctx.bufsz;
+    if (t->ctx.copy_stack) { // the thread's copy stack (task.c)
+        lo = (char*)ptls->stackbase - ptls->stacksize;
+        size = ptls->stacksize;
+    }
     char *limit = NULL;
     if (lo != NULL) {
-        size_t size = t->ctx.bufsz;
         limit = lo + JL_STACK_LIMIT_RESERVE;
         if (size > JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span)
             limit = lo + size - jl_wasm_stack_span;
