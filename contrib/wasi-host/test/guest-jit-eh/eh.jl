@@ -51,6 +51,48 @@ function rt_assign_catch(k::Int)
     end
 end
 
+function rt_pre_catch(k::Int)
+    s = xs_val(k * k + 7)
+    try
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+        xs_raise(1, k)
+        return s
+    catch
+        return (k * k + 7) * 10 + 2
+    end
+end
+function rt_pre_catch_obj(k::Int)
+    s = xs_val(XS_OBJS[k + 1][])
+    try
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+        xs_churn(1000)
+        xs_raise(1, k)
+        return s
+    catch
+        return XS_OBJS[k + 1][] * 10 + 2
+    end
+end
+function rt_pre_loop(k::Int)
+    s = xs_val(k * k + 7) + xs_val(XS_OBJS[k + 1][])
+    for i in 1:xs_val(0) + 3
+        try
+            s += xs_val(i)
+            try
+                i == 2 && ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+                xs_raise(i % 3, k)
+                s += 1
+            catch
+                s += (k * k + 7) * 100 + XS_OBJS[k + 1][]
+            end
+            xs_raise(i % 4, k)
+            s += 2
+        catch
+            s += k * k + 7
+        end
+    end
+    return s
+end
+
 # The task's frame chain head, handler chain and exception stack depth, as seen by an
 # interpreted frame: equal across calls made from the same place unless the linear stack,
 # the frame chain, the handlers or the exception stack leak.

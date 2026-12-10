@@ -253,6 +253,14 @@ check-wasm-sockets: wasm-fixture-sockets-core
 	cp "$(fixture_host)/launcher.sh" "$(fixture_dir)/julia"
 	cd "$(JULIAHOME)/base" && NODE="$(WASI_NODE)" WASM_HOST="$(fixture_host)/run.mjs" "$(fixture_dir)/julia"
 
+# The pass that keeps values live across a setjmp in memory (src/wasm-setjmp.cpp), alone on IR
+# cases at this build's width, built and run on the build host against the toolchain's LLVM,
+# which must have the major version of this tree's.
+.PHONY: check-wasm-setjmp-values
+check-wasm-setjmp-values:
+	WIDTH=$(BINARY) LLVM_CONFIG="$(wasi_toolchain_bindir)/llvm-config" FILECHECK="$(wasi_toolchain_bindir)/FileCheck" \
+		CXX="$(HOSTCXX)" "$(fixture_src)/setjmp-values/check.sh" - "$(fixture_dir)/setjmp-values"
+
 check-wasm-gc-ceiling: wasm-fixture-gc-ceiling
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(fixture_host)/run.mjs" "$(fixture_dir)/gc-ceiling.wasm"
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(fixture_host)/run.mjs" "$(fixture_dir)/gc-ceiling.wasm" queue
