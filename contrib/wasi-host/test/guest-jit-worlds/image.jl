@@ -73,6 +73,24 @@ function img_catch_rt(k::Int)
         return eh_kind(e)
     end
 end
+# A variable and a heap value assigned between throwing calls in a `try`, with a full
+# collection between them, read in the `catch` (guest-jit-eh/eh.jl has the run-time copy).
+@noinline xs_raise(i::Int, k::Int) = i == k ? throw(EhErr(i)) : i
+function img_assign_catch(k::Int)
+    s = 1
+    t = Base.RefValue{Int}(-1)
+    try
+        s = xs_raise(1, k) + 10
+        t = Base.RefValue{Int}(s * 3)
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+        s = xs_raise(2, k) + 100
+        t = Base.RefValue{Int}(s * 3)
+        xs_raise(3, k)
+        return s * 1000000 + t[] * 10
+    catch
+        return s * 1000000 + t[] * 10 + 1
+    end
+end
 # A backtrace through every kind of frame: run-time, image, interpreted, run-time.
 @noinline interp_bt_mid(k::Int) = rt_raise(k) + 1
 @noinline img_bt_mid(k::Int) = interp_bt_mid(k) + 1
@@ -113,7 +131,8 @@ end
 const compile_list = Any[Tuple{typeof(img_leaf), Int}, Tuple{typeof(img_loop), Int},
     Tuple{typeof(eh_kind), Any}, Tuple{typeof(img_raise), Int}, Tuple{typeof(img_catch_interp), Int},
     Tuple{typeof(img_catch_img), Int}, Tuple{typeof(img_catch_rt), Int}, Tuple{typeof(img_bt_mid), Int},
-    Tuple{typeof(img_inl_outer), Int}, Tuple{typeof(img_suspend_mid), Int}]
+    Tuple{typeof(img_inl_outer), Int}, Tuple{typeof(img_suspend_mid), Int},
+    Tuple{typeof(xs_raise), Int, Int}, Tuple{typeof(img_assign_catch), Int}]
 function collect_listed(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool,
                         newmodules, mod_array, all::Bool, init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
     mis = Any[]

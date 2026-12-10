@@ -272,6 +272,18 @@ void handlers()
     const intptr_t want_finally[] = {0, 1111, 50211, 3111, 4111, 5111, 1};
     for (int k = 1; k <= 6; ++k)
         require(rethrown[k] == want_rethrown[k] && finally_[k] == want_finally[k], "an interpreted result is not the expected one");
+    // Values assigned between throwing calls in a try, read in the catch: the native results.
+    const intptr_t want_assigned[] = {102003060, 999991, 11000331, 102003061};
+    for (int k = 0; k <= 3; ++k) {
+        expect(call("rt_assign_catch", k), want_assigned[k]);
+        expect(call("img_assign_catch", k), want_assigned[k]);
+    }
+    compile("rt_assign_catch");
+    require_code("rt_assign_catch", Code::Runtime);
+    require_code("img_assign_catch", Code::Image);
+    for (int k = 0; k <= 3; ++k)
+        expect(call("rt_assign_catch", k), want_assigned[k]);
+    printf("values assigned in a try across a collection: as native in all three tiers\n");
     expect_true("length(current_exceptions()) == 0");
 }
 

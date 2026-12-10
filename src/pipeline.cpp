@@ -93,6 +93,7 @@
 #include "passes.h"
 #if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 #include "wasm-loop-poll.h"
+#include "wasm-setjmp.h"
 #endif
 
 #ifdef USE_TRACY
@@ -688,6 +689,11 @@ static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationL
         MPM.addPass(createModuleToFunctionPassAdaptor(WasmLoopPollPass()));
 #endif
     buildCleanupPipeline(MPM, PB, O, options);
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    // Last, so that no later pass makes a value live across a setjmp (wasm-setjmp.cpp).
+    if (options.lower_intrinsics && TM && TM->getTargetTriple().isWasm())
+        MPM.addPass(createModuleToFunctionPassAdaptor(WasmSetjmpValuesPass()));
+#endif
     MPM.addPass(AfterOptimizationMarkerPass());
 }
 
