@@ -40,7 +40,7 @@ endef
 
 # The guest command of stage $1 in directory $2, from module $3 and optional heap $4.
 # The stage helper replaces the placeholders with the staged sources and the candidate directory.
-wasi_stage_guest = $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1 \
+wasi_stage_guest = $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1$(if $(wasi_stage_$1_root_mount), $(wasi_stage_$1_root_mount)) \
 	--image-dir="@WASI_STAGE_SOURCES@::$(WASI_IMAGE_ROOT)" $(wasi_stage_$1_mounts) \
 	--image-dir="@WASI_STAGE_OUTPUT@::$(WASI_IMAGE_ROOT)/output" $(wasi_stage_$1_runner_flags) \
 	$(if $4,--image-dir="$(dir $4)::$(WASI_IMAGE_ROOT)/input") \
