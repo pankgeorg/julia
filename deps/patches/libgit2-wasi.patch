@@ -1,0 +1,139 @@
+WASI preview 1 has no resolver, user database, process groups or child processes, and llhttp's wasm host callbacks are for its own JavaScript build: build without them.
+
+diff --git a/deps/llhttp/api.c b/deps/llhttp/api.c
+index eddb478..bb0c032 100644
+--- a/deps/llhttp/api.c
++++ b/deps/llhttp/api.c
+@@ -39,7 +39,7 @@ void llhttp_init(llhttp_t* parser, llhttp_type_t type,
+ }
+ 
+ 
+-#if defined(__wasm__)
++#if defined(__wasm__) && !defined(__wasi__)
+ 
+ extern int wasm_on_message_begin(llhttp_t * p);
+ extern int wasm_on_url(llhttp_t* p, const char* at, size_t length);
+diff --git a/src/libgit2/streams/socket.c b/src/libgit2/streams/socket.c
+index d064f86..ca9779a 100644
+--- a/src/libgit2/streams/socket.c
++++ b/src/libgit2/streams/socket.c
+@@ -12,7 +12,14 @@
+ #include "runtime.h"
+ #include "stream.h"
+ 
+-#ifndef _WIN32
++#if defined(__wasi__) && defined(__has_include)
++# if !__has_include(<netdb.h>)
++#  define GIT_SOCKET_STREAM_REGISTERED_ONLY
++# endif
++#endif
++
++#if defined(GIT_SOCKET_STREAM_REGISTERED_ONLY)
++#elif !defined(_WIN32)
+ # include <sys/types.h>
+ # include <sys/socket.h>
+ # include <sys/select.h>
+@@ -35,6 +42,8 @@
+ int git_socket_stream__connect_timeout = 0;
+ int git_socket_stream__timeout = 0;
+ 
++#ifndef GIT_SOCKET_STREAM_REGISTERED_ONLY
++
+ #ifdef GIT_WIN32
+ static void net_set_error(const char *str)
+ {
+@@ -390,6 +399,13 @@ static int default_socket_stream_new(
+ 	return 0;
+ }
+ 
++#else
++
++/* Without a resolver only a registered standard stream can connect. */
++#define default_socket_stream_new NULL
++
++#endif
++
+ int git_socket_stream_new(
+ 	git_stream **out,
+ 	const char *host,
+diff --git a/src/libgit2/sysdir.c b/src/libgit2/sysdir.c
+index 7838a67..05669da 100644
+--- a/src/libgit2/sysdir.c
++++ b/src/libgit2/sysdir.c
+@@ -17,7 +17,9 @@
+ # include "win32/utf-conv.h"
+ #else
+ # include <unistd.h>
+-# include <pwd.h>
++# ifndef __wasi__
++#  include <pwd.h>
++# endif
+ #endif
+ 
+ #ifdef GIT_WIN32
+@@ -283,7 +285,15 @@ static int git_sysdir_guess_system_dirs(git_str *out)
+ #endif
+ }
+ 
+-#ifndef GIT_WIN32
++#if defined(__wasi__)
++static int get_passwd_home(git_str *out, uid_t uid)
++{
++	GIT_UNUSED(out);
++	GIT_UNUSED(uid);
++	git_error_set(GIT_ERROR_OS, "no user database");
++	return GIT_ENOTFOUND;
++}
++#elif !defined(GIT_WIN32)
+ static int get_passwd_home(git_str *out, uid_t uid)
+ {
+ 	struct passwd pwd, *pwdptr;
+diff --git a/src/util/CMakeLists.txt b/src/util/CMakeLists.txt
+index 062e0c6..3a88017 100644
+--- a/src/util/CMakeLists.txt
++++ b/src/util/CMakeLists.txt
+@@ -22,6 +22,10 @@ if(WIN32 AND NOT CYGWIN)
+ elseif(NOT AMIGA)
+ 	file(GLOB UTIL_SRC_OS unix/*.c unix/*.h)
+ 	list(SORT UTIL_SRC_OS)
++	if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
++		# no child processes; only the SSH exec transport starts any
++		list(REMOVE_ITEM UTIL_SRC_OS "${CMAKE_CURRENT_SOURCE_DIR}/unix/process.c")
++	endif()
+ endif()
+ 
+ #
+diff --git a/src/util/posix.h b/src/util/posix.h
+index 7470745..a025b1f 100644
+--- a/src/util/posix.h
++++ b/src/util/posix.h
+@@ -13,6 +13,13 @@
+ #include <fcntl.h>
+ #include <time.h>
+ 
++#if defined(__wasi__)
++/* WASI has no users: stat reports owner 0 for every file, and the process is that owner. */
++# define getuid() ((uid_t)0)
++# define geteuid() ((uid_t)0)
++# define getgid() ((gid_t)0)
++#endif
++
+ /* stat: file mode type testing macros */
+ #ifndef S_IFGITLINK
+ #define S_IFGITLINK 0160000
+diff --git a/src/util/rand.c b/src/util/rand.c
+index 2b137a5..dce6cef 100644
+--- a/src/util/rand.c
++++ b/src/util/rand.c
+@@ -113,9 +113,11 @@ GIT_INLINE(int) getseed(uint64_t *seed)
+ 	*seed |= ((uint64_t)tv.tv_sec);
+ 
+ 	*seed ^= ((uint64_t)getpid() << 48);
++#  ifndef __wasi__
+ 	*seed ^= ((uint64_t)getppid() << 32);
+ 	*seed ^= ((uint64_t)getpgid(0) << 28);
+ 	*seed ^= ((uint64_t)getsid(0) << 16);
++#  endif
+ 	*seed ^= ((uint64_t)getuid() << 8);
+ 	*seed ^= ((uint64_t)getgid());
+ 
