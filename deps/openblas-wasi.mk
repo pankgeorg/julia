@@ -16,10 +16,12 @@ OPENBLAS_BUILD_OPTS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)" HOSTCC="$(HOSTCC
 	NO_SHARED=1 NOFORTRAN=1 NO_LAPACKE=1 INTERFACE64=1 CFLAGS="$(OPENBLAS_WASI_CFLAGS)" MAKE_NB_JOBS=0
 
 OPENBLAS_WASI_PATCHES := openblas-winexit openblas-cancellation openblas-default-allocator openblas-wasi
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted \
-		$(addprefix $(SRCDIR)/patches/,$(addsuffix .patch,$(OPENBLAS_WASI_PATCHES))) \
-		$(SRCDIR)/tools/openblas-c-lapack-prototypes.py
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted
 	cd $(dir $@) && $(foreach p,$(OPENBLAS_WASI_PATCHES),patch -p1 -f < $(SRCDIR)/patches/$p.patch &&) true
+	echo 1 > $@
+
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied \
+		$(SRCDIR)/tools/openblas-c-lapack-prototypes.py
 	$(PYTHON) -I $(SRCDIR)/tools/openblas-c-lapack-prototypes.py $(dir $@)
 	echo 1 > $@
 
