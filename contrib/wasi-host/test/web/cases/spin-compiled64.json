@@ -1,0 +1,42 @@
+{
+ "config": {
+  "module": "/loop64/julia.wasm",
+  "args": [
+   "julia.wasm",
+   "--startup-file=no",
+   "--compile=min",
+   "/home/web/run.jl",
+   "exit"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "JULIA_NUM_THREADS": "1"
+  },
+  "dirs": [
+   "/home/web"
+  ],
+  "files": [
+   {
+    "path": "/home/web/run.jl",
+    "url": "/h/test/loop-poll/run.jl"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "START exit\n",
+   "timeout": 120
+  },
+  {
+   "sleep": 1
+  },
+  {
+   "interrupt": true
+  },
+  {
+   "exit": 130,
+   "timeout": 30
+  }
+ ]
+}

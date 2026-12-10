@@ -15,10 +15,13 @@
 #   repl       the REPL on a pseudo-terminal (repl-pty.py), on both
 #   latency    time to first prompt and output, first and warm calls, on both
 # Environment:
-#   WASI_JULIA_IMAGE         relocated image object with Base, the standard libraries and REPL
+#   WASI_JULIA_PRODUCER      IR-only build directory; its library image (julia-wasm-image) and
+#                            staged standard libraries are the default image and libraries
+#   WASI_JIT_IMAGE           relocated image object with Base, the standard libraries and REPL
 #   WASI_JULIA_INPUTS        runtime-codegen build directory (WASM_RUNTIME_CODEGEN=1)
 #   WASI_JULIA_LEAN_INPUTS   build directory without codegen (optional; lean cases need it)
-#   WASI_JULIA_STDLIB        the standard libraries' source directory, stdlib/vX.Y
+#   WASI_JULIA_STDLIB        the standard libraries' source directory, stdlib/vX.Y (needed with
+#                            WASI_JIT_IMAGE)
 #   WASI_JIT_OUTPUT          output directory
 #   WASI_JIT_DEPOT           a depot that holds MsgPack 1.3.1 (the package case needs it)
 #   WASI_NODE                Node with JSPI; WASI_NODE_STACK_KIB its stacks (default 8192)
@@ -37,11 +40,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 host=$(cd "$here/../.." && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"
 : "${WASI_JIT_OUTPUT:?Set WASI_JIT_OUTPUT to the output directory}"
-: "${WASI_JULIA_IMAGE:?Set WASI_JULIA_IMAGE to the image object}"
+. "$here/../guest-jit-image.sh"
+jit_image_args 5
+if [[ -z ${WASI_JULIA_STDLIB:-} && -n ${jit_producer_dir:-} ]]; then
+    WASI_JULIA_STDLIB=$jit_producer_dir/usr/share/julia/stdlib/v$(jit_setting JULIA_MAJOR_VERSION).$(jit_setting JULIA_MINOR_VERSION)
+fi
 : "${WASI_JULIA_STDLIB:?Set WASI_JULIA_STDLIB to the standard libraries directory}"
 node=$(command -v "${WASI_NODE:-node}")
 out=$(realpath -m "$WASI_JIT_OUTPUT")
-image=$(realpath "$WASI_JULIA_IMAGE")
 mkdir -p "$out"
 fail=0
 
@@ -65,7 +71,7 @@ link() {
     p=$(prefix "$1")
     dir=$out/$1-wasm$width
     make -j4 -C "$(inputs "$1")/cli" wasm-fixture-jit-repl WASI_FIXTURE_ARCH="wasm$width" \
-        WASI_FIXTURE_DIR="$dir" WASI_NODE="$node" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$image"
+        WASI_FIXTURE_DIR="$dir" WASI_NODE="$node" "${jit_args[@]}"
     version=$(basename "$(realpath "$WASI_JULIA_STDLIB")")
     mkdir -p "$p/bin" "$p/share/julia/stdlib"
     cp "$host/launcher.sh" "$p/bin/julia"
