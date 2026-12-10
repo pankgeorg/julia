@@ -47,15 +47,13 @@ OPENSSL_TARGET := linux-generic64
 else
 OPENSSL_TARGET := linux-generic32
 endif
-OPENSSL_CONFIGURE_OPTS := no-shared no-pic no-asm no-threads no-sock no-dso no-module no-afalgeng \
+OPENSSL_WASI_CONFIGURE_OPTS := no-shared no-pic no-asm no-threads no-sock no-dso no-module no-afalgeng \
 	no-secure-memory no-ui-console no-apps no-tests no-docs \
 	-D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_PROCESS_CLOCKS
-OPENSSL_MAKE_TARGET := build_libs
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCDIR)/openssl.mk
 else
 OPENSSL_TARGET := unknown
 endif
-OPENSSL_CONFIGURE_OPTS ?= shared
 
 $(SRCCACHE)/openssl-$(OPENSSL_VER).tar.gz: | $(SRCCACHE)
 	$(JLDOWNLOAD) $@ https://www.openssl.org/source/$(notdir $@)
@@ -75,12 +73,11 @@ $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCCACHE)/openssl-$(OPENS
 	mkdir -p $(dir $@)
 	cd $(dir $@) && \
         CC="$(CC) $(SANITIZE_OPTS)" CXX="$(CXX) $(SANITIZE_OPTS)" LDFLAGS="$(LDFLAGS) $(RPATH_ESCAPED_ORIGIN) $(SANITIZE_LDFLAGS)" \
-	$(if $(filter WASI,$(OS)),AR="$(AR)" RANLIB="$(RANLIB)" CFLAGS="-O2") \
-	$(dir $<)/Configure $(OPENSSL_CONFIGURE_OPTS) --prefix=$(abspath $(build_prefix)) --libdir=$(abspath $(build_libdir)) $(OPENSSL_TARGET)
+	$(if $(filter WASI,$(OS)),AR="$(AR)" RANLIB="$(RANLIB)" CFLAGS="-O2" )$(dir $<)/Configure $(if $(filter WASI,$(OS)),$(OPENSSL_WASI_CONFIGURE_OPTS),shared) --prefix=$(abspath $(build_prefix)) --libdir=$(abspath $(build_libdir)) $(OPENSSL_TARGET)
 	echo 1 > $@
 
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-compiled: $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured
-	$(MAKE) -C $(dir $<) $(OPENSSL_MAKE_TARGET)
+	$(MAKE) -C $(dir $<)$(if $(filter WASI,$(OS)), build_libs)
 	echo 1 > $@
 
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-checked: $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-compiled
