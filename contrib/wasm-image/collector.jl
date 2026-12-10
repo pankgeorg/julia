@@ -77,6 +77,17 @@ function method_visible(m::Method, world::UInt)
     return match isa Core.MethodMatch && match.method === m
 end
 
+# The worlds, as (first, last), in which `m` is the method its signature selects, given that it is
+# in `world`: from the world `m` was defined in to the one before it was replaced or deleted.
+function method_worlds(m::Method, world::UInt)
+    mt = isdefined(m, :external_mt) ? m.external_mt : nothing
+    lo = Base.RefValue{UInt}(typemin(UInt)); hi = Base.RefValue{UInt}(typemax(UInt))
+    match = ccall(:jl_gf_invoke_lookup_worlds, Any, (Any, Any, UInt, Ptr{Csize_t}, Ptr{Csize_t}),
+                  m.sig, mt === nothing ? nothing : mt, world, lo, hi)
+    match isa Core.MethodMatch && match.method === m || return nothing
+    return (max(lo[], m.primary_world), hi[])
+end
+
 function foreach_specialization(f, m::Method)
     specs = m.specializations
     if specs isa Core.SimpleVector
