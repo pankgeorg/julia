@@ -140,6 +140,7 @@ ifneq ($(WASI_FFI_SOURCE_LIST),)
 wasi_julia_sources := $(strip $(file <$(WASI_FFI_SOURCE_LIST)))
 else
 wasi_julia_sources := $(sort $(shell find $(JULIAHOME)/base $(JULIAHOME)/Compiler/src \
+	$(JULIAHOME)/JuliaSyntax/src $(JULIAHOME)/JuliaLowering/src \
 	$(wildcard $(JULIAHOME)/stdlib/*/src) -name '*.jl' -type f))
 endif
 $(wasi_work)/roots.sources: wasm-link-config-force $(wildcard $(WASI_FFI_SOURCE_LIST)) | $(wasi_work)

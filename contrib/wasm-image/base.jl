@@ -11,7 +11,9 @@
 # image holds and the frontend roots (signatures of the Julia-written parser and lowerer, one per
 # line of ROOTS); then it carries the input image's compiled code that is valid in both worlds,
 # again from its kept source; then the boxed entries. The input image's compiler runs the
-# inference in its own world, where all of its code is compiled.
+# inference in its own world, where all of its code is compiled. Code of a method that is not
+# visible in both worlds (method_visible), such as the bootstrap Pair constructor Base deletes,
+# is neither inferred nor kept.
 
 const INTERPRETER = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}), 1, 1)
 
@@ -127,6 +129,17 @@ function frontend_specializations(world::UInt)
     return mis
 end
 
+# Whether the method of a MethodInstance or CodeInstance is visible in every world of `worlds`.
+function visible(@nospecialize(x), worlds::Vector{UInt})
+    mi = x isa Core.CodeInstance ? Base.get_ci_mi(x) : x::Core.MethodInstance
+    m = mi.def
+    m isa Method || return true
+    for w in worlds
+        method_visible(m, w) || return false
+    end
+    return true
+end
+
 # The image runs the compiler in the world Base's program moved it to (the hook world) and its
 # callers in the latest one. Its code must be compiled for both: the input image's compiled code
 # that Base's definitions invalidated, the frontend's specializations and the frontend roots are
@@ -135,15 +148,22 @@ function collect_base(c::Collector, worlds)
     latest = worlds[end]
     hook = IMAGE_COMPILER_WORLD[]
     targets = hook == latest ? UInt[latest] : UInt[hook, latest]
-    roots = invalidated(INPUT_COMPILER_WORLD)
+    roots = Any[]
+    for mi in invalidated(INPUT_COMPILER_WORLD)
+        visible(mi, targets) && push!(roots, mi)
+    end
     ninvalidated = length(roots)
-    front = frontend_specializations(latest)
-    append!(roots, front)
+    front = 0
+    for mi in frontend_specializations(latest)
+        visible(mi, targets) || continue
+        push!(roots, mi)
+        front += 1
+    end
     append!(roots, c.methods)
     held = held_specializations(latest)
     append!(roots, held)
     Core.println("collect: base: ", ninvalidated, " specializations invalidated since the input compiler world, ",
-                 length(front), " frontend specializations, ", length(c.methods), " frontend roots, ",
+                 front, " frontend specializations, ", length(c.methods), " frontend roots, ",
                  length(held), " held specializations; worlds ", hook, " and ", latest)
     set_compiler_world(INPUT_COMPILER_WORLD)
     pairs, inferred = infer(roots, targets, c.batch, INPUT_COMPILER_WORLD)
@@ -164,7 +184,28 @@ function collect_base(c::Collector, worlds)
         end
         i += 2
     end
-    return pairs, inferred
+    # Inference and the carried caches can hold code of a method Base deleted (the bootstrap Pair
+    # constructor) that is still valid in these worlds; the image holds no entry for it.
+    kept = Any[]; dropped = 0
+    i = 1
+    while i <= length(pairs)
+        x = pairs[i]
+        step = x isa Core.CodeInstance ? 2 : 1
+        if !(x isa Core.CodeInstance) || visible(x, targets)
+            for j in i:(i + step - 1)
+                push!(kept, pairs[j])
+            end
+        else
+            dropped += 1
+        end
+        i += step
+    end
+    keptci = Any[]
+    for ci in inferred
+        visible(ci, targets) && push!(keptci, ci)
+    end
+    Core.println("collect: base: ", dropped, " entries of methods not visible in both worlds dropped")
+    return kept, keptci
 end
 
 # Stage base: load the build settings file `args[4]`, run Base's image program `args[5]` with the

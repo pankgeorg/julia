@@ -67,6 +67,16 @@ function foreach_method(f)
     return nothing
 end
 
+# Whether `m` is in its method table in `world`: the invoke lookup of its own signature selects it.
+# A deleted or replaced method is not, though its cached code can still cover that world.
+function method_visible(m::Method, world::UInt)
+    mt = isdefined(m, :external_mt) ? m.external_mt : nothing
+    lo = Base.RefValue{UInt}(typemin(UInt)); hi = Base.RefValue{UInt}(typemax(UInt))
+    match = ccall(:jl_gf_invoke_lookup_worlds, Any, (Any, Any, UInt, Ptr{Csize_t}, Ptr{Csize_t}),
+                  m.sig, mt === nothing ? nothing : mt, world, lo, hi)
+    return match isa Core.MethodMatch && match.method === m
+end
+
 function foreach_specialization(f, m::Method)
     specs = m.specializations
     if specs isa Core.SimpleVector
@@ -214,10 +224,13 @@ function boxed_entry(m::Method)
     return (ci, src)
 end
 
-# Append the boxed entry of every method outside Main that has none in `have`.
+# Append the boxed entry of every method outside Main that is visible in the latest world and
+# has none in `have`.
 function boxed!(codeinfos, cis, have::IdSet{Any})
     n = 0
+    world = ccall(:jl_get_world_counter, UInt, ())
     foreach_method() do m
+        method_visible(m, world) || return
         entry = boxed_entry(m)
         entry === nothing && return
         (ci, src) = entry
