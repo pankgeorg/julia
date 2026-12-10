@@ -41,6 +41,12 @@ if length(ARGS) > 3 && !isempty(ARGS[4])
     Base.include(Main, ARGS[4])
 end
 
+# The image's tasks start with no task-local storage, as a native image's do: the libraries'
+# workloads ran before their __init__ (Test's @testset stores Random's unset seed there).
+for t in (current_task(), Base.roottask)
+    t.storage = nothing
+end
+
 # The Base collector refreshes invalidated code in the hook and latest worlds.
 let roots = WasmImageCollect.resolve_roots(ARGS[2])
     batch = WasmImageCollect.parse_count(ARGS[3])
