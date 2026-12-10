@@ -1,5 +1,6 @@
 ; A PHI defined before the setjmp is stored after the PHIs of its block; a PHI user
-; after the setjmp loads at the end of its incoming block, once per block.
+; after the setjmp loads at the end of its incoming block, once per block, and takes
+; a copy of the load there.
 target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 target triple = "wasm64-unknown-wasip1"
 
@@ -14,9 +15,10 @@ declare i64 @g(i64)
 ; CHECK: catch:
 ; CHECK-NEXT: %x = call i64 @g(i64 0)
 ; CHECK-NEXT: %p.reload = load i64, ptr %p.setjmp
+; CHECK-NEXT: %p.fr = freeze i64 %p.reload
 ; CHECK-NEXT: switch i64 %x, label %done [
 ; CHECK: done:
-; CHECK-NEXT: %r = phi i64 [ %y, %try ], [ %p.reload, %catch ], [ %p.reload, %catch ]
+; CHECK-NEXT: %r = phi i64 [ %y.fr, %try ], [ %p.fr, %catch ], [ %p.fr, %catch ]
 define i64 @phi(i64 %a, i1 %c) {
 top:
   %eh = alloca [40 x i64], align 16
