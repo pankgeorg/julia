@@ -284,6 +284,22 @@ void handlers()
     for (int k = 0; k <= 3; ++k)
         expect(call("rt_assign_catch", k), want_assigned[k]);
     printf("values assigned in a try across a collection: as native in all three tiers\n");
+    // What a catch reads from before its try (guest-jit-worlds/image.jl): the native results.
+    const char *const pre[] = {"pre_catch", "pre_catch_obj", "pre_loop"};
+    const intptr_t want_pre[][4] = {{52, 82, 80, 115}, {115, 272, 269, 346}, {1785, 2098, 2824, 658}};
+    for (int f = 0; f < 3; ++f) {
+        std::string rt = std::string("rt_") + pre[f], img = std::string("img_") + pre[f];
+        for (int k = 0; k <= 3; ++k) {
+            expect(call(rt.c_str(), k), want_pre[f][k]);
+            expect(call(img.c_str(), k), want_pre[f][k]);
+        }
+        compile(rt.c_str());
+        require_code(rt.c_str(), Code::Runtime);
+        require_code(img.c_str(), Code::Image);
+        for (int k = 0; k <= 3; ++k)
+            expect(call(rt.c_str(), k), want_pre[f][k]);
+    }
+    printf("values from before a try, read in its catch: as native in all three tiers\n");
     expect_true("length(current_exceptions()) == 0");
 }
 
