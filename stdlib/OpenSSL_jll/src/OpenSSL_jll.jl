@@ -53,7 +53,7 @@ function eager_mode()
     dlopen(libcrypto)
     dlopen(libssl)
 end
-is_available() = Sys.KERNEL !== :WASI
+is_available() = true
 
 # JLLWrappers path compatibility accessors
 get_libcrypto_path() = libcrypto_path
