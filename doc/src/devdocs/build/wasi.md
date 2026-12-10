@@ -248,6 +248,20 @@ The image compiles the Julia frontend's entry points listed in
 world the image runs it in. The guest needs about 4.3 GB of linear memory at
 wasm64.
 
+`julia-wasm-image` builds stage 5 on the Base image in the same IR-only
+producer. It uses Python 3.11 or later to check the staged library projects
+and verifies that the target dSFMT symbol used by Random is a linker root.
+The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
+for a smaller image with Test and Random. Both lists are in
+`contrib/wasm-image/`; their packages are loaded in dependency order from
+the target's staged standard-library directory.
+
+The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
+producer build. The goal links it into `stage5/command/julia.wasm` with
+`JULIACODEGEN=none`. Use `check-wasm-image` to boot that command, check
+library residency, run Test and Random, and audit the compiled Compiler
+and frontend code.
+
 From a WASI build directory, `make -j4 wasm-image-inputs` prepares an
 IR-only producer under `wasm-bootstrap/<arch>/<mode>/producer`. It also
 builds the native `julia-image` in the sibling `host` directory if
