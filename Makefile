@@ -176,6 +176,15 @@ julia-wasm-build: wasm-image-producer-goals
 julia-wasm: julia-$(JULIA_BUILD_MODE)
 endif
 ifeq ($(wasi_image_stages),1)
+# A library stage built with extra sources or roots is a variant in its own directory, which
+# the command does not link.
+ifneq ($(strip $(WASI_IMAGE_STDLIB_SOURCE) $(WASI_IMAGE_STDLIB_ROOTS)),)
+ifneq ($(if $(MAKECMDGOALS),$(filter default all release debug julia-release julia-debug julia-wasm install \
+		wasm-image-command,$(MAKECMDGOALS)),default),)
+$(error WASI_IMAGE_STDLIB_SOURCE and WASI_IMAGE_STDLIB_ROOTS select a variant of the library stage, \
+	which the command does not link. Unset them, or build the variant with make julia-wasm-image)
+endif
+endif
 # The managed producer of the mode builds the image (cli/wasm-image-inputs.mk). The command's
 # Base sources and standard libraries are staged with it, as installation copies them.
 julia-debug julia-release: julia-%: julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)

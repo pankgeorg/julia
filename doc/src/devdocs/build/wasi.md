@@ -168,20 +168,25 @@ make -j4 -C "$build" PYTHON="$python" install prefix="$prefix"
 ```
 
 From an empty build directory, with a prebuilt target LLVM and emitter,
-`make -j4` took @COLD@ on a 4-core AArch64 Linux host, most of it in the
+`make -j4` took 2 hours 43 minutes on a 4-core AArch64 Linux host, most of it in the
 compiler stage's guest and the native emission of the Base and library
 stages. A second `make` with nothing changed does not run a guest, emitter
-or link and took @NOOP@. The image holds the 16 libraries listed in
+or link and took 20 seconds. A new commit changes Base's version
+information, so the next `make` runs the Base and library stages again,
+about an hour, as a native build rebuilds its system image. The image holds the 16 libraries listed in
 `contrib/wasm-image/stdlib-full.txt`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
 for the 12 in `stdlib-minimum.txt`. Other `WASI_IMAGE_*` settings
-also reach the producer's stages.
+also reach the producer's stages. `WASI_IMAGE_STDLIB_SOURCE` and
+`WASI_IMAGE_STDLIB_ROOTS` build a variant of the library stage in
+`stage5-variant`. They apply to `julia-wasm-image` only. `make` and `install`
+reject them, since the command links stage 5.
 
 The stage goals stop earlier. From the same build directory,
 `julia-wasm-build`, `julia-wasm-seed`, `julia-wasm-lowered`,
 `julia-wasm-kernel`, `julia-wasm-compiler`, `julia-wasm-base` and
 `julia-wasm-image` build the producer module and stages 0 to 5 in the
-producer, and the `check-wasm-*` goals boot them. The seed takes a few
-minutes and is the quickest image to boot.
+producer, and the `check-wasm-*` goals boot them. The seed is ready about
+seven minutes after a clean start and is the quickest image to boot.
 
 `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` replaces the stages with an
 image you already have. Pass one of them as a Make variable to `make` and
