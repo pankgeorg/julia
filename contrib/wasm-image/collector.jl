@@ -77,6 +77,17 @@ function method_visible(m::Method, world::UInt)
     return match isa Core.MethodMatch && match.method === m
 end
 
+# The worlds, as (first, last), in which `m` is the method its signature selects, given that it is
+# in `world`: from the world `m` was defined in to the one before it was replaced or deleted.
+function method_worlds(m::Method, world::UInt)
+    mt = isdefined(m, :external_mt) ? m.external_mt : nothing
+    lo = Base.RefValue{UInt}(typemin(UInt)); hi = Base.RefValue{UInt}(typemax(UInt))
+    match = ccall(:jl_gf_invoke_lookup_worlds, Any, (Any, Any, UInt, Ptr{Csize_t}, Ptr{Csize_t}),
+                  m.sig, mt === nothing ? nothing : mt, world, lo, hi)
+    match isa Core.MethodMatch && match.method === m || return nothing
+    return (max(lo[], m.primary_world), hi[])
+end
+
 function foreach_specialization(f, m::Method)
     specs = m.specializations
     if specs isa Core.SimpleVector
@@ -213,25 +224,27 @@ function infer(roots, worlds::Vector{UInt}, batch::Int, run_world::UInt=UInt(0))
     return pairs, cis
 end
 
-# The boxed entry of `m`, as (CodeInstance, lowered source), or nothing.
-function boxed_entry(m::Method)
+# The boxed entry of `m`, as (CodeInstance, lowered source), or nothing. It is valid from world
+# `min_world` on.
+function boxed_entry(m::Method, min_world::UInt=UInt(1))
     has_lowered_source(m) || return nothing
     mi = ccall(:jl_get_unspecialized, Any, (Any,), m)
     mi === nothing && return nothing
     src = ccall(:jl_uncompress_ir, Any, (Any, Ptr{Cvoid}, Any), m, C_NULL, m.source)::Core.CodeInfo
     ci = ccall(:jl_get_method_uninferred, Any, (Any, Any, Csize_t, Csize_t, Any, Any),
-               mi, Any, 1, typemax(UInt), src.debuginfo, Core.svec())::Core.CodeInstance
+               mi, Any, min_world, typemax(UInt), src.debuginfo, Core.svec())::Core.CodeInstance
     return (ci, src)
 end
 
 # Append the boxed entry of every method outside Main that is visible in the latest world and
-# has none in `have`.
+# has none in `have`. The entry of a method defined after the image's compiler world is valid
+# from the method's own world on, so that it covers no world in which the method is absent.
 function boxed!(codeinfos, cis, have::IdSet{Any})
     n = 0
     world = ccall(:jl_get_world_counter, UInt, ())
     foreach_method() do m
         method_visible(m, world) || return
-        entry = boxed_entry(m)
+        entry = boxed_entry(m, method_visible(m, IMAGE_COMPILER_WORLD[]) ? UInt(1) : m.primary_world)
         entry === nothing && return
         (ci, src) = entry
         ci in have && return
