@@ -40,7 +40,7 @@ wasi_emulated_flags := $(addprefix -l,$(wasi_emulated))
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
 wasi_printscan := $(wasi_sdk_dir)libc-printscan-long-double.a
 
-wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd target_parsing
+wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT z zstd picosat target_parsing
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
 wasi_libraries := julia libc $(wasi_c_packages)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
@@ -179,6 +179,7 @@ wasi_headers_pcre2-8 := pcre2.h
 wasi_headers_dSFMT := dSFMT.h
 wasi_headers_z := zlib.h
 wasi_headers_zstd := zstd.h zdict.h zstd_errors.h
+wasi_headers_picosat := stdio.h picosat.h
 wasi_flags_utf8proc := -DUTF8PROC_STATIC
 wasi_flags_pcre2-8 := -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
 wasi_flags_dSFMT := -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB
