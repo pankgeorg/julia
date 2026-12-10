@@ -4681,6 +4681,24 @@ void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_c
 // Where a run-time compiler is linked (wasm-jit-tier.cpp): whether a method whose compile
 // setting is `option` starts in the interpreter.
 extern int jl_wasm_tier_interprets_first(int option) __attribute__((weak));
+JL_DLLIMPORT uint32_t jl_get_LLVM_VERSION(void);
+#endif
+
+#ifdef _OS_WASI_
+// Whether this command has no code generator. A command linked without libjulia-codegen
+// (JULIACODEGEN=none at link time) gets its weak fallbacks (codegen-stubs.c), whose LLVM
+// version is 0, even when this runtime was compiled for a build that has one.
+static int jl_wasi_without_codegen(void) JL_NOTSAFEPOINT
+{
+#ifdef JL_NO_CODEGEN
+    return 1;
+#else
+    static int without = -1;
+    if (without < 0)
+        without = jl_get_LLVM_VERSION() == 0;
+    return without;
+#endif
+}
 #endif
 
 JL_DLLEXPORT jl_method_instance_t *jl_normalize_to_compilable_mi(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
@@ -4868,16 +4886,19 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (mod_setting == JL_OPTIONS_COMPILE_OFF ||
             mod_setting == JL_OPTIONS_COMPILE_MIN)
             compile_option = mod_setting;
-#if defined(_OS_WASI_) && defined(JL_NO_CODEGEN)
-        // Calls can reuse image code or interpret the body without inferring an ABI.
-        if (F && compile_option != JL_OPTIONS_COMPILE_OFF &&
-            def->source != jl_nothing && (def->source || def->generator))
-            compile_option = JL_OPTIONS_COMPILE_MIN;
-#elif defined(_OS_WASI_)
+#if defined(_OS_WASI_)
+        if (jl_wasi_without_codegen()) {
+            // Calls can reuse image code or interpret the body without inferring an ABI.
+            if (F && compile_option != JL_OPTIONS_COMPILE_OFF &&
+                def->source != jl_nothing && (def->source || def->generator))
+                compile_option = JL_OPTIONS_COMPILE_MIN;
+        }
+#ifndef JL_NO_CODEGEN
         // a run-time compiler that tiers (wasm-jit-tier.cpp) runs an interpretable method
         // in the interpreter first, which counts its entries
-        if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(compile_option))
+        else if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(compile_option))
             compile_option = JL_OPTIONS_COMPILE_MIN;
+#endif
 #endif
     }
 
@@ -5359,9 +5380,9 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
         jl_push_newly_inferred((jl_value_t*)mi);
     }
     else {
-#if defined(_OS_WASI_) && defined(JL_NO_CODEGEN)
+#if defined(_OS_WASI_)
         // An interpreter entry installed by a call does not answer a precompile request.
-        if (jl_is_method(mi->def.method) && !jl_method_is_macro(mi->def.method) &&
+        if (jl_wasi_without_codegen() && jl_is_method(mi->def.method) && !jl_method_is_macro(mi->def.method) &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN) {
             int mod_setting = jl_get_module_compile(mi->def.method->module);
