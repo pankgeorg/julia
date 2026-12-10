@@ -12,7 +12,6 @@ INDEPENDENT_STDLIBS := \
 	MPFR_jll OpenLibm_jll OpenSSL_jll PCRE2_jll p7zip_jll Zlib_jll Zstd_jll libpicosat_jll
 
 ifeq ($(OS),WASI)
-STDLIBS_WITHIN_SYSIMG := $(filter-out OpenBLAS_jll libblastrampoline_jll,$(STDLIBS_WITHIN_SYSIMG))
 INDEPENDENT_STDLIBS := $(filter-out SuiteSparse_jll SuiteSparse SparseArrays,$(INDEPENDENT_STDLIBS))
 endif
 

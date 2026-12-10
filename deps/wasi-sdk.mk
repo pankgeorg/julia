@@ -174,4 +174,6 @@ $(UTF8PROC_BUILDDIR)/build-compiled \
 $(BUILDDIR)/$(ZLIB_SRC_DIR)/build-configured \
 $(BUILDDIR)/$(ZSTD_SRC_DIR)/build-configured \
 $(CPUFEATURES_BUILDDIR)/build-compiled \
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-compiled \
+$(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/build-compiled \
 $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured: $(WASI_SDK_STAMP)

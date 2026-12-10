@@ -214,20 +214,14 @@ ifeq ($(OS),WASI)
 # A static WebAssembly module: no shared libraries to patch or locate, no compiler
 # support libraries but the sysroot's. WASI preview 1 gives C
 # no sockets or child processes (libuv reaches them through its host interface), so
-# the network and archive libraries are left out; BLAS and LAPACK
-# come from elsewhere.
-DEP_LIBS := $(filter-out blastrampoline openblas lapack objconv csl lld lmdb \
+# the network and archive libraries are left out. SuiteSparse is not built.
+DEP_LIBS := $(filter-out objconv csl lld lmdb \
 	libsuitesparse libssh2 nghttp2 p7zip libwhich patchelf, \
 	$(DEP_LIBS))
 ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 else ifneq ($(strip $(WASI_LLVM_PREFIX)),)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
-endif
-ifeq ($(WASI_BLAS_PROVIDER),openblas)
-DEP_LIBS += openblas blastrampoline
-else
-DEP_LIBS += pureblas
 endif
 ifeq ($(USE_SYSTEM_WASI_SDK),0)
 DEP_LIBS += wasi-sdk
@@ -243,8 +237,7 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
 	terminfo cpufeatures
 ifeq ($(OS),WASI)
-DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) \
-	$(if $(filter openblas,$(WASI_BLAS_PROVIDER)),openblas blastrampoline,pureblas)
+DEP_LIBS_STAGED_ALL := $(filter-out lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL))
 endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
 ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
@@ -318,10 +311,7 @@ include $(SRCDIR)/openlibm.mk
 include $(SRCDIR)/dsfmt.mk
 include $(SRCDIR)/objconv.mk
 ifeq ($(OS),WASI)
-include $(SRCDIR)/pureblas.mk
-ifeq ($(WASI_BLAS_PROVIDER),openblas)
 include $(SRCDIR)/openblas-wasi.mk
-endif
 else
 include $(SRCDIR)/blastrampoline.mk
 include $(SRCDIR)/openblas.mk

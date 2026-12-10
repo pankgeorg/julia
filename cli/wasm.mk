@@ -41,7 +41,7 @@ wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(w
 wasi_printscan := $(wasi_sdk_dir)libc-printscan-long-double.a
 
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT curl ssl crypto z zstd picosat target_parsing git2 \
-	$(if $(filter openblas,$(WASI_BLAS_PROVIDER)),blastrampoline openblas)
+	blastrampoline openblas
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
 wasi_libraries := julia libc $(wasi_c_packages)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
