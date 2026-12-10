@@ -171,13 +171,19 @@ julia-wasm-build: julia-$(JULIA_BUILD_MODE)
 julia-wasm:
 	@echo "julia-wasm requires a build directory with JULIACODEGEN=none" >&2; exit 1
 else
-julia-wasm-build:
-	@echo "julia-wasm-build requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
+# The managed producer builds it (cli/wasm-image-inputs.mk).
+julia-wasm-build: wasm-image-producer-goals
 julia-wasm: julia-$(JULIA_BUILD_MODE)
 endif
+ifeq ($(wasi_image_stages),1)
+# The managed producer of the mode builds the image (cli/wasm-image-inputs.mk).
+julia-debug julia-release: julia-%: julia-src-%
+	+@$(MAKE) $(QUIET_MAKE) wasm-image-command JULIA_BUILD_MODE=$*
+else
 julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$* \
 		WASI_IMAGE_OBJECTS="$(abspath $(WASI_IMAGE_OBJECTS))" WASI_IMAGE_MANIFEST="$(abspath $(WASI_IMAGE_MANIFEST))"
+endif
 include $(JULIAHOME)/cli/wasm-image.mk
 include $(JULIAHOME)/cli/wasm-image-inputs.mk
 else

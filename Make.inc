@@ -598,8 +598,13 @@ wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supp
 else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
 wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
 else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
-ifneq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),LLVM_0)
-wasi_image_error := The $(if $(filter 1,$(WASM_RUNTIME_CODEGEN)),runtime-codegen,compiler-free) WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)_$(XC_HOST),none_0_wasm64-wasip1)
+# Without either, the compiler-free wasm64 command links the image the bootstrap stages build.
+wasi_image_stages := 1
+else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
+wasi_image_error := The compiler-free WASI command for $(XC_HOST) requires an image. Build one with `make julia-wasm-image`, then set WASI_IMAGE_MANIFEST to the manifest it names, or set WASI_IMAGE_OBJECTS.
+else ifeq ($(WASM_RUNTIME_CODEGEN),1)
+wasi_image_error := The runtime-codegen WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
 endif
 endif
 # Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
