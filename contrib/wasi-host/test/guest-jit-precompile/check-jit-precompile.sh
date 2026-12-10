@@ -60,7 +60,7 @@ run() { # run NAME PREFIX OPTIONS...: the probe in a fresh process; output in $o
         "$here/probe.jl" "$here/../guest-jit-repl/jitstats.jl" > "$out/$name.log" 2>&1 || status=$?
     end=$(date +%s.%N)
     printf '%s wall_s=%.3f status=%d\n' "$name" "$(echo "$end - $start" | bc)" "$status"
-    grep -E '^(LOAD|BEFORE|CALL|STATS|TAG|probe:)' "$out/$name.log" | sed 's/^/  /' || true
+    grep -E '^(LOAD|BEFORE|CALL|TOTAL|STATS|TAG|SELFTEST|probe:)' "$out/$name.log" | sed 's/^/  /' || true
     [[ $status == 0 ]] || { echo "  $name: FAIL (status $status, $out/$name.log)"; fail=1; }
 }
 expect() { # expect NAME PATTERN: NAME's log has a line matching PATTERN
@@ -69,39 +69,61 @@ expect() { # expect NAME PATTERN: NAME's log has a line matching PATTERN
 reject() { # reject NAME PATTERN: NAME's log has no line matching PATTERN
     if grep -Eq "$2" "$out/$1.log"; then echo "  $1: FAIL (a line matches '$2')"; fail=1; else echo "  $1: pass (no '$2')"; fi
 }
-cached='cache=.*/compiled/'
-nocache='cache=none'
+origins() { # origins NAME LEAF MID WEAK EXT: c when the module came from its cache file, s from source
+    local name=$1 m
+    shift
+    for m in PCLeaf PCMid PCWeak PCMidWeakExt; do
+        if [[ $1 == c ]]; then expect "$name" "^ORIGIN $m cache=.*/compiled/"; else expect "$name" "^ORIGIN $m cache=none$"; fi
+        shift
+    done
+}
 no_ji=(--pkgimages=no)
+before='^TOTAL 333833506$'   # sumsq(1000) + tuplesum((1, 2, 3)) with BIAS = 0
+after='^TOTAL 333834506$'    # and with BIAS = 1: one more per term
+compiled='how_sumsq_first=compiled'  # sumsq has a loop, so its first call compiles it
 
 run source "$compiler" --compiled-modules=no
-expect source "ORIGIN PCMid $nocache"
-[[ -n $lean ]] && { run source-lean "$lean" --compiled-modules=no; expect source-lean "ORIGIN PCMid $nocache"; }
+origins source s s s s
+expect source "$before"
+expect source "$compiled"
+expect source '^SELFTEST reusable: pass$'
+[[ -n $lean ]] && { run source-lean "$lean" --compiled-modules=no; origins source-lean s s s s; expect source-lean "$before"; }
 
 run precompile "$compiler" --compiled-modules=yes "${no_ji[@]}"
-for m in PCLeaf PCMid PCWeak PCMidWeakExt; do expect precompile "ORIGIN $m $cached"; done
-ls -l "$out"/depot/compiled/*/*/ > "$out/cache-files.txt"
-echo "  cache files: $(find "$out/depot/compiled" -name '*.ji' | wc -l), $(du -cb $(find "$out/depot/compiled" -name '*.ji') | tail -1 | cut -f1) bytes"
+origins precompile c c c c
+ls -l "$out"/depot/compiled/*/*/ > "$out/cache-files.txt" 2>&1 || true
+jis=$(find "$out/depot" -name '*.ji')
+echo "  cache files: $(echo -n "$jis" | grep -c .), $(du -cb $jis /dev/null | tail -1 | cut -f1) bytes"
 
 run cached "$compiler" --compiled-modules=existing "${no_ji[@]}"
-for m in PCLeaf PCMid PCWeak PCMidWeakExt; do expect cached "ORIGIN $m $cached"; done
+origins cached c c c c
 expect cached 'BEFORE sumsq=inferred total=inferred tuplesum=inferred'
+expect cached "$before"
+expect cached "$compiled"
 reject cached '^Precompiling'
 if [[ -n $lean ]]; then
     run cached-lean "$lean" --compiled-modules=existing "${no_ji[@]}"
-    for m in PCLeaf PCMid; do expect cached-lean "ORIGIN $m $cached"; done
+    origins cached-lean c c c c
+    expect cached-lean "$before"
 fi
 
-# An edit to the leaf makes its cache file and those of its dependents stale.
-sed -i 's/"leaf-1"/"leaf-2"/' "$out/pkgs/PCLeaf/src/PCLeaf.jl"
+# An edit to the leaf makes its cache file and those of its dependents stale; PCWeak does not
+# depend on it.
+sed -i 's/"leaf-1"/"leaf-2"/; s/^const BIAS = 0$/const BIAS = 1/' "$out/pkgs/PCLeaf/src/PCLeaf.jl"
+grep -q '^const BIAS = 1$' "$out/pkgs/PCLeaf/src/PCLeaf.jl" || { echo "  stale: FAIL (the edit did not apply)"; fail=1; }
 run stale "$compiler" --compiled-modules=existing "${no_ji[@]}"
+origins stale s s c s
 expect stale 'TAG leaf-2'
-expect stale "ORIGIN PCLeaf $nocache"
+expect stale "$after"
 run recompile "$compiler" --compiled-modules=yes "${no_ji[@]}"
-expect recompile 'TAG leaf-2'
-expect recompile "ORIGIN PCLeaf $cached"
+origins recompile c c c c
+expect recompile "$after"
 run recached "$compiler" --compiled-modules=existing "${no_ji[@]}"
+origins recached c c c c
 expect recached 'TAG leaf-2'
-for m in PCLeaf PCMid; do expect recached "ORIGIN $m $cached"; done
+expect recached "$after"
+expect recached "$compiled"
+reject recached '^Precompiling'
 
 [[ $fail == 0 ]] && echo "check-jit-precompile: pass" || echo "check-jit-precompile: FAIL"
 exit $fail
