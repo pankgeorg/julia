@@ -298,6 +298,11 @@ the automatic policy. They are described in `src/wasm-jit-tier.h`.
 `contrib/wasi-host/test/guest-jit-tier/check-jit-tier.sh` checks these
 policies; it takes the width and inputs as the drivers below do.
 
+The command built without codegen also defaults to `--compile=yes`. Calls
+reuse compiled image code when available and interpret other supported bodies
+without inferring them for execution. Explicit requests for inference still
+run the inference engine.
+
 The `guest-jit-link/check-jit-link.sh`,
 `guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-ffi/check-jit-ffi.sh`
 drivers under `contrib/wasi-host/test/` take the width and use
@@ -315,7 +320,8 @@ goal it links the ordinary command from that image in the runtime-codegen
 build (`WASI_JULIA_INPUTS`) and, if `WASI_JULIA_LEAN_INPUTS` names a build
 without codegen, the lean command too. It installs each beside the standard
 libraries of `WASI_JULIA_STDLIB` and runs scripts, `-e`, a package from the
-depot in `WASI_JIT_DEPOT`, and the REPL on a pseudo-terminal.
+depot in `WASI_JIT_DEPOT`, and the REPL on a pseudo-terminal. It runs the lean
+command with the default compile setting.
 
 A Julia callback called from C that throws transfers control to the Julia
 handler selected for the exception, through the C frames between them, as

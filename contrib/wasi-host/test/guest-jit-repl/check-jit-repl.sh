@@ -10,7 +10,7 @@
 #   commands   link both commands; sizes, and `-e 'println(1+1)'` on each
 #   eval       define, call, redefine and call with -e; the compiler's code ran
 #   script     script.jl under --compile=no, min, yes and all on the compiler command, and under
-#              min on the lean one
+#              the default options on the lean one
 #   package    a pure-Julia package loaded from source from a depot (package.jl), on both
 #   repl       the REPL on a pseudo-terminal (repl-pty.py), on both
 #   latency    time to first prompt and output, first and warm calls, on both
@@ -119,14 +119,15 @@ for case in "${cases[@]}"; do
         ;;
     script)
         for profile in "${profiles[@]}"; do
-            # The lean command is measured under min, as the acceptance harness runs it.
-            policies=(min)
+            policies=(default)
             [[ $profile == compiler ]] && policies=(no min yes all)
             for policy in "${policies[@]}"; do
+                compile=()
+                [[ $profile == compiler ]] && compile=(--compile="$policy")
                 log=$out/$profile-$width-script-$policy.log
-                timed "$log" julia "$profile" --compile="$policy" "$here/script.jl" "$profile" "$policy" || fail=1
+                timed "$log" julia "$profile" "${compile[@]}" "$here/script.jl" "$profile" "$policy" || fail=1
                 grep -E '^(FAIL|STATS|TIMING)' "$log" || true
-                expect "$profile script --compile=$policy" '^script: pass$' "$log"
+                expect "$profile script ($policy)" '^script: pass$' "$log"
             done
         done
         ;;
@@ -149,10 +150,10 @@ uuid = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 EOF
         for profile in "${profiles[@]}"; do
             log=$out/$profile-$width-package.log
-            policy=yes
-            [[ $profile == lean ]] && policy=min
+            compile=()
+            [[ $profile == compiler ]] && compile=(--compile=yes)
             JULIA_DEPOT_PATH="$out/depot:$(realpath "$WASI_JIT_DEPOT")" timed "$log" julia "$profile" \
-                --compile=$policy --compiled-modules=no --project="$env" "$here/package.jl" "$profile" || fail=1
+                "${compile[@]}" --compiled-modules=no --project="$env" "$here/package.jl" "$profile" || fail=1
             grep -E '^(FAIL|STATS|TIMING|CENSUS)' "$log" || true
             expect "$profile package" '^package: pass$' "$log"
         done
