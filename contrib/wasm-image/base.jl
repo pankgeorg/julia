@@ -163,6 +163,11 @@ function collect_base(c::Collector, worlds)
     Core.println("collect: base: ", ninvalidated, " specializations invalidated since the input compiler world, ",
                  front, " frontend specializations, ", length(c.methods), " frontend roots; worlds ",
                  hook, " and ", latest)
+    if isdefined(WasmImageCollect, :held_specializations)
+        held = held_specializations(targets)
+        append!(roots, held)
+        Core.println("collect: base: ", length(held), " held specializations")
+    end
     set_compiler_world(INPUT_COMPILER_WORLD)
     pairs, inferred = infer(roots, targets, c.batch, INPUT_COMPILER_WORLD)
     set_compiler_world(latest)
