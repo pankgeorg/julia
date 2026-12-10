@@ -35,6 +35,22 @@ function rt_catch_rt(k::Int)
     end
 end
 
+function rt_assign_catch(k::Int)
+    s = 1
+    t = Base.RefValue{Int}(-1)
+    try
+        s = xs_raise(1, k) + 10
+        t = Base.RefValue{Int}(s * 3)
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1)
+        s = xs_raise(2, k) + 100
+        t = Base.RefValue{Int}(s * 3)
+        xs_raise(3, k)
+        return s * 1000000 + t[] * 10
+    catch
+        return s * 1000000 + t[] * 10 + 1
+    end
+end
+
 # The task's frame chain head, handler chain and exception stack depth, as seen by an
 # interpreted frame: equal across calls made from the same place unless the linear stack,
 # the frame chain, the handlers or the exception stack leak.
