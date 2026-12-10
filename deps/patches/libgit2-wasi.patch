@@ -1,4 +1,4 @@
-WASI preview 1 has no user database, process groups or child processes, its sockets never block, and llhttp's wasm host callbacks are for its own JavaScript build: build without them and wait in poll.
+WASI preview 1 has no user database, file owners, process groups or child processes, its sockets never block, and llhttp's wasm host callbacks are for its own JavaScript build: take users and owners from libuv's WASI port, build without the rest and wait in poll.
 
 diff --git a/deps/llhttp/api.c b/deps/llhttp/api.c
 index eddb478..bb0c032 100644
@@ -126,19 +126,51 @@ index 062e0c6..3a88017 100644
  endif()
  
  #
+diff --git a/src/util/fs_path.c b/src/util/fs_path.c
+index 5b00b1b..f5a040b 100644
+--- a/src/util/fs_path.c
++++ b/src/util/fs_path.c
+@@ -2015,6 +2015,22 @@ int git_fs_path_owner_is(
+ 		return -1;
+ 	}
+ 
++#ifdef __wasi__
++	/* Preview 1's stat has no owner; libuv's has the host's. */
++	{
++		uv_fs_t req;
++		int r = uv_fs_lstat(NULL, &req, path, NULL);
++
++		if (r == 0)
++			st.st_uid = (uid_t)req.statbuf.st_uid;
++		uv_fs_req_cleanup(&req);
++		if (r != 0) {
++			git_error_set(GIT_ERROR_OS, "could not stat '%s': %s", path, uv_strerror(r));
++			return -1;
++		}
++	}
++#endif
++
+ 	if ((owner_type & GIT_FS_PATH_OWNER_CURRENT_USER) != 0 &&
+ 	    st.st_uid == euid) {
+ 		*out = true;
 diff --git a/src/util/posix.h b/src/util/posix.h
-index 7470745..a025b1f 100644
+index 7470745..6efe30b 100644
 --- a/src/util/posix.h
 +++ b/src/util/posix.h
-@@ -13,6 +13,13 @@
+@@ -13,6 +13,18 @@
  #include <fcntl.h>
  #include <time.h>
  
 +#if defined(__wasi__)
-+/* WASI has no users: stat reports owner 0 for every file, and the process is that owner. */
-+# define getuid() ((uid_t)0)
-+# define geteuid() ((uid_t)0)
-+# define getgid() ((gid_t)0)
++/*
++ * WASI has no users. libuv's WASI port reports the user running the host,
++ * and that user's files, as UV_WASI_SYNTHETIC_ID; other owners keep their
++ * own ids (see git_fs_path_owner_is).
++ */
++# include <uv.h>
++# define getuid() ((uid_t)UV_WASI_SYNTHETIC_ID)
++# define geteuid() ((uid_t)UV_WASI_SYNTHETIC_ID)
++# define getgid() ((gid_t)UV_WASI_SYNTHETIC_ID)
 +#endif
 +
  /* stat: file mode type testing macros */

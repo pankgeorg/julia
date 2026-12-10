@@ -57,12 +57,12 @@ LIBGIT2_SRC_PATH := $(SRCCACHE)/$(LIBGIT2_SRC_DIR)
 
 ifeq ($(OS),WASI)
 # A static archive for one thread, without SSH: WASI preview 1 has no child processes.
-# Sockets and name lookup come from libuv's WASI port, which declares them in uv/wasi-posix.
+# Sockets, name lookup, and users and file owners come from libuv's WASI port.
 LIBGIT2_OPTS := $(CMAKE_COMMON) -DCMAKE_BUILD_TYPE=Release -DUSE_THREADS=OFF -DUSE_BUNDLED_ZLIB=OFF \
 	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=HTTPS \
 	-DREGEX_BACKEND=pcre2 -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF \
 	-DOPENSSL_USE_STATIC_LIBS=TRUE \
-	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir)/uv/wasi-posix"
+	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir) -I$(build_includedir)/uv/wasi-posix"
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libuv
 
 # The patched source is a copy of the shared extraction, made again when the patch changes.
