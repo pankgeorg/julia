@@ -1,4 +1,4 @@
-WASI preview 1 has no resolver, user database, process groups or child processes, its sockets never block, and llhttp's wasm host callbacks are for its own JavaScript build: build without them and wait in poll.
+WASI preview 1 has no user database, process groups or child processes, its sockets never block, and llhttp's wasm host callbacks are for its own JavaScript build: build without them and wait in poll.
 
 diff --git a/deps/llhttp/api.c b/deps/llhttp/api.c
 index eddb478..bb0c032 100644
@@ -14,26 +14,10 @@ index eddb478..bb0c032 100644
  extern int wasm_on_message_begin(llhttp_t * p);
  extern int wasm_on_url(llhttp_t* p, const char* at, size_t length);
 diff --git a/src/libgit2/streams/socket.c b/src/libgit2/streams/socket.c
-index d064f86..a1b3b68 100644
+index d064f86..578809d 100644
 --- a/src/libgit2/streams/socket.c
 +++ b/src/libgit2/streams/socket.c
-@@ -12,7 +12,14 @@
- #include "runtime.h"
- #include "stream.h"
- 
--#ifndef _WIN32
-+#if defined(__wasi__) && defined(__has_include)
-+# if !__has_include(<netdb.h>)
-+#  define GIT_SOCKET_STREAM_REGISTERED_ONLY
-+# endif
-+#endif
-+
-+#if defined(GIT_SOCKET_STREAM_REGISTERED_ONLY)
-+#elif !defined(_WIN32)
- # include <sys/types.h>
- # include <sys/socket.h>
- # include <sys/select.h>
-@@ -32,9 +39,23 @@
+@@ -32,6 +32,18 @@
  # endif
  #endif
  
@@ -52,12 +36,7 @@ index d064f86..a1b3b68 100644
  int git_socket_stream__connect_timeout = 0;
  int git_socket_stream__timeout = 0;
  
-+#ifndef GIT_SOCKET_STREAM_REGISTERED_ONLY
-+
- #ifdef GIT_WIN32
- static void net_set_error(const char *str)
- {
-@@ -152,7 +173,7 @@ static int connect_with_timeout(
+@@ -152,7 +164,7 @@ static int connect_with_timeout(
  	fd.events = POLLOUT;
  	fd.revents = 0;
  
@@ -66,7 +45,7 @@ index d064f86..a1b3b68 100644
  
  	if (error == 0) {
  		return GIT_TIMEOUT;
-@@ -273,13 +294,13 @@ static ssize_t socket_write(
+@@ -273,13 +285,13 @@ static ssize_t socket_write(
  
  	ret = p_send(st->s, data, len, 0);
  
@@ -83,7 +62,7 @@ index d064f86..a1b3b68 100644
  
  		if (ret == 1) {
  			ret = p_send(st->s, data, len, 0);
-@@ -309,13 +330,13 @@ static ssize_t socket_read(
+@@ -309,13 +321,13 @@ static ssize_t socket_read(
  
  	ret = p_recv(st->s, data, len, 0);
  
@@ -100,20 +79,6 @@ index d064f86..a1b3b68 100644
  
  		if (ret == 1) {
  			ret = p_recv(st->s, data, len, 0);
-@@ -390,6 +411,13 @@ static int default_socket_stream_new(
- 	return 0;
- }
- 
-+#else
-+
-+/* Without a resolver only a registered standard stream can connect. */
-+#define default_socket_stream_new NULL
-+
-+#endif
-+
- int git_socket_stream_new(
- 	git_stream **out,
- 	const char *host,
 diff --git a/src/libgit2/sysdir.c b/src/libgit2/sysdir.c
 index 7838a67..05669da 100644
 --- a/src/libgit2/sysdir.c

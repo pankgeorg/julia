@@ -57,8 +57,7 @@ LIBGIT2_SRC_PATH := $(SRCCACHE)/$(LIBGIT2_SRC_DIR)
 
 ifeq ($(OS),WASI)
 # A static archive for one thread, without SSH: WASI preview 1 has no child processes.
-# Sockets and name lookup come from libuv's WASI port when it installs the POSIX
-# declarations in uv/wasi-posix; without them only a registered stream can connect.
+# Sockets and name lookup come from libuv's WASI port, which declares them in uv/wasi-posix.
 LIBGIT2_OPTS := $(CMAKE_COMMON) -DCMAKE_BUILD_TYPE=Release -DUSE_THREADS=OFF -DUSE_BUNDLED_ZLIB=OFF \
 	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=HTTPS \
 	-DREGEX_BACKEND=pcre2 -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF \
