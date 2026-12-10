@@ -185,6 +185,14 @@ $(error WASI_IMAGE_STDLIB_SOURCE and WASI_IMAGE_STDLIB_ROOTS select a variant of
 	which the command does not link. Unset them, or build the variant with make julia-wasm-image)
 endif
 endif
+# The image finds Base, the standard libraries and the startup file at the default places
+# relative to bin, which an installation must keep.
+ifneq ($(filter install,$(MAKECMDGOALS)),)
+ifneq ($(call normalize_path,$(datarootdir_rel)) $(call normalize_path,$(sysconfdir_rel)),../share ../etc)
+$(error The image built here needs datarootdir and sysconfdir at ../share and ../etc relative to \
+	bindir. Set prefix (and DESTDIR) only, or install an image from WASI_IMAGE_MANIFEST)
+endif
+endif
 # The managed producer of the mode builds the image (cli/wasm-image-inputs.mk). The command's
 # Base sources and standard libraries are staged with it, as installation copies them.
 julia-debug julia-release: julia-%: julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
