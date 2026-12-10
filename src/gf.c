@@ -4871,7 +4871,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
 #if defined(_OS_WASI_) && defined(JL_NO_CODEGEN)
         // Calls can reuse image code or interpret the body without inferring an ABI.
         if (F && compile_option != JL_OPTIONS_COMPILE_OFF &&
-            ((def->source && def->source != jl_nothing) || def->generator))
+            def->source != jl_nothing && (def->source || def->generator))
             compile_option = JL_OPTIONS_COMPILE_MIN;
 #elif defined(_OS_WASI_)
         // a run-time compiler that tiers (wasm-jit-tier.cpp) runs an interpretable method
