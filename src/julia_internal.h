@@ -288,6 +288,7 @@ typedef struct {
 void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
 int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
 const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
+const char *jl_linked_function_pointers(void *address) JL_NOTSAFEPOINT;
 void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
 int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
 int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
