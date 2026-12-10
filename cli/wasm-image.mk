@@ -5,7 +5,8 @@ WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size
 	$(JULIAHOME)/contrib/wasi-host/run.mjs
 
 wasi_image_stage_goals := wasm-lowered wasm-kernel wasm-compiler wasm-base wasm-image-fixture \
-	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-base check-wasm-image-fixture
+	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-base check-wasm-image-fixture \
+	wasm-image check-wasm-image
 
 ifdef wasi_output
 WASI_IMAGE_RUNNER_FLAGS ?= --reproducible-image
@@ -39,7 +40,7 @@ endef
 
 # The guest command of stage $1 in directory $2, from module $3 and optional heap $4.
 # The stage helper replaces the placeholders with the staged sources and the candidate directory.
-wasi_stage_guest = $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1 \
+wasi_stage_guest = $(WASI_RUNNER) --env=JULIA_NUM_THREADS=1$(if $(wasi_stage_$1_root_mount), $(wasi_stage_$1_root_mount)) \
 	--image-dir="@WASI_STAGE_SOURCES@::$(WASI_IMAGE_ROOT)" $(wasi_stage_$1_mounts) \
 	--image-dir="@WASI_STAGE_OUTPUT@::$(WASI_IMAGE_ROOT)/output" $(wasi_stage_$1_runner_flags) \
 	$(if $4,--image-dir="$(dir $4)::$(WASI_IMAGE_ROOT)/input") \
@@ -269,6 +270,11 @@ wasm-compiler-graph: $(call wasi_stage_module,3)
 wasm-base-graph: $(call wasi_stage_module,4)
 wasm-image-fixture-graph: $(wasi_fixture_dir)/julia.wasm
 
+ifneq (,$(filter wasm-image check-wasm-image wasm-image-graph check-wasm-image-graph \
+		wasm-image-preflight-graph wasm-image-emit-graph,$(MAKECMDGOALS)))
+include $(SRCDIR)/wasm-image-stdlib.mk
+endif
+
 # One locked submake builds every requested stage goal.
 .PHONY: $(wasi_image_stage_goals) wasm-image-stages
 $(wasi_image_stage_goals): wasm-image-stages
@@ -290,7 +296,7 @@ endif
 $(wasi_stage_top): julia-wasm-image-stages
 # Base reads Make's generated Base files and the frontend packages; its check finds the staged
 # standard libraries.
-ifneq (,$(filter julia-wasm-base check-wasm-base,$(MAKECMDGOALS)))
+ifneq (,$(filter julia-wasm-base check-wasm-base julia-wasm-image check-wasm-image,$(MAKECMDGOALS)))
 julia-wasm-image-stages: julia-base $(TOP_LEVEL_PKG_LINK_TARGETS) julia-stdlib
 endif
 # Each request takes the build directory's lock, so seed goals requested alongside run first.
