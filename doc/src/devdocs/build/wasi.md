@@ -641,10 +641,10 @@ browser_work=/path/to/browser-checks
 `contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
 browser fixture. It uses Bash, GNU `tar` and `pgrep`, Node for the local
 server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
-`NODE`, `WORK`, `INSTALL`, `BUNDLE`, `SMALL32`, `SMALL64`, `W3_32`, `W3_64` and
-`LOOP64` as described at the start of the script, even for one case. `SMALL32`
-to `W3_64` hold the image, overflow, and interrupt fixture modules. The runtime
-build above does not produce those fixture modules or the full installation
-that `INSTALL` names, whose command the overflow cases run. `LOOP64` holds the module that
+`NODE` and `WORK`. The standard suite uses `INSTALL` for the installed Julia
+command and standard libraries, `FIXTURES64` for the output of the
+`build-fixtures.sh` command above, and `LOOP64` for the module that
 `contrib/wasi-host/test/loop-poll/check.sh` links from the seed of an IR-only
-build at wasm64.
+build at wasm64. A single case uses only its own inputs. The
+`WEB_EXTENDED=1` run also takes the wasm32 output of `build-fixtures.sh` as
+`FIXTURES32`.

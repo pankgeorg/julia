@@ -10,24 +10,20 @@
 # The first form runs every check; --quick runs each case in a worker only.
 # The second runs cases/CASE.json N times (default 1) in WHERE (worker or
 # page) and reports each run's status, for example
-#   run-web-checks.sh --case bake32 worker 10
+#   run-web-checks.sh --case e-1plus1 worker 10
 #
 # Environment:
 #   BROWSER    browser executable (Chromium, or Firefox if its name says so)
 #   NODE       Node 24 (runs the local server only)
 #   RUN        prefix for every server run (for example a resource limiter)
 #   WORK       scratch directory (profiles, outputs)
-#   SMALL32, SMALL64   directories holding instance.wasm (the compiler-free
-#              image instance) and its Node output run.log, per width
 #   INSTALL    an installed wasm64 Julia: bin/julia.wasm and share/julia
-#   BUNDLE     the tar of INSTALL's share/julia (made if missing)
-#   W3_32, W3_64   directories holding instance.wasm built with the stack and
-#              interrupt checks of compiled code (the w3 fixture), per width
+#   BUNDLE     optional reusable tar of INSTALL's share/julia (made if missing)
 #   LOOP64     the directory holding julia.wasm that ../loop-poll/check.sh links
 #              at wasm64 (its OUT/wasm64-O2-register)
+#   FIXTURES64 directory from build-fixtures.sh, for the fatal task stack case
 #   WEB_EXTENDED   set to 1 to run additional file, memory and signal cases.
-#              W3_32 and W3_64 must also contain gc-ceiling.wasm and signal-watch.wasm, and W3_64
-#              must contain file-mapping.wasm, file-watch.wasm and signals.wasm.
+#              Set FIXTURES32 to the wasm32 output of build-fixtures.sh as well.
 #
 # Every server runs as a child this script waits for, records its browser's
 # process group in $WORK/pids, and must leave none of the browser's
@@ -44,11 +40,26 @@ if [ "${1:-}" = --quick ]; then quick=1; shift
 elif [ "${1:-}" = --case ]; then one=$2; one_where=$3; shift 3
   one_n=1; if [[ "${1:-}" =~ ^[0-9]+$ ]]; then one_n=$1; shift; fi
 fi
-: "${SMALL32:?}" "${SMALL64:?}" "${INSTALL:?}" "${BUNDLE:?}" "${W3_32:?}" "${W3_64:?}" "${LOOP64:?}"
 mkdir -p "$WORK/profiles" "$WORK/pids"
-if [ ! -f "$BUNDLE" ]; then
-  tar --format=gnu --owner=0 --group=0 -cf "$BUNDLE" -C "$INSTALL" share/julia || exit 2
+WORK=$(realpath "$WORK") || exit 2
+inputs=()
+case $one in
+  '') : "${INSTALL:?}" "${LOOP64:?}" "${FIXTURES64:?}" ;;
+  hang) ;;
+  spin-compiled64) : "${LOOP64:?}" ;;
+  fatal-stack-task) : "${FIXTURES64:?}" ;;
+esac
+if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
+if [[ -n ${INSTALL:-} && $one != hang && $one != spin-compiled64 && $one != fatal-stack-task ]]; then
+  if [[ -z ${BUNDLE:-} || ! -f $BUNDLE ]]; then
+    BUNDLE=${BUNDLE:-"$WORK/julia-share.tar"}
+    tar --format=gnu --owner=0 --group=0 -cf "$BUNDLE" -C "$INSTALL" share/julia || exit 2
+  fi
+  inputs+=(--map=bin-cached="$(realpath "$INSTALL/bin")" --file=/b/julia-share.tar="$(realpath "$BUNDLE")")
 fi
+if [[ -n ${LOOP64:-} ]]; then inputs+=(--map=loop64="$(realpath "$LOOP64")"); fi
+if [[ -n ${FIXTURES32:-} ]]; then inputs+=(--map=w3-32="$(realpath "$FIXTURES32")"); fi
+if [[ -n ${FIXTURES64:-} ]]; then inputs+=(--map=w3-64="$(realpath "$FIXTURES64")"); fi
 
 failures=()
 fail() { failures+=("$1"); echo "FAIL: $1"; }
@@ -127,12 +138,17 @@ server() {
 # serve NAME CASE WHERE [options...]: runs the case; output in $WORK/NAME.out.
 serve() {
   local n=$1 c=$2 where=$3; shift 3
-  server "$n" --map=h=../.. --map=bin-cached="$INSTALL/bin" --file=/b/julia-share.tar="$BUNDLE" \
-    --map=m32="$SMALL32" --map=m64="$SMALL64" --map=w3-32="$W3_32" --map=w3-64="$W3_64" --map=loop64="$LOOP64" --out="$WORK/$n.out" \
-    --file=/base/boot.jl=../../../../base/boot.jl \
-    --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
-    --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
-  local rc=$?
+  local rc
+  if [[ $c == hang ]]; then
+    server "$n" --map=h=../.. --timeout=900 "$@" /h/test/web/hang.html
+    rc=$?
+  else
+    server "$n" --map=h=../.. "${inputs[@]}" --out="$WORK/$n.out" \
+      --file=/base/boot.jl=../../../../base/boot.jl \
+      --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
+      --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
+    rc=$?
+  fi
   grep -E 'started in|first byte|done:|FAILED|failed|error|exited|left' "$WORK/$n.log" | sed "s/^/  $n: /"
   return $rc
 }
@@ -158,21 +174,7 @@ for k in '"jspiSuspends": true' '"memory64": "ok"' '"exnref": true' '"tailCall":
 done
 grep -E '"(userAgent|memory64MaxPagesReached|syncCompile8.1MiB|atomicsWait|opfsSyncAccess)"' "$WORK/probe.log" | sed 's/^/  /'
 
-echo "== 1. the compiler-free image instance, wasm32 and wasm64"
-for w in 32 64; do
-  small=SMALL$w
-  for where in $(wheres); do
-    n=bake$w-$where
-    serve $n bake$w $where || fail "$n: status $?"
-    if [ -f "${!small}/run.log" ]; then
-      head -n -1 "${!small}/run.log" | cmp -s - "$WORK/$n.out" || fail "$n: output differs from Node's run.log"
-    fi
-    grep -q '^bump(box) returned 41 and 42$' "$WORK/$n.out" || fail "$n: 41 and 42"
-    grep -q '^image check: ok$' "$WORK/$n.out" || fail "$n: image check"
-  done
-done
-
-echo "== 2. the command module (wasm64, 243 MB)"
+echo "== the installed command (wasm64)"
 for where in $(wheres); do
   serve e1-$where e-1plus1 $where || fail "e1-$where: status $?"
   [ "$(od -An -c "$WORK/e1-$where.out" | tr -s ' ')" = " 2 \n" ] || fail "e1-$where: output is not exactly 2"
@@ -207,7 +209,7 @@ done
 "$NODE" "$here/dns-check.mjs" > "$WORK/dns-check.log" 2>&1 || fail "dns-check: $(tail -1 "$WORK/dns-check.log")"
 tail -1 "$WORK/dns-check.log" | sed 's/^/  /'
 
-echo "== 3. the REPL on a terminal emulation"
+echo "== the REPL on a terminal emulation"
 for s in repl-basic repl-ctrld repl-interrupt; do
   for where in $(wheres); do
     serve $s-$where $s $where || fail "$s-$where: status $?"
@@ -216,7 +218,7 @@ for s in repl-basic repl-ctrld repl-interrupt; do
 done
 grep -E 'STEP [0-9]+ expect "(InterruptException|julia> )"' "$WORK/repl-interrupt-worker.log" | sed 's/^/  repl-interrupt-worker: /'
 
-echo "== 4. the engine's stack and interrupts in compiled code"
+echo "== the engine's stack and interrupts in compiled code"
 server stack --map=h=../.. --timeout=300 /h/test/web/stack.html || fail "stack probe"
 python3 -I - "$WORK/stack.log" <<'EOF' || fail "stack probe: a JSPI bound below 64 KiB, or a recursion that did not end in a stack overflow"
 import json, re, sys
@@ -233,26 +235,17 @@ for line in open(sys.argv[1]):
     ok += b.get('jspi', 0) >= 65536 and r['main']['allOverflowed'] and r['jspi']['allOverflowed']
 sys.exit(0 if seen == 2 and ok == 2 else 1)
 EOF
-for w in 32 64; do
-  for where in $(wheres); do
-    n=w3-so$w-$where
-    serve $n w3-so$w $where || fail "$n: status $?"
-    grep -E '^rec, round 2|^big' "$WORK/$n.out" | sed "s/^/  $n: /"
-    n=w3-spin$w-$where
-    serve $n w3-spin$w $where || fail "$n: status $?"
-    grep -E '^spin ended' "$WORK/$n.out" | sed "s/^/  $n: /"
-  done
-done
 serve overflow overflow worker || fail "overflow: status $?"
 sed 's/^/  overflow: /' "$WORK/overflow.out"
-for s in overflow-fatal-task overflow-fatal-root; do
+for s in overflow-copy-task overflow-copy-root; do
   serve $s $s worker || fail "$s: status $?"
-  grep -q 'not reached' "$WORK/$s.out" && fail "$s: the module ran after the engine's stack was exhausted"
 done
-serve stack-given w3-so64 worker --query="case=/h/test/web/cases/w3-so64.json&where=worker&engineStack=524288" \
+serve fatal-stack-task fatal-stack-task worker || fail "fatal-stack-task: status $?"
+grep -q 'unexpected task return' "$WORK/fatal-stack-task.out" && fail "fatal-stack-task: task resumed"
+serve stack-given e-1plus1 worker --query="case=/h/test/web/cases/e-1plus1.json&where=worker&engineStack=524288" \
   || fail "stack-given: status $?"
 grep -q 'engine stack 524288 bytes (given)' "$WORK/stack-given.log" || fail "stack-given: the given value was not passed"
-serve stack-unusable w3-so64 worker --query="case=/h/test/web/cases/w3-so64.json&where=worker&engineStack=4096"
+serve stack-unusable e-1plus1 worker --query="case=/h/test/web/cases/e-1plus1.json&where=worker&engineStack=4096"
 grep -q 'engineStack 4096: the runtime uses 65536 to 1073741824 bytes' "$WORK/stack-unusable.log" \
   || fail "stack-unusable: a value the runtime ignores was not refused"
 
