@@ -60,7 +60,7 @@ wasi_stdlib_patch_LinearAlgebra := linearalgebra-fixed-blas.patch
 wasi_stdlib_patch_Pkg := pkg-picosat-assume.patch
 endif
 
-$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(wasi_stdlib_patch_$(module)),$(SRCDIR)/patches/$(wasi_stdlib_patch_$(module))))))
+$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(and $(filter WASI,$(OS)),$(wasi_stdlib_patch_$(module))),$(SRCDIR)/patches/$(wasi_stdlib_patch_$(module))))))
 
 ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
 $(error ERROR duplicated STDLIBS in list)
