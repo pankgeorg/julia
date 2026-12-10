@@ -127,6 +127,24 @@ fib(n::Int) = n < 2 ? n : fib(n - 1) + fib(n - 2)
 # overflows the stack.
 deep(n::Int64) = n == 0 ? Int64(0) : deep(n - Int64(1)) * Int64(3) + n
 
+# Recursion through frames larger than the 64 KiB a task keeps below its stack
+# limit: each frame holds a tuple of 12288 Int64 (96 KiB), indexed by a value
+# known only at run time so that it stays in the frame.
+mutable struct Depth
+    n::Int64
+end
+let tup = Expr(:call, :tuple)
+    for _ in 1:12288
+        push!(tup.args, :n)
+    end
+    Core.eval(LoopPoll, :(function big(d::Depth, n::Int64)
+        t = $tup
+        k = d.n + Int64(1)
+        d.n = k
+        return big(d, getfield(t, Int(k % Int64(12288)) + 1))
+    end))
+end
+
 # A loop that calls a function in each iteration.
 @noinline step(h::Int64, i::Int64) = xor(h * Int64(1540483477), i)
 function callloop(n::Int64)
@@ -270,6 +288,7 @@ const roots = Any[
     Tuple{typeof(nest_bounded), Int64},
     Tuple{typeof(fib), Int},
     Tuple{typeof(deep), Int64},
+    Tuple{typeof(big), Depth, Int64},
     Tuple{typeof(callloop), Int64},
     Tuple{typeof(step), Int64, Int64},
     Tuple{typeof(fresh), Int64},

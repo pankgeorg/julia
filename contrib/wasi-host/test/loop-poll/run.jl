@@ -8,9 +8,12 @@
 # run.jl safety    interrupts where heap values must survive, where nothing may
 #                  be allocated, and where none may be delivered
 # run.jl exit      with exit_on_sigint, an interrupt in a compiled loop exits
+# run.jl stack     recursion through 96 KiB frames ends in StackOverflowError without
+#                  writing a canary 64 to 16 KiB below the stack limit, and compiled
+#                  code runs after it
 # With no-closed-form, the cases that end only once the loop is evaluated in
 # closed form are left out.
-using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep, callloop, short_calls,
+using .LoopPoll: mix, count, vsum, isum, axpy!, hsum, matvec!, nest, nest_bounded, fib, deep, big, Depth, callloop, short_calls,
     keep_loop, keep_entry, interrupt_bytes, in_gc_safe, deferred
 
 now_ns() = ccall(:jl_hrtime, UInt64, ())
@@ -182,15 +185,39 @@ function safety()
     interrupted("deferred-self", () -> deferred(Int64(1500)))
 end
 
+# The 16 KiB just below the limit are left for raising the error.
+function stack()
+    limit = unsafe_load(cglobal(:jl_wasm_stack_limit, Ptr{UInt8}))
+    limit == C_NULL && error("the running task has no stack limit")
+    lo = limit - 65536
+    n = 49152
+    for i in 0:(n - 1)
+        unsafe_store!(lo + i, 0xa5)
+    end
+    d = Depth(Int64(0))
+    err = try
+        big(d, Int64(1))
+    catch e
+        e
+    end
+    intact = 0
+    for i in 0:(n - 1)
+        unsafe_load(lo + i) == 0xa5 && (intact += 1)
+    end
+    Core.println("big (96 KiB frames): ", err isa Core.StackOverflowError ? "StackOverflowError" : typeof(err),
+                 " at depth ", d.n, "; canary 64 to 16 KiB below the stack limit: ", intact, " of ", n, " bytes intact")
+    Core.println("after big, mix(1000) = ", mix(Int64(1000)))
+end
+
 # Core.ARGS holds the whole command line in the stage-0 world and the script's
 # arguments natively
-const mode, closed_form = let modes = ("results", "cost", "interrupt", "safety", "exit"), found = nothing, closed = true
+const mode, closed_form = let modes = ("results", "cost", "interrupt", "safety", "exit", "stack"), found = nothing, closed = true
     for i in 1:length(Core.ARGS)
         isassigned(Core.ARGS, i) || continue
         Core.ARGS[i] in modes && (found = Core.ARGS[i])
         Core.ARGS[i] == "no-closed-form" && (closed = false)
     end
-    found === nothing ? error("mode: results, cost, interrupt, safety or exit") : (found, closed)
+    found === nothing ? error("mode: results, cost, interrupt, safety, exit or stack") : (found, closed)
 end
 function exit_on_interrupt()
     ccall(:jl_exit_on_sigint, Cvoid, (Cint,), 1)
@@ -198,5 +225,5 @@ function exit_on_interrupt()
 end
 
 mode == "results" ? results() : mode == "cost" ? cost() : mode == "interrupt" ? interrupt() :
-    mode == "safety" ? safety() : exit_on_interrupt()
+    mode == "safety" ? safety() : mode == "stack" ? stack() : exit_on_interrupt()
 Core.println("loop-poll ", mode, ": done")

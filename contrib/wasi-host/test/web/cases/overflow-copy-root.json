@@ -3,7 +3,7 @@
   "module": "/bin-cached/julia.wasm",
   "args": [
    "/julia/bin/julia",
-   "/home/web/overflow-fatal-root.jl"
+   "/home/web/overflow-copy-root.jl"
   ],
   "env": {
    "HOME": "/home/web",
@@ -26,8 +26,8 @@
     "text": "#!/bin/sh\n"
    },
    {
-    "path": "/home/web/overflow-fatal-root.jl",
-    "url": "/h/test/web/overflow-fatal-root.jl"
+    "path": "/home/web/overflow-copy-root.jl",
+    "url": "/h/test/web/overflow-copy-root.jl"
    }
   ]
  },
@@ -37,11 +37,11 @@
    "timeout": 600
   },
   {
-   "expect": "host: the engine's stack was exhausted \\(.*\\), which the runtime cannot recover from; exiting\n",
+   "expect": "caught StackOverflowError and recovered\\n",
    "timeout": 120
   },
   {
-   "exit": 1,
+   "exit": 0,
    "timeout": 60
   }
  ]

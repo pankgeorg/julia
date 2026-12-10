@@ -11,14 +11,15 @@ selfkill(sig) = "ccall(:uv_kill, Cint, (Cint, Cint), getpid(), $sig)"
 
 @testset "A signal the process sends itself" begin
     @test ccall(:uv_kill, Cint, (Cint, Cint), getpid(), 0) == 0
-    for sig in (Base.SIGTERM, Base.SIGKILL, 3, 10)
+    for sig in (Base.SIGTERM, Base.SIGKILL, Base.SIGQUIT)
         p = run(pipeline(`$julia -e "$(selfkill(sig)); sleep(5); exit(7)"`, stderr=devnull), wait=false)
         wait(p)
         @test p.termsignal == sig
         @test p.exitcode == 0
     end
-    # SIGPIPE is ignored, as on Unix, and SIGCHLD and SIGWINCH by default
-    code = "for s in (13, 17, 28); $(selfkill("s")) == 0 || exit(2); end; exit(3)"
+    # WASI Julia ignores SIGPIPE and SIGUSR1. SIGCHLD and SIGWINCH are ignored by default.
+    ignored = (Base.SIGPIPE, Base.SIGUSR1, Base.SIGCHLD, Base.SIGWINCH)
+    code = "for s in $ignored; $(selfkill("s")) == 0 || exit(2); end; exit(3)"
     @test run(ignorestatus(`$julia -e $code`)).exitcode == 3
     # SIGINT interrupts, before the process next waits
     code = """
