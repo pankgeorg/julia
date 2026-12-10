@@ -1785,9 +1785,6 @@ CSL_NEXT_GLIBCXX_VERSION=GLIBCXX_3\.4\.35|GLIBCXX_3\.5\.|GLIBCXX_4\.
 # advanced techniques to decide whether it should be installed from a BB source
 # or not.  See `deps/csl.mk` for more detail.
 BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT
-ifeq ($(OS),WASI)
-BB_PROJECTS := $(filter-out BLASTRAMPOLINE OPENBLAS LIBSUITESPARSE,$(BB_PROJECTS))
-endif
 
 define SET_BB_DEFAULT
 # First, check to see if BB is disabled on a global setting
@@ -2098,13 +2095,11 @@ CUSTOM_LD_LIBRARY_PATH := LD_LIBRARY_PATH="$(build_libdir)"
 endif
 
 # Some special restrictions on BB usage:
-ifneq ($(OS),WASI)
 ifeq ($(USE_SYSTEM_BLAS),1)
 # Since the names don't line up (`BLAS` vs. `OPENBLAS`), manually gate:
 USE_BINARYBUILDER_OPENBLAS := 0
 # Disable BB LIBSUITESPARSE if we're using system BLAS
 USE_BINARYBUILDER_LIBSUITESPARSE := 0
-endif
 endif
 
 ifeq ($(USE_SYSTEM_LIBM),1)
