@@ -167,6 +167,11 @@ make -j4 -C "$build" PYTHON="$python"
 make -j4 -C "$build" PYTHON="$python" install prefix="$prefix"
 ```
 
+The image reads Base, the standard libraries and the startup file at
+`../share` and `../etc` relative to `bin`, so `make install` stops with an
+error if `datarootdir`, `sysconfdir` or `bindir` places them elsewhere; set
+`prefix` and `DESTDIR` only. The installation can be moved as a whole.
+
 From an empty build directory, with a prebuilt target LLVM and emitter,
 `make -j4` took 2 hours 43 minutes on a 4-core AArch64 Linux host, most of it in the
 compiler stage's guest and the native emission of the Base and library
