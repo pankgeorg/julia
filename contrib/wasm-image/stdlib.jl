@@ -2,6 +2,8 @@
 
 Core.include(Main, joinpath(@__DIR__, "collector.jl"))
 Core.include(WasmImageCollect, joinpath(@__DIR__, "base.jl"))
+# The build sets WASI_IMAGE_HELD=1 in the guest exactly when it stages held.jl.
+get(ENV, "WASI_IMAGE_HELD", "") == "1" && Core.include(WasmImageCollect, joinpath(@__DIR__, "held.jl"))
 
 let profile = ARGS[1]
     Base.__init_build()
@@ -27,6 +29,12 @@ let profile = ARGS[1]
     Base._track_dependencies[] = false
     ccall(:jl_clear_implicit_imports, Cvoid, (Any,), Main)
     Core.println("collect: stdlib: ", length(names), " resident libraries")
+    # The build stages repl-workload.jl exactly when it stages held.jl and the profile has the REPL.
+    if isdefined(WasmImageCollect, :held_specializations) && "REPL" in names
+        started = ccall(:jl_clock_now, Float64, ())
+        Core.include(Main, joinpath(@__DIR__, "repl-workload.jl"))
+        Core.println("collect: stdlib: REPL workload ran in ", ccall(:jl_clock_now, Float64, ()) - started, " s")
+    end
 end
 
 # The Base collector refreshes invalidated code in the hook and latest worlds.

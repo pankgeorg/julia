@@ -186,7 +186,7 @@ $(eval $(call wasi_image_stage,3,$(call wasi_stage_dir,3),$(call wasi_stage_modu
 # files at build/base and the frontend packages beside Compiler, where those arguments name them.
 # The base collector then compiles the frontend roots of this width (frontend-roots-ARCH.txt).
 WASI_IMAGE_BASE_BATCH ?= 8
-# 1: stage 4 also compiles every specialization its build called that no earlier stage compiled
+# 1: stages 4 and 5 also compile every specialization their build called that no earlier stage compiled
 # (contrib/wasm-image/held.jl); 0: those keep the boxed code.
 WASI_IMAGE_HELD ?= 1
 ifeq (,$(filter 0 1,$(WASI_IMAGE_HELD)))
