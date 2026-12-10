@@ -36,6 +36,7 @@ JL_DLLEXPORT jl_wasm_tier_config_t jl_wasm_tier_config = {
     32 * 1024,  // min_stack
     16384,      // max_counters
     0,          // trace
+    0,          // image_methods
 };
 JL_DLLEXPORT jl_wasm_tier_stats_t jl_wasm_tier_stats;
 }
@@ -67,6 +68,7 @@ struct Counter {
     int8_t module_option = -1;              // the module's own setting, when it is no or min
     bool forced = false;                    // JULIA_WASM_COMPILE_ALL names the method's module
     bool required = false;                  // a body the interpreter cannot run
+    bool image = false;                     // not counted: a method the image brought
 };
 
 // Open addressing on the key's address, with at most max_counters entries. The collector
@@ -229,6 +231,7 @@ void configure()
     c.min_stack = env_number("JULIA_WASM_TIER_MIN_STACK", c.min_stack);
     c.max_counters = env_number("JULIA_WASM_TIER_MAX_COUNTERS", c.max_counters);
     c.trace = env_number("JULIA_WASM_TIER_TRACE", c.trace);
+    c.image_methods = env_number("JULIA_WASM_TIER_IMAGE", c.image_methods);
     // For tests: "1", or the name of one module, whose methods are compiled on their first
     // call wherever the setting is yes.
     if (const char *v = getenv("JULIA_WASM_COMPILE_ALL"))
@@ -559,6 +562,13 @@ Counter *first_entry(jl_code_instance_t *ci, jl_task_t *ct)
         // compiling it would infer the widest signature.
         init.state = JL_WASM_TIER_UNCOUNTED;
     }
+    else if (policy == Policy::Automatic && !init.required && !config.image_methods &&
+             jl_object_in_image((jl_value_t *)def)) {
+        // Inferring a method of the image can mean inferring much of the image's code, which
+        // the image may hold uninferred: it keeps the code the image gave it.
+        init.state = JL_WASM_TIER_UNCOUNTED;
+        init.image = true;
+    }
     else {
         init.statements = uint32_t(jl_array_nrows(src->code));
         // A loop in a method the image brought is compiled at the threshold like any other
@@ -697,7 +707,7 @@ extern "C" JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl
         return code;
     }
     if (c->state == JL_WASM_TIER_UNCOUNTED) {
-        ++stats.templates;
+        ++(c->image ? stats.image : stats.templates);
         return nullptr;
     }
     size_t world = ct->world_age;

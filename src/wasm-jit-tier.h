@@ -17,8 +17,8 @@ extern "C" {
 //   min: only for a body the interpreter cannot run (llvmcall), and on an explicit request
 //        for code (jl_compile_codeinst);
 //   yes: once the interpreter has entered the method `threshold` times, or on its first call
-//        when its body asks to be compiled or has a backward branch (in a method the image
-//        did not bring, by default);
+//        when its body asks to be compiled or has a backward branch, for a method the image
+//        did not bring (by default, image_methods);
 //   all: on its first call.
 // Never while an image is being produced. Top-level code, opaque closures and a method's
 // unspecialized template are interpreted under every setting (a template whose body the
@@ -40,6 +40,9 @@ typedef struct {
                                  // counters of code dispatch no longer chooses are dropped, then those that
                                  // only count, and code is not counted while it stays full
     uint32_t trace;              // JULIA_WASM_TIER_TRACE (0): one line per request on stderr
+    uint32_t image_methods;      // JULIA_WASM_TIER_IMAGE (0): under yes, 0 leaves a method the image brought
+                                 // with the code the image gave it (but for a body the interpreter cannot
+                                 // run), 1 counts it as any other
 } jl_wasm_tier_config_t;
 
 enum {
@@ -74,6 +77,7 @@ typedef struct {
     uint64_t caught;            // exceptions raised by a request or its preparation, not raised by the hooks
     uint64_t request_ns;        // time in requests
     uint64_t max_request_ns;
+    uint64_t image;             // interpreter entries not counted: of a method the image brought, under yes
     int32_t disabled;           // the result that stopped all requests in this process, or 0
 } jl_wasm_tier_stats_t;
 

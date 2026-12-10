@@ -192,6 +192,13 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embeddin
 		WASI_COMMAND_OBJECT="$(fixture_dir)/obj/$*.o" wasi_output="$@" $(fixture_image_args) \
 		wasi_fixture_objects="$(filter-out $(fixture_dir)/obj/$*.o,$(filter %.o,$^)) $(WASI_FIXTURE_OBJECTS)" wasi_fixture_wrap="$(WASI_FIXTURE_WRAP)"
 
+# The command itself, with the given image: the compiler profile in a runtime-codegen build
+# and the lean command in a build without codegen (guest-jit-repl/check-jit-repl.sh).
+.PHONY: wasm-fixture-jit-repl
+wasm-fixture-jit-repl: wasm-link-config-force
+	$(if $(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),,$(error jit-repl requires an image manifest or object))
+	+$(MAKE) $(QUIET_MAKE) wasm-command WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(fixture_dir)/jit-repl"
+
 check-wasm-sockets: wasm-fixture-sockets-core
 	ln -sfn "$(fixture_dir)/sockets-core.wasm" "$(fixture_dir)/julia.wasm"
 	cp "$(fixture_host)/launcher.sh" "$(fixture_dir)/julia"
