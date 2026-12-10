@@ -324,7 +324,9 @@ and frontend code.
 The command without a compiler cannot interpret a body that calls `llvmcall`.
 Stages 4 and 5 therefore compile every method that does and whose signature
 names its only specialization, whether or not the build called it
-(`llvmcall_specializations` in `contrib/wasm-image/base.jl`). With the full
+(`llvmcall_specializations` in `contrib/wasm-image/base.jl`). A type argument
+gives a second specialization, `Core.TypeEgal{T}` in place of `Type{T}`, which
+is the one an interpreted call reaches; both are compiled. With the full
 library set these are Random's SIMD helpers, which `rand(1000)` reaches, and
 three `Base.FastMath.pow_fast` methods. A method with type variables that
 calls `llvmcall`, such as one in a package loaded at run time, is compiled
