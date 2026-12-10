@@ -40,7 +40,8 @@ wasi_emulated_flags := $(addprefix -l,$(wasi_emulated))
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
 wasi_printscan := $(wasi_sdk_dir)libc-printscan-long-double.a
 
-wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT curl ssl crypto z zstd picosat target_parsing git2
+wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT curl ssl crypto z zstd picosat target_parsing git2 \
+	$(if $(filter openblas,$(WASI_BLAS_PROVIDER)),blastrampoline openblas)
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
 wasi_libraries := julia libc $(wasi_c_packages)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
@@ -182,6 +183,8 @@ wasi_headers_zstd := zstd.h zdict.h zstd_errors.h
 wasi_headers_curl := curl/curl.h
 wasi_headers_picosat := stdio.h picosat.h
 wasi_headers_git2 := git2.h git2/sys/errors.h git2/sys/repository.h
+wasi_headers_openblas := cblas.h
+wasi_headers_blastrampoline := libblastrampoline.h lbt_wasi_adapters.h
 # Every public OpenSSL header; each library's declarations are those of its own symbols.
 wasi_headers_crypto = $(patsubst $(build_includedir)/%,%,$(wildcard $(build_includedir)/openssl/*.h))
 wasi_headers_ssl = $(wasi_headers_crypto)

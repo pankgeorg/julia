@@ -1,0 +1,21 @@
+Remove two debugging prints from the C translation of SGELSD, which write
+to standard output on every call.
+
+--- a/lapack-netlib/SRC/sgelsd.c
++++ b/lapack-netlib/SRC/sgelsd.c
+@@ -548,7 +548,6 @@
+     --s;
+     --work;
+     --iwork;
+-fprintf(stdout,"start of SGELSD\n");
+     /* Function Body */
+     *info = 0;
+     minmn = f2cmin(*m,*n);
+@@ -1040,7 +1039,6 @@
+ L10:
+     work[1] = (real) maxwrk;
+     iwork[1] = liwork;
+-fprintf(stdout, "end of SGELSD\n");
+     return;
+ 
+ /*     End of SGELSD */
