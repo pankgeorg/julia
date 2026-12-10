@@ -374,7 +374,8 @@ also interprets a method first and asks for it on its 30th interpreter entry. A 
 force-compile marker is asked for on its first call. Under `yes` this applies only to methods
 the image did not bring: the image's own methods keep the code the image gave them, because
 inferring one can mean inferring much of the image's uninferred code
-(`JULIA_WASM_TIER_IMAGE=1` counts them too).
+(`JULIA_WASM_TIER_IMAGE=1` counts them too). A package's methods are counted whether
+they were loaded from source or from its cache file.
 `--compile=all` asks for every method on its first call. These differ from a
 native build, where `yes` and `all` compile through inference at dispatch: here
 both go through the interpreter's entry, which also reuses code already
@@ -383,6 +384,9 @@ closures and a method's unspecialized template stay interpreted under every
 setting; a template whose body the interpreter cannot run leads to a request
 for the specialization of the call. Code that runs while a request or inference
 runs is not counted. Nothing is asked for while an image is being produced. A
+process that writes a package's cache file runs as the command without a
+compiler does: calls are interpreted and not inferred at dispatch, except a call
+whose body the interpreter cannot run, which is still inferred at dispatch. A
 module's `Base.Experimental.@compiler_options compile=min`, the only value the
 macro accepts, applies `min` to its methods and those of its submodules.
 `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
