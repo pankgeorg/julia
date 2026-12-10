@@ -27,6 +27,11 @@ using Test
 @test 1 + 1 == 2
 using Random
 @test length(rand(3)) == 3
+# Arrays of this length take Random's SIMD path, whose methods call llvmcall.
+@test length(rand(1000)) == 1000
+@test length(rand(Float32, 100)) == 100
+@test length(randn(100)) == 100
+@test 0 < sum(rand(1000)) < 1000
 println("image boot: Test and Random passed")
 
 include("image-base.jl")
