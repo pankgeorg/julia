@@ -722,6 +722,7 @@ function image_widths()
     finally
         ccall((:picosat_reset, "libpicosat"), Cvoid, (Ptr{Cvoid},), pico)
     end
+    width_regressions(false, true)
     return FAILED[] == 0
 end
 

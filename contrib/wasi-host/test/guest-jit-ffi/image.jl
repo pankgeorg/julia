@@ -55,6 +55,14 @@ img_bad_named(x::Int32) = ccall(:jf_add, Int32, (Int32,), x)
 img_width_arg(x::Cint) = ccall(:jf_add, Int64, (Cint, Int64), x, Int64(1))
 img_width_void(p::Ptr{Cvoid}, x::Cint) = ccall((:picosat_assume, "libpicosat"), Cint, (Ptr{Cvoid}, Cint), p, x)
 img_width_variadic(x::Int64) = @ccall jf_vsum("jdi"::Ptr{UInt8}; x::Int64, 2.0::Float64, Cint(3)::Cint)::Cint
+img_width_wrapped(x::Cint) = ccall(:jf_width_wrapped, Int64, (Cint,), x)
+img_width_wide() = ccall(:jf_width_wide, Cvoid, (Cint, Int64), Cint(0), Int64(0))
+img_width_integer(x::Cint) = ccall(:jf_width_integer, Int64, (Cint,), x)
+img_width_lib = "libjitffi"
+img_width_vector(x::Cint) = ccall((:jf_width_vector, img_width_lib), Tuple{VecElement{Cint}}, (Cint,), x)
+img_width_vector_ptr(p::Ptr{Cvoid}, x::Cint) = ccall(p, Tuple{VecElement{Cint}}, (Cint,), x)
+img_width_undeclared() = ccall(:jf_width_undeclared, Cvoid, ())
+img_width_declared() = ccall(:jf_width_declared, Cvoid, ())
 function img_catch(@nospecialize(f), x::Int64)
     try
         return f(x)
@@ -72,7 +80,10 @@ const compile_list = Any[Tuple{typeof(img_add), Int64, Int64}, Tuple{typeof(img_
     Tuple{typeof(img_call_ptr), Ptr{Cvoid}, Int64}, Tuple{typeof(img_ptr_loop), Ptr{Cvoid}, Int64},
     Tuple{typeof(img_ptr_alt_loop), Ptr{Cvoid}, Ptr{Cvoid}, Int64}, Tuple{typeof(img_tick_drop)},
     Tuple{typeof(img_bad_named), Int32}, Tuple{typeof(img_width_arg), Cint},
-    Tuple{typeof(img_width_void), Ptr{Cvoid}, Cint}, Tuple{typeof(img_width_variadic), Int64}]
+    Tuple{typeof(img_width_void), Ptr{Cvoid}, Cint}, Tuple{typeof(img_width_variadic), Int64},
+    Tuple{typeof(img_width_wrapped), Cint}, Tuple{typeof(img_width_wide)}, Tuple{typeof(img_width_integer), Cint},
+    Tuple{typeof(img_width_vector), Cint}, Tuple{typeof(img_width_vector_ptr), Ptr{Cvoid}, Cint},
+    Tuple{typeof(img_width_undeclared)}, Tuple{typeof(img_width_declared)}]
 function collect_listed(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool,
                         newmodules, mod_array, all::Bool, init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
     mis = Any[]

@@ -826,6 +826,11 @@ static int jl_ffi_compatible(void *f, const char *sig, const char *want, jl_valu
     return 1;
 }
 
+static void JL_NORETURN jl_ffi_no_declaration(const char *what)
+{
+    jl_errorf("ccall in interpreted code: no C declaration of %s was found when the module was linked, so whether it is variadic is not known and the call cannot be checked", what);
+}
+
 // The wasm value of a scalar stored at `p`, extended as the C ABI extends it.
 static uint64_t jl_ffi_load_scalar(jl_datatype_t *s, const void *p)
 {
@@ -1073,7 +1078,7 @@ static int jl_wasm_ccall_compatible(void *f, const char *sig, const char *call, 
     size_t n = strlen(sig);
     if (n != strlen(call))
         return 0;
-    const char *pointers = NULL;
+    const char *mask = NULL;
     for (size_t k = 0; k < n; k++) {
         if (sig[k] == call[k])
             continue;
@@ -1085,9 +1090,9 @@ static int jl_wasm_ccall_compatible(void *f, const char *sig, const char *call, 
             continue;
         if (kinds[k] != 'i' || !strchr("ij", sig[k]) || !strchr("ij", call[k]))
             return 0;
-        if (pointers == NULL)
-            pointers = jl_linked_function_pointers(f);
-        if (pointers == NULL || pointers[k] != '-')
+        if (mask == NULL)
+            mask = jl_linked_function_pointers(f);
+        if (mask == NULL || mask[k] != 'i')
             return 0;
     }
     return 1;
@@ -1119,16 +1124,15 @@ JL_DLLEXPORT jl_wasm_ccall_adapter_t jl_wasm_ccall_adapter(void *f, const char *
     if (!jl_wasm_ccall_type_matches(sig, call)) {
         const char *what = name ? name : "a function pointer";
         size_t n = strlen(sig);
-        int drop_undeclared = kinds[0] == 'd' && n == strlen(call) + 1 &&
-            sig[n - 1] == '?' && call[n - 2] != '.' && strchr("ijfd", sig[0]) &&
-            memcmp(sig + 1, call + 1, n - 2) == 0;
-        if (!drop_undeclared && !jl_wasm_ccall_compatible(f, sig, call, kinds))
+        if (kinds[0] == 'd' && n > 0 && sig[n - 1] == '?')
+            jl_ffi_no_declaration(what);
+        if (!jl_wasm_ccall_compatible(f, sig, call, kinds))
             jl_errorf("ccall: %s has the wasm type %s, the call has %s", what, sig, call);
         const char *key = sig;
-        if (drop_undeclared || sig[n - 1] == '.') {
+        if (sig[n - 1] == '.') {
             char *fixed = (char*)alloca(n + 1);
             memcpy(fixed, sig, n + 1);
-            fixed[n - 1] = drop_undeclared ? '\0' : JL_FFI_PTR;
+            fixed[n - 1] = JL_FFI_PTR;
             key = fixed;
         }
         adapter = jl_ffi_find_adapter(key);
@@ -1363,7 +1367,7 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     if (siglen == 0)
         jl_errorf("ccall in interpreted code: the wasm type of %s is not known, so the call cannot be checked", what);
     if (sig[siglen - 1] == '?')
-        jl_errorf("ccall in interpreted code: no C declaration of %s was found when the module was linked, so whether it is variadic is not known and the call cannot be checked", what);
+        jl_ffi_no_declaration(what);
     jl_ffi_check_runtime_call(f, what, rt, at, gc_safe, args);
     // nreq is 0 for a fixed-arity call, else the number of fixed arguments.
     // Base declares some fixed-arity callees with nreq == ncargs; such a call

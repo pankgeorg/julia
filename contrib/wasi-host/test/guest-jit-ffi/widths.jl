@@ -21,6 +21,48 @@ width_float_result(p) = ccall((:ASN1_INTEGER_get, WIDTH_LIBCRYPTO), Cdouble, (Pt
 width_declared_pointer(p) = ccall((:BIO_set_flags, WIDTH_LIBCRYPTO), Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), p, C_NULL)
 width_float_arg(p) = ccall((:ASN1_INTEGER_set, WIDTH_LIBCRYPTO), Cint, (Ptr{Cvoid}, Cdouble), p, 1.0)
 
+width_wrapped(x::Cint) = ccall(:jf_width_wrapped, Int64, (Cint,), x)
+width_wide() = ccall(:jf_width_wide, Cvoid, (Cint, Int64), Cint(0), Int64(0))
+width_integer(x::Cint) = ccall(:jf_width_integer, Int64, (Cint,), x)
+width_lib = "libjitffi"
+width_vector(x::Cint) = ccall((:jf_width_vector, width_lib), Tuple{VecElement{Cint}}, (Cint,), x)
+width_vector_ptr(p::Ptr{Cvoid}, x::Cint) = ccall(p, Tuple{VecElement{Cint}}, (Cint,), x)
+width_undeclared() = ccall(:jf_width_undeclared, Cvoid, ())
+width_declared() = ccall(:jf_width_declared, Cvoid, ())
+width_calls() = ccall(:jf_width_calls, Cint, ())
+
+function width_regressions(compile, image=false)
+    callees = image ?
+        (img_width_wrapped, img_width_wide, img_width_integer, img_width_vector,
+         img_width_vector_ptr, img_width_undeclared, img_width_declared) :
+        (width_wrapped, width_wide, width_integer, width_vector,
+         width_vector_ptr, width_undeclared, width_declared)
+    cases = (
+        ("wrapped argument", (Cint(-5),), "ccall: jf_width_wrapped has the wasm type jj, the call has ji"),
+        ("wide float", (), "ccall: jf_width_wide has the wasm type vjj, the call has vij"),
+        ("C integer", (Cint(-5),), Int64(4294967291)),
+        ("one-lane result by deferred name", (Cint(8),), (VecElement(Cint(8)),)),
+        ("one-lane result by pointer", (cglobal(:jf_width_vector), Cint(9)), (VecElement(Cint(9)),)),
+        ("undeclared scalar result dropped", (), "ccall in interpreted code: no C declaration of jf_width_undeclared was found when the module was linked, so whether it is variadic is not known and the call cannot be checked"),
+        ("declared scalar result dropped", (), nothing))
+    for (f, (label, args, expected)) in zip(callees, cases)
+        width_tier(f, args, compile, true)
+        entered = width_calls()
+        r = calls_result(f, args)
+        @assert jf_tier(sig(f, args)) == (image ? 1 : compile ? 2 : 0)
+        if expected isa String
+            @assert width_calls() == entered
+            @assert r isa ErrorException && r.msg == expected
+            Core.println("width ", r.msg)
+        else
+            @assert width_calls() == entered + 1
+            @assert r === expected
+            Core.println("width ", label, " ", r)
+        end
+    end
+    return true
+end
+
 function widths(compile::Bool, wasi::Bool=true)
     a = ccall((:ASN1_INTEGER_new, WIDTH_LIBCRYPTO), Ptr{Cvoid}, ())
     x = ccall((:BN_new, WIDTH_LIBCRYPTO), Ptr{Cvoid}, ())
@@ -78,7 +120,7 @@ function widths(compile::Bool, wasi::Bool=true)
         ccall((:BN_free, WIDTH_LIBCRYPTO), Cvoid, (Ptr{Cvoid},), y)
         ccall((:BIO_free, WIDTH_LIBCRYPTO), Cint, (Ptr{Cvoid},), b)
     end
-    return true
+    return width_regressions(compile)
 end
 
 function width_tier(f, args, compile, wasi)
