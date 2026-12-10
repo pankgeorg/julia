@@ -224,7 +224,11 @@ DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 else ifneq ($(strip $(WASI_LLVM_PREFIX)),)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
 endif
+ifeq ($(WASI_BLAS_PROVIDER),openblas)
+DEP_LIBS += openblas blastrampoline
+else
 DEP_LIBS += pureblas
+endif
 ifeq ($(USE_SYSTEM_WASI_SDK),0)
 DEP_LIBS += wasi-sdk
 endif
@@ -239,7 +243,8 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
 	terminfo cpufeatures
 ifeq ($(OS),WASI)
-DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) pureblas
+DEP_LIBS_STAGED_ALL := $(filter-out blastrampoline openblas lapack libsuitesparse,$(DEP_LIBS_STAGED_ALL)) \
+	$(if $(filter openblas,$(WASI_BLAS_PROVIDER)),openblas blastrampoline,pureblas)
 endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
 ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
@@ -314,6 +319,9 @@ include $(SRCDIR)/dsfmt.mk
 include $(SRCDIR)/objconv.mk
 ifeq ($(OS),WASI)
 include $(SRCDIR)/pureblas.mk
+ifeq ($(WASI_BLAS_PROVIDER),openblas)
+include $(SRCDIR)/openblas-wasi.mk
+endif
 else
 include $(SRCDIR)/blastrampoline.mk
 include $(SRCDIR)/openblas.mk

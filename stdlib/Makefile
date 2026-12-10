@@ -23,7 +23,7 @@ JLLS = DSFMT GMP CURL LIBGIT2 LLVM LIBSSH2 LIBUV OPENSSL MPFR NGHTTP2 \
        ZSTD LLVMUNWIND CSL UNWIND LLD LIBPICOSAT
 
 ifeq ($(OS),WASI)
-JLLS := $(filter-out BLASTRAMPOLINE OPENBLAS LIBSUITESPARSE,$(JLLS))
+JLLS := $(filter-out $(if $(filter pureblas,$(WASI_BLAS_PROVIDER)),BLASTRAMPOLINE OPENBLAS) LIBSUITESPARSE,$(JLLS))
 endif
 
 # Initialize this with JLLs that aren't in "deps/$(LibName).version"
@@ -56,7 +56,9 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
 
 ifeq ($(OS),WASI)
 STDLIBS_EXT := $(filter-out SuiteSparse SparseArrays,$(STDLIBS_EXT))
+ifeq ($(WASI_BLAS_PROVIDER),pureblas)
 wasi_stdlib_patch_LinearAlgebra := linearalgebra-fixed-blas.patch
+endif
 wasi_stdlib_patch_Pkg := pkg-wasi.patch
 endif
 
@@ -89,7 +91,7 @@ ifeq ($(OS),WASI)
 install: remove-excluded-stdlibs
 .PHONY: remove-excluded-stdlibs
 remove-excluded-stdlibs:
-	@for module in OpenBLAS_jll libblastrampoline_jll SuiteSparse_jll SuiteSparse SparseArrays; do \
+	@for module in $(if $(filter pureblas,$(WASI_BLAS_PROVIDER)),OpenBLAS_jll libblastrampoline_jll) SuiteSparse_jll SuiteSparse SparseArrays; do \
 		rm -rf "$(build_datarootdir)/julia/stdlib/$(VERSDIR)/$$module" \
 			"$(build_prefix)/manifest/$(VERSDIR)/$$module" || exit; \
 	done

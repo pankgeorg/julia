@@ -56,7 +56,7 @@ function eager_mode()
     CompilerSupportLibraries_jll.eager_mode()
     dlopen(libopenblas_path)
 end
-is_available() = Sys.KERNEL !== :WASI
+is_available() = Sys.KERNEL !== :WASI || dlopen("libopenblas"; throw_error=false) !== nothing
 
 # JLLWrappers path compatibility accessor
 get_libopenblas_path() = libopenblas_path
