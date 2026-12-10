@@ -31,12 +31,16 @@ wasi_full_dir := $(call wasi_stage_dir,5)$(if $(strip $(wasi_stdlib_extra_files)
 wasi_full_manifest := $(wasi_full_dir)/emitted/manifest.json
 wasi_full_command := $(wasi_full_dir)/command/julia.wasm
 wasi_full_logs := $(wasi_full_dir)/logs/$(ARCH)
+# With WASI_IMAGE_HELD=1 the stage also compiles what its build called, including the REPL's
+# keystroke path when the profile has the REPL.
+wasi_stage_5_held := $(if $(wasi_held_sources),$(wasi_held_sources) \
+	$(if $(filter REPL,$(wasi_stdlib_names)),repl-workload.jl))
 wasi_stage_5_program := $(wasi_collect_dir)/stdlib.jl
-wasi_stage_5_sources := $(addprefix $(wasi_collect_dir)/,collector.jl base.jl $(wasi_base_roots)) \
+wasi_stage_5_sources := $(addprefix $(wasi_collect_dir)/,collector.jl base.jl $(wasi_stage_5_held) $(wasi_base_roots)) \
 	$(wasi_stdlib_list) $(wasi_stdlib_files) $(wasi_stdlib_pins) $(wasi_stdlib_extra_files)
 wasi_stage_5_guest_program := $(wasi_collect_guest_dir)/stdlib.jl
 wasi_stage_5_guest_sources := $(addprefix $(wasi_collect_guest_dir)/,stdlib.jl collector.jl base.jl \
-	$(wasi_base_roots) $(wasi_stdlib_profile)) \
+	$(wasi_stage_5_held) $(wasi_base_roots) $(wasi_stdlib_profile)) \
 	$(patsubst $(wasi_stdlib_root)/%,$(wasi_stdlib_guest_root)/%,$(wasi_stdlib_files))
 wasi_stage_5_source_dirs := $(wasi_stage_0_source_dirs) \
 	$(foreach p,$(wasi_stdlib_names),"--copy=$(wasi_stdlib_root)/$p::$(patsubst $(WASI_IMAGE_ROOT)/%,%,$(wasi_stdlib_guest_root))/$p")
@@ -46,6 +50,9 @@ $(wasi_full_dir)/guest-root: | $(wasi_full_dir)
 	mkdir -p "$@"
 wasi_stage_5_root_mount := --image-dir="$(wasi_full_dir)/guest-root::/"
 wasi_stage_5_mounts := $(wasi_collect_mount) $(wasi_stage_0_mounts) --image-dir="/dev::/dev" --env=JULIA_DEPOT_PATH=
+ifneq (,$(wasi_stage_5_held))
+wasi_stage_5_mounts += --env=WASI_IMAGE_HELD=1
+endif
 wasi_stage_5_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_5_flags := --compiled-modules=existing
 wasi_stage_5_args := "$(wasi_collect_guest_dir)/$(wasi_stdlib_profile)" \

@@ -224,7 +224,7 @@ end
 # dispatch matches a type argument by egality, so each `Type{T}` parameter becomes `Core.TypeEgal{T}`.
 # Compiled callers reach the specialization of `sig` itself.
 function call_signature(sig::DataType)
-    ps = Any[Base.isType(p) ? Core.TypeEgal{p.parameters[1]} : p for p in sig.parameters]
+    ps = Any[Base.isType(p) ? Core.TypeEgal{Base.type_parameter(p)} : p for p in sig.parameters]
     return Tuple{ps...}
 end
 

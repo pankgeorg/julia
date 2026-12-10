@@ -10,23 +10,24 @@
 # the image holds without compiled code valid in the latest of `worlds` are therefore those its
 # program called or asked for (its own code, the precompile workloads of the libraries it loads,
 # their `precompile` directives) and that no earlier stage compiled. A specialization of a method
-# not visible in every one of `worlds` (deleted or replaced, as Base deletes the bootstrap `Pair`
-# constructor) is not one: the image holds no entry for it.
+# not visible in the latest of `worlds` (deleted or replaced, as Base deletes the bootstrap `Pair`
+# constructor) is not one: the image holds no entry for it. One of a method defined after an
+# earlier world of `worlds` (a library loaded by this stage) is; the collector infers it for the
+# worlds in which its method is visible.
 function held_specializations(worlds::Vector{UInt})
     latest = worlds[end]
+    now = UInt[latest]
     roots = Any[]
     foreach_method() do m
         isdefined(m, :source) || return
         ccall(:jl_method_is_macro, Cint, (Any,), m) == 0 || return
-        for w in worlds
-            method_visible(m, w) || return
-        end
+        method_visible(m, latest) || return
         unspecialized = isdefined(m, :unspecialized) ? m.unspecialized : nothing
         foreach_specialization(m) do mi
             mi === unspecialized && return
             compiled_in(mi, latest) && return
             mi = Compiler.process_method_instance_for_compilation(mi, latest)
-            mi === nothing || compiled_in(mi, latest) || !visible(mi, worlds) || push!(roots, mi)
+            mi === nothing || compiled_in(mi, latest) || !visible(mi, now) || push!(roots, mi)
         end
     end
     return roots
