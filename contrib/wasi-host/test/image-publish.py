@@ -33,7 +33,7 @@ def state(stage):
 
 def main(helper, stage, checkout, compiler, tool, layout, arch, features, optlevel):
     stage = Path(stage)
-    with tempfile.TemporaryDirectory(prefix="image-publish-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="image-publish-", dir=stage.parent) as tmp:
         tmp = Path(tmp)
         copy = tmp / "stage"
         copy.mkdir()
