@@ -283,9 +283,13 @@ Compiler's inferred code, takes about an hour at either width.
 `julia-wasm-base` builds stage 4 on the compiler stage: the producer runs
 `base/sysimg.jl` with the native build's arguments and no standard libraries.
 The image compiles the Julia frontend's entry points listed in
-`contrib/wasm-image/frontend-roots-<arch>.txt`, and the Compiler's code for the
-world the image runs it in. The guest needs about 4.3 GB of linear memory at
-wasm64.
+`contrib/wasm-image/frontend-roots-<arch>.txt`, the Compiler's code for the
+world the image runs it in, and, with `WASI_IMAGE_HELD=1` (the default), every
+specialization the build called that no earlier stage compiled
+(`contrib/wasm-image/held.jl`): a native build compiles those because its JIT
+compiled them while it ran. `WASI_IMAGE_HELD=0` leaves them to boxed code and
+stages exactly the inputs the stage had without it. The guest needs about
+4.3 GB of linear memory at wasm64.
 
 `julia-wasm-image` builds stage 5 on the Base image in the same IR-only
 producer. It uses Python 3.11 or later to check the staged library projects
@@ -293,7 +297,13 @@ and verifies that the target dSFMT symbol used by Random is a linker root.
 The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
 for a smaller image with Test and Random. Both lists are in
 `contrib/wasm-image/`. The producer loads their packages in dependency
-order from the target's staged standard-library directory.
+order from the target's staged standard-library directory. The library stage
+does not collect held specializations yet. Collected there with a REPL
+workload (`contrib/wasm-image/repl-workload.jl`) on a wasm64 image with the
+full library set, they grew the command from 295 to 439 MB (69.6 to 106.0 MB
+compressed with gzip) and the producer's linear memory from 3.6 to 8.5 GB, and
+made typing a 70-character line with input highlighting four times faster and
+the first calls into Test and Dates six to eight times faster.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
@@ -370,17 +380,25 @@ drivers under `contrib/wasi-host/test/` take the width and use
 the linked-library descriptor lists it with the runtime's libraries.
 The standalone linker controls need the LLVM configuration and both SDK
 widths to produce a wrong-width input. The image fixtures need the
-runtime-codegen configuration and a compatible relocated seed image in
-`WASI_JULIA_IMAGE`. Set `WASI_JIT_OUTPUT` to the fixture output directory.
+runtime-codegen configuration and an image: by default the drivers build the
+Compiler seed with `julia-wasm-seed` in the IR-only build directory named by
+`WASI_JULIA_PRODUCER` (configured as in "Optional code generation", same
+source and width) and link it, verified against each linking build's runtime
+layout. The image modes of the worlds and foreign-call drivers emit their
+small images from that seed's module and heap with the producer's emitter.
+To link another image, set `WASI_JIT_IMAGE` to a relocated image object.
+Set `WASI_JIT_OUTPUT` to the fixture output directory.
 
-`guest-jit-repl/check-jit-repl.sh` takes an image with Base, the standard
-libraries and REPL in `WASI_JULIA_IMAGE`. Through the `wasm-fixture-jit-repl`
-goal it links the ordinary command from that image in the runtime-codegen
-build (`WASI_JULIA_INPUTS`) and, if `WASI_JULIA_LEAN_INPUTS` names a build
-without codegen, the lean command too. It installs each beside the standard
-libraries of `WASI_JULIA_STDLIB` and runs scripts, `-e`, a package from the
-depot in `WASI_JIT_DEPOT`, and the REPL on a pseudo-terminal. It runs the lean
-command with the default compile setting.
+`guest-jit-repl/check-jit-repl.sh` needs an image with Base, the standard
+libraries and REPL: by default it builds `julia-wasm-image` in
+`WASI_JULIA_PRODUCER` and uses that build's staged standard libraries, and
+`WASI_JIT_IMAGE` with `WASI_JULIA_STDLIB` selects another image. Through the
+`wasm-fixture-jit-repl` goal it links the ordinary command from that image in
+the runtime-codegen build (`WASI_JULIA_INPUTS`) and, if
+`WASI_JULIA_LEAN_INPUTS` names a build without codegen, the lean command too.
+It installs each beside the standard libraries and runs scripts, `-e`, a
+package from the depot in `WASI_JIT_DEPOT`, and the REPL on a pseudo-terminal.
+It runs the lean command with the default compile setting.
 
 A Julia callback called from C that throws transfers control to the Julia
 handler selected for the exception, through the C frames between them, as
@@ -549,7 +567,13 @@ at most one selection. Without a selection it runs every host check;
 `--libuv-tests` runs those and libuv's own tests. `--fs`, `--spawn-fds`,
 `--child-output`, `--pipe-relay`, `--paths`, `--signals`,
 `--signal-exit` and `--gmp-faults` each run one group. `--gmp-faults`
-also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. Without `--width` it runs both widths,
+also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. `--image-ffi` links
+the command with the seed (`wasm-fixture-image-ffi`, see `WASI_JULIA_PRODUCER`
+below) and checks the foreign calls of image code. Set `INSTALL` to an
+installed wasm64 Julia to add its signal exit to `--signal-exit`. `--julia`
+runs the Julia scripts of the host services (child processes and their
+descriptors, sockets, signals, file mappings and file events) on `INSTALL`
+and needs no runtime build. Without `--width` it runs both widths,
 starting with wasm32. A fixture that fails to build fails the run, and the
 checks that use other fixtures still run. Set `NODE` to the
 Node executable and set `RUNTIME_BUILD32` and `RUNTIME_BUILD64` to the
@@ -570,8 +594,15 @@ each module from the configured SDK, staged headers, and target archives.
 The standalone fixtures exercise libc and libuv directly. The Core
 fixtures use the command's runtime archives and generated FFI tables.
 To link an embedding fixture, use `wasm-fixture-embed-core` with a
-compiler-free build or `wasm-fixture-embed-image` with
-`WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` as for the normal command.
+compiler-free build or `wasm-fixture-embed-image` with an image.
+`WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` gives one as for the normal
+command. Without either, the image fixtures (`embed-image` and the `jit-`
+fixtures) link the seed manifest of the IR-only build `WASI_JULIA_PRODUCER`,
+and `jit-repl` its library image, verified with the emitter in
+`WASI_JULIA_IMAGE`. Build them there first with `julia-wasm-seed` or
+`julia-wasm-image`. `WASI_JULIA_PRODUCER` defaults to the build itself when it
+is the IR-only build, and otherwise to its managed producer in
+`wasm-bootstrap/<arch>/<mode>/producer`.
 Set `WASI_FIXTURE_SOURCE` to the absolute path of the C main. Core fixtures
 link an empty image ABI object and initialize Julia in Core-only mode.
 `WASI_FIXTURE_OBJECTS` accepts additional objects for the fixture and
@@ -600,7 +631,10 @@ browser_work=/path/to/browser-checks
 `contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
 browser fixture. It uses Bash, GNU `tar` and `pgrep`, Node for the local
 server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
-`NODE`, `WORK`, `INSTALL`, `BUNDLE`, `SMALL32`, `SMALL64`, `W3_32`, and `W3_64`
-as described at the start of the script, even for one case. The latter four directories hold
-the image, overflow, and interrupt fixture modules. The runtime build
-above does not produce those fixture modules or the full installation.
+`NODE`, `WORK`, `INSTALL`, `BUNDLE`, `SMALL32`, `SMALL64`, `W3_32`, `W3_64` and
+`LOOP64` as described at the start of the script, even for one case. `SMALL32`
+to `W3_64` hold the image, overflow, and interrupt fixture modules. The runtime
+build above does not produce those fixture modules or the full installation
+that `INSTALL` names, whose command the overflow cases run. `LOOP64` holds the module that
+`contrib/wasi-host/test/loop-poll/check.sh` links from the seed of an IR-only
+build at wasm64.

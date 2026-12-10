@@ -158,6 +158,7 @@ static void churn(jl_value_t *body, size_t n)
     jl_task_t *task = NULL;
     size_t pages = __builtin_wasm_memory_size(0);
     uint32_t stacks = jl_get_num_stack_mappings();
+    int64_t live_bytes = jl_gc_live_bytes();
     JL_GC_PUSH1(&task);
     for (size_t i = 1; i <= n; i++) {
         task = jl_new_task(body, jl_nothing, 0);
@@ -170,7 +171,12 @@ static void churn(jl_value_t *body, size_t n)
     jl_gc_collect(JL_GC_FULL);
     mark("collected", n);
     assert(jl_get_num_stack_mappings() <= stacks + 1);
-    assert(__builtin_wasm_memory_size(0) - pages <= 512);
+    // On wasm64 the per-task exception buffers use malloc-backed GC allocations.
+    // Round the 43.75 MiB default collection interval up to sbrk's 16 MiB growth quantum.
+    size_t budget = sizeof(void*) == 8 ? 3 * 256 : 512;
+    assert(__builtin_wasm_memory_size(0) - pages <= budget);
+    // Warmup initializes the shared state. Full collection leaves no additional live task bytes.
+    assert(jl_gc_live_bytes() <= live_bytes);
     JL_GC_POP();
 }
 

@@ -21,13 +21,19 @@ wasi_stdlib_pins := $(wildcard $(addprefix $(JULIAHOME)/stdlib/,$(addsuffix .ver
 wasi_stdlib_ffi := $(filter %.jl,$(filter $(addsuffix /src/%,$(wasi_stdlib_dirs)) \
 	$(addsuffix /ext/%,$(wasi_stdlib_dirs)),$(wasi_stdlib_files)))
 
-wasi_full_dir := $(call wasi_stage_dir,5)
+WASI_IMAGE_STDLIB_SOURCE ?=
+WASI_IMAGE_STDLIB_ROOTS ?=
+wasi_stdlib_extra_source := $(abspath $(WASI_IMAGE_STDLIB_SOURCE))
+wasi_stdlib_extra_roots := $(abspath $(WASI_IMAGE_STDLIB_ROOTS))
+wasi_stdlib_extra_files := $(wasi_stdlib_extra_source) $(wasi_stdlib_extra_roots)
+wasi_stdlib_extra_dir := $(WASI_IMAGE_ROOT)/stdlib-extra
+wasi_full_dir := $(call wasi_stage_dir,5)$(if $(strip $(wasi_stdlib_extra_files)),-variant)
 wasi_full_manifest := $(wasi_full_dir)/emitted/manifest.json
 wasi_full_command := $(wasi_full_dir)/command/julia.wasm
 wasi_full_logs := $(wasi_full_dir)/logs/$(ARCH)
 wasi_stage_5_program := $(wasi_collect_dir)/stdlib.jl
 wasi_stage_5_sources := $(addprefix $(wasi_collect_dir)/,collector.jl base.jl $(wasi_base_roots)) \
-	$(wasi_stdlib_list) $(wasi_stdlib_files) $(wasi_stdlib_pins)
+	$(wasi_stdlib_list) $(wasi_stdlib_files) $(wasi_stdlib_pins) $(wasi_stdlib_extra_files)
 wasi_stage_5_guest_program := $(wasi_collect_guest_dir)/stdlib.jl
 wasi_stage_5_guest_sources := $(addprefix $(wasi_collect_guest_dir)/,stdlib.jl collector.jl base.jl \
 	$(wasi_base_roots) $(wasi_stdlib_profile)) \
@@ -46,6 +52,15 @@ wasi_stage_5_args := "$(wasi_collect_guest_dir)/$(wasi_stdlib_profile)" \
 	"$(wasi_collect_guest_dir)/$(wasi_base_roots)" $(WASI_IMAGE_BASE_BATCH)
 wasi_stage_5_link_sources := $(filter %.jl,$(wasi_base_sources) $(wasi_base_compiler_sources) \
 	$(foreach p,$(wasi_frontend_names),$(call wasi_frontend_sources,$p)) $(wasi_stdlib_ffi))
+ifneq (,$(strip $(wasi_stdlib_extra_files)))
+wasi_stdlib_extra_guest_source := $(if $(wasi_stdlib_extra_source),$(wasi_stdlib_extra_dir)/source.jl)
+wasi_stdlib_extra_guest_roots := $(if $(wasi_stdlib_extra_roots),$(wasi_stdlib_extra_dir)/roots.txt)
+wasi_stage_5_guest_sources += $(wasi_stdlib_extra_guest_source) $(wasi_stdlib_extra_guest_roots)
+wasi_stage_5_source_dirs += $(if $(wasi_stdlib_extra_source),"--copy=$(wasi_stdlib_extra_source)::stdlib-extra/source.jl") \
+	$(if $(wasi_stdlib_extra_roots),"--copy=$(wasi_stdlib_extra_roots)::stdlib-extra/roots.txt")
+wasi_stage_5_args += "$(wasi_stdlib_extra_guest_source)" "$(wasi_stdlib_extra_guest_roots)"
+wasi_stage_5_link_sources += $(wasi_stdlib_extra_source)
+endif
 $(eval $(call wasi_image_stage,5,$(wasi_full_dir),$(call wasi_stage_module,4),$(wasi_base_dir)/stage.ji))
 
 .PHONY: wasm-image-preflight-graph wasm-image-emit-graph wasm-image-publish-graph \
@@ -75,7 +90,7 @@ check-wasm-image-graph:
 		$(wasi_base_boot_runner) "$(wasi_full_command)" \
 		-e 'println(1+1)' > "$(wasi_full_logs)/println.stdout"; \
 		printf '2\n' | cmp - "$(wasi_full_logs)/println.stdout"; \
-		$(wasi_base_boot_runner) "$(wasi_full_command)" --startup-file=no -- "$(wasi_test_dir)/image-lean.jl"; \
+		$(wasi_base_boot_runner) --env=JULIA_WASI_MEASURE_COMPILE_TIME=1 --env=JULIA_DEPOT_PATH= "$(wasi_full_command)" --startup-file=no -- "$(wasi_test_dir)/image-lean.jl"; \
 		$(wasi_base_boot_runner) "$(wasi_full_command)" --startup-file=no --compile=min -- \
 		"$(wasi_test_dir)/image-stdlib.jl" "$(wasi_stdlib_root)" "$(wasi_collect_dir)/$(wasi_base_roots)" \
 		"$(wasi_stdlib_list)" "$(WASI_IMAGE_STDLIB_PROFILE)"; \

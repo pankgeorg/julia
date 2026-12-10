@@ -29,8 +29,15 @@ let profile = ARGS[1]
     Core.println("collect: stdlib: ", length(names), " resident libraries")
 end
 
+if length(ARGS) > 3 && !isempty(ARGS[4])
+    Base.include(Main, ARGS[4])
+end
+
 # The Base collector refreshes invalidated code in the hook and latest worlds.
 let roots = WasmImageCollect.resolve_roots(ARGS[2])
     batch = WasmImageCollect.parse_count(ARGS[3])
+    if length(ARGS) > 4 && !isempty(ARGS[5])
+        append!(roots, WasmImageCollect.resolve_roots(ARGS[5]))
+    end
     WasmImageCollect.install_collector(WasmImageCollect.Collector(:base, roots, batch), true)
 end
