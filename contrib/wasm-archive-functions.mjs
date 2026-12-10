@@ -6,8 +6,12 @@
 // Each line is a symbol name and its type, written as the result and then the
 // parameters, with v (none), i (i32), j (i64), f (f32), d (f64) and ? (any
 // other value type). With --check, also report every function that the files
-// call with a type other than the one they define it with, and fail if there is
-// one: the linker refuses such calls.
+// call by name, from one object to a function another object defines, with a
+// type other than the definition's, and fail if there is one: the linker
+// refuses such calls. Within one object the compiler has already matched a call
+// to its definition. Calls through function pointers are not seen: the engine
+// checks each against the callee's type when it is made, and traps on a
+// mismatch.
 import { readFileSync } from 'node:fs';
 
 const LETTER = { 0x7f: 'i', 0x7e: 'j', 0x7d: 'f', 0x7c: 'd' };
