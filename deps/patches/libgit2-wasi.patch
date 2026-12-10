@@ -1,4 +1,4 @@
-WASI preview 1 has no resolver, user database, process groups or child processes, and llhttp's wasm host callbacks are for its own JavaScript build: build without them.
+WASI preview 1 has no resolver, user database, process groups or child processes, its sockets never block, and llhttp's wasm host callbacks are for its own JavaScript build: build without them and wait in poll.
 
 diff --git a/deps/llhttp/api.c b/deps/llhttp/api.c
 index eddb478..bb0c032 100644
@@ -14,7 +14,7 @@ index eddb478..bb0c032 100644
  extern int wasm_on_message_begin(llhttp_t * p);
  extern int wasm_on_url(llhttp_t* p, const char* at, size_t length);
 diff --git a/src/libgit2/streams/socket.c b/src/libgit2/streams/socket.c
-index d064f86..ca9779a 100644
+index d064f86..a1b3b68 100644
 --- a/src/libgit2/streams/socket.c
 +++ b/src/libgit2/streams/socket.c
 @@ -12,7 +12,14 @@
@@ -33,7 +33,22 @@ index d064f86..ca9779a 100644
  # include <sys/types.h>
  # include <sys/socket.h>
  # include <sys/select.h>
-@@ -35,6 +42,8 @@
+@@ -32,9 +39,23 @@
+ # endif
+ #endif
+ 
++/*
++ * WASI's sockets never block, so a zero timeout, which elsewhere means a
++ * blocking call, waits in poll without limit.
++ */
++#ifdef __wasi__
++# define SOCKET_ALWAYS_NONBLOCKING 1
++# define SOCKET_POLL_TIMEOUT(t) ((t) ? (t) : -1)
++#else
++# define SOCKET_ALWAYS_NONBLOCKING 0
++# define SOCKET_POLL_TIMEOUT(t) (t)
++#endif
++
  int git_socket_stream__connect_timeout = 0;
  int git_socket_stream__timeout = 0;
  
@@ -42,7 +57,50 @@ index d064f86..ca9779a 100644
  #ifdef GIT_WIN32
  static void net_set_error(const char *str)
  {
-@@ -390,6 +399,13 @@ static int default_socket_stream_new(
+@@ -152,7 +173,7 @@ static int connect_with_timeout(
+ 	fd.events = POLLOUT;
+ 	fd.revents = 0;
+ 
+-	error = p_poll(&fd, 1, timeout);
++	error = p_poll(&fd, 1, SOCKET_POLL_TIMEOUT(timeout));
+ 
+ 	if (error == 0) {
+ 		return GIT_TIMEOUT;
+@@ -273,13 +294,13 @@ static ssize_t socket_write(
+ 
+ 	ret = p_send(st->s, data, len, 0);
+ 
+-	if (st->parent.timeout && ret < 0 &&
+-	    (errno == EAGAIN || errno != EWOULDBLOCK)) {
++	if ((st->parent.timeout || SOCKET_ALWAYS_NONBLOCKING) && ret < 0 &&
++	    (errno == EAGAIN || errno == EWOULDBLOCK)) {
+ 		fd.fd = st->s;
+ 		fd.events = POLLOUT;
+ 		fd.revents = 0;
+ 
+-		ret = p_poll(&fd, 1, st->parent.timeout);
++		ret = p_poll(&fd, 1, SOCKET_POLL_TIMEOUT(st->parent.timeout));
+ 
+ 		if (ret == 1) {
+ 			ret = p_send(st->s, data, len, 0);
+@@ -309,13 +330,13 @@ static ssize_t socket_read(
+ 
+ 	ret = p_recv(st->s, data, len, 0);
+ 
+-	if (st->parent.timeout && ret < 0 &&
+-	    (errno == EAGAIN || errno != EWOULDBLOCK)) {
++	if ((st->parent.timeout || SOCKET_ALWAYS_NONBLOCKING) && ret < 0 &&
++	    (errno == EAGAIN || errno == EWOULDBLOCK)) {
+ 		fd.fd = st->s;
+ 		fd.events = POLLIN;
+ 		fd.revents = 0;
+ 
+-		ret = p_poll(&fd, 1, st->parent.timeout);
++		ret = p_poll(&fd, 1, SOCKET_POLL_TIMEOUT(st->parent.timeout));
+ 
+ 		if (ret == 1) {
+ 			ret = p_recv(st->s, data, len, 0);
+@@ -390,6 +411,13 @@ static int default_socket_stream_new(
  	return 0;
  }
  
