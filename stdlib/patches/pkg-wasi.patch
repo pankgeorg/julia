@@ -1,4 +1,5 @@
 picosat.h declares picosat_assume as returning void; the call must not read a result.
+The WASI Zstd JLL exposes the library and ships no executable.
 
 diff --git a/vendor/Resolver/src/PicoSAT.jl b/vendor/Resolver/src/PicoSAT.jl
 --- a/vendor/Resolver/src/PicoSAT.jl
@@ -12,3 +13,14 @@ diff --git a/vendor/Resolver/src/PicoSAT.jl b/vendor/Resolver/src/PicoSAT.jl
  set_default_phase_lit(p::Ptr{Cvoid}, lit::Integer, phase::Integer) =
      ccall((:picosat_set_default_phase_lit, lib), Cvoid,
            (Ptr{Cvoid}, Cint, Cint), p, lit, phase)
+
+diff --git a/src/PlatformEngines.jl b/src/PlatformEngines.jl
+--- a/src/PlatformEngines.jl
++++ b/src/PlatformEngines.jl
+@@ -35,5 +35,5 @@
+ function exezstd()
+     # If the JLL is available, use the wrapper function defined in there
+-    if Zstd_jll.is_available()
++    if Sys.KERNEL !== :WASI && Zstd_jll.is_available()
+         return Zstd_jll.zstd()
+     end
