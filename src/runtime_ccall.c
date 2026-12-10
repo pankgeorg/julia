@@ -1525,11 +1525,15 @@ static size_t jl_ffi_callback_words(jl_value_t *t)
     return c.kind == JL_FFI_IGNORED ? 0 : c.kind == JL_FFI_WIDE ? 2 : 1;
 }
 
-// The callback of a type no C code in the module calls: wasm traps any call
-// through it of another type, and C calls none of its own type.
-static void jl_ffi_uncallable_callback(void)
+// The callback of a type no C code in the module calls. A call through it as
+// that type is impossible and wasm traps a call of another type, except of its
+// own type, void(void), which a C caller makes only through a pointer of the
+// wrong type: that call stops the process without entering Julia.
+static void jl_ffi_uncallable_callback(void) JL_NOTSAFEPOINT
 {
-    jl_error("@cfunction: a callback of a wasm type that no C code in the module calls was called");
+    jl_safe_printf("fatal: C code called a @cfunction callback as void(void); "
+                   "the callback has a wasm type that no C code in the module calls\n");
+    abort();
 }
 
 // Expr(:cfunction, type, callable, rt, at, cc) with evaluated operands: a C
