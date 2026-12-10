@@ -62,7 +62,8 @@ wasm-image-publish-graph:
 
 check-wasm-image-graph:
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$(wasi_full_dir)" "$(wasi_full_logs)/boot.log" \
-		$(SHELL) -ec $(call shell_escape,$(wasi_base_boot_runner) "$(wasi_full_command)" \
+		$(SHELL) -ec $(call shell_escape,"$(wasi_image_tool)" limits "$(wasi_full_command)"; \
+		$(wasi_base_boot_runner) "$(wasi_full_command)" \
 		-e 'println(1+1)' > "$(wasi_full_logs)/println.stdout"; \
 		printf '2\n' | cmp - "$(wasi_full_logs)/println.stdout"; \
 		$(wasi_base_boot_runner) "$(wasi_full_command)" --startup-file=no --compile=min -- \
