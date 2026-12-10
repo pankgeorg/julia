@@ -1525,13 +1525,22 @@ static size_t jl_ffi_callback_words(jl_value_t *t)
     return c.kind == JL_FFI_IGNORED ? 0 : c.kind == JL_FFI_WIDE ? 2 : 1;
 }
 
+// The callback of a type no C code in the module calls: wasm traps any call
+// through it of another type, and C calls none of its own type.
+static void jl_ffi_uncallable_callback(void)
+{
+    jl_error("@cfunction: a callback of a wasm type that no C code in the module calls was called");
+}
+
 // Expr(:cfunction, type, callable, rt, at, cc) with evaluated operands: a C
 // function pointer of the callback type, which calls `fobj` on the task that
 // calls it, in the latest world. With type Ptr{Cvoid}, the callback is
 // permanent and shared by every request for the same callable and types; with
 // type Base.CFunction it belongs to the CFunction returned, unless the
 // callable is a singleton or a type, and is released when the CFunction is
-// finalized.
+// finalized. If no C code in the module calls a function pointer of the
+// callback's wasm type, no C code can call the callback, and the pointer is
+// jl_ffi_uncallable_callback.
 jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_value_t *at, jl_value_t *cc)
 {
     JL_TYPECHK(cfunction, simplevector, at);
@@ -1581,8 +1590,20 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     char wtype[2 * JL_FFI_MAX_CALLBACK_ARGS + 3];
     jl_ffi_callback_type(rt, (jl_svec_t*)at, wtype);
     ssize_t pool = jl_ffi_find_pool(wtype);
-    if (pool < 0)
-        jl_errorf("@cfunction: no C code in the module calls a function pointer of wasm type %s, so the module has no callback of that type", wtype);
+    if (pool < 0) {
+        void *fptr = (void*)&jl_ffi_uncallable_callback;
+        if (as_pointer)
+            return jl_box_voidpointer(fptr);
+        jl_value_t *result = jl_new_struct_uninit((jl_datatype_t*)type);
+        JL_GC_PUSH1(&result);
+        ((void**)result)[0] = fptr;
+        ((jl_value_t**)result)[1] = fobj;
+        jl_gc_wb(result, &((jl_value_t**)result)[1], fobj);
+        ((void**)result)[2] = NULL;
+        ((void**)result)[3] = NULL;
+        JL_GC_POP();
+        return result;
+    }
     const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
     uv_mutex_lock(&jl_ffi_lock);
     if (jl_ffi_slots == NULL)
