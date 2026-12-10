@@ -209,7 +209,11 @@ void initialize_backend()
     LLVMInitializeWebAssemblyTarget();
     LLVMInitializeWebAssemblyTargetMC();
     LLVMInitializeWebAssemblyAsmPrinter();
-    const char *args[] = {"julia", "-wasm-enable-sjlj", "-wasm-use-legacy-eh=false"};
+    // WebAssembly FastISel selects scalar compares for vector icmp/fcmp operands. LLVM selects
+    // with FastISel at -O0, and for optnone functions at every level, unless this option
+    // disables it; the target machine's own flag is overwritten when the passes are added.
+    const char *args[] = {"julia", "-wasm-enable-sjlj", "-wasm-use-legacy-eh=false",
+                          "-fast-isel=false"};
     jl_init_llvm_codegen_options(jl_options.debug_level, 128, args, nullptr);
 }
 
