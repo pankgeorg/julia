@@ -241,6 +241,12 @@ seed contains a partial Base.
 producer of the stage before it. The default goal does not build them. These
 goals need `WASI_LLVM_PREFIX`. The compiler stage, whose image compiles
 Compiler's inferred code, takes about an hour at either width.
+`julia-wasm-base` builds stage 4 on the compiler stage: the producer runs
+`base/sysimg.jl` with the native build's arguments and no standard libraries.
+The image compiles the Julia frontend's entry points listed in
+`contrib/wasm-image/frontend-roots-<arch>.txt`, and the Compiler's code for the
+world the image runs it in. The guest needs about 4.3 GB of linear memory at
+wasm64.
 
 From a WASI build directory, `make -j4 wasm-image-inputs` prepares an
 IR-only producer under `wasm-bootstrap/<arch>/<mode>/producer`. It also
@@ -425,9 +431,11 @@ Julia build directory with `WASI_JULIA_IMAGE` set as above. Run it at each
 target width when checking a reused LLVM prefix. It loads the seed image and
 checks rejection of mismatched image members.
 
-`check-wasm-lowered`, `check-wasm-kernel`, `check-wasm-compiler` and
-`check-wasm-image-fixture` check the bootstrap stages and a small fixture
-image the same way. `check-wasm-stages-reproducible` builds stages 0 to 3
+`check-wasm-lowered`, `check-wasm-kernel`, `check-wasm-compiler`,
+`check-wasm-base` and `check-wasm-image-fixture` check the bootstrap stages and
+a small fixture image the same way. `check-wasm-base` also runs the Base image
+from the build's `bin` directory, as an installation does, and checks that it
+prints `2` for `println(1+1)` and runs inference compiled. `check-wasm-stages-reproducible` builds stages 0 to 3
 twice and compares them byte for byte. See `contrib/julia-image.md`.
 
 `make -j4 PYTHON="$python" check-wasm-seed-reproducible` runs three fresh

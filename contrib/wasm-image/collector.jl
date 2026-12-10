@@ -16,8 +16,9 @@
 #   kernel    also every specialization the image holds of the selected methods, inferred with
 #             its closure by Compiler's collection step (typeinf_ext_toplevel).
 #   compiler  the same for every method outside Main except macros, in batches of roots.
-# The kernel and compiler images keep the inferred source of the code they compile, so a later
-# stage can compile that code again without inferring it.
+#   base      Base's own image program first, then the code its image runs (base.jl).
+# The kernel, compiler and base images keep the inferred source of the code they compile, so a
+# later stage can compile that code again without inferring it.
 #
 # Compiler.collect_and_infer_code selects a specialization only when its cache holds compiled or
 # inferred code (enqueue_specialization!). An image written by an earlier stage caches only the
@@ -26,7 +27,7 @@
 # the selected methods instead, normalized as Compiler does (process_method_instance_for_compilation),
 # and passes them to the same collection step.
 #
-# Stage images hold only Base_compiler.jl's part of Base: this file uses no other.
+# This file uses only Base_compiler.jl's part of Base, which is all the images before Base hold.
 module WasmImageCollect
 
 const Compiler = Base.Compiler
@@ -34,6 +35,7 @@ const Compiler = Base.Compiler
 const INPUT_COLLECTOR = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_collect_and_infer_func, Any), 1, 1)
 const INPUT_COMPILER_WORLD = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_typeinf_world, UInt), 1, 1)
 
+compiler_world() = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_typeinf_world, UInt), 1, 1)
 set_compiler_world(w::UInt) = Core.Intrinsics.pointerset(Core.Intrinsics.cglobal(:jl_typeinf_world, UInt), w, 1, 1)
 
 function fail(parts...)
@@ -63,6 +65,16 @@ function foreach_method(f)
         return true
     end
     return nothing
+end
+
+# Whether `m` is in its method table in `world`: the invoke lookup of its own signature selects it.
+# A deleted or replaced method is not, though its cached code can still cover that world.
+function method_visible(m::Method, world::UInt)
+    mt = isdefined(m, :external_mt) ? m.external_mt : nothing
+    lo = Base.RefValue{UInt}(typemin(UInt)); hi = Base.RefValue{UInt}(typemax(UInt))
+    match = ccall(:jl_gf_invoke_lookup_worlds, Any, (Any, Any, UInt, Ptr{Csize_t}, Ptr{Csize_t}),
+                  m.sig, mt === nothing ? nothing : mt, world, lo, hi)
+    return match isa Core.MethodMatch && match.method === m
 end
 
 function foreach_specialization(f, m::Method)
@@ -161,10 +173,10 @@ function collection_worlds(worlds)
     return INPUT_COMPILER_WORLD == latest ? UInt[latest] : UInt[INPUT_COMPILER_WORLD, latest]
 end
 
-# Compiler's collection step over `roots`, `batch` roots per call. Later calls find the results
-# of earlier ones in the caches. An entry or C-callable alias that a later call returns again is
-# kept once, at its first position.
-function infer(roots, worlds::Vector{UInt}, batch::Int)
+# Compiler's collection step over `roots`, `batch` roots per call, run in world `run_world` if
+# it is not zero. Later calls find the results of earlier ones in the caches. An entry or
+# C-callable alias that a later call returns again is kept once, at its first position.
+function infer(roots, worlds::Vector{UInt}, batch::Int, run_world::UInt=UInt(0))
     pairs = Any[]; cis = Any[]
     seen = IdSet{Any}(); seenci = IdSet{Any}()
     n = length(roots)
@@ -175,7 +187,8 @@ function infer(roots, worlds::Vector{UInt}, batch::Int)
         for k in lo:hi
             push!(part, roots[k])
         end
-        result = Compiler.typeinf_ext_toplevel(part, worlds, Compiler.TRIM_NO, false)
+        result = run_world == 0 ? Compiler.typeinf_ext_toplevel(part, worlds, Compiler.TRIM_NO, false) :
+            Core.invoke_in_world(run_world, Compiler.typeinf_ext_toplevel, part, worlds, Compiler.TRIM_NO, false)
         codeinfos = result[1]::Vector{Any}
         i = 1
         while i <= length(codeinfos)
@@ -211,10 +224,13 @@ function boxed_entry(m::Method)
     return (ci, src)
 end
 
-# Append the boxed entry of every method outside Main that has none in `have`.
+# Append the boxed entry of every method outside Main that is visible in the latest world and
+# has none in `have`.
 function boxed!(codeinfos, cis, have::IdSet{Any})
     n = 0
+    world = ccall(:jl_get_world_counter, UInt, ())
     foreach_method() do m
+        method_visible(m, world) || return
         entry = boxed_entry(m)
         entry === nothing && return
         (ci, src) = entry
@@ -230,10 +246,12 @@ end
 # collector reachable until restore().
 const INSTALLED = Any[]
 
-# The image keeps the input image's collector and compiler world.
+# The image keeps the input image's collector and the compiler world in force when the
+# collector was installed: the input image's, or the one Base's program moved to.
+const IMAGE_COMPILER_WORLD = Base.RefValue{UInt}(INPUT_COMPILER_WORLD)
 function restore()
     ccall(:jl_set_collect_and_infer_func, Cvoid, (Any,), INPUT_COLLECTOR)
-    set_compiler_world(INPUT_COMPILER_WORLD)
+    set_compiler_world(IMAGE_COMPILER_WORLD[])
     empty!(INSTALLED)
     return nothing
 end
@@ -241,6 +259,7 @@ end
 # Make `collector` the one the runtime calls when it writes the image, in the current world.
 function install_collector(collector, keep_inferred_source::Bool)
     keep_inferred_source && ccall(:jl_set_type_infer_preserve_ir, Cvoid, (Int8,), 1)
+    IMAGE_COMPILER_WORLD[] = compiler_world()
     push!(INSTALLED, collector)
     ccall(:jl_set_collect_and_infer_func, Cvoid, (Any,), collector)
     set_compiler_world(ccall(:jl_get_world_counter, UInt, ()))
@@ -255,7 +274,9 @@ end
 
 function (c::Collector)(worlds, trim, external_linkage, newmodules, mod_array, all, init_order, ext_foreign_cis)
     pairs = Any[]; inferred = Any[]
-    if c.stage !== :lowered
+    if c.stage === :base
+        pairs, inferred = collect_base(c, worlds)
+    elseif c.stage !== :lowered
         worlds = collection_worlds(worlds)
         methods = c.methods
         if c.stage === :compiler
@@ -304,9 +325,9 @@ function parse_count(s::String)
     return n
 end
 
-# Install the collector of stage `args[1]` (lowered, kernel or compiler) with its arguments.
+# Install the collector of stage `args[1]` (lowered, kernel, compiler or base) with its arguments.
 function install(args::Vector{String})
-    usage = "usage: collect.jl lowered | kernel ROOTS | compiler [BATCH]"
+    usage = "usage: collect.jl lowered | kernel ROOTS | compiler [BATCH] | base ROOTS BATCH SETTINGS PROGRAM [ARGUMENTS...]"
     isempty(args) && fail(usage)
     stage = Symbol(args[1])
     methods = Any[]
@@ -321,6 +342,8 @@ function install(args::Vector{String})
     elseif stage === :compiler
         length(args) <= 2 || fail(usage)
         length(args) == 2 && (batch = parse_count(args[2]))
+    elseif stage === :base
+        return run_base(args)
     else
         fail(usage)
     end
