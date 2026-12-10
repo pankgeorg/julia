@@ -29,6 +29,7 @@
 #include "wasm-host.h"
 static void jl_wasm_retire_orphans(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 static int jl_wasm_reserve_execution(void) JL_NOTSAFEPOINT;
+static void jl_wasm_reserve_copy_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t, int killed);
 #endif
 #include "builtin_proto.h"
 #include "threading.h"
@@ -383,7 +384,7 @@ JL_DLLEXPORT void jl_active_task_stack(jl_task_t *task,
 #endif
 
         *total_end = *active_end = (char*)task->ctx.stkbuf + task->ctx.bufsz;
-#ifdef COPY_STACKS
+#if defined(COPY_STACKS) || defined(JL_TASK_SWITCH_WASM)
         // save_stack stores the stack of an inactive task in stkbuf, and the
         // actual number of used bytes in copy_stack.
         if (task->ctx.copy_stack > 1)
@@ -486,6 +487,7 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
         s->reserved_size = n;
         jl_gc_write(t, t->excstack, jl_excstack_t, s);
     }
+    jl_wasm_reserve_copy_stack(ptls, lastt, t, killed);
 #endif
 
     union {
@@ -503,6 +505,11 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
         }
     }
     else {
+#if defined(JL_TASK_SWITCH_WASM)
+        // jl_wasm_switch saves and restores the frames of a task on the copy stack
+        *pt = NULL; // can't fail after here: clear the gc-root for the target task now
+        lastt->ctx.ctx = &lasttstate.ctx;
+#else
         if (lastt->ctx.copy_stack) { // save the old copy-stack
 #ifdef _OS_WINDOWS_
             lasttstate.copy_ctx.uc_stack.ss_sp = (char*)ptls->stackbase - ptls->stacksize;
@@ -527,6 +534,7 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
             *pt = NULL; // can't fail after here: clear the gc-root for the target task now
             lastt->ctx.ctx = &lasttstate.ctx;
         }
+#endif
     }
     jl_gc_notify_task_resume(t);
 
@@ -545,6 +553,21 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
     ptls->previous_task = lastt;
 #endif
 
+#if defined(JL_TASK_SWITCH_WASM)
+    // the wasm fibers copy the frames of tasks on the copy stack themselves
+    if (t->ctx.started) {
+        if (killed)
+            jl_set_fiber(&t->ctx); // (doesn't return)
+        else
+            jl_swap_fiber(&lastt->ctx, &t->ctx);
+    }
+    else {
+        if (killed)
+            jl_start_fiber_set(&t->ctx); // (doesn't return)
+        else
+            jl_start_fiber_swap(&lastt->ctx, &t->ctx);
+    }
+#else
     if (t->ctx.started) {
         if (t->ctx.copy_stack) {
 #ifdef COPY_STACKS
@@ -677,6 +700,7 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
             }
         }
     }
+#endif
 
 #ifdef MIGRATE_TASKS
     ptls = lastt->ptls;
@@ -1172,6 +1196,13 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
         }
 #endif
     }
+#if defined(JL_TASK_SWITCH_WASM)
+    // without a size, a task runs on the thread's copy stack (jl_wasm_reserve_copy_stack)
+    if (ssize == 0) {
+        t->ctx.copy_stack = 1;
+        t->ctx.bufsz = 0;
+    }
+#endif
     t->next = jl_nothing;
     t->queue = jl_nothing;
     t->tls = jl_nothing;
@@ -1509,24 +1540,41 @@ static void jl_start_fiber_swap(jl_ucontext_t *lastt, jl_ucontext_t *t)
 #endif
 
 #if defined(JL_TASK_SWITCH_WASM)
-// A task runs on two stacks: its linear-memory stack (`stkbuf`), reached through
-// the `__stack_pointer` global, and an engine stack that only the host can
+// A task runs on two stacks: its linear-memory stack, reached through the
+// `__stack_pointer` global, and an engine stack that only the host can
 // suspend and resume. An engine stack is an *execution*: one call of the export
 // "task_entry", named to the host by the address of its record. Starting an
 // execution costs far more than switching to one, so executions are pooled
 // apart from tasks: when its task ends, an execution runs the next task itself
 // if that task is new, and otherwise waits in the idle pool for one.
+//
+// A task given a stack size has a linear stack of its own (`stkbuf`). Every
+// other task (`copy_stack` nonzero) runs on the thread's copy stack, which
+// holds the frames of one task at a time, always at the same addresses: when
+// such a task suspends, its execution copies the used part of the copy stack
+// into the task's buffer (`stkbuf`, `copy_stack` bytes, which the collector
+// reads its roots from), and copies it back when it resumes, before the task
+// runs again. A pointer into a task's frames is therefore valid only while
+// that task runs, as with COPY_STACKS natively. Since the engine stack of the
+// suspended execution keeps the rest of the task's state, the copy is all a
+// switch adds; and the memory a suspended task holds is what it uses.
 extern void *__attribute__((address_space(1))) __stack_pointer;
 
 // The linear stack of an execution's own frames, which outlive its tasks
 #define JL_WASM_EXECUTION_STACK 2048
 
 struct _jl_wasm_execution_t {
+    // What a task suspended in this execution points to (ctx.ctx), off the task's frames
+    _jl_ucontext_t context;
     jl_task_t *start;     // the new task to run when it next runs its loop
     jl_task_t *next;      // the task to continue after the one that ended here
     jl_wasm_execution_t *next_idle; // links the idle pool, or the orphan queue
     // Set while it retires: the execution to continue once it has unwound
     jl_wasm_execution_t *retire_to;
+    // Where the frames of the task suspended here end, and its context if
+    // they are on the copy stack (jl_wasm_switch)
+    char *resume_sp;
+    jl_ucontext_t *resume_save;
     // An orphan's linear stack, freed once it has unwound off it
     void *orphan_stkbuf;
     size_t orphan_bufsz;
@@ -1534,8 +1582,10 @@ struct _jl_wasm_execution_t {
     _Alignas(16) char stack[JL_WASM_EXECUTION_STACK];
 };
 
-static jl_wasm_execution_t jl_wasm_root_execution;
+static jl_wasm_execution_t jl_wasm_root_execution = {{&jl_wasm_root_execution}};
 static jl_wasm_execution_t *jl_wasm_current = &jl_wasm_root_execution;
+// The top of the thread's copy stack, ptls->stackbase, once it is allocated
+static char *jl_wasm_copy_stack_hi;
 // The loop stack is the only linear stack owned by an idle execution.
 // Reuse bounds engine stack allocations by peak concurrency even if the
 // host retains stacks after execution entries return.
@@ -1545,16 +1595,55 @@ static jl_wasm_execution_t *jl_wasm_spare;
 // Executions suspended in tasks the GC found unreachable
 static jl_wasm_execution_t *jl_wasm_orphans;
 
-// Suspends the running execution as `self` and continues `next`, starting it
-// if `start`. An execution resumed to retire unwinds to its loop from here.
-static NOINLINE void jl_wasm_switch(jl_wasm_execution_t *self, jl_wasm_execution_t *next, int start) JL_NOTSAFEPOINT
+static JL_NORETURN void jl_wasm_copy_stack_fatal(void) JL_NOTSAFEPOINT
 {
-    void *sp = __stack_pointer;
-    jl_wasm_host_task_switch(self, next, start);
-    __stack_pointer = sp;
-    jl_wasm_current = self;
+    static const char message[] = "fatal: a task's frames outgrew the buffer reserved for them at a task switch\n";
+    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    abort();
+}
+
+// The stack jl_wasm_resume runs on: one execution resumes at a time, and it
+// leaves this stack before anything else can run.
+static char jl_wasm_resume_stack[1024] __attribute__((aligned(16)));
+
+// Runs first in an execution that was resumed, on jl_wasm_resume_stack, and
+// reads only its record: until it returns, the copy stack, and so possibly
+// the frame of jl_wasm_switch that called it, holds another task's frames.
+// An execution resumed to retire unwinds to its loop from here; the unwinding
+// reads and writes none of the frames it passes (jl_wasm_execution_loop).
+static NOINLINE void jl_wasm_resume(void) JL_NOTSAFEPOINT
+{
+    jl_wasm_execution_t *self = jl_wasm_current;
     if (self->retire_to != NULL)
         longjmp(self->entry, 1);
+    jl_ucontext_t *save = self->resume_save;
+    if (save != NULL)
+        memcpy(self->resume_sp, save->stkbuf, save->copy_stack);
+}
+
+// Suspends the running execution as `self` and continues `next`, starting it
+// if `start`. `save` is the context of a task on the copy stack whose frames
+// end here: they are copied out before the switch and back in after it, so
+// that the copy stack holds them whenever this execution runs. Whatever
+// switches to an execution makes it jl_wasm_current first.
+static NOINLINE void jl_wasm_switch(jl_wasm_execution_t *self, jl_wasm_execution_t *next, int start,
+                                    jl_ucontext_t *save) JL_NOTSAFEPOINT
+{
+    char *sp = (char*)__stack_pointer;
+    if (save != NULL) {
+        size_t nb = jl_wasm_copy_stack_hi - sp;
+        if (nb > save->bufsz)
+            jl_wasm_copy_stack_fatal();
+        memcpy(save->stkbuf, sp, nb);
+        save->copy_stack = nb;
+    }
+    self->resume_sp = sp;
+    self->resume_save = save;
+    jl_wasm_current = next;
+    jl_wasm_host_task_switch(self, next, start);
+    __stack_pointer = jl_wasm_resume_stack + sizeof(jl_wasm_resume_stack);
+    jl_wasm_resume();
+    __stack_pointer = jl_wasm_current->resume_sp;
 }
 
 static int jl_wasm_reserve_execution(void) JL_NOTSAFEPOINT
@@ -1565,13 +1654,63 @@ static int jl_wasm_reserve_execution(void) JL_NOTSAFEPOINT
     if (e == NULL)
         return 0;
     memset(e, 0, offsetof(jl_wasm_execution_t, stack));
+    e->context.execution = e;
     jl_wasm_spare = e;
     return 1;
 }
 
+// The linear frames ctx_switch may still enter after jl_wasm_reserve_copy_stack
+// on its way to jl_wasm_switch, which a task's buffer is reserved for.
+#define JL_WASM_SWITCH_FRAMES 1024
+// copy_stack has 31 bits
+#define JL_WASM_COPY_STACK_MAX ((size_t)1 << 30)
+
+// Before a switch commits, where a failure can still be raised in `lastt`:
+// allocates the thread's copy stack before the first task runs on it, as deep
+// as the root task can go (julia_internal.h, jl_set_stack_limit), and makes the
+// buffer of `lastt`, if it runs on the copy stack, large enough for its frames.
+// A buffer more than twice as large as needed is replaced, so that what a
+// suspended task holds follows the depth it suspends at. A task on the copy
+// stack joins the thread's live tasks with its first buffer and leaves them
+// as other tasks do, when it ends or the collector finds it unreachable.
+static void jl_wasm_reserve_copy_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t, int killed)
+{
+    if (t->ctx.copy_stack && !t->ctx.started && jl_wasm_copy_stack_hi == NULL) {
+        size_t size = JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span;
+        size_t root = ptls->root_task->ctx.bufsz;
+        if (size > root)
+            size = root;
+        if (size > JL_WASM_COPY_STACK_MAX)
+            size = JL_WASM_COPY_STACK_MAX;
+        size &= ~(size_t)15;
+        char *lo = (char*)aligned_alloc(16, size);
+        if (lo == NULL)
+            jl_throw(jl_memory_exception);
+        ptls->stackbase = lo + size;
+        ptls->stacksize = size;
+        jl_wasm_copy_stack_hi = lo + size;
+    }
+    if (killed || !lastt->ctx.copy_stack)
+        return;
+    size_t need = jl_wasm_copy_stack_hi - (char*)__stack_pointer + JL_WASM_SWITCH_FRAMES;
+    void *buf = lastt->ctx.stkbuf;
+    if (buf != NULL && lastt->ctx.bufsz >= need && lastt->ctx.bufsz - need <= need + 16 * 1024)
+        return;
+    size_t size = LLT_ALIGN(need + need / 4, 256);
+    void *nbuf = jl_gc_alloc_buf(ptls, size);
+    // the allocation may run finalizers, which may take a reserved slot: reserve after it
+    small_arraylist_t *live_tasks = &ptls->gc_tls_common.heap.live_tasks;
+    if (buf == NULL && !mtarraylist_try_reserve(live_tasks, mtarraylist_length(live_tasks) + 1))
+        jl_throw(jl_memory_exception);
+    jl_gc_write(lastt, lastt->ctx.stkbuf, void, nbuf);
+    lastt->ctx.bufsz = size;
+    if (buf == NULL)
+        mtarraylist_push(live_tasks, lastt);
+}
+
 // Continues the new task that `ctx_switch` made current, on an idle execution
 // or the one it reserved.
-static void jl_wasm_switch_to_new(jl_wasm_execution_t *self, jl_task_t *t) JL_NOTSAFEPOINT
+static void jl_wasm_switch_to_new(jl_wasm_execution_t *self, jl_task_t *t, jl_ucontext_t *save) JL_NOTSAFEPOINT
 {
     jl_wasm_execution_t *e = jl_wasm_idle;
     int start = e == NULL;
@@ -1584,20 +1723,22 @@ static void jl_wasm_switch_to_new(jl_wasm_execution_t *self, jl_task_t *t) JL_NO
         jl_wasm_idle = e->next_idle;
     }
     e->start = t;
-    jl_wasm_switch(self, e, start);
+    jl_wasm_switch(self, e, start, save);
 }
 
 // Called by the GC for an unreachable task that owns `stkbuf`. Returns whether
 // it took the stack: a suspended task's execution still has frames on it, so
-// the stack is freed only after that execution has retired.
+// the stack is freed only after that execution has retired. The buffer of a
+// task on the copy stack is the collector's to free, and is always taken.
 int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT
 {
+    int copy = t->ctx.copy_stack != 0;
     if (!t->ctx.started || t->ctx.ctx == NULL)
-        return 0;
+        return copy;
     jl_wasm_execution_t *e = t->ctx.ctx->execution;
     if (e == NULL || e == &jl_wasm_root_execution)
-        return 0;
-    e->orphan_stkbuf = stkbuf;
+        return copy;
+    e->orphan_stkbuf = copy ? NULL : stkbuf;
     e->orphan_bufsz = bufsz;
     e->next_idle = jl_wasm_orphans;
     jl_wasm_orphans = e;
@@ -1617,14 +1758,16 @@ static void jl_wasm_retire_orphans(jl_ptls_t ptls) JL_NOTSAFEPOINT
         size_t bufsz = e->orphan_bufsz;
         e->orphan_stkbuf = NULL;
         e->retire_to = jl_wasm_current;
-        jl_wasm_switch(jl_wasm_current, e, 0);
-        _jl_free_stack(ptls, stkbuf, bufsz);
+        jl_wasm_switch(jl_wasm_current, e, 0, NULL);
+        if (stkbuf != NULL)
+            _jl_free_stack(ptls, stkbuf, bufsz);
     }
 }
 
 static NOINLINE void jl_wasm_run_task(jl_task_t *t)
 {
-    __stack_pointer = (void*)(((uintptr_t)t->ctx.stkbuf + t->ctx.bufsz) & ~(uintptr_t)15);
+    char *hi = t->ctx.copy_stack ? jl_wasm_copy_stack_hi : (char*)t->ctx.stkbuf + t->ctx.bufsz;
+    __stack_pointer = (void*)((uintptr_t)hi & ~(uintptr_t)15);
     jl_wasm_reserve_excstack(t);
     start_task();
 }
@@ -1658,7 +1801,7 @@ static NOINLINE void jl_wasm_execution_loop(jl_wasm_execution_t *self)
         self->next_idle = jl_wasm_idle;
         jl_wasm_idle = self;
         // resumed by jl_wasm_switch_to_new, with `start` set
-        jl_wasm_switch(self, to, 0);
+        jl_wasm_switch(self, to, 0, NULL);
     }
 }
 
@@ -1839,14 +1982,15 @@ static void JL_NORETURN jl_wasm_task_ended(jl_task_t *next) JL_NOTSAFEPOINT
     longjmp(self->entry, 1);
 }
 
-// Without copy stacks `t` is always the context of the task switched to.
-// That task is taken from `t`, not from jl_current_task: jl_get_pgcstack is
-// a const function, so a read in ctx_switch may reuse the value it had
-// before jl_set_pgcstack.
+// `t` is always the context of the task switched to (ctx_switch). That task
+// is taken from `t`, not from jl_current_task: jl_get_pgcstack is a const
+// function, so a read in ctx_switch may reuse the value it had before
+// jl_set_pgcstack.
 static void jl_swap_fiber(jl_ucontext_t *lastt, jl_ucontext_t *t)
 {
-    lastt->ctx->execution = jl_wasm_current;
-    jl_wasm_switch(jl_wasm_current, t->ctx->execution, 0);
+    jl_wasm_execution_t *self = jl_wasm_current;
+    lastt->ctx = &self->context;
+    jl_wasm_switch(self, t->ctx->execution, 0, lastt->copy_stack ? lastt : NULL);
 }
 static void jl_set_fiber(jl_ucontext_t *t)
 {
@@ -1854,8 +1998,9 @@ static void jl_set_fiber(jl_ucontext_t *t)
 }
 static void jl_start_fiber_swap(jl_ucontext_t *lastt, jl_ucontext_t *t)
 {
-    lastt->ctx->execution = jl_wasm_current;
-    jl_wasm_switch_to_new(jl_wasm_current, container_of(t, jl_task_t, ctx));
+    jl_wasm_execution_t *self = jl_wasm_current;
+    lastt->ctx = &self->context;
+    jl_wasm_switch_to_new(self, container_of(t, jl_task_t, ctx), lastt->copy_stack ? lastt : NULL);
 }
 static void jl_start_fiber_set(jl_ucontext_t *t)
 {

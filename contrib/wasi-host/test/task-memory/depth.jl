@@ -1,6 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 # How deep a task of a given stack size can go, one line per attempt:
-#   depth.jl KIND SIZE [N...]   SIZE 0 runs on the root task
+#   depth.jl KIND SIZE [N...]   SIZE root (or 0) runs on the root task, default on a task without
+#                               a stack size, a number on a task of that stack size
 # KIND interpreted: recursion of interpreted code until StackOverflowError
 #      compiled:    copy(::Expr) (compiled in the image) of an expression nested N deep
 #      inference:   Base.return_types of a chain of N calls
@@ -12,7 +13,7 @@ say(x...) = (println(x...); flush(stdout))
 
 function on_stack(f, size)
     size == 0 && return f()
-    t = Task(f, size)
+    t = size < 0 ? Task(f) : Task(f, size)
     schedule(t)
     return fetch(t)
 end
@@ -84,4 +85,5 @@ function main(kind, size, Ns)
     end
 end
 
-main(ARGS[1], parse(Int, ARGS[2]), map(a -> parse(Int, a), ARGS[3:end]))
+size = ARGS[2] == "root" ? 0 : ARGS[2] == "default" ? -1 : parse(Int, ARGS[2])
+main(ARGS[1], size, map(a -> parse(Int, a), ARGS[3:end]))
