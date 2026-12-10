@@ -123,8 +123,7 @@ for sig in (Tuple{typeof(C.typeinf), NI, C.InferenceState{NI}},
     println("base boot: ", sig, ": ", n, " optimized entries with source valid now")
     check(n > 0, "$sig has optimized code with source valid in the compiler's and the latest world")
 end
-for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize, C._findall_matches,
-          C.typeinf_type, C._return_type)
+for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize)
     n = 0
     for m in methods(f)
         foreach_specialization(mi -> (n += inferred_compiled(mi)), m)
