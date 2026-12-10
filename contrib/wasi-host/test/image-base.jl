@@ -117,15 +117,14 @@ function optimized_entries(mi::Core.MethodInstance)
 end
 for sig in (Tuple{typeof(C.typeinf), NI, C.InferenceState{NI}},
             Tuple{typeof(C.typeinf_local), NI, C.InferenceState{NI}, C.CurrentState},
-            Tuple{typeof(C.typeinf_ext), NI, Core.MethodInstance, UInt8},
-            Tuple{typeof(C.typeinf_type), NI, Core.MethodInstance},
-            Tuple{typeof(C._return_type), NI, DataType})
+            Tuple{typeof(C.typeinf_ext), NI, Core.MethodInstance, UInt8})
     mi = ccall(:jl_get_compile_hint_specialization, Any, (Any, Csize_t), sig, latest())
     n = mi isa Core.MethodInstance && mi.specTypes === sig ? optimized_entries(mi) : 0
     println("base boot: ", sig, ": ", n, " optimized entries with source valid now")
     check(n > 0, "$sig has optimized code with source valid in the compiler's and the latest world")
 end
-for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize, C._findall_matches)
+for f in (C.typeinf_ext_toplevel, C.typeinf_edge, C.abstract_call_gf_by_type, C.optimize, C._findall_matches,
+          C.typeinf_type, C._return_type)
     n = 0
     for m in methods(f)
         foreach_specialization(mi -> (n += inferred_compiled(mi)), m)
