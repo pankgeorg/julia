@@ -7,7 +7,7 @@
 
 The session defines, calls, redefines and calls a function, raises an error through compiled
 and interpreted frames, interrupts a long compiled loop with Ctrl-C, returns to a prompt each
-time and exits with Ctrl-D. JITSTATS is jitstats.jl, which the session
+time and exits with Ctrl-D within EXIT_SECONDS. JITSTATS is jitstats.jl, which the session
 includes to ask how each function runs. With --lean the command has no compiler: functions
 stay interpreted. Each step prints its time from
 its input to its expected output; the last line is "repl: pass" or "repl: FAIL ...". S scales
@@ -30,6 +30,9 @@ PROMPT = rb"julia> "
 # The REPL turns bracketed paste on when it starts reading a line in raw mode: a line typed
 # before that is read in cooked mode, and the prompt printed after a result comes before it.
 READY = b"\x1b[?2004h"
+# Julia exits at once after Ctrl-D at the prompt; work left to the host after the module has
+# exited (an optimizing compilation of a function the engine is still tiering up) counts too.
+EXIT_SECONDS = 10
 
 
 class Failure(Exception):
@@ -232,7 +235,7 @@ def session(s, jitstats, lean):
     s.line("spin(10)", "spin(10) after the interrupt", want=rb"\n101\n")
 
     s.line("JITStats.report()", "statistics", want=rb"JITSTATS")
-    status, elapsed = s.finish(60)
+    status, elapsed = s.finish(EXIT_SECONDS)
     if status != 0:
         raise Failure(f"exit after Ctrl-D: status {status}")
     print(f"step exit: status 0 after {elapsed:.3f}s", flush=True)

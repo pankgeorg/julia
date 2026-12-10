@@ -174,9 +174,11 @@ EOF
             log=$out/$profile-$width-repl.log
             lean=()
             [[ $profile == lean ]] && lean=(--lean)
+            rm -f "$out/$profile-$width-repl.history"
+            JULIA_HISTORY=$out/$profile-$width-repl.history \
             python3 "$here/repl-pty.py" "${lean[@]}" --scale "${WASI_JIT_SCALE:-1}" \
                 --transcript "$out/$profile-$width-repl.transcript" "$here/jitstats.jl" \
-                "$(prefix "$profile")/bin/julia" --startup-file=no --history-file=no "${repl_options[@]}" \
+                "$(prefix "$profile")/bin/julia" --startup-file=no "${repl_options[@]}" \
                 | tee "$log" || fail=1
             expect "$profile repl" '^repl: pass$' "$log"
         done
