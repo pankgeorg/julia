@@ -34,8 +34,11 @@ wasi_stage_5_guest_sources := $(addprefix $(wasi_collect_guest_dir)/,stdlib.jl c
 	$(patsubst $(wasi_stdlib_root)/%,$(wasi_stdlib_guest_root)/%,$(wasi_stdlib_files))
 wasi_stage_5_source_dirs := $(wasi_stage_0_source_dirs) \
 	$(foreach p,$(wasi_stdlib_names),"--copy=$(wasi_stdlib_root)/$p::$(patsubst $(WASI_IMAGE_ROOT)/%,%,$(wasi_stdlib_guest_root))/$p")
-# Test's image workload redirects standard output to the host null device.
-wasi_stage_5_root_mount := --image-dir="@WASI_STAGE_OUTPUT@::/"
+# Test needs /dev/null, and the staged sources keep their guest path under /julia.
+wasi_stage_5_dependencies := $(wasi_full_dir)/guest-root
+$(wasi_full_dir)/guest-root: | $(wasi_full_dir)
+	mkdir -p "$@"
+wasi_stage_5_root_mount := --image-dir="$(wasi_full_dir)/guest-root::/"
 wasi_stage_5_mounts := $(wasi_collect_mount) $(wasi_stage_0_mounts) --image-dir="/dev::/dev" --env=JULIA_DEPOT_PATH=
 wasi_stage_5_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_5_flags := --compiled-modules=existing
