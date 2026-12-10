@@ -6,8 +6,10 @@ LIBGIT2_TAR_URL = https://api.github.com/repos/libgit2/libgit2/tarball/$1
 $(eval $(call git-external,libgit2,LIBGIT2,CMakeLists.txt,,$(SRCCACHE)))
 $(SRCCACHE)/$(LIBGIT2_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
 
+ifneq ($(OS),WASI)
 ifeq ($(USE_SYSTEM_LIBSSH2), 0)
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libssh2
+endif
 endif
 
 ifeq ($(USE_SYSTEM_OPENSSL), 0)
@@ -52,6 +54,27 @@ LIBGIT2_OPTS += -DUSE_HTTPS="OpenSSL" -DUSE_SHA1="CollisionDetection" -DCMAKE_IN
 endif
 
 LIBGIT2_SRC_PATH := $(SRCCACHE)/$(LIBGIT2_SRC_DIR)
+
+ifeq ($(OS),WASI)
+# A static archive for one thread, without SSH: WASI preview 1 has no child processes.
+# Sockets, name lookup, and users and file owners come from libuv's WASI port.
+LIBGIT2_OPTS := $(CMAKE_COMMON) -DCMAKE_BUILD_TYPE=Release -DUSE_THREADS=OFF -DUSE_BUNDLED_ZLIB=OFF \
+	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=HTTPS \
+	-DREGEX_BACKEND=pcre2 -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF \
+	-DOPENSSL_USE_STATIC_LIBS=TRUE \
+	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir) -I$(build_includedir)/uv/wasi-posix"
+$(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libuv
+
+# The patched source is a copy of the shared extraction, made again when the patch changes.
+LIBGIT2_SRC_PATH := $(abspath $(BUILDDIR)/$(LIBGIT2_SRC_DIR)-wasi-src)
+$(LIBGIT2_SRC_PATH)/source-extracted: $(SRCCACHE)/$(LIBGIT2_SRC_DIR)/source-extracted $(SRCDIR)/patches/libgit2-wasi.patch
+	rm -rf $(dir $@)
+	mkdir -p $(dir $@)
+	cp -R $(SRCCACHE)/$(LIBGIT2_SRC_DIR)/. $(dir $@)
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libgit2-wasi.patch
+	echo 1 > $@
+$(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: $(SRCDIR)/libgit2.mk
+endif
 
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: $(LIBGIT2_SRC_PATH)/source-extracted
 	mkdir -p $(dir $@)

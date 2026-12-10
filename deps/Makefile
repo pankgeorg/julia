@@ -214,10 +214,10 @@ ifeq ($(OS),WASI)
 # A static WebAssembly module: no shared libraries to patch or locate, no compiler
 # support libraries but the sysroot's. WASI preview 1 gives C
 # no sockets or child processes (libuv reaches them through its host interface), so
-# the network, version-control and archive libraries are left out; BLAS and LAPACK
+# the network and archive libraries are left out; BLAS and LAPACK
 # come from elsewhere.
 DEP_LIBS := $(filter-out blastrampoline openblas lapack objconv csl lld lmdb \
-	libsuitesparse libgit2 libssh2 nghttp2 p7zip libwhich patchelf, \
+	libsuitesparse libssh2 nghttp2 p7zip libwhich patchelf, \
 	$(DEP_LIBS))
 ifneq ($(USE_LLVM),1)
 DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))

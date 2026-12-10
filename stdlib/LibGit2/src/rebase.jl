@@ -90,7 +90,7 @@ function commit(rb::GitRebase, sig::GitSignature)
 end
 
 """
-    abort(rb::GitRebase)::Csize_t
+    abort(rb::GitRebase)::Cint
 
 Cancel the in-progress rebase, undoing all changes made so far and returning
 the parent repository of `rb` and its working directory to their state before
@@ -100,12 +100,12 @@ rebase had completed), and `-1` for other errors.
 """
 function abort(rb::GitRebase)
     ensure_initialized()
-    return ccall((:git_rebase_abort, libgit2), Csize_t,
+    return ccall((:git_rebase_abort, libgit2), Cint,
                       (Ptr{Cvoid},), rb)
 end
 
 """
-    finish(rb::GitRebase, sig::GitSignature)::Csize_t
+    finish(rb::GitRebase, sig::GitSignature)::Cint
 
 Complete the rebase described by `rb`. `sig` is a [`GitSignature`](@ref)
 to specify the identity of the user finishing the rebase. Return `0` if the
@@ -113,7 +113,7 @@ rebase finishes successfully, `-1` if there is an error.
 """
 function finish(rb::GitRebase, sig::GitSignature)
     ensure_initialized()
-    return ccall((:git_rebase_finish, libgit2), Csize_t,
+    return ccall((:git_rebase_finish, libgit2), Cint,
                   (Ptr{Cvoid}, Ptr{SignatureStruct}),
                    rb, sig)
 end
