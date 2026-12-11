@@ -1,6 +1,8 @@
 picosat.h declares picosat_assume as returning void; the call must not read a result.
 The WASI Zstd JLL exposes the library and ships no executable.
 The WASI command can decompress gzip and Zstandard using the linked libraries.
+Automatic depot collection does not read a timestamp it did not record when the clock reads less than its delay.
+A WASI command without a code generator skips package images it cannot write, after validating the request, instead of failing in a child process.
 
 diff --git a/src/Operations.jl b/src/Operations.jl
 --- a/src/Operations.jl
@@ -280,3 +282,37 @@ diff --git a/ext/REPLExt/precompile.jl b/ext/REPLExt/precompile.jl
 -    if Base.generating_output()
 +    # The WASI system image has an offline package workload.
 +    if !(Sys.KERNEL === :WASI && Base.JLOptions().incremental == 0) && Base.generating_output()
+diff --git a/src/Pkg.jl b/src/Pkg.jl
+--- a/src/Pkg.jl
++++ b/src/Pkg.jl
+@@ -1140,7 +1140,7 @@
+         DEPOT_LAST_GC_TIMESTAMPS[depot] = last_gc
+     end
+ 
+-    return if curr_time - DEPOT_LAST_GC_TIMESTAMPS[depot] > delay_secs
++    return if curr_time - get(DEPOT_LAST_GC_TIMESTAMPS, depot, curr_time) > delay_secs
+         printpkgstyle(ctx.io, :Info, "We haven't cleaned this depot up for a bit, running Pkg.gc()...", color = Base.info_color())
+         try
+             Pkg.gc(ctx)
+diff --git a/src/API.jl b/src/API.jl
+--- a/src/API.jl
++++ b/src/API.jl
+@@ -1459,6 +1459,18 @@
+     end
+     pkgids = Base.PkgId[Base.PkgId(pkg.uuid, pkg.name) for pkg in pkgs]
+ 
++    # A WASI command without a code generator cannot write package images, which hold
++    # native code; the child process for each package would fail. Configurations that
++    # ask for `.ji` caches only are still written.
++    if Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
++        writable = filter(config -> !last(config).use_pkgimages, configs isa Vector ? configs : [configs])
++        if isempty(writable)
++            printpkgstyle(ctx.io, :Precompiling, "skipped: this Julia has no code generator to write package images (`--pkgimages=no` writes `.ji` caches)", color = Base.info_color())
++            return
++        end
++        configs = writable
++    end
++
+     return activate(dirname(ctx.env.project_file)) do
+         # Since JuliaLang/julia#62970 the driver in Base is compiled for a single
+         # `IOContext{IO}` and takes `ctx.io` as is. Before that it specialized on the
