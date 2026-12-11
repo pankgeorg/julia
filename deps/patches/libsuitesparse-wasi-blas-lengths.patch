@@ -1,0 +1,722 @@
+--- a/SuiteSparse_config/Config/SuiteSparse_config.h.in
++++ b/SuiteSparse_config/Config/SuiteSparse_config.h.in
+@@ -766,7 +766,9 @@
+     // input/output:
+     double *Y,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incy
++    const SUITESPARSE_BLAS_INT *incy,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_SGEMV
+@@ -784,7 +786,9 @@
+     // input/output:
+     float *Y,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incy
++    const SUITESPARSE_BLAS_INT *incy,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_ZGEMV
+@@ -802,7 +806,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_DOUBLE *Y,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incy
++    const SUITESPARSE_BLAS_INT *incy,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_CGEMV
+@@ -820,7 +826,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_FLOAT *Y,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incy
++    const SUITESPARSE_BLAS_INT *incy,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -839,7 +847,9 @@
+     // input/output:
+     double *X,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incx
++    const SUITESPARSE_BLAS_INT *incx,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_STRSV
+@@ -854,7 +864,9 @@
+     // input/output:
+     float *X,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incx
++    const SUITESPARSE_BLAS_INT *incx,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_ZTRSV
+@@ -869,7 +881,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_DOUBLE *X,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incx
++    const SUITESPARSE_BLAS_INT *incx,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_CTRSV
+@@ -884,7 +898,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_FLOAT *X,
+     // input:
+-    const SUITESPARSE_BLAS_INT *incx
++    const SUITESPARSE_BLAS_INT *incx,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -906,7 +922,9 @@
+     // input/output:
+     double *B,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldb
++    const SUITESPARSE_BLAS_INT *ldb,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_STRSM
+@@ -924,7 +942,9 @@
+     // input/output:
+     float *B,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldb
++    const SUITESPARSE_BLAS_INT *ldb,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_ZTRSM
+@@ -942,7 +962,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_DOUBLE *B,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldb
++    const SUITESPARSE_BLAS_INT *ldb,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_CTRSM
+@@ -960,7 +982,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_FLOAT *B,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldb
++    const SUITESPARSE_BLAS_INT *ldb,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -984,7 +1008,9 @@
+     // input/output:
+     double *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_SGEMM
+@@ -1004,7 +1030,9 @@
+     // input/output:
+     float *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_ZGEMM
+@@ -1024,7 +1052,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_DOUBLE *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_CGEMM
+@@ -1044,7 +1074,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_FLOAT *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -1065,7 +1097,9 @@
+     // input/output:
+     double *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_SSYRK
+@@ -1082,7 +1116,9 @@
+     // input/output:
+     float *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_ZHERK
+@@ -1099,7 +1135,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_DOUBLE *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_BLAS_CHERK
+@@ -1116,7 +1154,9 @@
+     // input/output:
+     SUITESPARSE_COMPLEX_FLOAT *C,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldc
++    const SUITESPARSE_BLAS_INT *ldc,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -1133,7 +1173,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *lda,
+     // output:
+-    SUITESPARSE_BLAS_INT *info
++    SUITESPARSE_BLAS_INT *info,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_SPOTRF
+@@ -1146,7 +1188,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *lda,
+     // output:
+-    SUITESPARSE_BLAS_INT *info
++    SUITESPARSE_BLAS_INT *info,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_ZPOTRF
+@@ -1159,7 +1203,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *lda,
+     // output:
+-    SUITESPARSE_BLAS_INT *info
++    SUITESPARSE_BLAS_INT *info,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_CPOTRF
+@@ -1172,7 +1218,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *lda,
+     // output:
+-    SUITESPARSE_BLAS_INT *info
++    SUITESPARSE_BLAS_INT *info,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -1308,7 +1356,9 @@
+     // output:
+     double *T,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldt
++    const SUITESPARSE_BLAS_INT *ldt,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_SLARFT
+@@ -1324,7 +1374,9 @@
+     // output:
+     float *T,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldt
++    const SUITESPARSE_BLAS_INT *ldt,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_ZLARFT
+@@ -1340,7 +1392,9 @@
+     // output:
+     SUITESPARSE_COMPLEX_DOUBLE *T,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldt
++    const SUITESPARSE_BLAS_INT *ldt,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_CLARFT
+@@ -1356,7 +1410,9 @@
+     // output:
+     SUITESPARSE_COMPLEX_FLOAT *T,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldt
++    const SUITESPARSE_BLAS_INT *ldt,
++    // hidden lengths of the character arguments:
++    size_t, size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -1384,7 +1440,9 @@
+     // workspace:
+     double *Work,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldwork
++    const SUITESPARSE_BLAS_INT *ldwork,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_SLARFB
+@@ -1408,7 +1466,9 @@
+     // workspace:
+     float *Work,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldwork
++    const SUITESPARSE_BLAS_INT *ldwork,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_ZLARFB
+@@ -1432,7 +1492,9 @@
+     // workspace:
+     SUITESPARSE_COMPLEX_DOUBLE *Work,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldwork
++    const SUITESPARSE_BLAS_INT *ldwork,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_CLARFB
+@@ -1456,7 +1518,9 @@
+     // workspace:
+     SUITESPARSE_COMPLEX_FLOAT *Work,
+     // input:
+-    const SUITESPARSE_BLAS_INT *ldwork
++    const SUITESPARSE_BLAS_INT *ldwork,
++    // hidden lengths of the character arguments:
++    size_t, size_t, size_t, size_t
+ ) NOTHROW ;
+ 
+ //------------------------------------------------------------------------------
+@@ -1569,7 +1633,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *ldc,
+     // workspace:
+-    double *Work
++    double *Work,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_SLARF
+@@ -1586,7 +1652,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *ldc,
+     // workspace:
+-    float *Work
++    float *Work,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_ZLARF
+@@ -1603,7 +1671,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *ldc,
+     // workspace:
+-    SUITESPARSE_COMPLEX_DOUBLE *Work
++    SUITESPARSE_COMPLEX_DOUBLE *Work,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ void SUITESPARSE_LAPACK_CLARF
+@@ -1620,7 +1690,9 @@
+     // input:
+     const SUITESPARSE_BLAS_INT *ldc,
+     // workspace:
+-    SUITESPARSE_COMPLEX_FLOAT *Work
++    SUITESPARSE_COMPLEX_FLOAT *Work,
++    // hidden lengths of the character arguments:
++    size_t
+ ) NOTHROW ;
+ 
+ #endif
+@@ -1641,7 +1713,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_DGEMV (trans, &M_blas_int, &N_blas_int, alpha, A,    \
+-            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int) ;      \
++            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int, 1) ;      \
+     }                                                                         \
+ }
+ 
+@@ -1655,7 +1727,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_SGEMV (trans, &M_blas_int, &N_blas_int, alpha, A,    \
+-            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int) ;      \
++            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int, 1) ;      \
+     }                                                                         \
+ }
+ 
+@@ -1669,7 +1741,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_ZGEMV (trans, &M_blas_int, &N_blas_int, alpha, A,    \
+-            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int) ;      \
++            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int, 1) ;      \
+     }                                                                         \
+ }
+ 
+@@ -1683,7 +1755,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_CGEMV (trans, &M_blas_int, &N_blas_int, alpha, A,    \
+-            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int) ;      \
++            &LDA_blas_int, X, &INCX_blas_int, beta, Y, &INCY_blas_int, 1) ;      \
+     }                                                                         \
+ }
+ 
+@@ -1695,7 +1767,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_DTRSV (uplo, trans, diag, &N_blas_int, A,            \
+-            &LDA_blas_int, X, &INCX_blas_int) ;                               \
++            &LDA_blas_int, X, &INCX_blas_int, 1, 1, 1) ;                               \
+     }                                                                         \
+ }
+ 
+@@ -1707,7 +1779,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_STRSV (uplo, trans, diag, &N_blas_int, A,            \
+-            &LDA_blas_int, X, &INCX_blas_int) ;                               \
++            &LDA_blas_int, X, &INCX_blas_int, 1, 1, 1) ;                               \
+     }                                                                         \
+ }
+ 
+@@ -1719,7 +1791,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_ZTRSV (uplo, trans, diag, &N_blas_int, A,            \
+-            &LDA_blas_int, X, &INCX_blas_int) ;                               \
++            &LDA_blas_int, X, &INCX_blas_int, 1, 1, 1) ;                               \
+     }                                                                         \
+ }
+ 
+@@ -1731,7 +1803,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_CTRSV (uplo, trans, diag, &N_blas_int, A,            \
+-            &LDA_blas_int, X, &INCX_blas_int) ;                               \
++            &LDA_blas_int, X, &INCX_blas_int, 1, 1, 1) ;                               \
+     }                                                                         \
+ }
+ 
+@@ -1744,7 +1816,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_DTRSM (side, uplo, transa, diag, &M_blas_int,        \
+-            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int) ;         \
++            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, 1, 1, 1, 1) ;         \
+     }                                                                         \
+ }
+ 
+@@ -1757,7 +1829,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_STRSM (side, uplo, transa, diag, &M_blas_int,        \
+-            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int) ;         \
++            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, 1, 1, 1, 1) ;         \
+     }                                                                         \
+ }
+ 
+@@ -1770,7 +1842,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_ZTRSM (side, uplo, transa, diag, &M_blas_int,        \
+-            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int) ;         \
++            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, 1, 1, 1, 1) ;         \
+     }                                                                         \
+ }
+ 
+@@ -1783,7 +1855,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_CTRSM (side, uplo, transa, diag, &M_blas_int,        \
+-            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int) ;         \
++            &N_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, 1, 1, 1, 1) ;         \
+     }                                                                         \
+ }
+ 
+@@ -1800,7 +1872,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_DGEMM (transa, transb, &M_blas_int, &N_blas_int,     \
+             &K_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, beta, C,  \
+-            &LDC_blas_int) ;                                                  \
++            &LDC_blas_int, 1, 1) ;                                                  \
+     }                                                                         \
+ }
+ 
+@@ -1817,7 +1889,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_SGEMM (transa, transb, &M_blas_int, &N_blas_int,     \
+             &K_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, beta, C,  \
+-            &LDC_blas_int) ;                                                  \
++            &LDC_blas_int, 1, 1) ;                                                  \
+     }                                                                         \
+ }
+ 
+@@ -1834,7 +1906,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_ZGEMM (transa, transb, &M_blas_int, &N_blas_int,     \
+             &K_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, beta, C,  \
+-            &LDC_blas_int) ;                                                  \
++            &LDC_blas_int, 1, 1) ;                                                  \
+     }                                                                         \
+ }
+ 
+@@ -1851,7 +1923,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_CGEMM (transa, transb, &M_blas_int, &N_blas_int,     \
+             &K_blas_int, alpha, A, &LDA_blas_int, B, &LDB_blas_int, beta, C,  \
+-            &LDC_blas_int) ;                                                  \
++            &LDC_blas_int, 1, 1) ;                                                  \
+     }                                                                         \
+ }
+ 
+@@ -1864,7 +1936,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_DSYRK (uplo, trans, &N_blas_int, &K_blas_int, alpha, \
+-            A, &LDA_blas_int, beta, C, &LDC_blas_int) ;                       \
++            A, &LDA_blas_int, beta, C, &LDC_blas_int, 1, 1) ;                       \
+     }                                                                         \
+ }
+ 
+@@ -1877,7 +1949,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_SSYRK (uplo, trans, &N_blas_int, &K_blas_int, alpha, \
+-            A, &LDA_blas_int, beta, C, &LDC_blas_int) ;                       \
++            A, &LDA_blas_int, beta, C, &LDC_blas_int, 1, 1) ;                       \
+     }                                                                         \
+ }
+ 
+@@ -1890,7 +1962,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_ZHERK (uplo, trans, &N_blas_int, &K_blas_int, alpha, \
+-            A, &LDA_blas_int, beta, C, &LDC_blas_int) ;                       \
++            A, &LDA_blas_int, beta, C, &LDC_blas_int, 1, 1) ;                       \
+     }                                                                         \
+ }
+ 
+@@ -1903,7 +1975,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_BLAS_CHERK (uplo, trans, &N_blas_int, &K_blas_int, alpha, \
+-            A, &LDA_blas_int, beta, C, &LDC_blas_int) ;                       \
++            A, &LDA_blas_int, beta, C, &LDC_blas_int, 1, 1) ;                       \
+     }                                                                         \
+ }
+ 
+@@ -1916,7 +1988,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_INT LAPACK_Info = -999 ;                             \
+         SUITESPARSE_LAPACK_DPOTRF (uplo, &N_blas_int, A, &LDA_blas_int,       \
+-          &LAPACK_Info) ;                                                     \
++          &LAPACK_Info, 1) ;                                                     \
+         info = (Int) LAPACK_Info ;                                            \
+     }                                                                         \
+ }
+@@ -1930,7 +2002,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_INT LAPACK_Info = -999 ;                             \
+         SUITESPARSE_LAPACK_SPOTRF (uplo, &N_blas_int, A, &LDA_blas_int,       \
+-          &LAPACK_Info) ;                                                     \
++          &LAPACK_Info, 1) ;                                                     \
+         info = (Int) LAPACK_Info ;                                            \
+     }                                                                         \
+ }
+@@ -1944,7 +2016,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_INT LAPACK_Info = -999 ;                             \
+         SUITESPARSE_LAPACK_ZPOTRF (uplo, &N_blas_int, A, &LDA_blas_int,       \
+-            &LAPACK_Info) ;                                                   \
++            &LAPACK_Info, 1) ;                                                   \
+         info = LAPACK_Info ;                                                  \
+     }                                                                         \
+ }
+@@ -1958,7 +2030,7 @@
+     {                                                                         \
+         SUITESPARSE_BLAS_INT LAPACK_Info = -999 ;                             \
+         SUITESPARSE_LAPACK_CPOTRF (uplo, &N_blas_int, A, &LDA_blas_int,       \
+-            &LAPACK_Info) ;                                                   \
++            &LAPACK_Info, 1) ;                                                   \
+         info = LAPACK_Info ;                                                  \
+     }                                                                         \
+ }
+@@ -2068,7 +2140,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_DLARFT (direct, storev, &N_blas_int, &K_blas_int,  \
+-            V, &LDV_blas_int, Tau, T, &LDT_blas_int) ;                        \
++            V, &LDV_blas_int, Tau, T, &LDT_blas_int, 1, 1) ;                        \
+     }                                                                         \
+ }
+ 
+@@ -2081,7 +2153,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_SLARFT (direct, storev, &N_blas_int, &K_blas_int,  \
+-            V, &LDV_blas_int, Tau, T, &LDT_blas_int) ;                        \
++            V, &LDV_blas_int, Tau, T, &LDT_blas_int, 1, 1) ;                        \
+     }                                                                         \
+ }
+ 
+@@ -2094,7 +2166,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_ZLARFT (direct, storev, &N_blas_int, &K_blas_int,  \
+-            V, &LDV_blas_int, Tau, T, &LDT_blas_int) ;                        \
++            V, &LDV_blas_int, Tau, T, &LDT_blas_int, 1, 1) ;                        \
+     }                                                                         \
+ }
+ 
+@@ -2107,7 +2179,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_CLARFT (direct, storev, &N_blas_int, &K_blas_int,  \
+-            V, &LDV_blas_int, Tau, T, &LDT_blas_int) ;                        \
++            V, &LDV_blas_int, Tau, T, &LDT_blas_int, 1, 1) ;                        \
+     }                                                                         \
+ }
+ 
+@@ -2125,7 +2197,7 @@
+     {                                                                         \
+         SUITESPARSE_LAPACK_DLARFB (side, trans, direct, storev, &M_blas_int,  \
+             &N_blas_int, &K_blas_int, V, &LDV_blas_int, T, &LDT_blas_int, C,  \
+-            &LDC_blas_int, Work, &LDWORK_blas_int) ;                          \
++            &LDC_blas_int, Work, &LDWORK_blas_int, 1, 1, 1, 1) ;                          \
+     }                                                                         \
+ }
+ 
+@@ -2143,7 +2215,7 @@
+     {                                                                         \
+         SUITESPARSE_LAPACK_SLARFB (side, trans, direct, storev, &M_blas_int,  \
+             &N_blas_int, &K_blas_int, V, &LDV_blas_int, T, &LDT_blas_int, C,  \
+-            &LDC_blas_int, Work, &LDWORK_blas_int) ;                          \
++            &LDC_blas_int, Work, &LDWORK_blas_int, 1, 1, 1, 1) ;                          \
+     }                                                                         \
+ }
+ 
+@@ -2161,7 +2233,7 @@
+     {                                                                         \
+         SUITESPARSE_LAPACK_ZLARFB (side, trans, direct, storev, &M_blas_int,  \
+             &N_blas_int, &K_blas_int, V, &LDV_blas_int, T, &LDT_blas_int, C,  \
+-            &LDC_blas_int, Work, &LDWORK_blas_int) ;                          \
++            &LDC_blas_int, Work, &LDWORK_blas_int, 1, 1, 1, 1) ;                          \
+     }                                                                         \
+ }
+ 
+@@ -2179,7 +2251,7 @@
+     {                                                                         \
+         SUITESPARSE_LAPACK_CLARFB (side, trans, direct, storev, &M_blas_int,  \
+             &N_blas_int, &K_blas_int, V, &LDV_blas_int, T, &LDT_blas_int, C,  \
+-            &LDC_blas_int, Work, &LDWORK_blas_int) ;                          \
++            &LDC_blas_int, Work, &LDWORK_blas_int, 1, 1, 1, 1) ;                          \
+     }                                                                         \
+ }
+ 
+@@ -2280,7 +2352,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_DLARF (side, &M_blas_int, &N_blas_int, V,          \
+-            &INCV_blas_int, tau, C, &LDC_blas_int, Work) ;                    \
++            &INCV_blas_int, tau, C, &LDC_blas_int, Work, 1) ;                    \
+     }                                                                         \
+ }
+ 
+@@ -2293,7 +2365,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_SLARF (side, &M_blas_int, &N_blas_int, V,          \
+-            &INCV_blas_int, tau, C, &LDC_blas_int, Work) ;                    \
++            &INCV_blas_int, tau, C, &LDC_blas_int, Work, 1) ;                    \
+     }                                                                         \
+ }
+ 
+@@ -2306,7 +2378,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_ZLARF (side, &M_blas_int, &N_blas_int, V,          \
+-            &INCV_blas_int, tau, C, &LDC_blas_int, Work) ;                    \
++            &INCV_blas_int, tau, C, &LDC_blas_int, Work, 1) ;                    \
+     }                                                                         \
+ }
+ 
+@@ -2319,7 +2391,7 @@
+     if (ok)                                                                   \
+     {                                                                         \
+         SUITESPARSE_LAPACK_CLARF (side, &M_blas_int, &N_blas_int, V,          \
+-            &INCV_blas_int, tau, C, &LDC_blas_int, Work) ;                    \
++            &INCV_blas_int, tau, C, &LDC_blas_int, Work, 1) ;                    \
+     }                                                                         \
+ }
+ #endif

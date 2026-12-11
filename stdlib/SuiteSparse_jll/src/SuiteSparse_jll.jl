@@ -247,7 +247,7 @@ function eager_mode()
     dlopen(libsuitesparseconfig)
     dlopen(libumfpack)
 end
-is_available() = Sys.KERNEL !== :WASI
+is_available() = Sys.KERNEL !== :WASI || dlopen("libsuitesparseconfig"; throw_error=false) !== nothing
 
 # JLLWrappers path compatibility accessors
 get_libamd_path() = libamd_path
