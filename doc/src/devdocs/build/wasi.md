@@ -233,8 +233,8 @@ build directory. The launcher runs `NODE`, or `node` from `PATH`, which must
 be Node 24 or later. The command uses code from the linked image and
 the interpreter by default. This target does not support dynamic library
 loading. C calls can use libraries and symbols linked into the module. The
-runtime build omits several native dependencies, including SuiteSparse and
-libssh2. OpenBLAS is a single-threaded static library whose LAPACK is its C
+runtime build omits libssh2 and builds and installs SuiteSparse's static libraries.
+OpenBLAS is a single-threaded static library whose LAPACK is its C
 translation, and libblastrampoline's interface forwards to it without loading
 libraries. libgit2 is built without threads or SSH, with
 HTTPS over OpenSSL; preview 1 has no permission bits, so repositories it
