@@ -37,7 +37,18 @@ for name in ["1:2:3", "12345::1", "256.1.1.1", ":::", "1::2::3", "::ffff:1.2.3.4
     show_result("getaddrinfo($(repr(name)))", () -> getaddrinfo(name))
 end
 show_result("connect(\"127.0.0.1\", 80)", () -> connect(ip"127.0.0.1", 80))
-show_result("listen(8080)", () -> listen(8080))
+show_result("connect(\"192.0.2.1\", 80)", () -> connect(ip"192.0.2.1", 80))
+show_result("loopback echo", () -> begin
+    server = listen(ip"127.0.0.1", 0)
+    port = getsockname(server)[2]
+    echo = @async (c = accept(server); write(c, readline(c) * "!\n"); close(c))
+    c = connect(ip"127.0.0.1", port)
+    println(c, "ping")
+    r = readline(c)
+    close(c); wait(echo); close(server)
+    r
+end)
+show_result("listen(8080)", () -> (s = listen(8080); close(s); "listened"))
 show_result("UDPSocket() bind", () -> bind(UDPSocket(), ip"127.0.0.1", 0))
 show_result("listen(local socket)", () -> listen(joinpath(tempdir(), "sock")))
 show_result("run(`true`)", () -> run(`true`))

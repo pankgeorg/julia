@@ -3,12 +3,14 @@
 // The web platform backend of the host: the same services as node.mjs, from
 // what a page or a dedicated worker has. Files are a MemFS (memfs.mjs); the
 // standard streams and the terminal are byte channels the embedder connects
-// (a terminal emulation, a log); there are no sockets, name resolution of
-// names, child processes or host signals. Uses only ECMAScript, WebAssembly
-// and web platform globals.
+// (a terminal emulation, a log); TCP is loopback within the realm
+// (loopback.mjs), which the embedder can connect to; there is no network,
+// name resolution of names, child processes or host signals. Uses only
+// ECMAScript, WebAssembly and web platform globals.
 //
 // What the module sees where a service does not exist:
-//   socket            ENOSYS, for every family and type
+//   socket            TCP on loopback addresses only (loopback.mjs); ENOSYS
+//                     for other types and families
 //   getaddrinfo       numeric addresses and "localhost" resolve; any other
 //                     name fails with EAI_FAIL
 //   getnameinfo       numeric answers; NI_NAMEREQD fails with EAI_NONAME
@@ -30,6 +32,7 @@
 
 import { E, FT, POLL, KIND, Desc, byteText, stringBytes } from './kernel.mjs';
 import { FileDesc, fileId, byteFileSystem } from './wasi.mjs';
+import { Loopback } from './loopback.mjs';
 
 const S_IFCHR = 0o020000, S_IFIFO = 0o010000;
 const EAI = { NONAME: -1001, AGAIN: -1002, FAIL: -1003, FAMILY: -1004, SERVICE: -1005, NODATA: -1006 };
@@ -168,6 +171,8 @@ function immediates() {
 //                           line editing, input is passed on as it comes.
 //   interrupt()             an interrupt request, as SIGINT is on Node
 //   resize(cols, rows)      a new terminal size (SIGWINCH to listeners)
+//   connect(port, options)  a byte stream to the module's listening socket
+//                           on loopback port `port` (Loopback.connect)
 export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () => {}, pid = 1, hostname = 'localhost' }) {
   const im = immediates();
   const signals = new Map();
@@ -179,6 +184,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
   const canBlock = typeof SharedArrayBuffer === 'function' && typeof document === 'undefined';
   const sleeper = canBlock ? new Int32Array(new SharedArrayBuffer(4)) : null;
   const deliver = (signum) => { const f = signals.get(signum); if (f) f(signum); };
+  const net = new Loopback();
 
   const sys = {
     fs: byteFileSystem(fs, stringBytes),
@@ -216,7 +222,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
       d.canWrite = false;
       return d;
     },
-    socket() { return -E.NOSYS; },
+    socket: (kernel, family, type) => net.socket(kernel, family, type),
     spawn(kernel, req, started) { queueMicrotask(() => started(-E.NOSYS, 0)); },
     kill(pid, signum, foreign) { return foreign ? -E.SRCH : -E.PERM; },
     getaddrinfo({ node, service, flags, family, socktype }, cb) {
@@ -281,6 +287,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
       };
     },
     dispose() {
+      net.dispose();
       signals.clear();
       im.close();
       raw = false;
@@ -303,6 +310,8 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
       d.push(u8);
     },
     endInput() { channels[0]?.end(); },
+    connect: (port, options) => net.connect(port, options),
+    loopback: net,
     interrupt() { if (interruptHandler) interruptHandler(); },
     resize(cols, rows) {
       if (size === null) return;

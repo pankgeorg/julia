@@ -197,7 +197,9 @@ for where in $(wheres); do
 done
 serve services services worker || fail "services: status $?"
 sed 's/^/  /' "$WORK/services.out"
-for k in 'SERVICE connect("127.0.0.1", 80): throws IOError: connect: function not implemented (ENOSYS)' \
+for k in 'SERVICE connect("127.0.0.1", 80): throws IOError: connect: connection refused (ECONNREFUSED)' \
+  'SERVICE connect("192.0.2.1", 80): throws IOError: connect: network is unreachable (ENETUNREACH)' \
+  'SERVICE loopback echo: returns "ping!"' 'SERVICE listen(8080): returns "listened"' \
   'SERVICE run(`true`): throws IOError: could not spawn `true`: function not implemented (ENOSYS)' \
   'SERVICE getaddrinfo("example.org"): throws DNSError: example.org, permanent failure (EAI_FAIL)' \
   'SERVICE getaddrinfo("12345::1"): throws DNSError: 12345::1, permanent failure (EAI_FAIL)' \
@@ -209,6 +211,8 @@ for k in 'SERVICE connect("127.0.0.1", 80): throws IOError: connect: function no
 done
 "$NODE" "$here/dns-check.mjs" > "$WORK/dns-check.log" 2>&1 || fail "dns-check: $(tail -1 "$WORK/dns-check.log")"
 tail -1 "$WORK/dns-check.log" | sed 's/^/  /'
+"$NODE" "$here/loopback-check.mjs" > "$WORK/loopback-check.log" 2>&1 || fail "loopback-check: $(tail -1 "$WORK/loopback-check.log")"
+tail -1 "$WORK/loopback-check.log" | sed 's/^/  /'
 
 echo "== the REPL on a terminal emulation"
 for s in repl-basic repl-ctrld repl-interrupt; do
