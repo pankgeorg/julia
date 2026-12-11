@@ -266,3 +266,17 @@ diff --git a/vendor/Resolver/src/PicoSAT.jl b/vendor/Resolver/src/PicoSAT.jl
 -    ccall((:picosat_assume, lib), Cint, (Ptr{Cvoid}, Cint), p, v)
 +    ccall((:picosat_assume, lib), Cvoid, (Ptr{Cvoid}, Cint), p, v)
  set_default_phase_lit(p::Ptr{Cvoid}, lit::Integer, phase::Integer) =
+diff --git a/src/precompile.jl b/src/precompile.jl
+--- a/src/precompile.jl
++++ b/src/precompile.jl
+@@ -282 +282,2 @@
+-    if Base.generating_output() && Base.JLOptions().use_pkgimages != 0
++    # The WASI system image has an offline package workload.
++    if !(Sys.KERNEL === :WASI && Base.JLOptions().incremental == 0) && Base.generating_output() && Base.JLOptions().use_pkgimages != 0
+diff --git a/ext/REPLExt/precompile.jl b/ext/REPLExt/precompile.jl
+--- a/ext/REPLExt/precompile.jl
++++ b/ext/REPLExt/precompile.jl
+@@ -44 +44,2 @@
+-    if Base.generating_output()
++    # The WASI system image has an offline package workload.
++    if !(Sys.KERNEL === :WASI && Base.JLOptions().incremental == 0) && Base.generating_output()

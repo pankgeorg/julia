@@ -366,12 +366,12 @@ order from the target's staged standard-library directory. With
 build called that the Base stage did not, inferred in the stage's own worlds,
 and, when the set includes the REPL, first types a few lines through it with
 input highlighting on (`contrib/wasm-image/repl-workload.jl`) so that the
-keystroke path is among them. `WASI_IMAGE_HELD=0` stages exactly the inputs
-the stage has without it. At wasm64 with the full library set, the guest needs
-about 9.1 GB of linear memory and the command without a compiler is 444 MB
-(119 MB compressed with gzip); on it, a 70-character line with input
-highlighting is typed in 1.3 s and the first calls into Test and Dates return
-in about 50 ms.
+keystroke path is among them. The full profile includes Pkg, Tar and their
+dependencies. Its offline package workload
+(`contrib/wasm-image/pkg-workload.jl`) installs a packed registry, installs
+and resolves packages, and installs an artifact from a local file server.
+It uses a temporary depot and removes it before image collection.
+`WASI_IMAGE_HELD=0` skips these workloads.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
