@@ -93,6 +93,32 @@ function fake_repl(@nospecialize(f);
     nothing
 end
 
+@testset "Prompt after evaluation in raw mode" begin
+    options = REPL.Options(hascolor=false, style_input=false)
+    for (input, result) in (("1+1\n", 2), ("\e[200~2+2\n\e[201~", 4))
+        fake_repl(; options) do stdin_write, stdout_read, repl
+            repl.history_file = false
+            repl.interface = REPL.setup_interface(repl)
+            prompt = repl.interface.modes[1]::LineEdit.Prompt
+            prompt.prompt_prefix = () -> repl.t.raw ? "<raw>" : "<cooked>"
+            timer = kill_timer(60, stdin_write, stdout_read)
+            try
+                repltask = @async REPL.run_repl(repl)
+                @test endswith(readuntil(stdout_read, "julia> "; keep=true), "<raw>julia> ")
+                write(stdin_write, input)
+                output = "\n$result\n"
+                @test endswith(readuntil(stdout_read, output; keep=true), output)
+                @test endswith(readuntil(stdout_read, "julia> "; keep=true), "<raw>julia> ")
+                isopen(stdin_write) && write(stdin_write, '\x04')
+                wait(repltask)
+                @test isopen(timer)
+            finally
+                close(timer)
+            end
+        end
+    end
+end
+
 # Semantic prompt markers delimit prompt input and output and report evaluation status.
 @test REPL.Options().semantic_prompts
 @test REPL.serialize_vscode_osc_message("a b;c\\d\nα") ==
