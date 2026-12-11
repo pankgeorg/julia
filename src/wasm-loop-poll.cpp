@@ -435,16 +435,96 @@ void restoreFrameRecord(Function &F)
             IRBuilder<>(Ret).CreateAlignedStore(Prev, GCStack, A);
 }
 
+// A record linked into the chain holds its fields. The main pipeline may delete
+// their stores while it keeps the link, where the function's only calls
+// allocate: `julia.gc_alloc_obj` is declared to read only memory its arguments
+// reach (codegen.cpp), and they cannot reach the record, which no other code
+// the optimizer sees reads. Each link not preceded in its block by all four
+// fields gets them stored again right before it. A link is the one store of
+// the address of the record's header word: its destination is the head of the
+// chain, however the function reached it (an argument, or a call to the
+// getter).
+bool completeFrameRecord(Function &F)
+{
+    MDNode *MD = F.getMetadata("julia.wasm_frame_record");
+    if (!MD || MD->getNumOperands() != 3)
+        return false;
+    AllocaInst *Rec = nullptr;
+    for (Instruction &I : F.getEntryBlock()) {
+        if (auto *AI = dyn_cast<AllocaInst>(&I); AI && AI->getMetadata("julia.wasm_frame")) {
+            Rec = AI;
+            break;
+        }
+    }
+    auto *Ref = dyn_cast_or_null<ValueAsMetadata>(MD->getOperand(0).get());
+    auto *How = dyn_cast_or_null<MDString>(MD->getOperand(1).get());
+    auto *Tag = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(2));
+    if (!Rec || !Ref || !How || !Tag)
+        return false;
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    Type *T_size = Tag->getType();
+    uint64_t Word = DL.getTypeAllocSize(T_size);
+    auto SlotOf = [&](Value *P) -> int64_t {
+        if (!P->getType()->isPointerTy())
+            return -1;
+        APInt Offset(DL.getIndexTypeSizeInBits(P->getType()), 0);
+        if (P->stripAndAccumulateConstantOffsets(DL, Offset, true) != Rec || Offset.urem(Word) != 0)
+            return -1;
+        return Offset.getSExtValue() / (int64_t)Word;
+    };
+    SmallVector<StoreInst*, 4> Links;
+    for (BasicBlock &BB : F) {
+        unsigned Stored = 0;
+        for (Instruction &I : BB) {
+            auto *SI = dyn_cast<StoreInst>(&I);
+            if (!SI)
+                continue;
+            int64_t Slot = SlotOf(SI->getPointerOperand());
+            if (Slot >= 0 && Slot < 4)
+                Stored |= 1u << Slot;
+            else if (Slot < 0 && SlotOf(SI->getValueOperand()) == 1 && Stored != 0xf)
+                Links.push_back(SI);
+        }
+    }
+    if (Links.empty())
+        return false;
+    Type *T_ptr = PointerType::get(F.getContext(), 0);
+    Align A(Word);
+    for (StoreInst *Link : Links) {
+        IRBuilder<> B(Link);
+        auto Slot = [&](unsigned i) { return B.CreateConstInBoundsGEP1_32(T_size, Rec, i); };
+        B.CreateAlignedStore(ConstantInt::get(T_size, (1 << 1) | 1), Slot(0), A);
+        B.CreateAlignedStore(Tag, Slot(1), A);
+        Value *Prev = B.CreateAlignedLoad(T_ptr, Link->getPointerOperand(), A, "wasm_frame_prev");
+        B.CreateAlignedStore(Prev, Slot(2), A);
+        Value *Code = Ref->getValue();
+        if (How->getString() == "load")
+            Code = B.CreateAlignedLoad(T_ptr, Code, A);
+        B.CreateAlignedStore(Code, Slot(3), A);
+    }
+    return true;
+}
+
 } // namespace
 
 PreservedAnalyses WasmLoopPollPass::run(Function &F, FunctionAnalysisManager &AM)
 {
-    if (F.isDeclaration() || PollFormOption == PollForm::None)
+    if (F.isDeclaration())
         return PreservedAnalyses::all();
-    Poller P(F, AM.getResult<DominatorTreeAnalysis>(F), AM.getResult<LoopAnalysis>(F),
-             AM.getResult<ScalarEvolutionAnalysis>(F), AM.getResult<AssumptionAnalysis>(F));
-    if (!P.run())
+    bool Polled = false;
+    if (PollFormOption != PollForm::None) {
+        Poller P(F, AM.getResult<DominatorTreeAnalysis>(F), AM.getResult<LoopAnalysis>(F),
+                 AM.getResult<ScalarEvolutionAnalysis>(F), AM.getResult<AssumptionAnalysis>(F));
+        Polled = P.run();
+        if (Polled)
+            restoreFrameRecord(F);
+    }
+    bool Completed = completeFrameRecord(F);
+    if (Polled)
+        return PreservedAnalyses::none();
+    if (!Completed)
         return PreservedAnalyses::all();
-    restoreFrameRecord(F);
-    return PreservedAnalyses::none();
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    return PA;
 }
