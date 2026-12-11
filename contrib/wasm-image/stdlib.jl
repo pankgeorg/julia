@@ -29,11 +29,13 @@ let profile = ARGS[1]
     Base._track_dependencies[] = false
     ccall(:jl_clear_implicit_imports, Cvoid, (Any,), Main)
     Core.println("collect: stdlib: ", length(names), " resident libraries")
-    # The build stages repl-workload.jl exactly when it stages held.jl and the profile has the REPL.
-    if isdefined(WasmImageCollect, :held_specializations) && "REPL" in names
-        started = ccall(:jl_clock_now, Float64, ())
-        Core.include(Main, joinpath(@__DIR__, "repl-workload.jl"))
-        Core.println("collect: stdlib: REPL workload ran in ", ccall(:jl_clock_now, Float64, ()) - started, " s")
+    if isdefined(WasmImageCollect, :held_specializations)
+        for (name, workload) in (("REPL", "repl-workload.jl"), ("Pkg", "pkg-workload.jl"))
+            name in names || continue
+            started = ccall(:jl_clock_now, Float64, ())
+            Core.include(Main, joinpath(@__DIR__, workload))
+            Core.println("collect: stdlib: ", name, " workload ran in ", ccall(:jl_clock_now, Float64, ()) - started, " s")
+        end
     end
 end
 
