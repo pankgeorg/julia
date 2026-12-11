@@ -243,6 +243,52 @@ creates have `core.filemode` false. `umask`, `getrlimit` and `setrlimit` fail wi
 at suspension points. The default linear stack is 8 MiB, and the default
 linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
 
+### Installing the image data separately
+
+The default installation uses one WebAssembly module. Set
+`WASI_IMAGE_DATA_SPLIT=single` on `make install` to install the code module
+and one data file. Set it to a positive byte count, such as
+`WASI_IMAGE_DATA_SPLIT=24000000`, to limit the size of each data file.
+The launcher still points to `bin/julia.wasm`. Keep that file, its
+`julia.wasm.data.json` manifest and the chunk files together. The Node and
+browser hosts recognize the split marker in the module and load all data
+before Julia starts.
+
+To package an existing linked command, run:
+
+```sh
+python3 contrib/wasm-split-data.py input.wasm output/julia.wasm --chunk-size 24000000
+```
+
+Create the output directory first. Add `--separate-debug` to move DWARF and
+Wasm names into `julia.wasm.debug.wasm`. The loader does not need that file.
+The splitter supports constant-offset active segments in one defined memory
+exported as `memory`. It rejects modules with a Wasm start section or a
+data-count section.
+
+Both hosts check the layout and file sizes, recompute the layout digest
+in the module's marker, and verify the SHA-256 of the code and each chunk.
+Deployments that provide file integrity separately can skip file hashes
+with `--no-verify-image` on the Node host (or in `WASM_HOST_OPTIONS` for the
+installed launcher) or `config.verifyImage = false` when calling browser
+`boot`. The browser verifies the code and chunks with Web Crypto. It streams
+chunks into memory and needs an extra chunk buffer when a chunk crosses an
+extent boundary. Serve the manifest and chunks beside the code URL in a
+secure context, and serve the code as `application/wasm`.
+To reuse a compiled split module with browser `start`, obtain it with
+`loadImage`. Each instance loads its own copy of the data into its memory.
+
+Version 2 of the manifest stores the initial memory in 64 KiB pages.
+The first Wasm section, `julia.image_data`, carries the 32-byte SHA-256 of
+compact UTF-8 JSON. The field order is
+`[version, initial_pages, [[name, size, sha256], ...], [[offset, length], ...]]`.
+The code size and hash describe the complete Wasm, including this marker.
+
+The Wasm engine's module size limit applies to the remaining Wasm file,
+including any custom sections kept in it. The data chunks still contribute
+to total transfer size and must fit at their original offsets in initial
+linear memory.
+
 ### Tools for building programs
 
 `make install-wasm-app-tools` installs, on top of `make install` and with the
@@ -366,12 +412,12 @@ order from the target's staged standard-library directory. With
 build called that the Base stage did not, inferred in the stage's own worlds,
 and, when the set includes the REPL, first types a few lines through it with
 input highlighting on (`contrib/wasm-image/repl-workload.jl`) so that the
-keystroke path is among them. `WASI_IMAGE_HELD=0` stages exactly the inputs
-the stage has without it. At wasm64 with the full library set, the guest needs
-about 9.1 GB of linear memory and the command without a compiler is 444 MB
-(119 MB compressed with gzip); on it, a 70-character line with input
-highlighting is typed in 1.3 s and the first calls into Test and Dates return
-in about 50 ms.
+keystroke path is among them. The full profile includes Pkg, Tar and their
+dependencies. Its offline package workload
+(`contrib/wasm-image/pkg-workload.jl`) installs a packed registry, installs
+and resolves packages, and installs an artifact from a local file server.
+It uses a temporary depot and removes it before image collection.
+`WASI_IMAGE_HELD=0` skips these workloads.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with

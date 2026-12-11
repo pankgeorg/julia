@@ -31,10 +31,11 @@ wasi_full_dir := $(call wasi_stage_dir,5)$(if $(strip $(wasi_stdlib_extra_files)
 wasi_full_manifest := $(wasi_full_dir)/emitted/manifest.json
 wasi_full_command := $(wasi_full_dir)/command/julia.wasm
 wasi_full_logs := $(wasi_full_dir)/logs/$(ARCH)
-# With WASI_IMAGE_HELD=1 the stage also compiles what its build called, including the REPL's
-# keystroke path when the profile has the REPL.
+# With WASI_IMAGE_HELD=1 the stage also compiles what its build called, including the
+# workloads for libraries in the selected profile.
 wasi_stage_5_held := $(if $(wasi_held_sources),$(wasi_held_sources) \
-	$(if $(filter REPL,$(wasi_stdlib_names)),repl-workload.jl))
+	$(if $(filter REPL,$(wasi_stdlib_names)),repl-workload.jl) \
+	$(if $(filter Pkg,$(wasi_stdlib_names)),pkg-workload.jl))
 wasi_stage_5_program := $(wasi_collect_dir)/stdlib.jl
 wasi_stage_5_sources := $(addprefix $(wasi_collect_dir)/,collector.jl base.jl $(wasi_stage_5_held) $(wasi_base_roots)) \
 	$(wasi_stdlib_list) $(wasi_stdlib_files) $(wasi_stdlib_pins) $(wasi_stdlib_extra_files)

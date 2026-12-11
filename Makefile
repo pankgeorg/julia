@@ -394,7 +394,14 @@ else
 install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
+ifneq ($(strip $(WASI_IMAGE_DATA_SPLIT)),)
+	umask 022; $(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-split-data.py --chunk-size $(call shell_escape,$(WASI_IMAGE_DATA_SPLIT)) \
+		$(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+else
 	$(INSTALL_F) $(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+	rm -f $(DESTDIR)$(bindir)/julia.wasm.data.json $(DESTDIR)$(bindir)/julia.wasm.data.[0-9]*.bin \
+		$(DESTDIR)$(bindir)/julia.wasm.debug.wasm
+endif
 	$(INSTALL_F) $(build_sysconfdir)/julia/startup.jl $(DESTDIR)$(sysconfdir)/julia/
 	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(JULIAHOME)/contrib/wasi-host/launcher.sh > $(DESTDIR)$(bindir)/julia
 	chmod 755 $(DESTDIR)$(bindir)/julia
