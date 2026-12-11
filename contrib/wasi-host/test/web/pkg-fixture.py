@@ -46,7 +46,7 @@ def archive(root, route, files, filename=None):
     digest = tree_hash(files).hex()
     target = root / route / (filename or digest)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("wb") as stream, gzip.GzipFile(fileobj=stream, filename="", mtime=0) as zipped, \
+    with target.open("wb") as stream, gzip.GzipFile(fileobj=stream, filename="", mode="wb", mtime=0) as zipped, \
             tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for path, text in sorted(files.items()):
             data = text.encode()

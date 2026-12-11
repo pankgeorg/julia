@@ -53,6 +53,15 @@ function check_packages()
     end
     @assert git_failure isa LibGit2.GitError
     println("LibGit2 remote failure: ", sprint(showerror, git_failure))
+
+    spawn_failure = try
+        run(`$(Base.julia_cmd()) --startup-file=no -e 'exit()'`)
+        nothing
+    catch error
+        error
+    end
+    @assert spawn_failure isa Base.IOError && spawn_failure.code == Base.UV_ENOSYS
+    println("child process failure: ", Base.uverrorname(spawn_failure.code))
 end
 
 check_packages()
