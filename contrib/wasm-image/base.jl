@@ -298,14 +298,17 @@ function collect_base(c::Collector, worlds)
     Core.println("collect: base: ", length(llvm), " specializations of methods that call llvmcall")
     # A root whose method is visible in only one of the two worlds (defined after the hook world,
     # or replaced or deleted after it) is inferred for that world alone.
+    # A C-callable root, (return type, signature), has the worlds of the method its signature
+    # selects in the latest world.
     both = Any[]; late = Any[]; early = Any[]
-    for mi in roots
+    for x in roots
+        mi = x isa Core.SimpleVector ? Compiler.specialize_method(Base._which(x[2]; world=latest)) : x
         if visible(mi, targets)
-            push!(both, mi)
+            push!(both, x)
         elseif visible(mi, UInt[latest])
-            push!(late, mi)
+            push!(late, x)
         elseif visible(mi, UInt[hook])
-            push!(early, mi)
+            push!(early, x)
         end
     end
     Core.println("collect: base: ", length(both), " roots for both worlds, ", length(late), " for the latest only, ",
