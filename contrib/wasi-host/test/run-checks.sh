@@ -3,7 +3,7 @@
 #
 #   run-checks.sh [--width 32|64] [--libuv-tests | --spawn-fds | --fs |
 #       --child-output | --pipe-relay | --signal-exit | --signals | --paths |
-#       --gmp-faults | --image-ffi | --julia] WORKDIR
+#       --gmp-faults | --image-ffi | --split-image | --julia] WORKDIR
 #
 # With no selection every host check runs; --libuv-tests adds libuv's own
 # tests to that. The other options select one group. NODE selects Node with
@@ -16,6 +16,7 @@
 # and checks the foreign calls its code makes. INSTALL, an
 # installed wasm64 Julia, adds its signal exit to --signal-exit; --julia runs
 # the Julia scripts of the host services on it and needs no runtime build.
+# --split-image needs Python 3 and checks both widths without a runtime build.
 
 set -u
 widths=(32 64)
@@ -28,7 +29,7 @@ while [[ ${1:-} == --* ]]; do
   case $1 in
     --width)
       case ${2:-} in 32|64) widths=("$2"); shift ;; *) usage ;; esac ;;
-    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--julia)
+    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--split-image|--julia)
       [[ $group == all ]] || usage
       group=${1#--} ;;
     *) usage ;;
@@ -80,6 +81,9 @@ if [[ $group == all || $group == libuv-tests ]]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
     oks 2 "$NODE" --experimental-vm-modules --no-warnings "$HERE/portable-check.mjs" "$HERE/.."
 fi
+if [[ $group == all || $group == libuv-tests || $group == split-image ]]; then
+  check "split image at both memory widths" timeout 30 "$NODE" "$HERE/split-image.mjs"
+fi
 
 build_fixtures() { # fixture...
   local make_fixture=(make -j4 -C "$build/cli" WASI_FIXTURE_ARCH="wasm$W" WASI_FIXTURE_DIR="$modules" WASI_NODE="$NODE")
@@ -127,7 +131,7 @@ signal_checks() {
      cat out.txt; echo \"status \$s\"; [ \"\$s\" = '141 0' ] && [ \"\$(cat out.txt)\" = y ]"
 }
 
-[[ $group == julia ]] && widths=()
+[[ $group == julia || $group == split-image ]] && widths=()
 for W in "${widths[@]}"; do
   build_var=RUNTIME_BUILD$W
   build=$(cd "$START" && cd "${!build_var:?"Set $build_var to the configured wasm$W build"}" && pwd) || exit 1
