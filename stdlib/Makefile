@@ -22,10 +22,6 @@ JLLS = DSFMT GMP CURL LIBGIT2 LLVM LIBSSH2 LIBUV OPENSSL MPFR NGHTTP2 \
        BLASTRAMPOLINE OPENBLAS OPENLIBM P7ZIP PCRE LIBSUITESPARSE ZLIB \
        ZSTD LLVMUNWIND CSL UNWIND LLD LIBPICOSAT
 
-ifeq ($(OS),WASI)
-JLLS := $(filter-out LIBSUITESPARSE,$(JLLS))
-endif
-
 # Initialize this with JLLs that aren't in "deps/$(LibName).version"
 JLL_NAMES := MozillaCACerts_jll
 get-MozillaCACerts_jll:
@@ -55,7 +51,6 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
               JuliaSyntaxHighlighting LinearAlgebra
 
 ifeq ($(OS),WASI)
-STDLIBS_EXT := $(filter-out SuiteSparse SparseArrays,$(STDLIBS_EXT))
 wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch linearalgebra-syr-length.patch
 wasi_stdlib_patch_Pkg := pkg-wasi.patch
 endif
@@ -84,16 +79,6 @@ endif
 endif
 
 getall get: $(addprefix get-, $(STDLIBS_EXT) $(JLL_NAMES))
-
-ifeq ($(OS),WASI)
-install: remove-excluded-stdlibs
-.PHONY: remove-excluded-stdlibs
-remove-excluded-stdlibs:
-	@for module in SuiteSparse_jll SuiteSparse SparseArrays; do \
-		rm -rf "$(build_datarootdir)/julia/stdlib/$(VERSDIR)/$$module" \
-			"$(build_prefix)/manifest/$(VERSDIR)/$$module" || exit; \
-	done
-endif
 
 install: version-check $(addprefix install-, $(STDLIBS_EXT) $(JLL_NAMES)) $(STDLIBS_LINK_TARGETS) remove-gpl-libs
 .PHONY: version-check

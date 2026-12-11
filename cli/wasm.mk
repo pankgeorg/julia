@@ -40,8 +40,10 @@ wasi_emulated_flags := $(addprefix -l,$(wasi_emulated))
 wasi_sdk := $(addprefix $(wasi_sdk_dir)lib,$(addsuffix .a,$(wasi_emulated))) $(wasi_libc)
 wasi_printscan := $(wasi_sdk_dir)libc-printscan-long-double.a
 
+wasi_suitesparse := suitesparseconfig amd btf camd ccolamd colamd klu ldl \
+	$(if $(filter 0,$(USE_GPL_LIBS)),,cholmod umfpack rbio spqr)
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT curl ssl crypto z zstd picosat target_parsing git2 \
-	blastrampoline openblas
+	blastrampoline openblas $(wasi_suitesparse)
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
 wasi_libraries := julia libc $(wasi_c_packages)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
@@ -185,6 +187,18 @@ wasi_headers_picosat := stdio.h picosat.h
 wasi_headers_git2 := git2.h git2/sys/errors.h git2/sys/repository.h
 wasi_headers_openblas := cblas.h
 wasi_headers_blastrampoline := libblastrampoline.h lbt_wasi_adapters.h
+wasi_headers_suitesparseconfig := SuiteSparse_config.h
+wasi_headers_amd := amd.h
+wasi_headers_btf := btf.h
+wasi_headers_camd := camd.h
+wasi_headers_ccolamd := ccolamd.h
+wasi_headers_colamd := colamd.h
+wasi_headers_klu := klu.h
+wasi_headers_ldl := ldl.h
+wasi_headers_cholmod := cholmod.h
+wasi_headers_umfpack := umfpack.h
+wasi_headers_rbio := RBio.h
+wasi_headers_spqr := SuiteSparseQR_C.h
 # Every public OpenSSL header; each library's declarations are those of its own symbols.
 wasi_headers_crypto = $(patsubst $(build_includedir)/%,%,$(wildcard $(build_includedir)/openssl/*.h))
 wasi_headers_ssl = $(wasi_headers_crypto)
@@ -192,6 +206,7 @@ wasi_flags_utf8proc := -DUTF8PROC_STATIC
 wasi_flags_pcre2-8 := -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
 wasi_flags_dSFMT := -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB
 wasi_flags_zstd := -DZSTD_STATIC_LINKING_ONLY
+$(foreach p,$(wasi_suitesparse),$(eval wasi_flags_$p := -I$(build_includedir)/suitesparse))
 wasi_declarations = $(WASI_NODE) $(wasi_declare) --cc $(firstword $(CC)) --names $<
 wasi_cc_args := $(wordlist 2,$(words $(CC)),$(CC))
 wasi_cxx_args := $(wordlist 2,$(words $(CXX)),$(CXX))
