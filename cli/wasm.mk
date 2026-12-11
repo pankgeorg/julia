@@ -198,7 +198,7 @@ wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \
 	sys/stat.h sys/statvfs.h sys/time.h sys/types.h sys/uio.h sys/wait.h
-wasi_headers_uv := uv.h
+wasi_headers_uv := uv.h $(wasi_contrib)/wasi-host/uv-io.h
 wasi_headers_utf8proc := utf8proc.h
 wasi_headers_gmp := stdio.h gmp.h
 wasi_headers_mpfr := stdint.h stdio.h mpfr.h
