@@ -187,7 +187,7 @@ endif
 endif
 # The image finds Base, the standard libraries and the startup file at the default places
 # relative to bin, which an installation must keep.
-ifneq ($(filter install,$(MAKECMDGOALS)),)
+ifneq ($(filter install install-wasm-app-tools,$(MAKECMDGOALS)),)
 ifneq ($(call normalize_path,$(datarootdir_rel)) $(call normalize_path,$(sysconfdir_rel)),../share ../etc)
 $(error The image built here needs datarootdir and sysconfdir at ../share and ../etc relative to \
 	bindir. Set prefix (and DESTDIR) only, or install an image from WASI_IMAGE_MANIFEST)
@@ -402,6 +402,35 @@ install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
 	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
 	cp -pR -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
 endif
+# What compiling and linking a program for this target needs without the build directory: the
+# producer module of the stage before the standard libraries (the code generating runtime with that
+# stage's heap and code), the host emitter with its libraries, the runtime and its libraries, the
+# target C runtime, C headers, the foreign-call tables and the link recipe (contrib/wasi-app-tools).
+# It is separate from install for its size. Only the image stages of a compiler-free wasm64 build
+# make the producer it installs.
+.PHONY: install-wasm-app-tools check-wasm-app-tools
+wasi_app_tools_features := $(if $(WASI_IMAGE_FEATURES),$(WASI_IMAGE_FEATURES),+exception-handling$(COMMA)+tail-call)
+ifneq ($(filter install-wasm-app-tools,$(MAKECMDGOALS)),)
+ifneq ($(wasi_image_stages),1)
+$(error install-wasm-app-tools installs the producer of the image stages, which only a compiler-free \
+	wasm64-wasip1 build without WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS makes)
+endif
+endif
+install-wasm-app-tools: install
+	$(WASI_PYTHON) $(JULIAHOME)/contrib/wasi-app-tools/install-app-tools.py \
+		--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) \
+		--producer $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage4 \
+		--emitter "$$(command -v $(call shell_escape,$(wasi_managed_emitter)))" \
+		--headers $(build_includedir)/julia --contrib $(JULIAHOME)/contrib \
+		--triple $(XC_HOST) --arch $(ARCH) --features $(call shell_escape,$(wasi_app_tools_features)) \
+		--optlevel $(or $(WASI_IMAGE_OPTLEVEL),2) --readobj $(WASI_TOOLCHAIN_PREFIX)llvm-readobj \
+		--destdir "$(DESTDIR)" --prefix $(abspath $(prefix)) --bindir $(call rel_path,$(prefix),$(bindir)) \
+		--libexecdir $(call rel_path,$(prefix),$(libexecdir)) --libdir $(call rel_path,$(prefix),$(libdir)) \
+		--includedir $(call rel_path,$(prefix),$(includedir)) --datarootdir $(call rel_path,$(prefix),$(datarootdir))
+
+# Builds and runs a trimmed program with the installed application tools only.
+check-wasm-app-tools:
+	$(JULIAHOME)/contrib/wasi-app-tools/check-app.sh $(abspath $(DESTDIR)$(prefix)) $(BUILDROOT)/wasm-app-tools-check
 else
 install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html
 	@$(MAKE) $(QUIET_MAKE) $(JULIA_BUILD_MODE)
