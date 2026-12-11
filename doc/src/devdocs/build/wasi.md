@@ -294,9 +294,11 @@ linear memory.
 `make install-wasm-app-tools` installs, on top of `make install` and with the
 same `prefix` and `DESTDIR`, what compiling and linking a program for the
 target needs without the build directory. It adds about 590 MB, so `install`
-leaves it out. Only a compiler-free `wasm64-wasip1` build that makes its own
-image stages has the producer it installs. The goal stops with an error for
-wasm32 and for builds given `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS`.
+leaves it out. Use a compiler-free `wasm64-wasip1` build with staged images.
+If `WASI_IMAGE_PRODUCER` is set, keep the shared producer's stage 4, including
+`cli/wasm-<mode>/stage4/julia.wasm`, and its host emitter available as well as
+stage 5. The goal stops with an error for wasm32 and for builds given
+`WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS`.
 
 * `libexec/julia/julia-producer.wasm` is the producer module of the Base
   stage: the code-generating runtime with Base's heap and code linked in. It
@@ -473,7 +475,11 @@ producer. Use `$build` for the compiler-free release build, `$jit_build` for
 the configured runtime-codegen build and `$jit_prefix` for its installation.
 
 ```sh
-printf 'WASI_IMAGE_PRODUCER := %s\n' "$build/wasm-bootstrap/wasm64/release/producer" >> "$jit_build/Make.user"
+cat >> "$jit_build/Make.user" <<EOF_CONFIG
+WASI_IMAGE_PRODUCER := $build/wasm-bootstrap/wasm64/release/producer
+WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
+EOF_CONFIG
+
 make -j4 -C "$jit_build" PYTHON="$python"
 make -j4 -C "$jit_build" PYTHON="$python" install prefix="$jit_prefix"
 ```
@@ -481,12 +487,12 @@ make -j4 -C "$jit_build" PYTHON="$python" install prefix="$jit_prefix"
 The shared producer supplies `cli/wasm-<mode>/stage5/emitted/manifest.json`,
 all its object members and `cli/wasm-<mode>/stage5/link.sources`. Keep those
 files and the sources named in `link.sources` available when linking. The
-consumer reads the producer's output and verifies the manifest against its
-own runtime layout. Run stage-building goals in the owning build directory
-and finish any producer rebuild before linking a consumer. The consumer
-uses the native emitter in the producer's sibling `host/usr/bin` unless
-`WASI_JULIA_IMAGE` names a different one. Set it in the consumer if the first
-build used an external emitter. Use `WASI_IMAGE_PRODUCER`,
+consumer checks the inputs before building its runtime and compares its
+runtime layout with the manifest before preparing the link. Run stage-building
+goals in the owning build directory and finish any producer rebuild before
+linking a consumer. The consumer uses the native emitter in the producer's
+sibling `host/usr/bin` unless `WASI_JULIA_IMAGE` names a different one. Set it
+in the consumer if the first build used an external emitter. Use `WASI_IMAGE_PRODUCER`,
 `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` one at a time.
 
 The same variable can select a completed producer for either command at

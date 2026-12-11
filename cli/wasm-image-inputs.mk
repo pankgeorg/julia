@@ -57,10 +57,10 @@ wasi_managed_emitter = $(dir $(wasi_producer))host/usr/bin/julia-image$(BUILD_EX
 endif
 endif
 
-wasi_input_goals := wasm-image-host-tool wasm-image-inputs wasm-image-base-files wasm-image-full \
-	wasm-image-producer-goals
-ifneq ($(wasi_shared_producer),)
-wasi_input_goals := $(filter-out wasm-image-full,$(wasi_input_goals))
+wasi_producer_input_goals := wasm-image-inputs wasm-image-base-files wasm-image-full wasm-image-producer-goals
+wasi_input_goals := wasm-image-host-tool
+ifeq ($(wasi_shared_producer),)
+wasi_input_goals += $(wasi_producer_input_goals)
 endif
 .PHONY: $(wasi_input_goals) $(addsuffix -locked,$(wasi_input_goals)) wasm-image-layout \
 	wasm-image-producer-config wasm-image-producer-inputs wasm-image-producer-base-files
@@ -68,10 +68,8 @@ endif
 $(wasi_image_host)/Makefile:
 	+$(wasi_image_input_env) $(MAKE) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_image_host) $(wasi_native_options) configure-y
 
+ifeq ($(wasi_shared_producer),)
 wasm-image-producer-config:
-ifneq ($(wasi_shared_producer),)
-	@echo "Build the image stages in the producer's owning build directory when WASI_IMAGE_PRODUCER is set." >&2; exit 1
-else
 	@set -eu; \
 	config="$(wasi_producer)/build-config"; \
 	mkdir -p "$(wasi_producer)"; \
@@ -93,15 +91,16 @@ else
 		exit 1; \
 	fi; \
 	mv "$$pending" "$$config"
-endif
 
 $(wasi_producer)/Makefile: | wasm-image-producer-config
 	+$(wasi_producer_make) $(QUIET_MAKE) -C $(JULIAHOME) O=$(wasi_producer) $(wasi_producer_options) configure-y
+endif
 
 wasm-image-host-tool-locked: | $(wasi_image_host)/Makefile
 	+$(call wasi_unconfigured_dry_run,$(wasi_image_host)) $(wasi_image_input_env) $(MAKE) $(QUIET_MAKE) \
 		-C $(wasi_image_host) $(wasi_native_options) julia-image
 
+ifeq ($(wasi_shared_producer),)
 ifneq (,$(filter wasm-image-host-tool,$(MAKECMDGOALS)))
 wasm-image-inputs: | wasm-image-host-tool
 endif
@@ -110,6 +109,7 @@ wasm-image-base-files: | wasm-image-inputs
 else ifneq (,$(filter wasm-image-host-tool,$(MAKECMDGOALS)))
 wasm-image-base-files: | wasm-image-host-tool
 endif
+endif
 
 $(wasi_input_goals):
 	+$(if $(wasi_input_dry_run),, \
@@ -117,6 +117,7 @@ $(wasi_input_goals):
 		$(MAKE) $(QUIET_MAKE) $@-locked $(if $(filter wasm-image-producer-goals,$@),\
 		wasi_producer_goals=$(call shell_escape,$(wasi_producer_goals)))
 
+ifeq ($(wasi_shared_producer),)
 wasm-image-inputs-locked wasm-image-base-files-locked: | $(wasi_producer)/Makefile
 	+$(call wasi_unconfigured_dry_run,$(wasi_producer)) $(wasi_producer_make) $(QUIET_MAKE) \
 		-C $(wasi_producer) $(wasi_producer_options) \
@@ -125,31 +126,13 @@ wasm-image-inputs-locked wasm-image-base-files-locked: | $(wasi_producer)/Makefi
 wasi_producer_run = +$(call wasi_unconfigured_dry_run,$(wasi_producer)) $(wasi_producer_make) $(QUIET_MAKE) \
 	-C $(wasi_producer) $(wasi_producer_options) WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter)) $1
 
-# The full image's verified manifest, its members and the link source list.
-ifeq ($(wasi_shared_producer),)
 wasm-image-full-locked: | $(wasi_producer)/Makefile
 	$(call wasi_producer_run,julia-wasm-image-manifest)
-else
-.PHONY: wasm-image-full
-wasm-image-full:
-	@test -s "$(wasi_full_stage)/emitted/manifest.json" && test -s "$(wasi_full_stage)/link.sources" || { \
-		echo "WASI_IMAGE_PRODUCER requires a completed image in $(wasi_full_stage)." >&2; exit 1; }
-endif
 
 # The developer goals of a command build run in its local producer.
 wasi_producer_goals ?= $(filter $(wasi_stage_top) julia-wasm-seed check-wasm-seed julia-wasm-build,$(MAKECMDGOALS))
 wasm-image-producer-goals-locked: | $(wasi_producer)/Makefile
 	$(call wasi_producer_run,$(wasi_producer_goals))
-
-# The command links the full image with the calling build's runtime.
-wasi_full_stage := $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage5
-.PHONY: wasm-image-command
-wasm-image-command: wasm-image-full
-	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$(JULIA_BUILD_MODE) \
-		$(if $(wasi_input_dry_run),-o "$(wasi_full_stage)/emitted/manifest.json" -o "$(wasi_full_stage)/emitted/") \
-		WASI_IMAGE_OBJECTS=$(if $(wasi_shared_producer), WASI_IMAGE_PRODUCER=) WASI_IMAGE_MANIFEST="$(wasi_full_stage)/emitted/manifest.json" \
-		WASI_FFI_SOURCE_LIST="$(wasi_full_stage)/link.sources" \
-		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter))
 
 wasm-image-producer-inputs: julia-wasm-build $(build_datarootdir)/julia/Compiler
 	@tool=$$(command -v $(call shell_escape,$(WASI_JULIA_IMAGE))); \
@@ -175,6 +158,85 @@ wasm-image-producer-base-files: julia-base $(TOP_LEVEL_PKG_LINK_TARGETS)
 		LC_ALL=C sort -u -o $(wasi_base_inventory).tmp $(wasi_base_inventory).tmp; \
 		cmp -s $(wasi_base_inventory).tmp $(wasi_base_inventory) && rm -f $(wasi_base_inventory).tmp || \
 			mv $(wasi_base_inventory).tmp $(wasi_base_inventory)
+else
+wasi_shared_blocked_goals := $(filter-out wasm-image-full,$(wasi_producer_input_goals))
+.PHONY: $(wasi_shared_blocked_goals) $(addsuffix -locked,$(wasi_producer_input_goals)) wasm-image-full
+$(wasi_shared_blocked_goals) $(addsuffix -locked,$(wasi_producer_input_goals)) \
+		wasm-image-producer-config wasm-image-producer-inputs wasm-image-producer-base-files:
+	@echo "Build the image stages in the producer's owning build directory when WASI_IMAGE_PRODUCER is set." >&2; exit 1
+
+define wasi_check_shared_image
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+stage, arch, emitter, *layouts = sys.argv[1:]
+stage = Path(stage)
+manifest = stage / "emitted/manifest.json"
+
+def fail(message):
+    sys.exit(f"WASI_IMAGE_PRODUCER: {message}")
+
+def require_file(path, kind):
+    if not path.is_file() or not os.access(path, os.R_OK):
+        fail(f"missing or unreadable {kind}: {path}")
+
+try:
+    require_file(manifest, "manifest")
+    bundle = json.loads(manifest.read_text())
+    header = bundle["header"]
+    fingerprint = header["runtime_layout_fingerprint"]
+    if not re.fullmatch("[0-9a-f]{16}", fingerprint):
+        fail(f"invalid runtime-layout fingerprint in {manifest}: {fingerprint}")
+    if layouts:
+        layout = Path(layouts[0]).read_text().strip()
+        if fingerprint != layout:
+            fail(f"runtime-layout fingerprint mismatch: {manifest} has {fingerprint}, consumer runtime has {layout}")
+    else:
+        if header["triple"].split("-", 1)[0] != arch:
+            fail(f"target mismatch: {manifest} targets {header['triple']}, consumer targets {arch}")
+        for member in bundle["members"]:
+            require_file(manifest.parent / member["name"], "manifest member")
+        sources = stage / "link.sources"
+        require_file(sources, "source list")
+        paths = sources.read_text().split()
+        if not paths:
+            fail(f"empty source list: {sources}")
+        for source in map(Path, paths):
+            require_file(source, "source listed in link.sources")
+        if not shutil.which(emitter):
+            fail(f"WASI_JULIA_IMAGE is not executable: {emitter}")
+        sys.exit(subprocess.run([emitter, "verify", manifest], stdout=subprocess.DEVNULL).returncode)
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    fail(f"cannot check {manifest}: {error}")
+endef
+
+wasi_check_image = printf '%b\n' $(call shell_escape,$(subst $(newline),\n,$(subst \,\\,$(wasi_check_shared_image)))) | \
+	$(WASI_PYTHON) - $(call shell_escape,$(wasi_full_stage)) $(ARCH) $(call shell_escape,$(wasi_managed_emitter))
+wasm-image-full:
+	@cd "$(BUILDROOT)/cli" && $(wasi_check_image)
+endif
+
+# The command links the full image with the calling build's runtime.
+wasi_full_stage := $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage5
+.PHONY: wasm-image-command
+wasm-image-command: wasm-image-full
+ifneq ($(wasi_shared_producer),)
+	+$(MAKE) $(QUIET_MAKE) julia-src-$(JULIA_BUILD_MODE) julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-runtime-layout WASI_MODE=$(JULIA_BUILD_MODE) \
+		WASI_IMAGE_OBJECTS= WASI_IMAGE_PRODUCER= WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST="$(wasi_full_stage)/emitted/manifest.json" \
+		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter))
+	@$(wasi_check_image) "$(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE)/runtime-layout.txt"
+endif
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$(JULIA_BUILD_MODE) \
+		$(if $(wasi_input_dry_run),-o "$(wasi_full_stage)/emitted/manifest.json" -o "$(wasi_full_stage)/emitted/") \
+		WASI_IMAGE_OBJECTS=$(if $(wasi_shared_producer), WASI_IMAGE_PRODUCER= WASI_IMAGE_STAGE_DIR=) WASI_IMAGE_MANIFEST="$(wasi_full_stage)/emitted/manifest.json" \
+		WASI_FFI_SOURCE_LIST="$(wasi_full_stage)/link.sources" \
+		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter))
 
 wasm-image-layout: julia-src-$(JULIA_BUILD_MODE)
 	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-runtime-layout WASI_MODE=$(JULIA_BUILD_MODE)

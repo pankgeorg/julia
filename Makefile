@@ -194,7 +194,8 @@ $(error The image built here needs datarootdir and sysconfdir at ../share and ..
 endif
 endif
 # Installation copies the command's staged Base sources and standard libraries.
-julia-debug julia-release: julia-%: julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
+julia-debug julia-release: julia-%: $(if $(strip $(WASI_IMAGE_PRODUCER)),, \
+	julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	+@$(MAKE) $(QUIET_MAKE) wasm-image-command JULIA_BUILD_MODE=$*
 else
 julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
@@ -390,7 +391,7 @@ ifeq ($(OS),WASI)
 ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
-install: julia-wasm julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
+install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
 ifneq ($(strip $(WASI_IMAGE_DATA_SPLIT)),)
