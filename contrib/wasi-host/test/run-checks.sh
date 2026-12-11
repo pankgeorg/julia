@@ -3,7 +3,7 @@
 #
 #   run-checks.sh [--width 32|64] [--libuv-tests | --spawn-fds | --fs |
 #       --child-output | --pipe-relay | --signal-exit | --signals | --paths |
-#       --gmp-faults | --image-ffi | --split-image | --julia] WORKDIR
+#       --gmp-faults | --image-ffi | --split-image | --repl-eof | --julia] WORKDIR
 #
 # With no selection every host check runs; --libuv-tests adds libuv's own
 # tests to that. The other options select one group. NODE selects Node with
@@ -15,7 +15,8 @@
 # links the seed of an IR-only build (wasm-fixture-image-ffi, WASI_JULIA_PRODUCER)
 # and checks the foreign calls its code makes. INSTALL, an
 # installed wasm64 Julia, adds its signal exit to --signal-exit; --julia runs
-# the Julia scripts of the host services on it and needs no runtime build.
+# the Julia scripts of the host services on it. --repl-eof selects only the
+# installed Julia terminal EOF check. Both need no runtime build.
 # --split-image needs Python 3 and checks both widths without a runtime build.
 
 set -u
@@ -29,7 +30,7 @@ while [[ ${1:-} == --* ]]; do
   case $1 in
     --width)
       case ${2:-} in 32|64) widths=("$2"); shift ;; *) usage ;; esac ;;
-    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--split-image|--julia)
+    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--split-image|--repl-eof|--julia)
       [[ $group == all ]] || usage
       group=${1#--} ;;
     *) usage ;;
@@ -42,7 +43,13 @@ START=$PWD
 WORK=$(mkdir -p "$1" && cd "$1" && pwd) || exit 1
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
-if [[ $group == julia ]]; then : "${INSTALL:?Set INSTALL to an installed wasm64 Julia}"; fi
+if [[ $group == julia || $group == repl-eof ]]; then
+  : "${INSTALL:?Set INSTALL to an installed wasm64 Julia}"
+  if [[ ! -f $INSTALL/bin/julia || ! -x $INSTALL/bin/julia ]]; then
+    echo "--$group requires an executable at $INSTALL/bin/julia" >&2
+    exit 1
+  fi
+fi
 if [[ -n ${INSTALL:-} ]]; then INSTALL=$(cd "$INSTALL" && pwd) || exit 1; fi
 export W3_NODE="$NODE" W3_HOST="$HOST"
 MODULE=$(sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' "$HERE/../../../src/wasm-host.h")
@@ -131,7 +138,7 @@ signal_checks() {
      cat out.txt; echo \"status \$s\"; [ \"\$s\" = '141 0' ] && [ \"\$(cat out.txt)\" = y ]"
 }
 
-[[ $group == julia || $group == split-image ]] && widths=()
+[[ $group == julia || $group == repl-eof || $group == split-image ]] && widths=()
 for W in "${widths[@]}"; do
   build_var=RUNTIME_BUILD$W
   build=$(cd "$START" && cd "${!build_var:?"Set $build_var to the configured wasm$W build"}" && pwd) || exit 1
@@ -308,6 +315,24 @@ for W in "${widths[@]}"; do
 done
 
 JULIA_ARGS=(--startup-file=no --history-file=no)
+if [[ $group == julia || $group == repl-eof ]]; then
+  pty_check="Julia: Ctrl-D at the prompt after a result"
+  pty_reason=
+  if ! command -v python3 >/dev/null 2>&1; then
+    pty_reason="Python 3 is required"
+  elif ! python3 -c 'import fcntl, pty, termios; pty.openpty()' >/dev/null 2>&1; then
+    pty_reason="Python 3 must be able to open a pseudo-terminal"
+  fi
+  if [[ -z $pty_reason ]]; then
+    TERM=xterm check "$pty_check" \
+      python3 "$HERE/guest-jit-repl/repl-pty.py" --eof "$INSTALL/bin/julia" "${JULIA_ARGS[@]}"
+  elif [[ $group == repl-eof ]]; then
+    echo "--repl-eof: $pty_reason" >&2
+    exit 1
+  else
+    echo "---- $pty_check: skipped ($pty_reason)"
+  fi
+fi
 if [[ $group == signal-exit && -n ${INSTALL:-} ]]; then
   check "installed Julia signal exit" oks 11 python3 "$HERE/signal-exit.py" --julia -- \
     "$INSTALL/bin/julia" "${JULIA_ARGS[@]}" "$HERE/signal-exit.jl"
@@ -335,6 +360,8 @@ if [[ $group == julia ]]; then
     "$HERE/signal-watch-term.jl"
   check "Julia: file-backed Mmap" julia_script 0 "" "$HERE/mmap-wasi.jl"
   check "Julia: file events polled without busy waiting" julia_script 0 "" "$HERE/fs-event-poll.jl"
+  check "Julia: C stdout after the stdio objects are dropped" julia_script 0 "" "$HERE/stdio-uninit.jl"
+  check "Julia: loopback downloads set only options libcurl knows" python3 "$HERE/downloads.py" "$INSTALL/bin/julia"
 fi
 
 echo
