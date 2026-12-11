@@ -4,6 +4,7 @@
 """Drives the REPL of a Julia command on a new pseudo-terminal of 100 columns and 30 rows.
 
     repl-pty.py [--lean] [--scale S] [--transcript FILE] JITSTATS command [args...]
+    repl-pty.py --eof command [args...]
 
 The session defines, calls, redefines and calls a function, raises an error through compiled
 and interpreted frames, interrupts a long compiled loop with Ctrl-C, returns to a prompt each
@@ -11,7 +12,9 @@ time and exits with Ctrl-D within EXIT_SECONDS. JITSTATS is jitstats.jl, which t
 includes to ask how each function runs. With --lean the command has no compiler: functions
 stay interpreted. Each step prints its time from
 its input to its expected output; the last line is "repl: pass" or "repl: FAIL ...". S scales
-every deadline. Standard error goes to the terminal too, as at a real prompt.
+every deadline. With --eof, one session evaluates 1+1, checks that raw input
+is enabled before the next prompt appears, and sends Ctrl-D at that prompt.
+Standard error goes to the terminal too, as at a real prompt.
 """
 import errno
 import fcntl
@@ -25,11 +28,10 @@ import sys
 import termios
 import time
 
-CONTROL = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[=>]")
 PROMPT = rb"julia> "
-# The REPL turns bracketed paste on when it starts reading a line in raw mode: a line typed
-# before that is read in cooked mode, and the prompt printed after a result comes before it.
+# The REPL turns bracketed paste on when it starts reading a line in raw mode.
 READY = b"\x1b[?2004h"
+CONTROL = re.compile(rb"(" + re.escape(READY) + rb")|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[=>]")
 # Julia exits at once after Ctrl-D at the prompt; work left to the host after the module has
 # exited (an optimizing compilation of a function the engine is still tiering up) counts too.
 EXIT_SECONDS = 10
@@ -40,9 +42,10 @@ class Failure(Exception):
 
 
 class Session:
-    def __init__(self, command, scale, transcript):
+    def __init__(self, command, scale, transcript, *, keep_ready=False):
         self.scale = scale
         self.transcript = transcript
+        self.keep_ready = keep_ready
         self.output = bytearray()
         self.position = 0
         self.eof = False
@@ -73,7 +76,7 @@ class Session:
         self.eof = not data
 
     def text(self):
-        return CONTROL.sub(b"", self.output).replace(b"\r\n", b"\n").replace(b"\r", b"")
+        return CONTROL.sub(rb"\1" if self.keep_ready else b"", self.output).replace(b"\r\n", b"\n").replace(b"\r", b"")
 
     # Waits for `pattern` after what earlier steps matched; returns the text up to its end.
     def expect(self, pattern, seconds, step):
@@ -183,6 +186,29 @@ def how(lean):
     return rb":interpreted" if lean else rb":compiled"
 
 
+def check_eof(command):
+    s = Session(command, 1, None, keep_ready=True)
+    try:
+        s.ready(1, 120, "first prompt")
+        s.expect(PROMPT, 5, "first prompt")
+        s.send(b"1+1\r")
+        s.expect(rb"\n2\n", 30, "result")
+        seen, _ = s.expect(PROMPT, 5, "prompt after result")
+        if READY not in seen:
+            raise Failure("the first prompt after the result appeared before raw input was ready")
+        status, elapsed = s.finish(5)
+        if status != 0:
+            raise Failure(f"exit after Ctrl-D: status {status}")
+        print(f"repl EOF: status 0 after {elapsed:.3f}s", flush=True)
+    except (OSError, Failure) as error:
+        print(f"repl EOF: FAIL {error}", flush=True)
+        return 1
+    finally:
+        s.kill()
+        os.close(s.fd)
+    return 0
+
+
 def session(s, jitstats, lean):
     start = time.monotonic()
     s.settle(1, 900, "first prompt")
@@ -243,6 +269,8 @@ def session(s, jitstats, lean):
 
 def main():
     args = sys.argv[1:]
+    if args and args[0] == "--eof":
+        return check_eof(args[1:])
     lean = False
     scale = 1.0
     transcript = None
