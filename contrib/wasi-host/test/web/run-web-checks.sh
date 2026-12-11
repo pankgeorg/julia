@@ -35,23 +35,28 @@
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-: "${BROWSER:?set BROWSER}" "${NODE:?set NODE}" "${WORK:?set WORK}"
-RUN=${RUN:-}
 quick=0 one=
 if [ "${1:-}" = --quick ]; then quick=1; shift
 elif [ "${1:-}" = --case ]; then one=$2; one_where=$3; shift 3
   one_n=1; if [[ "${1:-}" =~ ^[0-9]+$ ]]; then one_n=$1; shift; fi
 fi
-mkdir -p "$WORK/profiles" "$WORK/pids"
-WORK=$(realpath "$WORK") || exit 2
-inputs=()
 case $one in
   '') : "${INSTALL:?}" "${LOOP64:?}" "${FIXTURES64:?}" ;;
   hang) ;;
-  jit-install|jit-install-csp|jit-install-throw) : "${JIT_INSTALL:?}" ;;
+  jit-install|jit-install-csp|jit-install-throw)
+    if [[ -z ${JIT_INSTALL:-} || ! -f $JIT_INSTALL/bin/julia.wasm ]]; then
+      printf '%s: requires $JIT_INSTALL/bin/julia.wasm\n' "$one" >&2
+      exit 2
+    fi
+    ;;
   spin-compiled64|stack-canary64) : "${LOOP64:?}" ;;
   fatal-stack-task) : "${FIXTURES64:?}" ;;
 esac
+: "${BROWSER:?set BROWSER}" "${NODE:?set NODE}" "${WORK:?set WORK}"
+RUN=${RUN:-}
+mkdir -p "$WORK/profiles" "$WORK/pids"
+WORK=$(realpath "$WORK") || exit 2
+inputs=()
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
 if [[ -n ${INSTALL:-} && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
       $one != fatal-stack-task && $one != jit-install* ]]; then
@@ -160,6 +165,11 @@ serve() {
       --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
     rc=$?
   fi
+  if [[ $rc -eq 0 && $c == jit-install-csp ]] &&
+      ! grep -qF 'CSP refused the generated WebAssembly module' "$WORK/profiles/$n.browser.log"; then
+    echo 'FAILED: expected a wasm-eval CSP violation' >> "$WORK/$n.log"
+    rc=1
+  fi
   grep -E 'started in|first byte|done:|FAILED|failed|error|exited|left' "$WORK/$n.log" | sed "s/^/  $n: /"
   return $rc
 }
@@ -242,6 +252,8 @@ if [[ -n ${JIT_INSTALL:-} ]]; then
       serve "$s" "$s" page || fail "$s: status $?"
     done
   fi
+else
+  echo 'SKIP: jit-install, jit-install-csp, jit-install-throw (JIT_INSTALL is unset or empty)'
 fi
 
 echo "== the REPL on a terminal emulation"
