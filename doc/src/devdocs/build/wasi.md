@@ -187,6 +187,26 @@ The full image uses the library list in `contrib/wasm-image/stdlib-full.txt`. Se
 `WASI_IMAGE_STDLIB_PROFILE=minimum` to use
 `contrib/wasm-image/stdlib-minimum.txt`. Image settings such as
 `WASI_IMAGE_HELD` also reach the managed producer's stages.
+
+The full profile uses `contrib/wasm-image/stdlib-precompile.jl` for additional
+concrete specializations. Set `WASI_IMAGE_STDLIB_PRECOMPILE` to an absolute
+path to select a different file, or set it to an empty value to disable this
+input. The minimum profile defaults to an empty value. Use one
+`precompile(Tuple{...})` statement per line, with standard libraries qualified
+by their module names. Stage 5 resolves the signatures after loading the
+profile. It skips and counts statements that name an absent library. A
+statement that names resident libraries must resolve to a concrete
+specialization. A command with a run-time compiler can use the same stage-5
+manifest.
+
+The checked-in inventory was generated with the AArch64 Linux Julia binary
+at commit `1eaa2a1bb5a304a54f0d28704fe9af6eadc8cbf9` and its bundled default
+system image (`lib/julia/sys.so`). To reproduce it, run that binary as
+`julia --startup-file=no --compiled-modules=existing contrib/wasm-image/generate-stdlib-precompile.jl`.
+The generator loads libraries from `@stdlib` and traces the workloads in
+`contrib/wasm-image/precompile-workloads/` with the same standard-library
+load path and isolated, offline depots.
+
 `WASI_IMAGE_STDLIB_SOURCE` and `WASI_IMAGE_STDLIB_ROOTS` build a variant of the
 library stage in `stage5-variant`. In the IR-only build directory that owns
 the stages, set the variant variables and run `make julia-wasm-image` to link
