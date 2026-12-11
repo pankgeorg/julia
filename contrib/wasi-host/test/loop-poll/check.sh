@@ -54,7 +54,7 @@ mkdir -p "$out"
 run() {
     local module=$1
     shift
-    (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+    (cd "$tree/base" && "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
         "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
         "$module" --startup-file=no "$@")
 }
@@ -174,7 +174,7 @@ for mode in "${modes[@]}"; do
                       <(grep -Ev "$skip" "$here/results.txt") && echo yes || echo no)" yes || st=1
         ;;
     interrupt)
-        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
             "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
             "$main/julia.wasm" --startup-file=no --compile=min "$here/run.jl" interrupt "${flags[@]}" | tee "$main/interrupt.log"
         [[ ${#flags[@]} -gt 0 ]] ||
@@ -189,7 +189,7 @@ for mode in "${modes[@]}"; do
         expect "status" "$(tail -n 1 "$main/interrupt.log")" "status 0" || st=1
         ;;
     safety)
-        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
             "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
             "$main/julia.wasm" --startup-file=no --compile=min "$here/run.jl" safety | tee "$main/safety.log"
         returned() {
@@ -208,7 +208,7 @@ for mode in "${modes[@]}"; do
         expect "status" "$(tail -n 1 "$main/safety.log")" "status 0" || st=1
         ;;
     exit)
-        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+        python3 "$here/interrupt.py" 1.0 "${TIMEOUT:-600}" "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
             "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
             "$main/julia.wasm" --startup-file=no --compile=min "$here/run.jl" exit | tee "$main/exit.log"
         expect "exit_on_sigint: the interrupted loop exits" "$(grep -c '^END exit' "$main/exit.log")" 0 || st=1

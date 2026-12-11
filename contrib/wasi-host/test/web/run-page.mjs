@@ -27,6 +27,9 @@ const secs = () => ((performance.now() - t0) / 1000).toFixed(2);
 
 const caseUrl = q.get('case');
 const kase = await (await fetch(caseUrl)).json();
+if (kase.config.args) kase.config.args = kase.config.args.map((arg) => arg.replaceAll('{origin}', location.origin));
+if (kase.config.env) for (const [key, value] of Object.entries(kase.config.env))
+  kase.config.env[key] = value.replaceAll('{origin}', location.origin);
 const steps = kase.steps ?? [{ exit: 0, timeout: 600 }];
 if (q.has('engineStack')) kase.config.engineStack = Number(q.get('engineStack'));
 // An error's message and where it was thrown (web-run.mjs errorText; this
