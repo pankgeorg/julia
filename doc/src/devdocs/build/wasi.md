@@ -177,18 +177,25 @@ relative to the executable directory. `make install` checks those relative
 paths. Set `prefix` and `DESTDIR` to place the installation. The installation
 can be moved as a whole.
 
-An unchanged build can reuse the guest, emission and link outputs. A new
-commit changes Base's version information and invalidates the Base and
-library stages. The full image uses the library list in `contrib/wasm-image/stdlib-full.txt`. Set
+Building the full image from scratch takes substantial time to infer and emit
+code. The Base-stage guest can use substantial memory while building its
+image. An unchanged build can reuse the guest, emission and link outputs.
+In a Git-enabled build, a change to `base/version_git.jl` invalidates the
+Base and library stages.
+
+The full image uses the library list in `contrib/wasm-image/stdlib-full.txt`. Set
 `WASI_IMAGE_STDLIB_PROFILE=minimum` to use
 `contrib/wasm-image/stdlib-minimum.txt`. Image settings such as
 `WASI_IMAGE_HELD` also reach the managed producer's stages.
 `WASI_IMAGE_STDLIB_SOURCE` and `WASI_IMAGE_STDLIB_ROOTS` build a variant of the
-library stage in `stage5-variant`. Use `julia-wasm-image` to link a variant command or
-`check-wasm-image` to check it. The default command and `make install`
-reject these settings when they build their own stage 5.
+library stage in `stage5-variant`. In the IR-only build directory that owns
+the stages, set the variant variables and run `make julia-wasm-image` to link
+the variant command or `make check-wasm-image` to link and check it. The
+default command and `make install` reject variant settings when they use
+stage 5 from either a managed or a shared producer. A build that selects a
+shared producer also rejects stage-building goals.
 
-The stage goals stop earlier. From the same build directory,
+The stage goals stop earlier. From a build directory with a managed producer,
 `julia-wasm-build`, `julia-wasm-seed`, `julia-wasm-lowered`,
 `julia-wasm-kernel`, `julia-wasm-compiler`, `julia-wasm-base` and
 `julia-wasm-image` build the producer module and stages 0 to 5 in the
@@ -296,6 +303,8 @@ linear memory.
 same `prefix` and `DESTDIR`, what compiling and linking a program for the
 target needs without the build directory. Use a compiler-free
 `wasm64-wasip1` build with staged images.
+The tools are a separate target because the producer, native emitter, target
+runtime archives and headers add substantially to the installation size.
 If `WASI_IMAGE_PRODUCER` is set, keep the shared producer's stage 4, including
 `cli/wasm-<mode>/stage4/julia.wasm`, and its host emitter available as well as
 stage 5. The goal stops with an error for wasm32 and for builds given
@@ -412,15 +421,15 @@ for a smaller image with Test, Random and LinearAlgebra. Both lists are in
 `contrib/wasm-image/`. The producer loads their packages in dependency
 order from the target's staged standard-library directory. With
 `WASI_IMAGE_HELD=1` the library stage also collects eligible specializations
-retained by its build and infers them in the stage's worlds. When the set
-includes the REPL, the workload first types a few lines through it with
-input highlighting on (`contrib/wasm-image/repl-workload.jl`) so that the
-keystroke path is among them. The full profile includes Pkg, Tar and their
-dependencies. Its offline package workload
+retained by its build and infers them in the stage's worlds. It runs each of
+the REPL and Pkg workloads only if `WASI_IMAGE_HELD=1` and the selected
+profile includes the corresponding library. The REPL workload
+(`contrib/wasm-image/repl-workload.jl`) types a few lines with input
+highlighting on to exercise the keystroke path. The full profile includes
+Pkg, Tar and their dependencies. The offline Pkg workload
 (`contrib/wasm-image/pkg-workload.jl`) installs a packed registry, installs
 and resolves packages, and installs an artifact from a local file server.
 It uses a temporary depot and removes it before image collection.
-`WASI_IMAGE_HELD=0` skips these workloads.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
@@ -545,17 +554,21 @@ runtime-codegen build. Set `WASI_JIT_OUTPUT` to the fixture output directory.
 The linker driver always runs its standalone controls. Clang compiles the
 wrong-width control object from a C source with no sysroot headers.
 To run that driver's image checks, set `WASI_JULIA_LEAN_INPUTS` to a
-compiler-free build and `WASI_BASELINE_HEADERS` to the baseline Julia source
-headers. Select the Compiler seed with `WASI_JULIA_PRODUCER` or supply a
-relocated object with `WASI_JIT_IMAGE`. The worlds driver also accepts those
-image settings. When a producer is selected, the drivers build its seed with
-`julia-wasm-seed` in the same source revision and width as the runtime builds.
+compiler-free build and `WASI_BASELINE_HEADERS` to the baseline Julia tree's
+`src` directory. Select the Compiler seed with `WASI_JULIA_PRODUCER` or supply
+a relocated object with `WASI_JIT_IMAGE`. The worlds driver also accepts those
+image settings. When using `WASI_JULIA_PRODUCER`, use the same source revision,
+target width and build mode (`JULIA_BUILD_MODE`) for the producer and the
+runtime builds. The drivers run `make julia-wasm-seed` in the producer.
 
 The worlds driver's image modes and the foreign-call driver emit small
 images using the seed module, heap, emitter and runtime layout.
 `WASI_JULIA_PRODUCER` supplies these by default. To specify them directly, set
 `WASI_JULIA_SEED_MODULE`, `WASI_JULIA_SEED_HEAP`, `WASI_JULIA_IMAGE_TOOL` and
-`WASI_RUNTIME_LAYOUT`. The `wasm-fixture-jit-ffi` target links its C test
+`WASI_RUNTIME_LAYOUT`. These four settings supply inputs for image emission.
+The worlds driver first links a separate initial fixture and requires
+`WASI_JIT_IMAGE` or `WASI_JULIA_PRODUCER` for that link, including in its
+image modes. The `wasm-fixture-jit-ffi` target links its C test
 library into the module and includes it in the linked-library descriptor.
 
 `guest-jit-repl/check-jit-repl.sh` needs an image with Base, the standard
@@ -681,7 +694,9 @@ a byte stream to a guest listener. In a page that runs the host itself, call
 returns the number of bytes accepted, and `ondrain` reports when room is
 available again. When the host runs in a dedicated worker (`web-worker.mjs`), call
 `new WorkerLoopback(worker).connect(port, callbacks)` from `loopback.mjs` on
-the page side. It returns a promise of a connection with the same API.
+the page side. The promise resolves to a connection with `space`, `write`,
+`end` and `close`, and it uses the same callbacks as the direct connection.
+Only the direct connection exposes `queued`, `pause()` and `resume()`.
 The connection is refused with `ECONNREFUSED` when nothing listens on the
 port or its backlog is full. Name lookup handles numeric addresses, `localhost`, and empty or null
 node names for wildcard or loopback addresses.

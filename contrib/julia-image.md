@@ -19,8 +19,9 @@ debug level (0–2), input archive, new output directory and one or more output 
 (`object`, `bitcode`, `assembly`). Write `-` for an empty feature string. The supported cross
 triples are wasm32 and wasm64 WASI preview 1. Use the producer's LLVM version
 and resolved CPU and feature string. The optimization and debug levels select
-the settings for host emission. The bootstrap stages run the guest with `-O1 -g1`
-and emit with optimization level 2 by default and debug level 1.
+the settings for host emission. The bootstrap guest defaults to `-O1 -g1`.
+Set `WASI_IMAGE_GUEST_FLAGS` to override those defaults. Host emission uses
+`WASI_IMAGE_OPTLEVEL`, which defaults to 2, and debug level 0.
 WebAssembly emission uses
 static relocation, the small code model, standard WebAssembly exception handling, SjLj and
 tail calls.
@@ -165,10 +166,13 @@ published only after verification. A stage rebuilds when its input module or hea
 sources, guest command, emitter or link configuration changes. Edits to the rules alone do
 not rebuild it.
 `check-wasm-lowered`, `check-wasm-kernel` and `check-wasm-compiler` boot each stage in a
-compiler-free command and run a full collection. The lowered stage checks a
-boxed entry. The kernel and compiler stages also check selected inferred signatures.
-The compiler check infers specializations of 32 kernel roots in two passes
-under fresh cache owners without interpreting any Compiler method. Each check also rejects invalid member sets of the stage's manifest.
+compiler-free command and run a full garbage collection. All three checks verify a boxed
+entry for `Compiler.widenconst(::Compiler.Const)`. The lowered check asserts that
+`length(::Vector{Any})` has no inferred compiled entry. The kernel and compiler checks
+assert that this signature has one. The compiler check runs inference on specializations
+of the first 32 kernel roots in two passes with fresh cache owners. It asserts that the
+count of interpreter entries for Compiler is unchanged. Each check also rejects invalid
+member sets of the stage's manifest.
 `check-wasm-image-fixture` builds a small image from the seed with the collector's functions
 and checks inferred and boxed calls, a method defined after reload, an exception, a string held
 only by compiled code, and an `Int128` field. It then runs failed guest, emission and verification
@@ -177,8 +181,11 @@ steps on a copy of that stage and checks that each leaves the published generati
 stage's heap, archive, manifest, member list and linked module byte for byte. When a comparison
 fails it keeps both builds and prints their paths.
 Run the bootstrap stages in the IR-only `JULIACODEGEN=LLVM` configuration.
-The stage 1 through 5 goals and `check-wasm-stages-reproducible` require
-`WASI_LLVM_PREFIX` and stop at Makefile evaluation when it is empty.
+The stage 1 through 5 build and check goals, `julia-wasm-image-manifest`,
+`julia-wasm-image-fixture`, `check-wasm-image-fixture` and
+`check-wasm-stages-reproducible` stop at Makefile evaluation when
+`WASI_LLVM_PREFIX` is empty. The seed can use a source build of target LLVM
+with `WASI_LLVM_PREFIX` unset.
 
 The seed and stages 1 to 3 are bootstrap images with a partial Base. Stage 5 is the full
 image. `julia-wasm-image` also links it into `stage5/command/julia.wasm` with
