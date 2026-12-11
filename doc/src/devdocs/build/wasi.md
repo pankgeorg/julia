@@ -243,6 +243,41 @@ creates have `core.filemode` false. `umask`, `getrlimit` and `setrlimit` fail wi
 at suspension points. The default linear stack is 8 MiB, and the default
 linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
 
+### Installing the image data separately
+
+The default installation uses one WebAssembly module. Set
+`WASI_IMAGE_DATA_SPLIT=single` on `make install` to install the code module
+and one data file. Set it to a positive byte count, such as
+`WASI_IMAGE_DATA_SPLIT=24000000`, to limit the size of each data file.
+The launcher still points to `bin/julia.wasm`. Keep that file, its
+`julia.wasm.data.json` manifest and the chunk files together. The Node and
+browser hosts detect the manifest and load all data before Julia starts.
+
+To package an existing linked command, run:
+
+```sh
+python3 contrib/wasm-split-data.py input.wasm output/julia.wasm --chunk-size 24000000
+```
+
+Create the output directory first. Add `--separate-debug` to move DWARF and
+Wasm names into `julia.wasm.debug.wasm`. The loader does not need that file.
+The splitter supports constant-offset active segments in one defined memory
+exported as `memory`. It rejects modules with a Wasm start section or a
+data-count section.
+
+Both hosts check the layout and file sizes. Use `--verify-image` on the Node
+host (or in `WASM_HOST_OPTIONS` for the installed launcher) to verify the
+SHA-256 of the code and each chunk. For the browser, set `config.verifyImage`
+to `true` when calling `boot`. Browser hash verification uses Web Crypto and
+buffers the code and each chunk for hashing. Serve the manifest and chunks
+beside the code URL, and return HTTP 404 for an absent manifest. Serve the
+code with MIME type `application/wasm`.
+
+The Wasm engine's module size limit applies to the remaining Wasm file,
+including any custom sections kept in it. The data chunks still contribute
+to total transfer size and must fit at their original offsets in initial
+linear memory.
+
 ### Tools for building programs
 
 `make install-wasm-app-tools` installs, on top of `make install` and with the
