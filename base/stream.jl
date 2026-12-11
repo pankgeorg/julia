@@ -285,6 +285,9 @@ rawhandle(stream::Union{LibuvStream, LibuvServer}) = stream.handle
 unsafe_convert(::Type{Ptr{Cvoid}}, s::Union{LibuvStream, LibuvServer}) = s.handle
 
 function init_stdio(handle::Ptr{Cvoid})
+    # A C stdio stream that is its file descriptor number writes to that descriptor directly
+    # (see `_redirect_io_cglobal`), and the descriptor refers to what was redirected to it.
+    UInt(handle) <= 2 && return fdio(Int(UInt(handle)))
     iolock_begin()
     t = ccall(:jl_uv_handle_type, Int32, (Ptr{Cvoid},), handle)
     local io
@@ -315,6 +318,7 @@ end
 # Detaches `io` from its libuv handle without closing the handle
 function uninit_stdio(io::IO)
     io isa IOContext && return uninit_stdio(io.io)
+    io isa IOStream && return uninit_stdio_cglobal(io)
     io isa LibuvStream || return
     io.handle == C_NULL && return
     flush(io)
@@ -1317,6 +1321,20 @@ function _redirect_io_cglobal(handle::Union{LibuvStream, IOStream, Nothing}, uni
             unix_fd == 2 ? cglobal(:jl_uv_stderr, Ptr{Cvoid}) :
             C_NULL
     c_sym == C_NULL || unsafe_store!(c_sym, handle === nothing ? Ptr{Cvoid}(unix_fd) : handle.handle)
+    nothing
+end
+# An IOStream's `ios` is memory of the IOStream object, so a C stdio stream that refers to it
+# writes to its file descriptor instead once the object is no longer held as stdio. The
+# stream is flushed first, so that what was written through it precedes later C output.
+function uninit_stdio_cglobal(io::IOStream)
+    for unix_fd in 0:2
+        c_sym = unix_fd == 0 ? cglobal(:jl_uv_stdin, Ptr{Cvoid}) :
+                unix_fd == 1 ? cglobal(:jl_uv_stdout, Ptr{Cvoid}) :
+                cglobal(:jl_uv_stderr, Ptr{Cvoid})
+        unsafe_load(c_sym) == io.handle || continue
+        isopen(io) && flush(io)
+        _redirect_io_cglobal(nothing, unix_fd)
+    end
     nothing
 end
 function _redirect_io_global(io, unix_fd::Int)
