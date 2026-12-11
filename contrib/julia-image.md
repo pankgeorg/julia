@@ -198,7 +198,9 @@ command. The build directory holds a managed `JULIACODEGEN=LLVM` producer build 
 `wasm-bootstrap/<arch>/<mode>/producer`, configured with its own target settings, and a native
 `julia-image` build in the sibling `host` directory unless `WASI_JULIA_IMAGE` names one. The
 producer runs stages 0 to 5 and stops at stage 5's verified manifest, its members and the list
-of Julia sources its link reads (`stage5/link.sources`). The build directory's own command link
+of Julia sources its link reads (`stage5/link.sources`), with root-relative paths and SHA-256
+hashes. See the [WASI build guide](../doc/src/devdocs/build/wasi.md#building-both-commands-from-one-image)
+for the source root settings. The build directory's own command link
 then verifies the manifest against its own runtime layout, relocates the members and links them
 with its runtime, using that source list for the foreign-call roots. `make install` copies that
 command. The stage goals above, `julia-wasm-seed` and `julia-wasm-build` run in the producer

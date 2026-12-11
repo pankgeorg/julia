@@ -241,8 +241,8 @@ build directory. The launcher runs `NODE`, or `node` from `PATH`, which must
 be Node 24 or later. The command uses code from the linked image and
 the interpreter by default. This target does not support dynamic library
 loading. C calls can use libraries and symbols linked into the module. The
-runtime build omits several native dependencies, including SuiteSparse and
-libssh2. OpenBLAS is a single-threaded static library whose LAPACK is its C
+runtime build omits libssh2 and builds and installs SuiteSparse's static libraries.
+OpenBLAS is a single-threaded static library whose LAPACK is its C
 translation, and libblastrampoline's interface forwards to it without loading
 libraries. libgit2 is built without threads or SSH, with
 HTTPS over OpenSSL; preview 1 has no permission bits, so repositories it
@@ -478,7 +478,9 @@ compiler-free build. This lets either command build independently. The
 runtime compiler exports a growable function table, and the Node and browser
 hosts supply the service that installs generated code.
 
-To build both commands with one image, first run `make` in the compiler-free
+#### Building both commands from one image
+
+First run `make` in the compiler-free
 build as above. In the runtime-codegen build, use the same source revision,
 target and build mode and point `WASI_IMAGE_PRODUCER` at that build's completed
 producer. Use `$build` for the compiler-free release build, `$jit_build` for
@@ -490,16 +492,40 @@ WASI_IMAGE_PRODUCER := $build/wasm-bootstrap/wasm64/release/producer
 WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
 EOF_CONFIG
 
+make -j4 -C "$jit_build" PYTHON="$python" julia-stdlib
 make -j4 -C "$jit_build" PYTHON="$python"
 make -j4 -C "$jit_build" PYTHON="$python" install prefix="$jit_prefix"
 ```
 
 The shared producer supplies `cli/wasm-<mode>/stage5/emitted/manifest.json`,
-all its object members and `cli/wasm-<mode>/stage5/link.sources`. Keep those
-files and the sources named in `link.sources` available when linking. The
-consumer checks the inputs before building its runtime and compares its
-runtime layout with the manifest before preparing the link. Run stage-building
-goals in the owning build directory and finish any producer rebuild before
+all its object members and `cli/wasm-<mode>/stage5/link.sources`. The source
+list starts with `wasi-link-sources-v1` and has one `root relative-path sha256`
+record per Julia source used by the foreign-call symbol scan. The consumer
+checks the SHA-256 of each file, including the required `base/gmp.jl` and
+`base/mpfr.jl` entries, before building its runtime. The scanners use the
+resolved paths that passed verification. The consumer compares its runtime
+layout with the manifest before preparing the link.
+
+| Root | Make override | Default |
+|:-----|:--------------|:--------|
+| `source` | `WASI_FFI_SOURCE_ROOT` | The consumer's Julia source checkout |
+| `data` | `WASI_FFI_DATA_ROOT` | The consumer's build data directory (`usr/share`) |
+| `extra` | `WASI_FFI_EXTRA_ROOT` | The directory of `WASI_IMAGE_STDLIB_SOURCE`, when set |
+
+Use absolute paths for overrides and leave `WASI_FFI_EXTRA_ROOT` empty only
+when the list has no `extra` entries. The source paths must fit in Make words
+and cannot contain whitespace. Keep the bundle and byte-identical copies of
+the listed sources. Stage the consumer's standard libraries with
+`make julia-stdlib` first, as above, or set `WASI_FFI_DATA_ROOT` to an existing
+matching data tree, such as an installation's `share` directory. Source
+symlinks stay within their root. Standard-library package staging symlinks
+may also point to the corresponding package under the configured `source`
+root or, for a build's `usr/share`, the build's `stdlib` directory. Files
+within such a staged package stay within that package. Legacy lists of
+absolute paths still work when every listed file exists and is readable and
+the required numeric sources are listed, without content verification.
+
+Run stage-building goals in the owning build directory and finish any producer rebuild before
 linking a consumer. The consumer uses the native emitter in the producer's
 sibling `host/usr/bin` unless `WASI_JULIA_IMAGE` names a different one. Set it
 in the consumer if the first build used an external emitter. Use `WASI_IMAGE_PRODUCER`,
