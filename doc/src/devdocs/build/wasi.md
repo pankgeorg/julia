@@ -178,9 +178,9 @@ compiler stage's guest and the native emission of the Base and library
 stages. A second `make` with nothing changed does not run a guest, emitter
 or link and took 20 seconds. A new commit changes Base's version
 information, so the next `make` runs the Base and library stages again,
-about an hour, as a native build rebuilds its system image. The image holds the 16 libraries listed in
+about an hour, as a native build rebuilds its system image. The image holds the 22 libraries listed in
 `contrib/wasm-image/stdlib-full.txt`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
-for the 12 in `stdlib-minimum.txt`. Other `WASI_IMAGE_*` settings
+for the 18 in `stdlib-minimum.txt`. Other `WASI_IMAGE_*` settings
 also reach the producer's stages. `WASI_IMAGE_STDLIB_SOURCE` and
 `WASI_IMAGE_STDLIB_ROOTS` build a variant of the library stage in
 `stage5-variant`. They apply to `julia-wasm-image` only. `make` and `install`
@@ -309,7 +309,7 @@ stages exactly the inputs the stage had without it. The guest needs about
 producer. It uses Python 3.11 or later to check the staged library projects
 and verifies that the target dSFMT symbol used by Random is a linker root.
 The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
-for a smaller image with Test and Random. Both lists are in
+for a smaller image with Test, Random and LinearAlgebra. Both lists are in
 `contrib/wasm-image/`. The producer loads their packages in dependency
 order from the target's staged standard-library directory. With
 `WASI_IMAGE_HELD=1` the library stage also compiles every specialization its

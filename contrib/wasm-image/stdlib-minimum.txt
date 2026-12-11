@@ -1,6 +1,12 @@
 FileWatching
 SHA
 Sockets
+Libdl
+Artifacts
+CompilerSupportLibraries_jll
+OpenBLAS_jll
+libblastrampoline_jll
+LinearAlgebra
 Random
 Base64
 Logging
