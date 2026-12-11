@@ -159,6 +159,7 @@ wasm-image-producer-base-files: julia-base $(TOP_LEVEL_PKG_LINK_TARGETS)
 		cmp -s $(wasi_base_inventory).tmp $(wasi_base_inventory) && rm -f $(wasi_base_inventory).tmp || \
 			mv $(wasi_base_inventory).tmp $(wasi_base_inventory)
 else
+include $(JULIAHOME)/cli/wasm-image-sources.mk
 wasi_shared_blocked_goals := $(filter-out wasm-image-full,$(wasi_producer_input_goals))
 .PHONY: $(wasi_shared_blocked_goals) $(addsuffix -locked,$(wasi_producer_input_goals)) wasm-image-full
 $(wasi_shared_blocked_goals) $(addsuffix -locked,$(wasi_producer_input_goals)) \
@@ -201,13 +202,6 @@ try:
             fail(f"target mismatch: {manifest} targets {header['triple']}, consumer targets {arch}")
         for member in bundle["members"]:
             require_file(manifest.parent / member["name"], "manifest member")
-        sources = stage / "link.sources"
-        require_file(sources, "source list")
-        paths = sources.read_text().split()
-        if not paths:
-            fail(f"empty source list: {sources}")
-        for source in map(Path, paths):
-            require_file(source, "source listed in link.sources")
         if not shutil.which(emitter):
             fail(f"WASI_JULIA_IMAGE is not executable: {emitter}")
         sys.exit(subprocess.run([emitter, "verify", manifest], stdout=subprocess.DEVNULL).returncode)
@@ -219,6 +213,7 @@ wasi_check_image = printf '%b\n' $(call shell_escape,$(subst $(newline),\n,$(sub
 	$(WASI_PYTHON) - $(call shell_escape,$(wasi_full_stage)) $(ARCH) $(call shell_escape,$(wasi_managed_emitter))
 wasm-image-full:
 	@cd "$(BUILDROOT)/cli" && $(wasi_check_image)
+	@$(call wasi_resolve_link_sources,$(wasi_full_stage)/link.sources) > /dev/null
 endif
 
 # The command links the full image with the calling build's runtime.
