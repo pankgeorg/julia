@@ -91,6 +91,10 @@ static void expect(const std::string &source, intptr_t expected)
 static size_t world() { return jl_get_world_counter(); }
 static const jl_wasm_tier_stats_t &stats = jl_wasm_tier_stats;
 static auto &config = jl_wasm_tier_config;
+// The configured threshold, read when the mode starts: the build's default unless
+// JULIA_WASM_TIER_THRESHOLD sets it.
+static uint32_t T;
+static std::string num(long v) { return std::to_string(v); }
 
 // The CodeInstance dispatch runs for `f(args...)` in the current world: the MethodInstance
 // its caches select, then that MethodInstance's first callable entry.
@@ -163,36 +167,38 @@ extern "C" __attribute__((export_name("tier_install_action"))) int32_t tier_inst
     return install_action;
 }
 
-// Entry 30 promotes: 29 calls run in the interpreter, the 30th runs the code it compiled,
+// Entry T promotes: T - 1 calls run in the interpreter, the T-th runs the code it compiled,
 // and later calls, by any caller, run that code without entering the interpreter.
 static void threshold()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
-    require(config.threshold == 30, "the default threshold is not 30");
+    require(getenv("JULIA_WASM_TIER_THRESHOLD") == nullptr, "the threshold is not the default");
+    require(T >= 2, "the threshold mode needs a threshold of at least 2");
+    printf("threshold: the default threshold is %u\n", T);
     ev("tf(x::Int) = x + 1");
     jl_code_instance_t *first = nullptr;
-    for (int i = 1; i <= 29; ++i) {
+    for (int i = 1; i < int(T); ++i) {
         expect("tf(" + std::to_string(i) + ")", i + 1);
         jl_code_instance_t *ci = dispatched("(tf, 1)");
-        require(interpreted(ci), "tf left the interpreter before entry 30");
+        require(interpreted(ci), "tf left the interpreter before its threshold entry");
         if (!first)
             first = ci;
         require(ci == first, "tf's interpreter entry changed");
         auto c = counter(ci);
         require(c.entries == uint32_t(i) && c.state == JL_WASM_TIER_COUNTING, "wrong count before the threshold");
     }
-    require(stats.requests == 0, "a request before entry 30");
-    printf("threshold: 29 entries interpreted, no request\n");
-    expect("tf(30)", 31);
+    require(stats.requests == 0, "a request before the threshold entry");
+    printf("threshold: %u entries interpreted, no request\n", T - 1);
+    expect("tf(" + num(T) + ")", T + 1);
     auto c = counter(first);
-    require(c.entries == 30 && c.state == JL_WASM_TIER_PROMOTED, "entry 30 did not promote");
+    require(c.entries == T && c.state == JL_WASM_TIER_PROMOTED, "the threshold entry did not promote");
     require(stats.requests == 1 && stats.promotions == 1 && stats.reasons[JL_WASM_TIER_THRESHOLD] == 1,
             "not one threshold request");
-    require(stats.promoted_calls == 1, "entry 30 did not run the compiled code");
+    require(stats.promoted_calls == 1, "the threshold entry did not run the compiled code");
     jl_code_instance_t *code = dispatched("(tf, 1)");
     require(compiled(code) && code == c.compiled, "dispatch does not choose the compiled entry");
-    printf("threshold: entry 30 promoted and ran compiled; dispatch chooses the compiled entry\n");
-    for (int i = 31; i <= 100; ++i)
+    printf("threshold: entry %u promoted and ran compiled; dispatch chooses the compiled entry\n", T);
+    for (int i = int(T) + 1; i <= 100; ++i)
         expect("tf(" + std::to_string(i) + ")", i + 1);
     ev("tcaller(x::Int) = tf(x) * 2");
     ev("tmapped() = sum(map(tf, [1, 2, 3]))");
@@ -205,10 +211,10 @@ static void threshold()
     require(compiled(caller), "tcaller was not promoted");
     expect("tcaller(7)", 16);
     c = counter(first);
-    require(c.entries == 30, "tf entered the interpreter after promotion");
+    require(c.entries == T, "tf entered the interpreter after promotion");
     require(stats.requests == 2 && stats.promotions == 2, "tf was requested again");
     printf("threshold: tf's entry reused by top-level, interpreted, invokelatest, invoke and compiled callers; "
-           "tf counted 30 entries, 2 requests in all\n");
+           "tf counted %u entries, 2 requests in all\n", T);
     print_stats("threshold");
 }
 
@@ -233,13 +239,13 @@ static void loop()
     require(compiled(dispatched("(tw, 1)")), "tw was not compiled on its first call");
     config.eager_loops = 0;
     ev("tl2(n::Int) = (s = 0; for i in 1:n; s ⊻= i; end; s)");
-    for (int i = 1; i <= 29; ++i)
+    for (int i = 1; i < int(T); ++i)
         expect("tl2(4)", 4);
     require(interpreted(dispatched("(tl2, 1)")), "tl2 compiled before the threshold without eager loops");
     expect("tl2(4)", 4);
     require(compiled(dispatched("(tl2, 1)")), "tl2 not compiled at the threshold");
     config.eager_loops = 1;
-    printf("loop: tl and tw compiled on their first call; without eager loops, at entry 30\n");
+    printf("loop: tl and tw compiled on their first call; without eager loops, at entry %u\n", T);
     print_stats("loop");
 }
 
@@ -319,7 +325,7 @@ static void force()
 }
 
 // A method whose requests fail stays interpreted and is asked for a bounded number of times:
-// a transient failure (the host refuses the module) is retried after 60, 120 and 240 more
+// a transient failure (the host refuses the module) is retried after 2T, 4T and 8T more
 // entries, then never; a fresh method still compiles.
 static void failing()
 {
@@ -341,7 +347,7 @@ static void failing()
         expect("tff(" + std::to_string(i) + ")", 3 * i);
     require(stats.requests == 1 + config.retries, "tff was asked for after giving up");
     ev("tfg(x::Int) = x * 4");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("tfg(" + std::to_string(i) + ")", 4 * i);
     require(compiled(dispatched("(tfg, 1)")), "the compiler is not usable after the failures");
     printf("failing: no request after giving up; the next method compiles\n");
@@ -358,7 +364,7 @@ static void failing()
            stats.requests - requests, counter(r).failures, counter(r).state);
     require(stats.requests - requests == 17 && counter(r).failures == 16 && counter(r).state == JL_WASM_TIER_NEVER,
             "the retries were not capped at 16");
-    config.threshold = 30;
+    config.threshold = T;
     config.retries = 3;
     print_stats("failing");
 }
@@ -369,28 +375,29 @@ static void redefine()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
     ev("tf(x::Int) = x + 1");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("tf(" + std::to_string(i) + ")", i + 1);
     jl_code_instance_t *old = dispatched("(tf, 1)");
     require(compiled(old), "tf not promoted");
     size_t w_old = world();
     ev("tf(x::Int) = x + 2");
     jl_code_instance_t *fresh = nullptr;
-    for (int i = 1; i <= 29; ++i) {
+    for (int i = 1; i < int(T); ++i) {
         expect("tf(" + std::to_string(i) + ")", i + 2);
         fresh = dispatched("(tf, 1)");
         require(interpreted(fresh) && counter(fresh).entries == uint32_t(i), "the redefinition is not counted afresh");
     }
-    expect("tf(30)", 32);
+    expect("tf(" + num(T) + ")", T + 2);
     require(compiled(dispatched("(tf, 1)")) && counter(fresh).state == JL_WASM_TIER_PROMOTED,
-            "the redefinition was not promoted at its entry 30");
+            "the redefinition was not promoted at its threshold entry");
     expect("Base.invoke_in_world(UInt(" + std::to_string(w_old) + "), tf, 1)", 2);
-    printf("redefine: tf redefined, 29 interpreted entries, promoted at 30; the old world runs the old code\n");
+    printf("redefine: tf redefined, %u interpreted entries, promoted at %u; the old world runs the old code\n",
+           T - 1, T);
 
     ev("rcallee(x::Int) = x + 10");
     ev("@noinline rcallee2(x::Int) = x + 100");
     ev("rcaller(x::Int) = rcallee(x) * 2 + rcallee2(x)");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("rcaller(1)", 22 + 101);
     jl_code_instance_t *rc = dispatched("(rcaller, 1)");
     require(compiled(rc), "rcaller not promoted");
@@ -403,7 +410,7 @@ static void redefine()
            again ? counter(again).entries : 0, again ? counter(again).state : 0);
     require(again != rc && interpreted(again) && counter(again).entries == 1,
             "rcaller's invalidated code is not counted afresh");
-    for (int i = 2; i <= 30; ++i)
+    for (int i = 2; i <= int(T); ++i)
         expect("rcaller(1)", 42 + 101);
     require(compiled(dispatched("(rcaller, 1)")), "rcaller not promoted again");
     printf("redefine: a callee's redefinition invalidated rcaller; counted afresh and promoted again (%" PRIu64
@@ -428,7 +435,7 @@ static void exceptions()
     isolate(JL_OPTIONS_COMPILE_ON);
     ev("te(x::Int) = x > 0 ? x : throw(ArgumentError(\"negative\"))");
     ev("tcatch(x::Int) = try; te(x); catch e; e isa ArgumentError ? -1 : -2; end");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("te(" + std::to_string(i) + ")", i);
     require(compiled(dispatched("(te, 1)")), "te not promoted");
     for (int i = 0; i < 40; ++i)
@@ -452,7 +459,7 @@ static void budget()
     for (int i = 1; i <= 60; ++i)
         expect("tb(" + std::to_string(i) + ")", i + 1);
     expect("tbl(10)", 55);
-    require(stats.requests == 0 && stats.refused_budget >= 32, "a request without budget");
+    require(stats.requests == 0 && stats.refused_budget >= 62 - T, "a request without budget");
     require(interpreted(dispatched("(tb, 1)")), "tb compiled without budget");
     config.budget_initial_ms = 10000;
     expect("tb(1)", 2);
@@ -476,7 +483,7 @@ static void suppression()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
     ev("ts(x::Int) = x + 1");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("ts(" + std::to_string(i) + ")", i + 1);
     jl_code_instance_t *code = dispatched("(ts, 1)");
     print_stats("suppression");
@@ -604,17 +611,18 @@ static void bounded()
     isolate(JL_OPTIONS_COMPILE_ON);
     config.max_counters = 64;
     size_t most = 0;
+    const int below = std::max(1, std::min(3, int(T) - 1));
     for (int k = 0; k < 400; ++k) {
         ev("tq(x::Int) = x + " + std::to_string(k));
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < below; ++i)
             expect("tq(1)", 1 + k);
         if (k % 50 == 49)
             ev("GC.gc(true)");
         most = std::max<size_t>(most, stats.live);
         require(stats.live <= 64, "the table grew past max_counters");
     }
-    printf("bounded: 400 definitions of tq, 1200 calls, full collections: at most %zu counters held, %" PRIu64
-           " sweeps, %" PRIu64 " dropped\n", most, stats.sweeps, stats.swept);
+    printf("bounded: 400 definitions of tq, %d calls, full collections: at most %zu counters held, %" PRIu64
+           " sweeps, %" PRIu64 " dropped\n", 400 * below, most, stats.sweeps, stats.swept);
     for (int k = 0; k < 200; ++k) {
         std::string f = "tcold" + std::to_string(k);
         ev(f + "(x::Int) = x * " + std::to_string(k));
@@ -624,7 +632,7 @@ static void bounded()
     require(stats.sweeps > 0 && stats.uncounted == 0, "no sweep, or code left uncounted");
     printf("bounded: 200 methods called once: %" PRIu64 " counters held\n", stats.live);
     ev("tz(x::Int) = x + 1");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("tz(" + std::to_string(i) + ")", i + 1);
     require(compiled(dispatched("(tz, 1)")), "tz not promoted");
     ev("GC.gc(true)");
@@ -634,7 +642,7 @@ static void bounded()
         expect("tq(1)", 1 - k);
     }
     ev("GC.gc(true)");
-    for (int i = 1; i <= 30; ++i)
+    for (int i = 1; i <= int(T); ++i)
         expect("tz(" + std::to_string(i) + ")", i + 2);
     require(compiled(dispatched("(tz, 1)")), "tz's redefinition not promoted");
     require(stats.live <= 64, "the table grew past max_counters");
@@ -644,7 +652,7 @@ static void bounded()
     for (int k = 0; k < 20; ++k) {
         std::string f = "toff" + std::to_string(k);
         ev(f + "(x::Int) = x + " + std::to_string(k));
-        for (int i = 0; i < 35; ++i)
+        for (int i = 0; i < int(T) + 5; ++i)
             expect(f + "(1)", 1 + k);
     }
     expect("tz(1)", 3);
@@ -655,29 +663,30 @@ static void bounded()
 }
 
 // Promotion leaves errno as the caller set it. An interrupt delivered while the host installs
-// the code of entry 30 is not raised by the entry hook: the hook returns the code it got, the
+// the code of the threshold entry is not raised by the entry hook: the hook returns the code it got, the
 // task is not left inside compilation, and the interrupt is raised at the next poll, which is
 // the compiled code's entry safepoint, in its own frame.
 static void interrupt()
 {
     isolate(JL_OPTIONS_COMPILE_ON);
     ev("terr(x::Int) = x + 2");
-    for (int i = 1; i <= 29; ++i)
+    for (int i = 1; i < int(T); ++i)
         expect("terr(" + std::to_string(i) + ")", i + 2);
     jl_value_t *f = ev("terr");
-    jl_value_t *arg = jl_box_long(30);
+    jl_value_t *arg = jl_box_long(T);
     jl_value_t *ran = nullptr;
     JL_GC_PUSH3(&f, &arg, &ran);
     errno = 77;
     jl_value_t *r = jl_call1(f, arg);
     int after = errno;
-    require(r && jl_unbox_long(r) == 32 && compiled(dispatched("(terr, 1)")), "terr not promoted at entry 30");
+    require(r && jl_unbox_long(r) == intptr_t(T) + 2 && compiled(dispatched("(terr, 1)")),
+            "terr not promoted at its threshold entry");
     require(after == 77, "errno changed by the request");
-    printf("interrupt: entry 30 promoted terr; errno kept\n");
+    printf("interrupt: entry %u promoted terr; errno kept\n", T);
 
     ev("const TI_RAN = Base.RefValue{Int}(0)");
     ev("ti(x::Int) = (TI_RAN[] += 1; x + 1)");
-    for (int i = 1; i <= 29; ++i)
+    for (int i = 1; i < int(T); ++i)
         expect("ti(" + std::to_string(i) + ")", i + 1);
     ran = ev("TI_RAN");
     f = ev("ti");
@@ -686,20 +695,21 @@ static void interrupt()
     install_action = 0;
     jl_value_t *raised = r ? nullptr : jl_exception_occurred();
     intptr_t runs = jl_unbox_long(jl_get_nth_field(ran, 0));
-    printf("interrupt: entry 30 %s; the body ran %" PRIdPTR " times; %" PRIu64 " caught by the hook\n",
-           r ? "returned" : ("raised " + shown(raised)).c_str(), runs, stats.caught);
+    printf("interrupt: entry %u %s; the body ran %" PRIdPTR " times; %" PRIu64 " caught by the hook\n",
+           T, r ? "returned" : ("raised " + shown(raised)).c_str(), runs, stats.caught);
     require(stats.caught == 1, "the request's interrupt was not caught by the hook");
     require(compiled(dispatched("(ti, 1)")), "ti not compiled");
     require((jl_current_task->reentrant_timing & 1) == 0, "the task was left inside compilation");
     if (r) {
-        require(runs == 30 && jl_unbox_long(r) == 31, "wrong result");
+        require(runs == intptr_t(T) && jl_unbox_long(r) == intptr_t(T) + 1, "wrong result");
         expect("try; s = 0; for i in 1:100000; s += i; end; 0; catch e; e isa InterruptException ? 1 : 2; end", 1);
         printf("interrupt: raised at the next poll, inside the caller's try\n");
     }
     else {
-        require(raised == jl_interrupt_exception && runs == 29, "not the interrupt, at the compiled code's entry");
+        require(raised == jl_interrupt_exception && runs == intptr_t(T) - 1,
+                "not the interrupt, at the compiled code's entry");
         printf("interrupt: raised at the compiled code's entry poll, before its body\n");
-        expect("ti(31)", 32);
+        expect("ti(" + num(T + 1) + ")", T + 2);
     }
     require(jl_excstack_state(jl_current_task) == 0, "an exception was left on the task's stack");
     JL_GC_POP();
@@ -735,10 +745,10 @@ static void oldworld()
     require(c.state == JL_WASM_TIER_PROMOTED && ci && lookup(ci, w_task) != nullptr &&
             jl_atomic_load_relaxed(&ci->max_world) < world(),
             "the task's promotion is not code of its own world");
-    printf("oldworld: a task in world %zu promoted owcaller at its 30th entry with the old callee; 40 results "
-           "right\n", w_task);
+    printf("oldworld: a task in world %zu promoted owcaller at its entry %u with the old callee; 40 results "
+           "right\n", w_task, T);
     expect("owcaller(1)", 202);
-    for (int i = 2; i <= 30; ++i)
+    for (int i = 2; i <= int(T); ++i)
         expect("owcaller(" + std::to_string(i) + ")", (i + 100) * 2);
     require(compiled(dispatched("(owcaller, 1)")), "owcaller not promoted in the latest world");
     expect("owcaller(5)", 210);
@@ -796,7 +806,8 @@ extern "C" int check_jit_tier(int argc, char **argv)
 {
     require(jl_typeinf_func != nullptr, "inference was not initialized");
     const char *mode = argc > 0 ? argv[0] : "threshold";
-    printf("mode %s, world %zu, threshold %u\n", mode, world(), config.threshold);
+    T = config.threshold;
+    printf("mode %s, world %zu, threshold %u\n", mode, world(), T);
     if (strcmp(mode, "cost") == 0)
         return tier_entry_cost(argc, argv);
     if (strcmp(mode, "threshold") == 0)

@@ -426,7 +426,7 @@ In such a command, `--compile` selects when the compiler is asked for code.
 for bodies the interpreter cannot run, such as `llvmcall`, and on explicit
 requests for a code instance's code (`jl_compile_codeinst`, as `invoke` with a
 code instance makes); so do `yes` and `all`. `--compile=yes`, the default,
-also interprets a method first and asks for it on its 30th interpreter entry. A method that has a loop or a
+also interprets a method first and asks for it on its third interpreter entry. A method that has a loop or a
 force-compile marker is asked for on its first call. Under `yes` this applies only to methods
 the image did not bring: the image's own methods keep the code the image gave them, because
 inferring one can mean inferring much of the image's uninferred code

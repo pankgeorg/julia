@@ -4,17 +4,20 @@
 # PROFILE is "compiler" (the run-time compiler is linked) or "lean". Each function below is
 # new, so the image brought none of its code: what runs it is what the policy decided.
 include(joinpath(@__DIR__, "jitstats.jl"))
-using .JITStats: how, stats
+using .JITStats: how, stats, threshold
 
 const profile = ARGS[1]
 const policy = ARGS[2]
 const compiler = profile == "compiler"
 const before = stats()
+# The policy's threshold, at least 2 so that a call before it exists; the lean command has none.
+const T = something(threshold(), 30)
+T >= 2 || error("script.jl needs a threshold of at least 2")
 # What a function that is not a loop runs as after `n` calls, under this policy.
 function expected(n)
     compiler || return :interpreted
     policy == "all" && return :compiled
-    policy == "yes" && return n >= 30 ? :compiled : :interpreted
+    policy == "yes" && return n >= T ? :compiled : :interpreted
     return :interpreted
 end
 # ... and a function with a loop, after its first call.
@@ -30,37 +33,37 @@ end
 # define, call, redefine, call
 f(x) = x + 1
 s = 0
-for i in 1:29
+for i in 1:T-1
     global s += f(i)
 end
-check("f(x) = x + 1, sum of 29 calls", s, 464)
-check("f after 29 calls", how(f, (Int,)), expected(29))
-check("f(30), the 30th call", f(30), 31)
-check("f after 30 calls", how(f, (Int,)), expected(30))
+check("f(x) = x + 1, sum of $(T-1) calls", s, sum(2:T))
+check("f after $(T-1) calls", how(f, (Int,)), expected(T - 1))
+check("f($T), call $T", f(T), T + 1)
+check("f after $T calls", how(f, (Int,)), expected(T))
 f(x) = x + 2
 check("f redefined, first call", f(1), 3)
 check("redefined f after 1 call", how(f, (Int,)), expected(1))
-for i in 1:29
+for i in 1:T-1
     f(i)
 end
-check("redefined f(41) after 30 calls", f(41), 43)
-check("redefined f after 31 calls", how(f, (Int,)), expected(31))
+check("redefined f(41) after $T calls", f(41), 43)
+check("redefined f after $(T+1) calls", how(f, (Int,)), expected(T + 1))
 
 # a generic function: one specialization per argument type
 twice(x) = x + x
 for (x, y) in ((3, 6), (1.5, 3.0), (Int32(4), Int32(8)), (big(2)^70, big(2)^71))
     local r
-    for i in 1:30
+    for i in 1:T
         r = twice(x)
     end
-    check("twice($(typeof(x))) after 30 calls", (r, how(twice, (typeof(x),))), (y, expected(30)))
+    check("twice($(typeof(x))) after $T calls", (r, how(twice, (typeof(x),))), (y, expected(T)))
 end
 # Checked Int64 multiplication needs compiler-rt's __multi3 at wasm64, which installed code
 # cannot import yet: the request fails and the method stays interpreted, with the same result.
-for i in 1:30
+for i in 1:T
     twice(1 // 3)
 end
-check("twice(Rational{Int64}) after 30 calls", twice(1 // 3), 2 // 3)
+check("twice(Rational{Int64}) after $T calls", twice(1 // 3), 2 // 3)
 println("note twice(Rational{Int64}) runs ", how(twice, (Rational{Int},)))
 function total(xs)
     t = zero(eltype(xs))
@@ -94,7 +97,7 @@ println("TIMING sumsq first_ms=", (t1 - t0) / 1e6, " warm_ms=", (t2 - t1) / 1e6)
 
 # exceptions through promoted code
 inner(x) = x > 0 ? error("boom") : x
-for i in 1:30
+for i in 1:T
     inner(-i)
 end
 outer(x) = inner(x) + 1
@@ -105,7 +108,7 @@ catch e
     e
 end
 check("error from outer(1)", caught isa ErrorException && caught.msg == "boom", true)
-check("inner after 30 calls", how(inner, (Int,)), expected(30))
+check("inner after $T calls", how(inner, (Int,)), expected(T))
 
 after = stats()
 if compiler

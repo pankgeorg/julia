@@ -25,7 +25,7 @@ extern "C" {
 // interpreter cannot run leads to a request for its specialization). The fields are read at
 // each decision; the environment variables named set them when the first decision is made.
 typedef struct {
-    uint32_t threshold;          // JULIA_WASM_TIER_THRESHOLD (30); 0 acts as 1
+    uint32_t threshold;          // JULIA_WASM_TIER_THRESHOLD (3); 0 acts as 1
     uint32_t eager_loops;        // JULIA_WASM_TIER_LOOPS (1): 0 none, 1 methods not in the image, 2 all
     uint32_t max_statements;     // JULIA_WASM_TIER_MAX_STATEMENTS (2000): under yes, a longer body stays interpreted
     uint32_t budget_initial_ms;  // JULIA_WASM_TIER_BUDGET_MS (10000) and
