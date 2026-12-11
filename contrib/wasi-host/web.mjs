@@ -18,7 +18,7 @@
 //   kill              ESRCH: there is no other process (EPERM without
 //                     process authority; a signal to the module's own pid
 //                     never reaches the host; uv.mjs)
-//   watch             ENOSYS
+//   watch             individual regular files, nonrecursive
 //   cpuNs             the time since the module started (no CPU time on the
 //                     web platform)
 //   sysinfo           total memory navigator.deviceMemory GiB, else 4 GiB;
@@ -26,11 +26,11 @@
 //                     size zero; uptime the time since the page started
 //   statfs            capacity twice what the MemFS holds, at least 2^18
 //                     blocks (memfs.mjs)
-//   fsync, fdatasync  succeed; nothing outlasts the page
+//   fsync, fdatasync  request a checkpoint on persistent mounts
 //   sleepSync         only where Atomics.wait may block (a worker with
 //                     SharedArrayBuffer, i.e. cross-origin isolated)
 
-import { E, FT, POLL, KIND, Desc, byteText, stringBytes } from './kernel.mjs';
+import { E, errnoOf, FT, POLL, KIND, Desc, byteText, stringBytes } from './kernel.mjs';
 import { FileDesc, fileId, byteFileSystem } from './wasi.mjs';
 import { Loopback } from './loopback.mjs';
 
@@ -290,7 +290,12 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
       return { ...size };
     },
     resetTerminal() { raw = false; },
-    watch() { return -E.NOSYS; },
+    watch(path, recursive, cb) {
+      if (recursive || !fs.watchFile) return -E.NOSYS;
+      const name = stringBytes(path.slice(path.lastIndexOf('/') + 1));
+      try { return fs.watchFile(stringBytes(path), (bits) => cb(0, bits, name)); }
+      catch (e) { return -errnoOf(e); }
+    },
     sysinfo() {
       const nav = typeof navigator === 'undefined' ? {} : navigator;
       const total = (nav.deviceMemory ?? 4) * 2 ** 30;

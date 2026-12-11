@@ -6,6 +6,14 @@
 // POSIX `code`, and stat results have Node's fields (BigInt with
 // {bigint: true}). It has one owner (`uid`, `gid`) and checks only the
 // owner's permission bits, in accessSync. Nothing here uses a platform API.
+//
+// Mounts. A directory can be made the root of a mount (mount()): a device
+// of its own, with its own inode numbers, whose every change is reported to
+// the mount's observer (a store that keeps the tree elsewhere). Nodes are
+// created on the device of the directory that holds them; rename and link
+// across devices fail with EXDEV, as between file systems, and a mount's
+// root cannot be renamed or removed (EBUSY). Changes of access time alone
+// are not reported.
 
 import { byteString, byteText, stringBytes } from './kernel.mjs';
 
@@ -31,7 +39,10 @@ const fail = (code, call, path) => {
   return e;
 };
 
-const nowNs = () => BigInt(Date.now()) * 1000000n;
+// Microseconds where the platform has a precise clock.
+const nowNs = typeof performance === 'object' && performance.timeOrigin
+  ? () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1000)) * 1000n
+  : () => BigInt(Date.now()) * 1000000n;
 const toNs = (t) => {
   if (typeof t === 'bigint') return t;
   if (t instanceof Date) return BigInt(t.getTime()) * 1000000n;
@@ -41,9 +52,9 @@ const toNs = (t) => {
 };
 
 class Stats {
-  constructor(node, dev, bigint) {
+  constructor(node, bigint) {
     const v = (x) => (bigint ? BigInt(x) : Number(x));
-    this.dev = v(dev);
+    this.dev = v(node.dev);
     this.ino = v(node.ino);
     this.mode = v(node.mode);
     this.nlink = v(node.nlink);
@@ -83,8 +94,9 @@ class Dirent {
 }
 
 class Node {
-  constructor(fs, mode) {
-    this.ino = fs.nextIno++;
+  constructor(fs, mode, dev = fs.dev, ino = null) {
+    this.dev = dev;
+    this.ino = ino ?? fs.allocIno(dev);
     this.mode = mode;
     this.nlink = 0;
     this.uid = fs.uid;
@@ -96,8 +108,14 @@ class Node {
     this.entries = null;     // directory: Map name -> Node
     this.parent = null;      // directory: its parent
     this.target = null;      // symbolic link: its target
+    this.mountRoot = false;
+    this.opens = 0;
+    this.temporaryLinks = 0;
   }
   get type() { return this.mode & S_IFMT; }
+  get temporary() {
+    return this.temporaryLinks > 0 && (this.type === S_IFDIR || this.temporaryLinks === this.nlink);
+  }
   size() {
     if (this.type === S_IFREG) return this.length;
     if (this.type === S_IFLNK) return this.target.length;
@@ -125,6 +143,7 @@ export class MemFS {
     this.umask = umask;
     this.dev = dev;
     this.nextIno = 1;
+    this.mounts = new Map();  // device -> observer (mount())
     this.files = new Map();   // descriptor -> {node, flags, pos}
     this.nextFd = 3;
     this.root = this.makeDir(0o755);
@@ -136,10 +155,76 @@ export class MemFS {
       if (name.endsWith('Sync')) this[name] = this[name].bind(this);
     }
   }
-  makeDir(mode) {
-    const d = new Node(this, S_IFDIR | (mode & 0o7777));
+  makeDir(mode, dev = this.dev, ino = null) {
+    const d = new Node(this, S_IFDIR | (mode & 0o7777), dev, ino);
     d.entries = new Map();
     return d;
+  }
+  allocIno(dev) { return dev === this.dev ? this.nextIno++ : this.mounts.get(dev).allocIno(); }
+  // A node of type and permissions `mode` on device `dev`, linked nowhere,
+  // with inode number `ino` (allocated if null).
+  newNode(mode, dev = this.dev, ino = null) {
+    if ((mode & S_IFMT) === S_IFDIR) return this.makeDir(mode, dev, ino);
+    return new Node(this, mode, dev, ino);
+  }
+
+  // Makes `root`, a directory node on the device of `observer` (newNode),
+  // the root of a mount at `path`, which must be missing or an empty
+  // directory; its parents are created. `observer`: {dev, allocIno(),
+  // changed(node), wrote(node, from, to), resized(node, from, to),
+  // reserve(node, from, to) (throws to refuse growth), sync(node), replacing(delta), checkpoint(),
+  // statfs() (optional)}. `changed` is called after any change of a node's
+  // metadata, of a directory's entries, or of its link count; `wrote` after
+  // bytes [from, to) of a file changed; `resized` after its length changed.
+  mount(path, root, observer) {
+    const parts = MemFS.split(path, 'mount');
+    const name = parts.pop();
+    if (name === undefined) throw fail('EBUSY', 'mount', path);
+    this.mkdirSync(stringBytes(`/${parts.join('/')}`), { recursive: true, mode: 0o755 });
+    const { dir, node } = this.walk(path, false, 'mount');
+    if (dir.dev !== this.dev || observer.dev === this.dev ||
+        (this.mounts.has(observer.dev) && this.mounts.get(observer.dev) !== observer))
+      throw fail('EBUSY', 'mount', path);
+    if (node !== null) {
+      if (node.type !== S_IFDIR || node.entries.size > 0 || node.mountRoot) throw fail('EBUSY', 'mount', path);
+      this.unlinkEntry(dir, name, node);
+    }
+    this.mounts.set(observer.dev, observer);
+    root.mountRoot = true;
+    dir.entries.set(name, root);
+    root.parent = dir;
+    root.nlink += 2;
+    dir.nlink++;
+    dir.touch();
+    this.changed(dir);
+    return root;
+  }
+  changed(node, event = 2) {
+    if (node.dev !== this.dev) this.mounts.get(node.dev).changed(node);
+    if (event) this.notify(node, event);
+  }
+  notify(node, event) {
+    if (node.watchers) for (const f of node.watchers) f(event);
+  }
+  watchFile(path, f) {
+    const node = this.node(path, true, 'watch');
+    if (node.type !== S_IFREG) throw fail('ENOSYS', 'watch', path);
+    node.watchers ??= new Set();
+    node.watchers.add(f);
+    return { close: () => node.watchers.delete(f) };
+  }
+  release(node) {
+    if (node.dev !== this.dev && !node.nlink && !node.opens && node.type === S_IFREG)
+      this.mounts.get(node.dev).resized(node, node.length, 0);
+  }
+  // Sets a file's length, after its mount accepts the growth.
+  setLength(node, n) {
+    const from = node.length;
+    if (n === from) return;
+    const m = node.dev !== this.dev ? this.mounts.get(node.dev) : undefined;
+    if (m !== undefined && n > from) m.reserve(node, from, n);
+    node.resize(n);
+    m?.resized(node, from, n);
   }
 
   // Components of an absolute path.
@@ -192,18 +277,36 @@ export class MemFS {
     if (f === undefined) throw fail('EBADF', call);
     return f;
   }
-  link(dir, name, node) {
+  // The temporary root shares the device but has no durable names. Moving
+  // a tree out of it must publish even bytes from before the last checkpoint.
+  temporaryLink(node, delta) {
+    node.temporaryLinks += delta;
+    if (node.type === S_IFDIR) {
+      for (const child of node.entries.values()) {
+        this.temporaryLink(child, delta);
+        this.changed(child, 0);
+      }
+    }
+  }
+  link(dir, name, node, moving = false) {
     dir.entries.set(name, node);
     node.nlink++;
     if (node.type === S_IFDIR) { node.parent = dir; node.nlink++; dir.nlink++; }
     dir.touch();
+    this.changed(dir);
+    if (dir.temporary) this.temporaryLink(node, 1);
+    this.changed(node, moving ? 0 : 2);
   }
-  unlinkEntry(dir, name, node) {
+  unlinkEntry(dir, name, node, { moving = false, notify = true } = {}) {
     dir.entries.delete(name);
     node.nlink--;
     if (node.type === S_IFDIR) { node.nlink--; dir.nlink--; }
     node.ctime = nowNs();
     dir.touch();
+    this.changed(dir);
+    if (dir.temporary) this.temporaryLink(node, -1);
+    this.changed(node, notify ? 1 : 0);
+    if (!moving) this.release(node);
   }
 
   // Files.
@@ -215,7 +318,7 @@ export class MemFS {
       if (!(flags & C.O_CREAT)) throw fail('ENOENT', 'open', path);
       if (flags & C.O_DIRECTORY) throw fail('EINVAL', 'open', path);
       if (name === null) throw fail('EISDIR', 'open', path);
-      node = new Node(this, S_IFREG | (mode & 0o7777 & ~this.umask));
+      node = new Node(this, S_IFREG | (mode & 0o7777 & ~this.umask), dir.dev);
       this.link(dir, name, node);
     } else {
       if ((flags & C.O_CREAT) && (flags & C.O_EXCL)) throw fail('EEXIST', 'open', path);
@@ -223,15 +326,26 @@ export class MemFS {
       if ((flags & C.O_DIRECTORY) && node.type !== S_IFDIR) throw fail('ENOTDIR', 'open', path);
       const writes = (flags & 3) !== C.O_RDONLY;
       if (node.type === S_IFDIR && (writes || (flags & C.O_CREAT))) throw fail('EISDIR', 'open', path);
-      if ((flags & C.O_TRUNC) && writes && node.type === S_IFREG) { node.resize(0); node.touch(); }
+      if ((flags & C.O_TRUNC) && writes && node.type === S_IFREG) {
+        this.setLength(node, 0);
+        node.touch();
+        this.changed(node);
+      }
     }
     const fd = this.nextFd++;
-    this.files.set(fd, { node, flags, pos: 0 });
+    node.opens++;
+    const replacing = node.dev !== this.dev && (flags & C.O_TRUNC) && (flags & 3) !== C.O_RDONLY;
+    if (replacing) this.mounts.get(node.dev).replacing(1);
+    this.files.set(fd, { node, flags, replacing, pos: 0 });
     return fd;
   }
   closeSync(fd) {
-    this.file(fd, 'close');
+    const { node, flags, replacing } = this.file(fd, 'close');
+    if (replacing) this.mounts.get(node.dev).replacing(-1);
     this.files.delete(fd);
+    node.opens--;
+    this.release(node);
+    if (node.dev !== this.dev && (flags & 3) !== C.O_RDONLY) this.mounts.get(node.dev).checkpoint();
   }
   readSync(fd, buf, off = 0, len = buf.length - off, pos = null) {
     if (typeof off === 'object' && off !== null) ({ offset: off = 0, length: len = buf.length - off, position: pos = null } = off);
@@ -254,28 +368,41 @@ export class MemFS {
     let at;
     if (f.flags & C.O_APPEND) at = node.length;
     else at = pos === null || pos === undefined ? f.pos : Number(pos);
-    if (at + len > node.length) node.resize(at + len);
+    if (!len) return 0;
+    if (at + len > node.length) this.setLength(node, at + len);
     node.data.set(buf.subarray(off, off + len), at);
     if (pos === null || pos === undefined || (f.flags & C.O_APPEND)) f.pos = at + len;
     node.touch();
+    if (node.dev !== this.dev) this.mounts.get(node.dev).wrote(node, at, at + len);
+    this.changed(node);
     return len;
   }
   ftruncateSync(fd, len = 0) {
     const f = this.file(fd, 'ftruncate');
     if (f.node.type !== S_IFREG || (f.flags & 3) === C.O_RDONLY) throw fail('EINVAL', 'ftruncate');
-    f.node.resize(Number(len));
+    this.setLength(f.node, Number(len));
     f.node.touch();
+    this.changed(f.node);
   }
-  fsyncSync(fd) { this.file(fd, 'fsync'); }
-  fdatasyncSync(fd) { this.file(fd, 'fdatasync'); }
+  // Asks the node's mount, if any, to make the file durable; this does not
+  // wait for it.
+  sync(node) { if (node.dev !== this.dev) this.mounts.get(node.dev)?.sync(node); }
+  fsyncSync(fd) { this.sync(this.file(fd, 'fsync').node); }
+  fdatasyncSync(fd) { this.sync(this.file(fd, 'fdatasync').node); }
 
   // Status.
-  statSync(path, o = {}) { return new Stats(this.node(path, true, 'stat'), this.dev, o.bigint); }
-  lstatSync(path, o = {}) { return new Stats(this.node(path, false, 'lstat'), this.dev, o.bigint); }
-  fstatSync(fd, o = {}) { return new Stats(this.file(fd, 'fstat').node, this.dev, o.bigint); }
+  statSync(path, o = {}) { return new Stats(this.node(path, true, 'stat'), o.bigint); }
+  lstatSync(path, o = {}) { return new Stats(this.node(path, false, 'lstat'), o.bigint); }
+  fstatSync(fd, o = {}) { return new Stats(this.file(fd, 'fstat').node, o.bigint); }
   statfsSync(path, o = {}) {
-    this.node(path, true, 'statfs');
+    const at = this.node(path, true, 'statfs');
     const v = (x) => (o.bigint ? BigInt(x) : x);
+    const own = at.dev !== this.dev ? this.mounts.get(at.dev)?.statfs?.() : undefined;
+    if (own) {
+      const blocks = Math.ceil(own.total / BLOCK), free = Math.floor(own.free / BLOCK);
+      return { type: v(0x01021994), bsize: v(BLOCK), blocks: v(blocks), bfree: v(free), bavail: v(free),
+        files: v(own.files), ffree: v(own.ffree) };
+    }
     let used = 0;
     const count = (d) => { for (const n of d.entries.values()) { used += Math.ceil(n.size() / BLOCK); if (n.type === S_IFDIR) count(n); } };
     count(this.root);
@@ -294,19 +421,21 @@ export class MemFS {
   }
 
   // Modes, owners and times.
-  chmodSync(path, mode) { const n = this.node(path, true, 'chmod'); n.mode = (n.mode & S_IFMT) | (mode & 0o7777); n.ctime = nowNs(); }
-  lchmodSync(path, mode) { const n = this.node(path, false, 'lchmod'); n.mode = (n.mode & S_IFMT) | (mode & 0o7777); n.ctime = nowNs(); }
-  fchmodSync(fd, mode) { const n = this.file(fd, 'fchmod').node; n.mode = (n.mode & S_IFMT) | (mode & 0o7777); n.ctime = nowNs(); }
+  chmod(n, mode) { n.mode = (n.mode & S_IFMT) | (mode & 0o7777); n.ctime = nowNs(); this.changed(n); }
+  chmodSync(path, mode) { this.chmod(this.node(path, true, 'chmod'), mode); }
+  lchmodSync(path, mode) { this.chmod(this.node(path, false, 'lchmod'), mode); }
+  fchmodSync(fd, mode) { this.chmod(this.file(fd, 'fchmod').node, mode); }
   chown(n, uid, gid, call, path) {
     if (this.uid !== 0 && ((uid !== -1 && uid !== this.uid) || (gid !== -1 && gid !== this.gid))) throw fail('EPERM', call, path);
     if (uid !== -1) n.uid = uid;
     if (gid !== -1) n.gid = gid;
     n.ctime = nowNs();
+    this.changed(n);
   }
   chownSync(path, uid, gid) { this.chown(this.node(path, true, 'chown'), uid, gid, 'chown', path); }
   lchownSync(path, uid, gid) { this.chown(this.node(path, false, 'lchown'), uid, gid, 'lchown', path); }
   fchownSync(fd, uid, gid) { this.chown(this.file(fd, 'fchown').node, uid, gid, 'fchown'); }
-  utimes(n, atime, mtime) { n.atime = toNs(atime); n.mtime = toNs(mtime); n.ctime = nowNs(); }
+  utimes(n, atime, mtime) { n.atime = toNs(atime); n.mtime = toNs(mtime); n.ctime = nowNs(); this.changed(n); }
   utimesSync(path, atime, mtime) { this.utimes(this.node(path, true, 'utime'), atime, mtime); }
   lutimesSync(path, atime, mtime) { this.utimes(this.node(path, false, 'lutime'), atime, mtime); }
   futimesSync(fd, atime, mtime) { this.utimes(this.file(fd, 'futime').node, atime, mtime); }
@@ -336,13 +465,13 @@ export class MemFS {
     }
     const { dir, name, node } = this.walk(path, false, 'mkdir');
     if (node !== null || name === null) throw fail('EEXIST', 'mkdir', path);
-    this.link(dir, name, this.makeDir(mode & ~this.umask));
+    this.link(dir, name, this.makeDir(mode & ~this.umask, dir.dev));
     return undefined;
   }
   rmdirSync(path) {
     const { dir, name, node } = this.walk(path, false, 'rmdir');
     if (node === null) throw fail('ENOENT', 'rmdir', path);
-    if (name === null) throw fail('EBUSY', 'rmdir', path);
+    if (name === null || node.mountRoot) throw fail('EBUSY', 'rmdir', path);
     if (node.type !== S_IFDIR) throw fail('ENOTDIR', 'rmdir', path);
     if (node.entries.size > 0) throw fail('ENOTEMPTY', 'rmdir', path);
     this.unlinkEntry(dir, name, node);
@@ -358,13 +487,14 @@ export class MemFS {
     if (node.type === S_IFDIR) throw fail('EPERM', 'link', from);
     const { dir, name, node: there } = this.walk(to, false, 'link');
     if (there !== null || name === null) throw fail('EEXIST', 'link', to);
-    this.link(dir, name, node);
+    if (node.dev !== dir.dev) throw fail('EXDEV', 'link', to);
     node.ctime = nowNs();
+    this.link(dir, name, node);
   }
   symlinkSync(target, path) {
     const { dir, name, node } = this.walk(path, false, 'symlink');
     if (node !== null || name === null) throw fail('EEXIST', 'symlink', path);
-    const l = new Node(this, S_IFLNK | 0o777);
+    const l = new Node(this, S_IFLNK | 0o777, dir.dev);
     l.target = typeof target === 'string' ? byteText(target) : byteString(target);
     this.link(dir, name, l);
   }
@@ -377,10 +507,11 @@ export class MemFS {
   renameSync(from, to) {
     const a = this.walk(from, false, 'rename');
     if (a.node === null) throw fail('ENOENT', 'rename', from);
-    if (a.name === null) throw fail('EBUSY', 'rename', from);
+    if (a.name === null || a.node.mountRoot) throw fail('EBUSY', 'rename', from);
     const b = this.walk(to, false, 'rename');
-    if (b.name === null) throw fail('EBUSY', 'rename', to);
+    if (b.name === null || b.node?.mountRoot) throw fail('EBUSY', 'rename', to);
     if (a.node === b.node) return;
+    if (a.node.dev !== b.dir.dev) throw fail('EXDEV', 'rename', to);
     if (a.node.type === S_IFDIR) {
       for (let d = b.dir; ; d = d.parent) { if (d === a.node) throw fail('EINVAL', 'rename', to); if (d === this.root) break; }
     }
@@ -389,28 +520,53 @@ export class MemFS {
         if (a.node.type !== S_IFDIR) throw fail('EISDIR', 'rename', to);
         if (b.node.entries.size > 0) throw fail('ENOTEMPTY', 'rename', to);
       } else if (a.node.type === S_IFDIR) throw fail('ENOTDIR', 'rename', to);
-      this.unlinkEntry(b.dir, b.name, b.node);
+      this.unlinkEntry(b.dir, b.name, b.node, { notify: false });
     }
-    this.unlinkEntry(a.dir, a.name, a.node);
-    this.link(b.dir, b.name, a.node);
+    this.unlinkEntry(a.dir, a.name, a.node, { moving: true, notify: false });
+    a.node.ctime = nowNs();
+    this.link(b.dir, b.name, a.node, true);
+    // A watcher can synchronously checkpoint both directories.
+    if (b.node) this.notify(b.node, 1);
+    this.notify(a.node, 1);
+  }
+
+  // Bundle members cannot replace mounted names or traverse a saved link.
+  seedConflict(path) {
+    if (!this.mounts.size) return false;
+    let node = this.root;
+    for (const c of MemFS.split(path, 'seed')) {
+      if (node.type !== S_IFDIR) return node.dev !== this.dev;
+      node = c === '..' ? node.parent : node.entries.get(c);
+      if (!node) return false;
+    }
+    return node.dev !== this.dev;
   }
 
   // Not Node's: adds a file with `bytes` (kept, not copied) at `path`,
   // creating its directories.
   addFile(path, bytes, mode = 0o644) {
+    if (this.seedConflict(path)) return;
     const parts = MemFS.split(path, 'add');
     const name = parts.pop();
     let dir = this.root;
     for (const c of parts) {
       let next = dir.entries.get(c);
-      if (next === undefined) { next = this.makeDir(0o755); this.link(dir, c, next); }
+      if (next === undefined) { next = this.makeDir(0o755, dir.dev); this.link(dir, c, next); }
+      if (next.type !== S_IFDIR) throw fail('ENOTDIR', 'add', path);
       dir = next;
     }
-    const node = new Node(this, S_IFREG | mode);
+    const node = new Node(this, S_IFREG | mode, dir.dev);
+    if (node.dev !== this.dev) this.mounts.get(node.dev).reserve(node, 0, bytes.length);
     node.data = bytes;
     node.length = bytes.length;
     if (dir.entries.has(name)) this.unlinkEntry(dir, name, dir.entries.get(name));
     this.link(dir, name, node);
+    if (node.dev !== this.dev && bytes.length > 0) {
+      const mount = this.mounts.get(node.dev);
+      mount.resized(node, 0, bytes.length);
+      mount.wrote(node, 0, bytes.length);
+      mount.checkpoint();
+    }
     return node;
   }
 }
@@ -428,6 +584,7 @@ export function addTar(fs, tar, at = '/') {
   const base = byteText(at.endsWith('/') ? at : `${at}/`);
   let p = 0, files = 0, bytes = 0;
   let longName = null, longLink = null;
+  const skipped = new Set();
   while (p + 512 <= tar.length) {
     if (tar[p] === 0) break;
     let name = field(p, 100);
@@ -453,6 +610,11 @@ export function addTar(fs, tar, at = '/') {
     if (longName !== null) { name = longName; longName = null; }
     if (longLink !== null) { link = longLink; longLink = null; }
     const path = base + name.replace(/^\.?\/+/, '').replace(/\/$/, '');
+    if (fs.seedConflict(stringBytes(path))) {
+      skipped.add(path);
+      p = next;
+      continue;
+    }
     if (type === '5') { if (path !== base) fs.mkdirSync(stringBytes(path), { recursive: true, mode: mode || 0o755 }); }
     else if (type === '2') {
       const dir = path.slice(0, path.lastIndexOf('/')) || '/';
@@ -464,7 +626,9 @@ export function addTar(fs, tar, at = '/') {
       files++;
       bytes += size;
     } else if (type === '1') {
-      fs.linkSync(stringBytes(base + link.replace(/^\.?\/+/, '')), stringBytes(path));
+      const source = base + link.replace(/^\.?\/+/, '');
+      if (skipped.has(source)) skipped.add(path);
+      else fs.linkSync(stringBytes(source), stringBytes(path));
     }
     p = next;
   }

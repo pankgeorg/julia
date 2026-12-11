@@ -13,6 +13,9 @@
 //   {"pageScript": URL, "args": [...]} run a fixture module's default export in the page
 //   {"sleep": S}
 //   {"exit": CODE, "timeout": S}      the module ends with CODE
+//   {"kill": "renderer" or "browser"} the server ends those processes with
+//                                     SIGKILL (serve.mjs /kill); nothing
+//                                     after this step runs
 // The page reports status 0 if every step passed. A worker whose module
 // does not end in time is terminated. ?linger=S keeps the page open S
 // seconds before reporting; ?engineStack=BYTES replaces the measured value
@@ -155,6 +158,11 @@ for (let i = 0; i < steps.length && ok; i++) {
       ok = false;
       await log(`STEP ${i} page script: FAILED: ${errorText(e)}`);
     }
+  } else if ('kill' in step) {
+    await flush();
+    await log(`STEP ${i} kill ${step.kill} (t=${secs()}s)`);
+    await post('/kill', step.kill);
+    await new Promise(() => {});
   } else if ('sleep' in step) {
     await sleep(step.sleep);
   } else if ('exit' in step) {

@@ -1,6 +1,6 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-// Checks that kernel.mjs, wasi.mjs and uv.mjs can run on a JavaScript host
+// Checks that kernel.mjs, wasi.mjs, http.mjs and uv.mjs can run on a JavaScript host
 // other than Node, such as a browser, given the services listed below (the
 // `sys` object), in two ways:
 //
@@ -9,7 +9,7 @@
 //   escaped identifier appears; the `sys.*`, `sys.fs.*` and descriptor
 //   methods named in the source are those listed. It reads names as they
 //   are written: it does not see a name computed at run time.
-// - A load: the three modules are linked in a fresh realm (node:vm) whose
+// - A load: the modules are linked in a fresh realm (node:vm) whose
 //   global object has only ECMAScript's and WebAssembly's globals and
 //   ALLOWED, with a linker that refuses any other module, and their
 //   preview1 and libuv imports are called on a host whose `sys` refuses
@@ -23,7 +23,7 @@ import os from 'node:os';
 import vm from 'node:vm';
 import process from 'node:process';
 
-const PORTABLE = ['kernel.mjs', 'wasi.mjs', 'uv.mjs'];
+const PORTABLE = ['kernel.mjs', 'wasi.mjs', 'http.mjs', 'uv.mjs'];
 
 // The services, `sys.NAME`. Asynchronous ones report through callbacks;
 // errors are -errno with the values of kernel.mjs (E).
@@ -38,6 +38,7 @@ export const SERVICES = {
   sleepSync: 'block the thread for ms milliseconds (Atomics.wait); optional: without it, a clock-only poll_oneoff from a plain call fails',
   identity: '{uid, gid} of the files the module creates',
   interfaces: 'network interfaces: [{name, index, internal, mac, family, address, netmask, scopeid}]',
+  fetch: 'optional Fetch service for browser HTTP requests',
   fs: 'synchronous file system with the Node fs signatures listed in FS',
   socket: 'a socket descriptor (kernel, family, type): TCP, UDP or local, with the methods in SOCKET',
   getaddrinfo: 'name resolution (host, service, hints, callback)',
@@ -132,7 +133,7 @@ export function scan(name, src, used) {
   if (/\bimport\s*\(/.test(text)) problems.push(`${name} imports dynamically`);
   if (/\bimport\s*\.\s*meta\b/.test(text)) problems.push(`${name} uses import.meta`);
   const imports = text.match(/\bimport\b/g)?.length ?? 0;
-  const plain = raw.match(/^import \{[^}]*\} from '\.\/(?:kernel|wasi|uv)\.mjs';$/gm)?.length ?? 0;
+  const plain = raw.match(/^import \{[^}]*\} from '\.\/(?:kernel|wasi|http|uv)\.mjs';$/gm)?.length ?? 0;
   if (imports !== plain) problems.push(`${name} has an import not of the form import { ... } from './NAME.mjs';`);
   if (/\\u/.test(text.replace(/(['"`])\1/g, ''))) problems.push(`${name} has an escaped identifier`);
   for (const g of NODE_GLOBALS) {

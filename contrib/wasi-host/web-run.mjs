@@ -34,6 +34,7 @@ import { memoryIs64, link, deliverInterrupts } from './instance.mjs';
 import { imageMarker } from './image-data.mjs';
 import { compileImage, fetchImageManifest } from './image-data-web.mjs';
 import { MemFS, addTar } from './memfs.mjs';
+import { mountPersistent } from './idbfs.mjs';
 import { webSystem } from './web.mjs';
 import { measureEngineStack } from './engine-stack.mjs';
 
@@ -192,19 +193,39 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
 // pid, engineStack (bytes; measured if absent), installCode (default true),
 // downloadProxy (optional map of upstream origins to same-origin prefixes),
-// verifyImage (default true)}. `out(fd, u8)` receives
-// output (u8 is only valid during the call). Returns {run, sys, fs, times,
-// bundleBytes, engineStack} once the module has started; times are
+// verifyImage (default true), persist: [{path, name, ...}] (directories kept
+// in IndexedDB stores: idbfs.mjs mountPersistent's options, mounted before
+// `dirs` and `files` are made)}. For atomic publication from TMPDIR, use
+// {path: '/home/user', name: 'home', temporary: '/tmp'} with TMPDIR=/tmp.
+// This second root shares the device and quota but stores no names.
+// `out(fd, u8)` receives output (u8 is only valid during the call).
+// Returns {run, sys, fs, times,
+// bundleBytes, engineStack, persist} once the module has started; times are
 // milliseconds from the call (`instantiated`: when _start was called).
+// `persist` holds the PersistentMounts; once the module has ended their
+// pending changes are written and they are closed before run.done
+// resolves. A failed final commit rejects run.done. Guest fsync returns
+// before IndexedDB commits. Await each mount's flush() for durability.
+// Without a `pid`, a module with a persistent mount gets one
+// that differs from the previous session's on that store, so that the pid
+// files that session left behind name a process that no longer exists.
 export async function boot(config, out) {
   const t0 = performance.now();
   const times = {};
   const mark = (what) => { times[what] = Math.round(performance.now() - t0); };
   const fs = new MemFS({ uid: 0, gid: 0 });
   const abort = new AbortController();
+  const persist = [];
   try {
     const loaded = loadImage(config.module, { verify: config.verifyImage, signal: abort.signal });
     loaded.catch(() => {});
+    if (config.persist?.length && typeof document !== 'undefined') navigator.storage?.persist?.().catch(() => {});
+    let dev = 2;
+    for (const p of config.persist ?? []) {
+      const note = (e) => out(2, new TextEncoder().encode(`host: ${p.path}: ${e.message}\n`));
+      persist.push(await mountPersistent(fs, p.path, { dev: dev++, ...p, onEvent: note }));
+      mark(`mounted ${p.path}`);
+    }
     let bundleBytes = 0;
     await Promise.all((config.bundles ?? []).map(async ({ url, at }) => {
       const r = await fetch(url);
@@ -215,15 +236,17 @@ export async function boot(config, out) {
       const { files } = addTar(fs, tar, at);
       mark(`unpacked ${files} files from ${url}`);
     }));
-    for (const d of config.dirs ?? []) fs.mkdirSync(d, { recursive: true });
+    for (const d of config.dirs ?? []) if (!fs.seedConflict(d)) fs.mkdirSync(d, { recursive: true });
     for (const { path, text, url } of config.files ?? []) {
       const bytes = url === undefined ? new TextEncoder().encode(text) : new Uint8Array(await (await fetch(url)).arrayBuffer());
       fs.addFile(path, bytes);
     }
     const image = await loaded;
     mark('compiled');
+    const session = persist.find((m) => m.persistent)?.session;
     const sys = webSystem({
-      fs, terminal: config.terminal ?? null, pid: config.pid ?? 1, downloadProxy: config.downloadProxy,
+      downloadProxy: config.downloadProxy,
+      fs, terminal: config.terminal ?? null, pid: config.pid ?? (session ? 100 + (session % 1000000) : 1),
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
     const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},
@@ -232,8 +255,19 @@ export async function boot(config, out) {
     const split = splitImages.get(image.module);
     if (split) times[`placed ${split.count} image data chunks`] = times.instantiated;
     mark('first suspension');
-    return { run, sys, fs, times, bundleBytes, engineStack: run.engineStack };
+    run.done = run.done.finally(() => closeMounts(persist));
+    return { run, sys, fs, times, bundleBytes, engineStack: run.engineStack, persist };
+  } catch (e) {
+    try { await closeMounts(persist); }
+    catch (storage) { throw new AggregateError([e, storage], `${e}: ${storage}`); }
+    throw e;
   } finally {
     abort.abort();
   }
+}
+
+async function closeMounts(mounts) {
+  const results = await Promise.allSettled(mounts.map((m) => m.close()));
+  const failure = results.find((r) => r.status === 'rejected');
+  if (failure) throw new Error(`final store commit failed: ${failure.reason}`, { cause: failure.reason });
 }
