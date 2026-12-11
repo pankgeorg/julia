@@ -2,9 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,22 +28,22 @@ const bad = (result, message) => {
 };
 
 const requested = [];
-const server = createServer((req, res) => {
-  res.setHeader('Connection', 'close');
-  const name = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname).slice(1);
+const fetchOriginal = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  const name = decodeURIComponent(new URL(url).pathname).slice(1);
   requested.push(name);
-  if (!name || name.includes('/')) return res.writeHead(404).end();
+  if (!name || name.includes('/')) return new Response(null, { status: 404 });
   let bytes;
-  try { bytes = readFileSync(join(here, name)); } catch { return res.writeHead(404).end(); }
-  res.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream');
-  res.end(bytes);
-});
+  try { bytes = readFileSync(join(here, name)); } catch { return new Response(null, { status: 404 }); }
+  return new Response(bytes, { headers: {
+    'Content-Type': name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
+  } });
+};
 
 try {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  const webBoot = (name, verifyImage = false) => boot({ module: `${origin}/${name}`, args: [name], verifyImage }, () => {});
+  const webBoot = (name, verifyImage = false) => boot({
+    module: `http://127.0.0.1/${name}`, args: [name], verifyImage,
+  }, () => {});
   for (const wide of [false, true]) {
     const constant = wide ? 0x42 : 0x41;
     const memory = section(5, [1, wide ? 4 : 0, 1]);
@@ -121,9 +119,6 @@ try {
   }
   console.log('split image checks passed for wasm32 and wasm64');
 } finally {
-  await new Promise((resolve) => {
-    server.close(resolve);
-    server.closeAllConnections();
-  });
+  globalThis.fetch = fetchOriginal;
   rmSync(here, { recursive: true, force: true });
 }
