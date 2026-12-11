@@ -248,8 +248,9 @@ libraries. libgit2 is built without threads or SSH, with
 HTTPS over OpenSSL; preview 1 has no permission bits, so repositories it
 creates have `core.filemode` false. `umask`, `getrlimit` and `setrlimit` fail with
 `errno` set to `ENOSYS`. The Node host delivers guest interrupts cooperatively
-at suspension points. The default linear stack is 8 MiB, and the default
-linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
+at suspension points. The default linear stack is 16 MiB. The engine stack
+the host grants also bounds the usable depth. The default linear-memory limit
+is 4 GiB at wasm32 and 16 GiB at wasm64.
 
 ### Installing the image data separately
 

@@ -88,7 +88,7 @@ build() {
     # The guest sees one image root, as a staged image's producer does, so
     # that the runner makes its output reproducible.
     python3 "$helper" guest "$dest" "$dest/guest.log" "$tree" "$tree/Compiler" \
-        "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 "$tree/contrib/wasi-host/run.mjs" \
+        "$tree/contrib/wasi-host/launcher.sh" --node "$node" "$tree/contrib/wasi-host/run.mjs" \
         --reproducible-image --env=JULIA_NUM_THREADS=1 \
         --image-dir="@WASI_STAGE_SOURCES@::/image" --image-dir="@WASI_STAGE_OUTPUT@::/image/output" \
         --image-dir="$here::/image/fixture" --image-dir="$dest/input::/image/input" \
@@ -139,7 +139,7 @@ calls() {
 run() {
     local dest=$1
     shift
-    (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+    (cd "$tree/base" && "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
         "$tree/contrib/wasi-host/run.mjs" --env=JULIA_NUM_THREADS=1 --dir="$here::/fixture" \
         "$dest/command/julia.wasm" --startup-file=no --compile=min /fixture/run.jl "$@") | tee "$dest/run.log"
 }

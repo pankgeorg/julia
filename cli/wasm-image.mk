@@ -1,8 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 # The runner receives host options, a module and Julia's arguments, from base/.
-WASI_RUNNER ?= $(WASI_NODE) --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
-	$(JULIAHOME)/contrib/wasi-host/run.mjs
+ifeq ($(origin WASI_RUNNER),undefined)
+WASI_RUNNER = $(JULIAHOME)/contrib/wasi-host/launcher.sh --node $(WASI_NODE) $(JULIAHOME)/contrib/wasi-host/run.mjs
+WASI_RUNNER_DEPENDENCIES ?= $(shell command -v "$(WASI_NODE)" 2>/dev/null)
+endif
 
 wasi_image_stage_goals := wasm-lowered wasm-kernel wasm-compiler wasm-base wasm-image-fixture \
 	check-wasm-lowered check-wasm-kernel check-wasm-compiler check-wasm-base check-wasm-image-fixture \
