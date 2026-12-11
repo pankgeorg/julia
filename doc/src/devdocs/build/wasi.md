@@ -177,13 +177,9 @@ relative to the executable directory. `make install` checks those relative
 paths. Set `prefix` and `DESTDIR` to place the installation. The installation
 can be moved as a whole.
 
-From an empty build directory, with a prebuilt target LLVM and emitter,
-`make -j4` took 2 hours 43 minutes on a 4-core AArch64 Linux host, most of it in the
-compiler stage's guest and the native emission of the Base and library
-stages. A second `make` with nothing changed does not run a guest, emitter
-or link and took 20 seconds. A new commit changes Base's version
-information, so the next `make` runs the Base and library stages again,
-about an hour, as a native build rebuilds its system image. The full image
+An unchanged build can reuse the guest, emission and link outputs. A new
+commit changes Base's version information and invalidates the Base and
+library stages. The full image
 uses the library list in `contrib/wasm-image/stdlib-full.txt`. Set
 `WASI_IMAGE_STDLIB_PROFILE=minimum` to use
 `contrib/wasm-image/stdlib-minimum.txt`. Image settings such as
@@ -197,8 +193,7 @@ The stage goals stop earlier. From the same build directory,
 `julia-wasm-build`, `julia-wasm-seed`, `julia-wasm-lowered`,
 `julia-wasm-kernel`, `julia-wasm-compiler`, `julia-wasm-base` and
 `julia-wasm-image` build the producer module and stages 0 to 5 in the
-producer, and the `check-wasm-*` goals boot them. The seed is ready about
-seven minutes after a clean start and is the quickest image to boot.
+producer, and the corresponding `check-wasm-*` goals boot the images.
 
 `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` replaces the stages with an
 image you already have. Pass one of them as a Make variable to `make` and
@@ -300,8 +295,8 @@ linear memory.
 
 `make install-wasm-app-tools` installs, on top of `make install` and with the
 same `prefix` and `DESTDIR`, what compiling and linking a program for the
-target needs without the build directory. It adds about 590 MB, so `install`
-leaves it out. Use a compiler-free `wasm64-wasip1` build with staged images.
+target needs without the build directory. Use a compiler-free
+`wasm64-wasip1` build with staged images.
 If `WASI_IMAGE_PRODUCER` is set, keep the shared producer's stage 4, including
 `cli/wasm-<mode>/stage4/julia.wasm`, and its host emitter available as well as
 stage 5. The goal stops with an error for wasm32 and for builds given
@@ -398,8 +393,8 @@ seed contains a partial Base.
 `make -j4 PYTHON="$python" julia-wasm-lowered`, `julia-wasm-kernel` and
 `julia-wasm-compiler` build bootstrap stages 1 to 3, each with the linked
 producer of the stage before it. The default goal does not build them. These
-goals need `WASI_LLVM_PREFIX`. The compiler stage, whose image compiles
-Compiler's inferred code, takes about an hour at either width.
+goals need `WASI_LLVM_PREFIX`. The compiler stage compiles the inferred
+closure of the selected Compiler and bootstrap methods.
 `julia-wasm-base` builds stage 4 on the compiler stage: the producer runs
 `base/sysimg.jl` with the native build's arguments and no standard libraries.
 The image compiles the Julia frontend's entry points listed in
@@ -407,8 +402,7 @@ The image compiles the Julia frontend's entry points listed in
 valid in the worlds the image uses. With `WASI_IMAGE_HELD=1` (the default),
 the collector also adds eligible specializations retained by the build that
 lack compiled code in the latest world (`contrib/wasm-image/held.jl`).
-`WASI_IMAGE_HELD=0` omits this extra collection pass. The guest needs about
-5.3 GB of linear memory at wasm64.
+`WASI_IMAGE_HELD=0` omits this extra collection pass.
 
 `julia-wasm-image` builds stage 5 on the Base image in the same IR-only
 producer. It uses Python 3.11 or later to check the staged library projects
