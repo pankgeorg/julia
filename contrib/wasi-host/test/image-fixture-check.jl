@@ -90,4 +90,20 @@ let align = Base.datatype_alignment(Int128), offset = fieldoffset(F.P, 2)
     Core.println("image fixture: P holds a pointer and an Int128 (alignment ", align, ", offset ", offset,
                  ") after a full GC; getw and mkp compiled")
 end
+let q = Core.Intrinsics.bitcast(F.BytePtr, ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), F.literal_template))
+    check(compiled_entries(specialization(Tuple{typeof(F.prefetch), F.BytePtr}), true) > 0 &&
+          compiled_entries(specialization(Tuple{typeof(F.prefetch_at), F.BytePtr, Int32}), true) > 0,
+          "prefetch and prefetch_at have inferred compiled entries")
+    check(F.prefetch(q) === nothing, "F.prefetch(q) === nothing")
+    msg = try
+        F.prefetch_at(q, Int32(3))
+        "returned"
+    catch e
+        e isa ErrorException ? e.msg : "not an ErrorException"
+    end
+    check(msg === "llvmcall: argument 3 of llvm.prefetch must be a constant",
+          "prefetch_at(q, 3) throws: llvmcall: argument 3 of llvm.prefetch must be a constant")
+    check(F.prefetch(q) === nothing, "F.prefetch(q) === nothing after the error")
+    Core.println("image fixture: prefetch with literal operands ran; a run-time locality threw: ", msg)
+end
 Core.println("image fixture: ok")
