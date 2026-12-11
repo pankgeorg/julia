@@ -153,6 +153,24 @@ serve() {
   grep -E 'started in|first byte|done:|FAILED|failed|error|exited|left' "$WORK/$n.log" | sed "s/^/  $n: /"
   return $rc
 }
+# The services case's results, from $WORK/$1.out.
+check_services() {
+  local bad=0
+  for k in 'SERVICE connect("127.0.0.1", 80): throws IOError: connect: connection refused (ECONNREFUSED)' \
+    'SERVICE connect("192.0.2.1", 80): throws IOError: connect: network is unreachable (ENETUNREACH)' \
+    'SERVICE loopback echo: returns "ping!"' 'SERVICE listen(8080): returns "listened"' \
+    'SERVICE run(`true`): throws IOError: could not spawn `true`: function not implemented (ENOSYS)' \
+    'SERVICE getaddrinfo("example.org"): throws DNSError: example.org, permanent failure (EAI_FAIL)' \
+    'SERVICE getaddrinfo("12345::1"): throws DNSError: 12345::1, permanent failure (EAI_FAIL)' \
+    'SERVICE getaddrinfo("256.1.1.1"): throws DNSError: 256.1.1.1, permanent failure (EAI_FAIL)' \
+    'SERVICE getaddrinfo("1::2::3"): throws DNSError: 1::2::3, permanent failure (EAI_FAIL)' \
+    'SERVICE getaddrinfo("::ffff:1.2.3.4"): returns ip"::ffff:102:304"' \
+    'SERVICE chmod/stat round trip: returns "600"' 'SERVICES DONE'; do
+    grep -qxF "$k" "$WORK/$1.out" || { fail "services: $k"; bad=1; }
+  done
+  return $bad
+}
+
 wheres() { if [ $quick = 1 ]; then echo worker; else echo worker page; fi; }
 
 if [ -n "$one" ]; then
@@ -160,6 +178,7 @@ if [ -n "$one" ]; then
   for i in $(seq "$one_n"); do
     serve "case-$one-$one_where-$i" "$one" "$one_where" "$@"
     rc=$?
+    if [ $rc -eq 0 ] && [ "$one" = services ]; then check_services "case-$one-$one_where-$i" || rc=1; fi
     echo "run $i of $one_n: status $rc"
     [ $rc -eq 0 ] && passed=$((passed + 1))
   done
@@ -197,18 +216,7 @@ for where in $(wheres); do
 done
 serve services services worker || fail "services: status $?"
 sed 's/^/  /' "$WORK/services.out"
-for k in 'SERVICE connect("127.0.0.1", 80): throws IOError: connect: connection refused (ECONNREFUSED)' \
-  'SERVICE connect("192.0.2.1", 80): throws IOError: connect: network is unreachable (ENETUNREACH)' \
-  'SERVICE loopback echo: returns "ping!"' 'SERVICE listen(8080): returns "listened"' \
-  'SERVICE run(`true`): throws IOError: could not spawn `true`: function not implemented (ENOSYS)' \
-  'SERVICE getaddrinfo("example.org"): throws DNSError: example.org, permanent failure (EAI_FAIL)' \
-  'SERVICE getaddrinfo("12345::1"): throws DNSError: 12345::1, permanent failure (EAI_FAIL)' \
-  'SERVICE getaddrinfo("256.1.1.1"): throws DNSError: 256.1.1.1, permanent failure (EAI_FAIL)' \
-  'SERVICE getaddrinfo("1::2::3"): throws DNSError: 1::2::3, permanent failure (EAI_FAIL)' \
-  'SERVICE getaddrinfo("::ffff:1.2.3.4"): returns ip"::ffff:102:304"' \
-  'SERVICE chmod/stat round trip: returns "600"' 'SERVICES DONE'; do
-  grep -qxF "$k" "$WORK/services.out" || fail "services: $k"
-done
+check_services services
 "$NODE" "$here/dns-check.mjs" > "$WORK/dns-check.log" 2>&1 || fail "dns-check: $(tail -1 "$WORK/dns-check.log")"
 tail -1 "$WORK/dns-check.log" | sed 's/^/  /'
 "$NODE" "$here/loopback-check.mjs" > "$WORK/loopback-check.log" 2>&1 || fail "loopback-check: $(tail -1 "$WORK/loopback-check.log")"
