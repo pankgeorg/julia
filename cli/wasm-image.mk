@@ -297,7 +297,7 @@ wasi_stage_top := $(addprefix julia-,$(filter wasm-%,$(wasi_image_stage_goals)))
 	$(filter check-%,$(wasi_image_stage_goals))
 wasi_stage_repro := check-wasm-stages-reproducible
 .PHONY: $(wasi_stage_top) $(wasi_stage_repro) julia-wasm-image-stages
-ifeq ($(JULIACODEGEN),LLVM)
+ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),LLVM_0)
 # Without WASI_LLVM_PREFIX the producer's dependencies include a source build of target LLVM.
 ifneq (,$(and $(filter $(wasi_stage_top) $(wasi_stage_repro),$(MAKECMDGOALS)),$(if $(strip $(WASI_LLVM_PREFIX)),,1)))
 $(error The WASI image stages need WASI_LLVM_PREFIX set to an LLVM installation for $(XC_HOST); \
@@ -345,7 +345,7 @@ $(wasi_stage_repro): julia-wasm-build $(build_datarootdir)/julia/Compiler \
 		fi; \
 	done; \
 	printf '%s\n' 'WASI stage 0 to 3 artifacts match byte for byte'
-else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
+else ifneq ($(filter none_0 LLVM_1,$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)),)
 $(wasi_stage_top): wasm-image-producer-goals
 $(wasi_stage_repro):
 	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
@@ -354,14 +354,14 @@ $(wasi_stage_top) $(wasi_stage_repro):
 	@echo "$@ requires a build directory with JULIACODEGEN=LLVM" >&2; exit 1
 endif
 .PHONY: julia-wasm-seed check-wasm-seed
-ifeq ($(JULIACODEGEN),LLVM)
+ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),LLVM_0)
 julia-wasm-seed: julia-wasm-build $(build_datarootdir)/julia/Compiler
 	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-seed \
 		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
 check-wasm-seed: julia-wasm-seed
 	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli $@ \
 		WASI_MODE=$(JULIA_BUILD_MODE) WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS=
-else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
+else ifneq ($(filter none_0 LLVM_1,$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)),)
 julia-wasm-seed check-wasm-seed: wasm-image-producer-goals
 else
 julia-wasm-seed check-wasm-seed:

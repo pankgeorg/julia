@@ -597,11 +597,14 @@ ifneq ($(word 2,$(WASI_IMAGE_OBJECTS)),)
 wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supply image members via WASI_IMAGE_MANIFEST.
 else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
 wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifneq ($(and $(strip $(WASI_IMAGE_PRODUCER)),$(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS))),)
+wasi_image_error := WASI_IMAGE_PRODUCER cannot be combined with WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
 else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
-ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)_$(XC_HOST),none_0_wasm64-wasip1)
-# Without either, the top-level goals of a compiler-free wasm64 build link the image the
-# bootstrap stages build; the command link itself still needs one.
+ifneq ($(and $(filter none_0 LLVM_1,$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)),\
+	$(or $(filter wasm64-wasip1,$(XC_HOST)),$(strip $(WASI_IMAGE_PRODUCER)))),)
 wasi_image_stages := 1
+endif
+ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)_$(XC_HOST),none_0_wasm64-wasip1)
 wasi_image_error := The compiler-free WASI command link requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
 else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
 wasi_image_error := The compiler-free WASI command for $(XC_HOST) requires an image. Build one with make julia-wasm-image, then set WASI_IMAGE_MANIFEST to the manifest it names, or set WASI_IMAGE_OBJECTS.
