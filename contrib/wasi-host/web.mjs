@@ -173,7 +173,7 @@ function immediates() {
 //   resize(cols, rows)      a new terminal size (SIGWINCH to listeners)
 //   connect(port, options)  a byte stream to the module's listening socket
 //                           on loopback port `port` (Loopback.connect)
-export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () => {}, pid = 1, hostname = 'localhost' }) {
+export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () => {}, pid = 1, hostname = 'localhost', downloadProxy = {} }) {
   const im = immediates();
   const signals = new Map();
   const channels = [];
@@ -188,6 +188,20 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
 
   const sys = {
     fs: byteFileSystem(fs, stringBytes),
+    fetch(url, init) {
+      if (Object.hasOwn(downloadProxy, url.origin)) {
+        const proxy = new URL(downloadProxy[url.origin], globalThis.location.href);
+        if (proxy.origin !== globalThis.location.origin) throw new TypeError('download proxy must be same-origin');
+        if (/%(?:0[0-9a-f]|1[0-9a-f]|20|23|25|2e|2f|3b|3f|5c|7f)|[;]|\/\//i.test(url.pathname))
+          throw new TypeError('ambiguous download proxy path');
+        proxy.pathname = proxy.pathname.replace(/\/$/, '') + url.pathname;
+        proxy.search = url.search;
+        const headers = new Headers(init.headers);
+        for (const name of ['Authorization', 'Proxy-Authorization', 'Cookie', 'Cookie2']) headers.delete(name);
+        return globalThis.fetch(proxy, { ...init, headers, redirect: 'error' });
+      }
+      return globalThis.fetch(url, init);
+    },
     monotonicNs: () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)),
     cpuNs: () => BigInt(Math.round((performance.now() - t0) * 1e6)),
     now: () => performance.now(),
