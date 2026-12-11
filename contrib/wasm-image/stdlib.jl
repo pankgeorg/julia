@@ -7,7 +7,13 @@ get(ENV, "WASI_IMAGE_HELD", "") == "1" && Core.include(WasmImageCollect, joinpat
 
 let profile = ARGS[1]
     Base.__init_build()
-    atexit(Base.__uninit_build)
+    atexit() do
+        Base.__uninit_build()
+        # The installed image owns none of the build's temporary paths.
+        empty!(Base.Filesystem.TEMP_CLEANUP)
+        Base.Filesystem.TEMP_CLEANUP_MIN[] = 1024
+        Base.Filesystem.TEMP_CLEANUP_MAX[] = 1024
+    end
     push!(empty!(LOAD_PATH), "@stdlib")
     Base._track_dependencies[] = true
     names = split(read(profile, String))
