@@ -2665,6 +2665,24 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 emit_error(ctx, "llvmcall only supports intrinsic calls");
                 return jl_cgval_t();
             }
+#ifdef _OS_WASI_
+            // An image is verified before it is optimized, so an immediate operand must
+            // already be an integer or floating-point literal. Code compiled without
+            // inference passes a literal as a value loaded at run time; such a call
+            // throws when it runs instead.
+            Function *intrinsic = cast<Function>(llvmf);
+            if (ctx.emission_context.imaging_mode && intrinsic->isIntrinsic()) {
+                for (unsigned i = 0; i < intrinsic->arg_size() && i < argvals.size(); i++) {
+                    Value *v = argvals[i];
+                    if (intrinsic->hasParamAttribute(i, Attribute::ImmArg) &&
+                        !isa<ConstantInt>(v) && !isa<ConstantFP>(v)) {
+                        emit_error(ctx, "llvmcall: argument " + std::to_string(i + 1 - sret) + " of " +
+                                   f_name.str() + " must be a constant");
+                        return jl_cgval_t();
+                    }
+                }
+            }
+#endif
         }
     }
     else if (symarg.jl_ptr != NULL) {
