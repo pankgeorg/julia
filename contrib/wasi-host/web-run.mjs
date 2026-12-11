@@ -124,7 +124,6 @@ export async function loadImage(url, { verify = false, signal } = {}) {
 // exit status once the module has ended and its output was handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
   moduleName = null, processes = true, engineStack = null, imageData = null }) {
-  checkImageModule(module, imageData?.manifest);
   let finished = false;
   let done;
   const result = new Promise((resolve) => { done = resolve; });
@@ -150,6 +149,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   let instance;
   try {
     linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, hostExtra: julia.imports });
+    checkImageModule(module, imageData?.manifest);
     engineStack = await engineStackHint(module, engineStack);
     instance = await WebAssembly.instantiate(module, linked.imports);
     await imageData?.initialize(instance);
@@ -203,12 +203,12 @@ export async function boot(config, out) {
       const bytes = url === undefined ? new TextEncoder().encode(text) : new Uint8Array(await (await fetch(url)).arrayBuffer());
       fs.addFile(path, bytes);
     }
+    const image = await loaded;
+    mark('compiled');
     const sys = webSystem({
       fs, terminal: config.terminal ?? null, pid: config.pid ?? 1,
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
-    const image = await loaded;
-    mark('compiled');
     const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},
       engineStack: config.engineStack ?? null });
     times.instantiated = Math.round(run.instantiated - t0);
