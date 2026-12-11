@@ -468,7 +468,9 @@ compiler-free build. This lets either command build independently. The
 runtime compiler exports a growable function table, and the Node and browser
 hosts supply the service that installs generated code.
 
-To build both commands with one image, first run `make` in the compiler-free
+#### Building both commands from one image
+
+First run `make` in the compiler-free
 build as above. In the runtime-codegen build, use the same source revision,
 target and build mode and point `WASI_IMAGE_PRODUCER` at that build's completed
 producer. Use `$build` for the compiler-free release build, `$jit_build` for
@@ -480,16 +482,32 @@ WASI_IMAGE_PRODUCER := $build/wasm-bootstrap/wasm64/release/producer
 WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
 EOF_CONFIG
 
+make -j4 -C "$jit_build" PYTHON="$python" julia-stdlib
 make -j4 -C "$jit_build" PYTHON="$python"
 make -j4 -C "$jit_build" PYTHON="$python" install prefix="$jit_prefix"
 ```
 
 The shared producer supplies `cli/wasm-<mode>/stage5/emitted/manifest.json`,
-all its object members and `cli/wasm-<mode>/stage5/link.sources`. Keep those
-files and the sources named in `link.sources` available when linking. The
-consumer checks the inputs before building its runtime and compares its
-runtime layout with the manifest before preparing the link. Run stage-building
-goals in the owning build directory and finish any producer rebuild before
+all its object members and `cli/wasm-<mode>/stage5/link.sources`. The source
+list starts with `wasi-link-sources-v1` and has one `root relative-path sha256`
+record per Julia source used by the foreign-call symbol scan. The consumer
+checks the SHA-256 of each file before building its runtime and compares its
+runtime layout with the manifest before preparing the link.
+
+| Root | Make override | Default |
+|:-----|:--------------|:--------|
+| `source` | `WASI_FFI_SOURCE_ROOT` | The consumer's Julia source checkout |
+| `data` | `WASI_FFI_DATA_ROOT` | The consumer's build data directory (`usr/share`) |
+| `extra` | `WASI_FFI_EXTRA_ROOT` | The directory of `WASI_IMAGE_STDLIB_SOURCE`, when set |
+
+Use absolute paths for overrides. Keep the bundle and byte-identical copies
+of the listed sources. Stage the consumer's standard libraries with
+`make julia-stdlib` first, as above, or set `WASI_FFI_DATA_ROOT` to an existing
+matching data tree, such as an installation's `share` directory. Legacy
+lists of absolute paths still work when every listed file exists and is
+readable, without content verification.
+
+Run stage-building goals in the owning build directory and finish any producer rebuild before
 linking a consumer. The consumer uses the native emitter in the producer's
 sibling `host/usr/bin` unless `WASI_JULIA_IMAGE` names a different one. Set it
 in the consumer if the first build used an external emitter. Use `WASI_IMAGE_PRODUCER`,

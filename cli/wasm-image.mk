@@ -93,7 +93,14 @@ $2/image.o: $2/emitted/manifest.json $2/emitted/members.list $$(wasi_stage_$1_ob
 	$(wasi_stage_run) relocate "$2" "$2/logs/$(ARCH)/relocate.log" \
 		$(wasi_contrib)/link-wasm-image.sh "$(wasi_image_tool)" "$(LD)" $(ARCH) "$(wasi_layout)" "$$<" "$$@"
 
-$(call wasi_stage_signature,$2/link.sources,$(sort $(wasi_stage_$1_link_sources)),$2)
+$(if $(wasi_stage_$1_link_sources),\
+$2/link.sources: $2/emitted/manifest.json wasm-link-config-force | $2
+	@$(WASI_PYTHON) $(call shell_escape,$(wasi_link_source_tool)) record \
+		$(call shell_escape,$(abspath $(JULIAHOME))) $(call shell_escape,$(abspath $(build_datarootdir))) \
+		$(call shell_escape,$(dir $(wasi_stdlib_extra_source))) $(call shell_escape,$(wasi_stdlib_extra_source)) \
+		$(sort $(wasi_stage_$1_link_sources)) > "$$@.tmp"
+	@cmp -s "$$@.tmp" "$$@" && rm -f "$$@.tmp" || mv "$$@.tmp" "$$@",\
+$(call wasi_stage_signature,$2/link.sources,,$2))
 $(call wasi_stage_signature,$2/link-config, \
 	$(foreach v,ARCH WASI_MODE CXX wasi_flags wasi_inputs wasi_generator_flags WASI_NODE WASI_PYTHON,$(call shell_escape,$($v))),$2)
 
