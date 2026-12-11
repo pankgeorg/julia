@@ -129,9 +129,15 @@ $(wasi_work)/julia.functions $(wasi_work)/julia.data: $(wasi_runtime) $(wasi_ffi
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(if $(filter %.data,$@),--data) $(wasi_nm) $(wasi_runtime) > $@
 $(wasi_work)/libc.functions: $(wasi_sdk) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $(wasi_sdk) > $@
-$(filter-out $(wasi_work)/julia.functions $(wasi_work)/libc.functions,$(wasi_functions)): \
+$(filter-out $(wasi_work)/julia.functions $(wasi_work)/libc.functions $(wasi_work)/openblas.functions,$(wasi_functions)): \
 		$(wasi_work)/%.functions: $(build_libdir)/lib%.a $(wasi_ffi) $(wasi_rules) | $(wasi_work)
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $< > $@
+# An ILP64 OpenBLAS exports its BLAS, LAPACK and CBLAS interface under the suffixed names that
+# libblastrampoline also exports. Those names are the trampoline's adapters, one function each.
+$(wasi_work)/openblas.functions: $(build_libdir)/libopenblas.a $(wasi_work)/blastrampoline.functions \
+		$(wasi_ffi) $(wasi_rules) | $(wasi_work)
+	{ $(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $<; \
+	  $(if $(filter 1,$(USE_BLAS64)),grep '64_$$' $(wasi_work)/blastrampoline.functions;) } | LC_ALL=C sort -u > $@
 
 # Base_compiler's literal includes and Compiler's bootstrap source tree are the seed's Julia inputs.
 wasi_seed_base := $(JULIAHOME)/base/Base_compiler.jl
