@@ -491,8 +491,10 @@ The shared producer supplies `cli/wasm-<mode>/stage5/emitted/manifest.json`,
 all its object members and `cli/wasm-<mode>/stage5/link.sources`. The source
 list starts with `wasi-link-sources-v1` and has one `root relative-path sha256`
 record per Julia source used by the foreign-call symbol scan. The consumer
-checks the SHA-256 of each file before building its runtime and compares its
-runtime layout with the manifest before preparing the link.
+checks the SHA-256 of each file, including the required `base/gmp.jl` and
+`base/mpfr.jl` entries, before building its runtime. The scanners use the
+resolved paths that passed verification. The consumer compares its runtime
+layout with the manifest before preparing the link.
 
 | Root | Make override | Default |
 |:-----|:--------------|:--------|
@@ -500,12 +502,18 @@ runtime layout with the manifest before preparing the link.
 | `data` | `WASI_FFI_DATA_ROOT` | The consumer's build data directory (`usr/share`) |
 | `extra` | `WASI_FFI_EXTRA_ROOT` | The directory of `WASI_IMAGE_STDLIB_SOURCE`, when set |
 
-Use absolute paths for overrides. Keep the bundle and byte-identical copies
-of the listed sources. Stage the consumer's standard libraries with
+Use absolute paths for overrides and leave `WASI_FFI_EXTRA_ROOT` empty only
+when the list has no `extra` entries. The source paths must fit in Make words
+and cannot contain whitespace. Keep the bundle and byte-identical copies of
+the listed sources. Stage the consumer's standard libraries with
 `make julia-stdlib` first, as above, or set `WASI_FFI_DATA_ROOT` to an existing
-matching data tree, such as an installation's `share` directory. Legacy
-lists of absolute paths still work when every listed file exists and is
-readable, without content verification.
+matching data tree, such as an installation's `share` directory. Source
+symlinks stay within their root. Standard-library package staging symlinks
+may also point to the corresponding package under the configured `source`
+root or, for a build's `usr/share`, the build's `stdlib` directory. Files
+within such a staged package stay within that package. Legacy lists of
+absolute paths still work when every listed file exists and is readable and
+the required numeric sources are listed, without content verification.
 
 Run stage-building goals in the owning build directory and finish any producer rebuild before
 linking a consumer. The consumer uses the native emitter in the producer's

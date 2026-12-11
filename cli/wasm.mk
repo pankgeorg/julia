@@ -147,6 +147,7 @@ wasi_seed_sources := $(sort $(wasi_seed_base) $(addprefix $(JULIAHOME)/base/, \
 	$(shell find $(wasi_seed_compiler)/src -type f -name '*.jl' ! -name show.jl ! -name verifytrim.jl))
 include $(SRCDIR)/wasm-image-sources.mk
 wasi_source_inventory := $(wildcard $(WASI_FFI_SOURCE_LIST))
+wasi_numeric_sources := $(addprefix $(JULIAHOME)/base/,gmp.jl mpfr.jl)
 ifneq ($(WASI_FFI_SOURCE_LIST),)
 wasi_ffi_dry_run := $(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS))))
 ifneq ($(or $(wasi_source_inventory),$(if $(wasi_ffi_dry_run),,1)),)
@@ -154,21 +155,28 @@ wasi_julia_sources := $(shell $(call wasi_resolve_link_sources,$(WASI_FFI_SOURCE
 ifneq ($(.SHELLSTATUS),0)
 $(error Could not resolve WASI_FFI_SOURCE_LIST)
 endif
+wasi_resolved_sources := 1
+# The resolver supplies the two verified numeric sources first.
+wasi_numeric_sources := $(wordlist 1,2,$(wasi_julia_sources))
 endif
 else
 wasi_julia_sources := $(sort $(shell find $(JULIAHOME)/base $(JULIAHOME)/Compiler/src \
 	$(JULIAHOME)/JuliaSyntax/src $(JULIAHOME)/JuliaLowering/src \
 	$(wildcard $(JULIAHOME)/stdlib/*/src) -name '*.jl' -type f))
 endif
+# Escape Make prerequisite patterns separately from recipe arguments.
+wasi_ffi_prerequisites = $(if $(wasi_resolved_sources),$(subst [,\[,$(subst ?,\?,$(subst *,\*,$1))),$1)
+wasi_ffi_args = $(if $(wasi_resolved_sources),$(foreach p,$1,$(call shell_escape,$p)),$1)
 $(wasi_work)/roots.sources: wasm-link-config-force $(wasi_source_inventory) | $(wasi_work)
-	@printf '%s\n' $(wasi_julia_sources) > $@.tmp
+	@printf '%s\n' $(call wasi_ffi_args,$(wasi_julia_sources)) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 # Julia source edits only reach the link when they change its generated FFI inputs.
-$(wasi_work)/libc.data: $(wasi_sdk) $(wasi_julia_sources) $(wasi_source_inventory) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
+$(wasi_work)/libc.data: $(wasi_sdk) $(call wasi_ffi_prerequisites,$(wasi_julia_sources)) \
+		$(wasi_source_inventory) $(wasi_work)/roots.sources $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $(wasi_sdk) --sources $(wasi_work)/roots.sources > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
-		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(wasi_julia_sources) \
+		$(wasi_work)/%.data: $(build_libdir)/lib%.a $(wasi_work)/roots.sources $(call wasi_ffi_prerequisites,$(wasi_julia_sources)) \
 		$(wasi_source_inventory) $(wasi_ffi) $(wasi_rules)
 	$(WASI_PYTHON) $(wasi_ffi) referenced-data $(wasi_readobj) $< --sources $(wasi_work)/roots.sources \
 		$(addprefix --public-data=,$(wasi_public_data_$*)) > $@.tmp
@@ -180,11 +188,11 @@ wasi_root_decl := $(wasi_libc_root_decl) $(addprefix $(wasi_work)/, \
 # The WASI C runtime has no floating-point environment for MPFR's long double API.
 $(wasi_work)/mpfr-api.decl: $(wasi_work)/mpfr.decl $(wasi_rules)
 	awk '$$1 !~ /^mpfr_.*_ld(_|$$)/' $< > $@
-wasi_numeric_sources := $(addprefix $(if $(WASI_FFI_SOURCE_LIST),$(abspath $(WASI_FFI_SOURCE_ROOT)),$(JULIAHOME))/base/,gmp.jl mpfr.jl)
-$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_referenced_data) $(wasi_root_decl) $(wasi_julia_sources) \
-		$(wasi_numeric_sources) $(wasi_source_inventory) $(wasi_work)/roots.sources $(wasi_ffi)
+$(wasi_work)/roots.rsp: $(wasi_functions) $(wasi_referenced_data) $(wasi_root_decl) \
+		$(call wasi_ffi_prerequisites,$(wasi_julia_sources) $(wasi_numeric_sources)) \
+		$(wasi_source_inventory) $(wasi_work)/roots.sources $(wasi_ffi)
 	$(WASI_PYTHON) $(wasi_ffi) link-flags $(wasi_functions) $(wasi_referenced_data) --sources $(wasi_work)/roots.sources \
-		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(wasi_numeric_sources) > $@.tmp
+		$(addprefix --root-declarations=,$(wasi_root_decl)) --numeric-sources $(call wasi_ffi_args,$(wasi_numeric_sources)) > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.h limits.h locale.h math.h poll.h pthread.h \
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \

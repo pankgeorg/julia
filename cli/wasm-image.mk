@@ -98,7 +98,7 @@ $2/link.sources: $2/emitted/manifest.json wasm-link-config-force | $2
 	@$(WASI_PYTHON) $(call shell_escape,$(wasi_link_source_tool)) record \
 		$(call shell_escape,$(abspath $(JULIAHOME))) $(call shell_escape,$(abspath $(build_datarootdir))) \
 		$(call shell_escape,$(dir $(wasi_stdlib_extra_source))) $(call shell_escape,$(wasi_stdlib_extra_source)) \
-		$(sort $(wasi_stage_$1_link_sources)) > "$$@.tmp"
+		$$(foreach p,$$(sort $$(wasi_stage_$1_link_sources)),$$(call shell_escape,$$p)) > "$$@.tmp"
 	@cmp -s "$$@.tmp" "$$@" && rm -f "$$@.tmp" || mv "$$@.tmp" "$$@",\
 $(call wasi_stage_signature,$2/link.sources,,$2))
 $(call wasi_stage_signature,$2/link-config, \
