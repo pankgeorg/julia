@@ -16,8 +16,9 @@ module for task switching and asynchronous libuv operations (`task_switch`,
   including GNU Make 4.3 or later and CMake. Make builds a native flisp
   and its dependencies in a host prefix to generate the bootstrap data.
   The native compilers default to `gcc` and `g++` and can be set with
-  `HOSTCC` and `HOSTCXX`. Python 3.11 or later is needed for dependency staging
-  (`tomllib`) and also suffices for the WASI link tools. The dependency
+  `HOSTCC` and `HOSTCXX`. Python 3.11 or later is needed for the
+  standard-library image preflight, which uses `tomllib`. It also suffices
+  for the WASI link tools. The dependency
   recipes fetch their sources during the build.
 * The tested toolchain is Clang/LLVM and LLD 23.1.4 from
   `JuliaLang/llvm-project`, tag `julia-23.1.4-2` (revision
@@ -135,8 +136,9 @@ Set `width=32` and choose new build and installation paths for wasm32.
 On a fresh build directory, `configure` may print `find` diagnostics for
 `base` and `doc` before it creates the directories.
 `PYTHON` selects the interpreter for dependency staging, while `WASI_PYTHON`
-selects it for the command link. The checkout needs to be writable for the
-source cache and for generated Base and standard-library metadata.
+selects it for the command link and the image preflight. The checkout needs
+to be writable for the default dependency and standard-library source caches.
+The generated Base files and staged libraries go in the build directory.
 `julia-src-release` builds the static runtime archive
 `usr/lib/libjulia-internal.a` and its dependencies. The release executable
 target is `julia-wasm`, which links `usr/bin/julia.wasm`. The usual `release`
@@ -152,9 +154,11 @@ and runs the bootstrap stages there: the Compiler seed, the lowered, kernel
 and compiler stages, Base, and the standard libraries (see "Optional code
 generation" below). The command is then linked from the verified manifest of
 the last stage with this build's runtime. The producer needs a target LLVM:
-add `WASI_LLVM_PREFIX` to `Make.user` (or the TableGen setting for a source
-build of LLVM). It also needs the native emitter: set `WASI_JULIA_IMAGE`, or
-leave it unset to build it in the sibling `host` directory. The producer
+add `WASI_LLVM_PREFIX` to `Make.user`. To compile and stage target LLVM
+from source, use a separate LLVM-enabled WASI build directory with
+`LLVM_HOST_TABLEGEN` as described below, then point `WASI_LLVM_PREFIX` at
+its `usr` directory. Set `WASI_JULIA_IMAGE` to a native emitter, or leave
+it unset to build one in the sibling `host` directory. The producer
 takes the target settings of this build and records them on first use.
 
 ```sh
@@ -167,31 +171,35 @@ make -j4 -C "$build" PYTHON="$python"
 make -j4 -C "$build" PYTHON="$python" install prefix="$prefix"
 ```
 
-The image reads Base, the standard libraries and the startup file at
-`../share` and `../etc` relative to `bin`, so `make install` stops with an
-error if `datarootdir`, `sysconfdir` or `bindir` places them elsewhere; set
-`prefix` and `DESTDIR` only. The installation can be moved as a whole.
+In a build that links stage 5 from a managed or shared producer, the image
+expects the data and configuration directories at `../share` and `../etc`
+relative to the executable directory. `make install` checks those relative
+paths. Set `prefix` and `DESTDIR` to place the installation. The installation
+can be moved as a whole.
 
-From an empty build directory, with a prebuilt target LLVM and emitter,
-`make -j4` took 2 hours 43 minutes on a 4-core AArch64 Linux host, most of it in the
-compiler stage's guest and the native emission of the Base and library
-stages. A second `make` with nothing changed does not run a guest, emitter
-or link and took 20 seconds. A new commit changes Base's version
-information, so the next `make` runs the Base and library stages again,
-about an hour, as a native build rebuilds its system image. The image holds the 22 libraries listed in
-`contrib/wasm-image/stdlib-full.txt`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
-for the 18 in `stdlib-minimum.txt`. Other `WASI_IMAGE_*` settings
-also reach the producer's stages. `WASI_IMAGE_STDLIB_SOURCE` and
-`WASI_IMAGE_STDLIB_ROOTS` build a variant of the library stage in
-`stage5-variant`. They apply to `julia-wasm-image` only. `make` and `install`
-reject them, since the command links stage 5.
+Building the full image from scratch takes substantial time to infer and emit
+code. The Base-stage guest can use substantial memory while building its
+image. An unchanged build can reuse the guest, emission and link outputs.
+In a Git-enabled build, a change to `base/version_git.jl` invalidates the
+Base and library stages.
 
-The stage goals stop earlier. From the same build directory,
+The full image uses the library list in `contrib/wasm-image/stdlib-full.txt`. Set
+`WASI_IMAGE_STDLIB_PROFILE=minimum` to use
+`contrib/wasm-image/stdlib-minimum.txt`. Image settings such as
+`WASI_IMAGE_HELD` also reach the managed producer's stages.
+`WASI_IMAGE_STDLIB_SOURCE` and `WASI_IMAGE_STDLIB_ROOTS` build a variant of the
+library stage in `stage5-variant`. In the IR-only build directory that owns
+the stages, set the variant variables and run `make julia-wasm-image` to link
+the variant command or `make check-wasm-image` to link and check it. The
+default command and `make install` reject variant settings when they use
+stage 5 from either a managed or a shared producer. A build that selects a
+shared producer also rejects stage-building goals.
+
+The stage goals stop earlier. From a build directory with a managed producer,
 `julia-wasm-build`, `julia-wasm-seed`, `julia-wasm-lowered`,
 `julia-wasm-kernel`, `julia-wasm-compiler`, `julia-wasm-base` and
 `julia-wasm-image` build the producer module and stages 0 to 5 in the
-producer, and the `check-wasm-*` goals boot them. The seed is ready about
-seven minutes after a clean start and is the quickest image to boot.
+producer, and the corresponding `check-wasm-*` goals boot the images.
 
 `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` replaces the stages with an
 image you already have. Pass one of them as a Make variable to `make` and
@@ -293,8 +301,10 @@ linear memory.
 
 `make install-wasm-app-tools` installs, on top of `make install` and with the
 same `prefix` and `DESTDIR`, what compiling and linking a program for the
-target needs without the build directory. It adds about 590 MB, so `install`
-leaves it out. Use a compiler-free `wasm64-wasip1` build with staged images.
+target needs without the build directory. Use a compiler-free
+`wasm64-wasip1` build with staged images.
+The tools are a separate target because the producer, native emitter, target
+runtime archives and headers add substantially to the installation size.
 If `WASI_IMAGE_PRODUCER` is set, keep the shared producer's stage 4, including
 `cli/wasm-<mode>/stage4/julia.wasm`, and its host emitter available as well as
 stage 5. The goal stops with an error for wasm32 and for builds given
@@ -328,10 +338,11 @@ A program's C entry is `julia_app_main`, which takes the command's arguments
 as `main` does. The installed `main` starts the runtime from the linked
 image, calls it, runs the exit hooks with its result and returns that result
 as the exit status. An uncaught exception is reported on stderr and the
-command exits with status 1. `make check-wasm-app-tools` builds
-`contrib/wasi-app-tools/hello.jl` with `--trim=safe` from the installation
-alone, runs it and checks its arguments, exit status, exit hook and an
-uncaught exception.
+command exits with status 1. Run `make check-wasm-app-tools` after installing
+the application tools, with the same `prefix` and `DESTDIR`. The check builds
+`contrib/wasi-app-tools/hello.jl` with `--trim=safe` from the installation,
+runs it and checks its arguments, exit status, exit hook and an uncaught
+exception.
 
 `--trim` support is partial. A trimmed program must replace the parts of
 Base's start-up that trimming cannot keep, as `hello.jl` does. Base's own exit
@@ -371,7 +382,8 @@ Keep sibling-call optimization disabled with `-fno-optimize-sibling-calls`.
 
 Before compiling or linking against the prefix, Make reads the version,
 target triples and requested backend from installed headers and checks that
-the expected static archives are readable and nonempty. The check samples
+the expected static archives are readable and nonempty. It also requires
+disabled LLVM threads, zlib, zstd and ABI-breaking checks. The check samples
 the headers and trusts the archives. The prefix provider must supply all
 generated headers, including `llvm/IR/Attributes.inc`, and ensure the archive
 objects match the headers, assertion mode, C++ ABI and exception model.
@@ -390,18 +402,16 @@ seed contains a partial Base.
 `make -j4 PYTHON="$python" julia-wasm-lowered`, `julia-wasm-kernel` and
 `julia-wasm-compiler` build bootstrap stages 1 to 3, each with the linked
 producer of the stage before it. The default goal does not build them. These
-goals need `WASI_LLVM_PREFIX`. The compiler stage, whose image compiles
-Compiler's inferred code, takes about an hour at either width.
+goals need `WASI_LLVM_PREFIX`. The compiler stage compiles the inferred
+closure of the selected Compiler and bootstrap methods.
 `julia-wasm-base` builds stage 4 on the compiler stage: the producer runs
 `base/sysimg.jl` with the native build's arguments and no standard libraries.
 The image compiles the Julia frontend's entry points listed in
-`contrib/wasm-image/frontend-roots-<arch>.txt`, the Compiler's code for the
-world the image runs it in, and, with `WASI_IMAGE_HELD=1` (the default), every
-specialization the build called that no earlier stage compiled
-(`contrib/wasm-image/held.jl`): a native build compiles those because its JIT
-compiled them while it ran. `WASI_IMAGE_HELD=0` leaves them to boxed code and
-stages exactly the inputs the stage had without it. The guest needs about
-5.3 GB of linear memory at wasm64.
+`contrib/wasm-image/frontend-roots-<arch>.txt` and carries Compiler code
+valid in the worlds the image uses. With `WASI_IMAGE_HELD=1` (the default),
+the collector also adds eligible specializations retained by the build that
+lack compiled code in the latest world (`contrib/wasm-image/held.jl`).
+`WASI_IMAGE_HELD=0` omits this extra collection pass.
 
 `julia-wasm-image` builds stage 5 on the Base image in the same IR-only
 producer. It uses Python 3.11 or later to check the staged library projects
@@ -410,22 +420,22 @@ The library set defaults to `full`. Set `WASI_IMAGE_STDLIB_PROFILE=minimum`
 for a smaller image with Test, Random and LinearAlgebra. Both lists are in
 `contrib/wasm-image/`. The producer loads their packages in dependency
 order from the target's staged standard-library directory. With
-`WASI_IMAGE_HELD=1` the library stage also compiles every specialization its
-build called that the Base stage did not, inferred in the stage's own worlds,
-and, when the set includes the REPL, first types a few lines through it with
-input highlighting on (`contrib/wasm-image/repl-workload.jl`) so that the
-keystroke path is among them. The full profile includes Pkg, Tar and their
-dependencies. Its offline package workload
+`WASI_IMAGE_HELD=1` the library stage also collects eligible specializations
+retained by its build and infers them in the stage's worlds. It runs each of
+the REPL and Pkg workloads only if `WASI_IMAGE_HELD=1` and the selected
+profile includes the corresponding library. The REPL workload
+(`contrib/wasm-image/repl-workload.jl`) types a few lines with input
+highlighting on to exercise the keystroke path. The full profile includes
+Pkg, Tar and their dependencies. The offline Pkg workload
 (`contrib/wasm-image/pkg-workload.jl`) installs a packed registry, installs
 and resolves packages, and installs an artifact from a local file server.
 It uses a temporary depot and removes it before image collection.
-`WASI_IMAGE_HELD=0` skips these workloads.
 
 The manifest is `cli/wasm-<mode>/stage5/emitted/manifest.json` in the
 producer build. The goal links it into `stage5/command/julia.wasm` with
-`JULIACODEGEN=none`. Use `check-wasm-image` to boot that command, check
-library residency, run Test and Random, and audit the compiled Compiler
-and frontend code.
+`JULIACODEGEN=none`. A variant uses `stage5-variant` for both paths.
+Use `check-wasm-image` to boot that command, check library residency, run
+Test and Random, and audit the compiled Compiler and frontend code.
 
 The command without a compiler cannot interpret a body that calls `llvmcall`.
 Stages 4 and 5 therefore compile every method that does and whose signature
@@ -563,22 +573,29 @@ reuse compiled image code when available and interpret other supported bodies
 without inferring them for execution. Explicit requests for inference still
 run the inference engine.
 
-The `guest-jit-link/check-jit-link.sh`,
-`guest-jit-worlds/check-jit-worlds.sh` and `guest-jit-ffi/check-jit-ffi.sh`
-drivers under `contrib/wasi-host/test/` take the width and use
-`WASI_JULIA_INPUTS` to locate the configured build. The foreign-call fixture,
-`wasm-fixture-jit-ffi`, links its C test library as a library of the module, so
-the linked-library descriptor lists it with the runtime's libraries.
-The standalone linker controls need the LLVM configuration and both SDK
-widths to produce a wrong-width input. The image fixtures need the
-runtime-codegen configuration and an image: by default the drivers build the
-Compiler seed with `julia-wasm-seed` in the IR-only build directory named by
-`WASI_JULIA_PRODUCER` (configured as in "Optional code generation", same
-source and width) and link it, verified against each linking build's runtime
-layout. The image modes of the worlds and foreign-call drivers emit their
-small images from that seed's module and heap with the producer's emitter.
-To link another image, set `WASI_JIT_IMAGE` to a relocated image object.
-Set `WASI_JIT_OUTPUT` to the fixture output directory.
+The `guest-jit-link/check-jit-link.sh`, `guest-jit-worlds/check-jit-worlds.sh`
+and `guest-jit-ffi/check-jit-ffi.sh` drivers under `contrib/wasi-host/test/`
+take the width and use `WASI_JULIA_INPUTS` to locate the configured
+runtime-codegen build. Set `WASI_JIT_OUTPUT` to the fixture output directory.
+The linker driver always runs its standalone controls. Clang compiles the
+wrong-width control object from a C source with no sysroot headers.
+To run that driver's image checks, set `WASI_JULIA_LEAN_INPUTS` to a
+compiler-free build and `WASI_BASELINE_HEADERS` to the baseline Julia tree's
+`src` directory. Select the Compiler seed with `WASI_JULIA_PRODUCER` or supply
+a relocated object with `WASI_JIT_IMAGE`. The worlds driver also accepts those
+image settings. When using `WASI_JULIA_PRODUCER`, use the same source revision,
+target width and build mode (`JULIA_BUILD_MODE`) for the producer and the
+runtime builds. The drivers run `make julia-wasm-seed` in the producer.
+
+The worlds driver's image modes and the foreign-call driver emit small
+images using the seed module, heap, emitter and runtime layout.
+`WASI_JULIA_PRODUCER` supplies these by default. To specify them directly, set
+`WASI_JULIA_SEED_MODULE`, `WASI_JULIA_SEED_HEAP`, `WASI_JULIA_IMAGE_TOOL` and
+`WASI_RUNTIME_LAYOUT`. These four settings supply inputs for image emission.
+The worlds driver first links a separate initial fixture and requires
+`WASI_JIT_IMAGE` or `WASI_JULIA_PRODUCER` for that link, including in its
+image modes. The `wasm-fixture-jit-ffi` target links its C test
+library into the module and includes it in the linked-library descriptor.
 
 `guest-jit-repl/check-jit-repl.sh` needs an image with Base, the standard
 libraries and REPL: by default it builds `julia-wasm-image` in
@@ -700,18 +717,20 @@ reader has not read; a non-blocking write takes what fits. The page can open
 a byte stream to a guest listener. In a page that runs the host itself, call
 `connect(port, {address, ondata, ondrain, onend, onclose})` on the object
 `web.mjs` returns (`(await boot(...)).sys` with `boot`). Its `write`
-returns how many bytes the guest took; `ondrain` reports room again. When the
-host runs in a dedicated worker (`web-worker.mjs`), call
+returns the number of bytes accepted, and `ondrain` reports when room is
+available again. When the host runs in a dedicated worker (`web-worker.mjs`), call
 `new WorkerLoopback(worker).connect(port, callbacks)` from `loopback.mjs` on
-the page side, which returns a promise of the same object. The connection is
-refused with `ECONNREFUSED` when nothing listens on the port or its backlog is
-full. Name lookup handles numeric addresses, `localhost`, and empty or null
+the page side. The promise resolves to a connection with `space`, `write`,
+`end` and `close`, and it uses the same callbacks as the direct connection.
+Only the direct connection exposes `queued`, `pause()` and `resume()`.
+The connection is refused with `ECONNREFUSED` when nothing listens on the
+port or its backlog is full. Name lookup handles numeric addresses, `localhost`, and empty or null
 node names for wildcard or loopback addresses.
 
 ## Checks
 
-The following targets use the runtime build from above. They link their own
-fixture modules and can run before a full image is available.
+The following targets use the compiler-free runtime build from above. They
+link their own fixture modules and can run before a full image is available.
 
 ```sh
 make -j4 -C "$build/cli" check-wasm-sockets
@@ -719,14 +738,14 @@ make -j4 -C "$build/cli" check-wasm-gc-ceiling
 ```
 
 `make -j4 PYTHON="$python" check-wasm-seed` runs from the top level of that
-Julia build directory with `WASI_JULIA_IMAGE` set as above. Run it at each
-target width when checking a reused LLVM prefix. It loads the seed image and
-checks rejection of mismatched image members.
+LLVM-enabled IR-only build directory with `WASI_JULIA_IMAGE` set as above.
+Run it at each target width when checking a reused LLVM prefix. It loads the
+seed image and checks rejection of mismatched image members.
 
 `check-wasm-lowered`, `check-wasm-kernel`, `check-wasm-compiler`,
 `check-wasm-base` and `check-wasm-image-fixture` check the bootstrap stages and
-a small fixture image the same way. `check-wasm-base` also runs the Base image
-from the build's `bin` directory, as an installation does, and checks that it
+a small fixture image the same way. `check-wasm-base` also boots the Base image
+with `argv[0]` pointing into the build's `usr/bin` directory and checks that it
 prints `2` for `println(1+1)` and runs inference compiled. `check-wasm-stages-reproducible` builds stages 0 to 3
 twice and compares them byte for byte. See `contrib/julia-image.md`.
 
@@ -784,8 +803,10 @@ runs only.
 `contrib/wasi-host/test/run-checks.sh` builds and runs Node host and libuv
 fixtures using Bash and `timeout`. The signal group also uses `setsid`.
 It takes an output directory, an optional `--width 32|64`, and
-at most one selection. Without a selection it runs every host check;
-`--libuv-tests` runs those and libuv's own tests. `--fs`, `--spawn-fds`,
+at most one selection. Without a selection it runs the default host
+fixture set and the portable-module and split-image checks.
+`--libuv-tests` adds libuv's own tests. `--split-image` checks split images
+at both widths without a runtime build. `--fs`, `--spawn-fds`,
 `--child-output`, `--pipe-relay`, `--paths`, `--signals`,
 `--signal-exit` and `--gmp-faults` each run one group. `--gmp-faults`
 also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. `--image-ffi` links
@@ -850,8 +871,8 @@ browser_work=/path/to/browser-checks
 ```
 
 `contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
-browser fixture. It uses Bash, GNU `tar` and `pgrep`, Node for the local
-server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
+browser fixture in a worker. It uses Bash, GNU `tar` and `pgrep`, Node for the
+local server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
 `NODE` and `WORK`. The standard suite uses `INSTALL` for the installed Julia
 command and standard libraries, `FIXTURES64` for the output of the
 `build-fixtures.sh` command above, and `LOOP64` for the module that

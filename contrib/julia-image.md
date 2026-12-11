@@ -17,8 +17,12 @@ contrib/link-wasm-image.sh julia-image wasm-ld wasm32 runtime-layout.txt image/m
 The `emit` arguments are the triple, CPU, LLVM feature string, optimization level (0–3),
 debug level (0–2), input archive, new output directory and one or more output kinds
 (`object`, `bitcode`, `assembly`). Write `-` for an empty feature string. The supported cross
-triples are wasm32 and wasm64 WASI preview 1. Use the same LLVM version, optimization level, debug level and resolved target profile as the
-producer. WebAssembly emission uses
+triples are wasm32 and wasm64 WASI preview 1. Use the producer's LLVM version
+and resolved CPU and feature string. The optimization and debug levels select
+the settings for host emission. The bootstrap guest defaults to `-O1 -g1`.
+Set `WASI_IMAGE_GUEST_FLAGS` to override those defaults. Host emission uses
+`WASI_IMAGE_OPTLEVEL`, which defaults to 2, and debug level 0.
+WebAssembly emission uses
 static relocation, the small code model, standard WebAssembly exception handling, SjLj and
 tail calls.
 
@@ -91,14 +95,18 @@ XC_HOST := wasm32-wasip1
 JULIACODEGEN := LLVM
 WASI_TOOLCHAIN_BINDIR := /path/to/llvm/bin
 WASI_SYSROOT := /path/to/wasi-sysroot
-LLVM_HOST_TABLEGEN := /path/to/host/llvm-tblgen
+WASI_LLVM_PREFIX := /path/to/target-llvm
 WASI_NODE := /path/to/node24
 WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
 ```
 
 Use a distinct build directory with `XC_HOST := wasm64-wasip1` for wasm64. The SDK
-needs the target libc, C++ runtime, compiler-rt and WASI emulation archives. Use matching
-LLVM tools, including native TableGen. The seed rules use GNU Make 4.3 or later.
+needs the target libc, C++ runtime, compiler-rt and WASI emulation archives.
+Use a target LLVM prefix for the selected width. To stage LLVM from source,
+use `LLVM_HOST_TABLEGEN` and `make -C /absolute/path/to/llvm-build/deps install-llvm`
+in an LLVM-enabled WASI build configured without `WASI_LLVM_PREFIX`. Then use
+that build's `usr` directory as the prefix above. Use GNU Make 4.3 or later.
+Set `WASI_PYTHON` to Python 3.11 or later when building stage 5.
 
 Run `make -C /absolute/path/to/wasm-build julia-wasm-seed` to build the dependencies and
 `usr/bin/julia-build.wasm`, interpret `Base_compiler.jl` without pre-inference, and emit the
@@ -131,9 +139,9 @@ Five goals build stage images in turn, each with the linked producer of the prev
 
 | Goal | Directory | Program | Compiled code |
 |---|---|---|---|
-| `julia-wasm-lowered` | `stage1` | `collect.jl lowered` | a boxed entry for each method |
+| `julia-wasm-lowered` | `stage1` | `collect.jl lowered` | boxed entries for eligible methods with lowered source |
 | `julia-wasm-kernel` | `stage2` | `collect.jl kernel kernel-roots.jl` | also the inferred closure of the kernel roots |
-| `julia-wasm-compiler` | `stage3` | `collect.jl compiler 500` | also the inferred closure of every non-macro method |
+| `julia-wasm-compiler` | `stage3` | `collect.jl compiler 500` by default | also the inferred closure of eligible specializations of non-macro methods outside `Main` |
 | `julia-wasm-base` | `stage4` | `collect.jl base` running `base/sysimg.jl` | also Base and the frontend entry points in `frontend-roots-<arch>.txt` |
 | `julia-wasm-image` | `stage5` | `stdlib.jl` with `stdlib-full.txt` or `stdlib-minimum.txt` | also the selected standard libraries, each resident |
 
@@ -142,8 +150,9 @@ previous stage's heap with `-J`, runs the program and installs a collector that 
 calls when it writes the image. A boxed entry is compiled from a method's lowered source for its
 unspecialized method instance at the generic calling convention. Inferred entries come from
 `Compiler.typeinf_ext_toplevel`, called with every specialization that the image holds of the
-selected methods. Stages 2 and 3 keep the inferred source of the code they compile. Every stage
-image keeps the seed's collector and Compiler world, so each stage runs the same steps.
+selected methods that are visible and eligible for compilation. Stages 2 and 3 keep the
+inferred source of the code they compile. The collector restores the saved image callback and
+Compiler world after collection.
 `kernel-roots.jl` names its methods by module, function, file and line. When an edit moves a
 method that shares its name and file with others, the stage fails and lists the candidates'
 lines.
@@ -157,9 +166,13 @@ published only after verification. A stage rebuilds when its input module or hea
 sources, guest command, emitter or link configuration changes. Edits to the rules alone do
 not rebuild it.
 `check-wasm-lowered`, `check-wasm-kernel` and `check-wasm-compiler` boot each stage in a
-compiler-free command, run a full collection and check a boxed and a selected inferred
-signature. The last also infers 32 kernel roots under a new cache owner without interpreting
-any Compiler method. Each check also rejects invalid member sets of the stage's manifest.
+compiler-free command and run a full garbage collection. All three checks verify a boxed
+entry for `Compiler.widenconst(::Compiler.Const)`. The lowered check asserts that
+`length(::Vector{Any})` has no inferred compiled entry. The kernel and compiler checks
+assert that this signature has one. The compiler check runs inference on specializations
+of the first 32 kernel roots in two passes with fresh cache owners. It asserts that the
+count of interpreter entries for Compiler is unchanged. Each check also rejects invalid
+member sets of the stage's manifest.
 `check-wasm-image-fixture` builds a small image from the seed with the collector's functions
 and checks inferred and boxed calls, a method defined after reload, an exception, a string held
 only by compiled code, and an `Int128` field. It then runs failed guest, emission and verification
@@ -167,8 +180,12 @@ steps on a copy of that stage and checks that each leaves the published generati
 `check-wasm-stages-reproducible` builds stages 0 to 3 twice in a fresh directory and compares each
 stage's heap, archive, manifest, member list and linked module byte for byte. When a comparison
 fails it keeps both builds and prints their paths.
-With `JULIACODEGEN=LLVM` these goals need `WASI_LLVM_PREFIX`. They stop before building
-anything when it is empty.
+Run the bootstrap stages in the IR-only `JULIACODEGEN=LLVM` configuration.
+The stage 1 through 5 build and check goals, `julia-wasm-image-manifest`,
+`julia-wasm-image-fixture`, `check-wasm-image-fixture` and
+`check-wasm-stages-reproducible` stop at Makefile evaluation when
+`WASI_LLVM_PREFIX` is empty. The seed can use a source build of target LLVM
+with `WASI_LLVM_PREFIX` unset.
 
 The seed and stages 1 to 3 are bootstrap images with a partial Base. Stage 5 is the full
 image. `julia-wasm-image` also links it into `stage5/command/julia.wasm` with
