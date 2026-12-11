@@ -1822,7 +1822,7 @@ endif
 # Goals that only download or repackage sources never run the fortran compiler and are exempt.
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
-# WASI needs no Fortran compiler: its OpenBLAS uses LAPACK's C translation, and it builds no SuiteSparse.
+# WASI needs no Fortran compiler: its OpenBLAS uses LAPACK's C translation, and SuiteSparse uses no Fortran.
 ifneq ($(OS),WASI)
 ifeq ($(FC_VERSION),)
 ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
