@@ -193,8 +193,7 @@ $(error The image built here needs datarootdir and sysconfdir at ../share and ..
 	bindir. Set prefix (and DESTDIR) only, or install an image from WASI_IMAGE_MANIFEST)
 endif
 endif
-# The managed producer of the mode builds the image (cli/wasm-image-inputs.mk). The command's
-# Base sources and standard libraries are staged with it, as installation copies them.
+# Installation copies the command's staged Base sources and standard libraries.
 julia-debug julia-release: julia-%: julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
 	+@$(MAKE) $(QUIET_MAKE) wasm-image-command JULIA_BUILD_MODE=$*
 else
@@ -413,12 +412,11 @@ endif
 # producer module of the stage before the standard libraries (the code generating runtime with that
 # stage's heap and code), the host emitter with its libraries, the runtime and its libraries, the
 # target C runtime, C headers, the foreign-call tables and the link recipe (contrib/wasi-app-tools).
-# It is separate from install for its size. Only the image stages of a compiler-free wasm64 build
-# make the producer it installs.
+# It is separate from install for its size. It uses stage 4 of a compiler-free wasm64 build.
 .PHONY: install-wasm-app-tools check-wasm-app-tools
 wasi_app_tools_features := $(if $(WASI_IMAGE_FEATURES),$(WASI_IMAGE_FEATURES),+exception-handling$(COMMA)+tail-call)
 ifneq ($(filter install-wasm-app-tools,$(MAKECMDGOALS)),)
-ifneq ($(wasi_image_stages),1)
+ifneq ($(wasi_image_stages)_$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)_$(XC_HOST),1_none_0_wasm64-wasip1)
 $(error install-wasm-app-tools installs the producer of the image stages, which only a compiler-free \
 	wasm64-wasip1 build without WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS makes)
 endif

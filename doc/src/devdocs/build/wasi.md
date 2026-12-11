@@ -459,12 +459,42 @@ to `cli/wasm-<mode>/runtime-layout.txt`. The producer's fingerprint is at
 the same relative path inside its build directory.
 
 To build the experimental runtime compiler and linker into the command
-module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
-and either the TableGen setting for a source build or a compatible
-`WASI_LLVM_PREFIX` with the WebAssembly backend.
-`make -j4 PYTHON="$python" julia-wasm` links `usr/bin/julia.wasm`, still
-requiring a target image, and exports a growable function table. The Node and
-browser hosts supply the service that installs generated code.
+module, configure a separate build directory with `WASM_RUNTIME_CODEGEN := 1`
+and a compatible `WASI_LLVM_PREFIX` with the WebAssembly backend. At wasm64,
+`make` and `make install` use a local producer by default, just as in the
+compiler-free build. This lets either command build independently. The
+runtime compiler exports a growable function table, and the Node and browser
+hosts supply the service that installs generated code.
+
+To build both commands with one image, first run `make` in the compiler-free
+build as above. In the runtime-codegen build, use the same source revision,
+target and build mode and point `WASI_IMAGE_PRODUCER` at that build's completed
+producer. Use `$build` for the compiler-free release build, `$jit_build` for
+the configured runtime-codegen build and `$jit_prefix` for its installation.
+
+```sh
+printf 'WASI_IMAGE_PRODUCER := %s\n' "$build/wasm-bootstrap/wasm64/release/producer" >> "$jit_build/Make.user"
+make -j4 -C "$jit_build" PYTHON="$python"
+make -j4 -C "$jit_build" PYTHON="$python" install prefix="$jit_prefix"
+```
+
+The shared producer supplies `cli/wasm-<mode>/stage5/emitted/manifest.json`,
+all its object members and `cli/wasm-<mode>/stage5/link.sources`. Keep those
+files and the sources named in `link.sources` available when linking. The
+consumer reads the producer's output and verifies the manifest against its
+own runtime layout. Run stage-building goals in the owning build directory
+and finish any producer rebuild before linking a consumer. The consumer
+uses the native emitter in the producer's sibling `host/usr/bin` unless
+`WASI_JULIA_IMAGE` names a different one. Set it in the consumer if the first
+build used an external emitter. Use `WASI_IMAGE_PRODUCER`,
+`WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS` one at a time.
+
+The same variable can select a completed producer for either command at
+wasm32. Build that image explicitly with the stage goals first.
+
+Each installation uses `bin/julia` and `bin/julia.wasm`.
+To stage both in one prefix, give one launcher and its module matching basenames such as `julia-jit` and `julia-jit.wasm`.
+The launchers can share `share` and `etc` when both builds use the same sources and install layout.
 
 In such a command, `--compile` selects when the compiler is asked for code.
 `--compile=no` never asks, whatever a module sets. `--compile=min` asks only
