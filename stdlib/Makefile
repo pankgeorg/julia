@@ -56,11 +56,11 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
 
 ifeq ($(OS),WASI)
 STDLIBS_EXT := $(filter-out SuiteSparse SparseArrays,$(STDLIBS_EXT))
-wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch
+wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch linearalgebra-syr-length.patch
 wasi_stdlib_patch_Pkg := pkg-wasi.patch
 endif
 
-$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(and $(filter WASI,$(OS)),$(wasi_stdlib_patch_$(module))),$(SRCDIR)/patches/$(wasi_stdlib_patch_$(module))))))
+$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(and $(filter WASI,$(OS)),$(wasi_stdlib_patch_$(module))),$(addprefix $(SRCDIR)/patches/,$(wasi_stdlib_patch_$(module)))))))
 
 ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
 $(error ERROR duplicated STDLIBS in list)
