@@ -24,6 +24,17 @@ function stats()
         disabled = unsafe_load(Ptr{Int32}(p + 8 * DISABLED)))
 end
 
+# The interpreter entry on which the policy asks for a method's code under --compile=yes
+# (jl_wasm_tier_config_t's first field), or `nothing` without the compiler.
+function threshold()
+    p = try
+        cglobal(:jl_wasm_tier_config, UInt32)
+    catch
+        return nothing
+    end
+    return max(Int(unsafe_load(p)), 1)
+end
+
 # The entry of the interpreter: a CodeInstance whose `invoke` is this runs interpreted.
 interpreter() = unsafe_load(cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}))
 

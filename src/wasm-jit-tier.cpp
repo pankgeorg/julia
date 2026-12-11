@@ -27,7 +27,7 @@ using namespace jl_wasm_jit;
 
 extern "C" {
 JL_DLLEXPORT jl_wasm_tier_config_t jl_wasm_tier_config = {
-    30,         // threshold
+    3,          // threshold
     1,          // eager_loops
     2000,       // max_statements
     10000,      // budget_initial_ms
