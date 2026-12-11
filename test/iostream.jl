@@ -203,3 +203,14 @@ end
         @test_throws ArgumentError write(file, "x")
     end
 end
+
+@testset "reinit_stdio after stdout is redirected to devnull" begin
+    code = """
+        redirect_stdout(devnull)
+        Base.reinit_stdio()
+        print(stderr, typeof(stdout isa IOContext ? stdout.io : stdout))
+        """
+    err = IOBuffer()
+    run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    @test String(take!(err)) == "IOStream"
+end

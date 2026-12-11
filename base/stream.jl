@@ -285,6 +285,9 @@ rawhandle(stream::Union{LibuvStream, LibuvServer}) = stream.handle
 unsafe_convert(::Type{Ptr{Cvoid}}, s::Union{LibuvStream, LibuvServer}) = s.handle
 
 function init_stdio(handle::Ptr{Cvoid})
+    # A C stdio stream that is its file descriptor number writes to that descriptor directly
+    # (see `_redirect_io_cglobal`), and the descriptor refers to what was redirected to it.
+    UInt(handle) <= 2 && return fdio(Int(UInt(handle)))
     iolock_begin()
     t = ccall(:jl_uv_handle_type, Int32, (Ptr{Cvoid},), handle)
     local io
