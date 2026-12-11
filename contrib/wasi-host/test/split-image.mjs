@@ -6,7 +6,12 @@ import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boot } from '../web-run.mjs';
+import { IMAGE_PREFIX_SIZE } from '../image-data.mjs';
+import { nodeImageData } from '../image-data-node.mjs';
+import { MemFS } from '../memfs.mjs';
+import { instantiate } from '../run.mjs';
+import { webSystem } from '../web.mjs';
+import { boot, loadImage, start } from '../web-run.mjs';
 
 const splitter = fileURLToPath(new URL('../../wasm-split-data.py', import.meta.url));
 const runner = fileURLToPath(new URL('../run.mjs', import.meta.url));
@@ -28,22 +33,32 @@ const bad = (result, message) => {
 };
 
 const requested = [];
+let monolithManifest;
 const fetchOriginal = globalThis.fetch;
-globalThis.fetch = async (url) => {
+globalThis.fetch = async (url, options) => {
   const name = decodeURIComponent(new URL(url).pathname).slice(1);
   requested.push(name);
+  if (name === 'original.wasm.data.json' && monolithManifest) return monolithManifest(options.signal);
   if (!name || name.includes('/')) return new Response(null, { status: 404 });
   let bytes;
   try { bytes = readFileSync(join(here, name)); } catch { return new Response(null, { status: 404 }); }
-  return new Response(bytes, { headers: {
-    'Content-Type': name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
+  const wasm = name.endsWith('.wasm');
+  let at = 0;
+  const body = wasm ? new ReadableStream({
+    pull(out) {
+      if (at === bytes.length) out.close();
+      else out.enqueue(bytes.subarray(at, ++at));
+    },
+  }) : bytes;
+  return new Response(body, { headers: {
+    'Content-Type': wasm ? 'application/wasm' : 'application/octet-stream',
   } });
 };
 
 try {
-  const webBoot = (name, verifyImage = false) => boot({
-    module: `http://127.0.0.1/${name}`, args: [name], verifyImage,
-  }, () => {});
+  const url = (name) => `http://127.0.0.1/${name}`;
+  const webBoot = (name, config) => boot({ module: url(name), args: [name], ...config }, () => {});
+  const webStart = (image) => start({ ...image, sys: webSystem({ fs: new MemFS() }), args: [], env: {} });
   for (const wide of [false, true]) {
     const constant = wide ? 0x42 : 0x41;
     const memory = section(5, [1, wide ? 4 : 0, 1]);
@@ -62,24 +77,44 @@ try {
     writeFileSync(source, make());
     good(run(source));
     assert.equal(await (await webBoot('original.wasm')).run.done, 0);
+    for (const response of [
+      () => new Response('<html>fallback</html>', { headers: { 'Content-Type': 'text/html' } }),
+      () => { throw new Error('manifest request rejected'); },
+      () => new Response(null, { status: 403 }),
+      (signal) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+    ]) {
+      monolithManifest = response;
+      assert.equal(await (await webBoot('original.wasm')).run.done, 0);
+    }
+    monolithManifest = null;
     const options = ['--chunk-size', '2', '--separate-debug'];
     good(split(source, output, ...options));
     const text = readFileSync(manifestFile, 'utf8');
     const manifest = JSON.parse(text);
     assert.deepEqual(manifest.chunks.map(({ size }) => size), [2, 2, 2]);
     assert.deepEqual(readFileSync(output + '.debug.wasm'), Buffer.from([...header, ...debug, ...names]));
-    const module = new WebAssembly.Module(readFileSync(output));
+    const markedBytes = readFileSync(output);
+    const module = new WebAssembly.Module(markedBytes);
     assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0);
     good(split(source, output, ...options));
     assert.equal(readFileSync(manifestFile, 'utf8'), text);
     good(run(output));
-    good(run(output, '--verify-image'));
+    good(run(output, '--no-verify-image'));
     requested.length = 0;
     const web = await webBoot('code.wasm');
     assert.equal(await web.run.done, 0);
     assert.ok('placed 3 image data chunks' in web.times);
     for (const { name } of manifest.chunks) assert.ok(requested.includes(name));
-    assert.equal(await (await webBoot('code.wasm', true)).run.done, 0);
+    assert.equal(await (await webBoot('code.wasm', { verifyImage: false })).run.done, 0);
+
+    await assert.rejects(webStart({ module, is64: wide }), /compiled split image must come from loadImage/);
+    const reusable = await loadImage(url('code.wasm'));
+    const first = await webStart(reusable);
+    assert.equal(await first.done, 0);
+    new Uint8Array(first.instance.exports.memory.buffer)[16] = 0;
+    const second = await webStart(reusable);
+    assert.equal(await second.done, 0);
+    assert.equal(new Uint8Array(second.instance.exports.memory.buffer)[16], 1);
 
     const chunk = join(here, manifest.chunks.at(-1).name);
     const bytes = readFileSync(chunk);
@@ -89,20 +124,56 @@ try {
     writeFileSync(chunk, bytes.subarray(1));
     bad(run(output), /expected 2 bytes, got 1/);
     await assert.rejects(webBoot('code.wasm'), /expected 2 bytes, got 1/);
+    await assert.rejects(webBoot('code.wasm', { verifyImage: false }), /expected 2 bytes, got 1/);
     writeFileSync(chunk, Buffer.from([255, 255]));
-    bad(run(output, '--verify-image'), /SHA-256 mismatch/);
-    await assert.rejects(webBoot('code.wasm', true), /SHA-256 mismatch/);
+    bad(run(output), /SHA-256 mismatch/);
+    await assert.rejects(webBoot('code.wasm'), /[.]bin: SHA-256 mismatch/);
+    writeFileSync(chunk, bytes);
     renameSync(manifestFile, manifestFile + '.saved');
     bad(run(output), /split image requires/);
     await assert.rejects(webBoot('code.wasm'), /split image requires/);
     renameSync(manifestFile + '.saved', manifestFile);
-    writeFileSync(manifestFile, JSON.stringify({ ...manifest, id: '0'.repeat(64) }));
-    bad(run(output), /manifest does not match the code module/);
-    await assert.rejects(webBoot('code.wasm'), /manifest does not match the code module/);
+    const wrongIdentity = /manifest does not match the code module/;
+    for (const changed of [
+      { ...manifest, extents: manifest.extents.map((e, i) => i ? e : { ...e, offset: e.offset + 16 }) },
+      { ...manifest, chunks: manifest.chunks.toReversed() },
+    ]) {
+      writeFileSync(manifestFile, JSON.stringify(changed));
+      const imageData = nodeImageData(output, false);
+      imageData.initialize = () => assert.fail('an invalid manifest reached data placement');
+      assert.throws(() => instantiate(markedBytes, { imageData, args: [], env: {} }), wrongIdentity);
+      requested.length = 0;
+      await assert.rejects(webBoot('code.wasm', { verifyImage: false }), wrongIdentity);
+      assert.ok(!requested.some((name) => name.endsWith('.bin')));
+    }
+    writeFileSync(manifestFile, JSON.stringify({ ...manifest, code: { ...manifest.code, sha256: '0'.repeat(64) } }));
+    bad(run(output), /SHA-256 mismatch/);
+    await assert.rejects(webBoot('code.wasm'), /code[.]wasm: SHA-256 mismatch/);
+    good(run(output, '--no-verify-image'));
+    assert.equal(await (await webBoot('code.wasm', { verifyImage: false })).run.done, 0);
+    writeFileSync(manifestFile, text);
+    for (const [invalid, error] of [
+      [make().subarray(header.length), /split image contains a Wasm data section/],
+      [Uint8Array.from([...types, ...funcs, ...memory, ...exports, ...section(8, [0]), ...code]),
+        /split image contains a Wasm start section/],
+    ]) {
+      const prefix = markedBytes.subarray(0, IMAGE_PREFIX_SIZE + 32);
+      writeFileSync(output, Buffer.concat([prefix, invalid]));
+      bad(run(output), error);
+      await assert.rejects(webBoot('code.wasm'), error);
+      await assert.rejects(webBoot('code.wasm', { verifyImage: false }), error);
+    }
+    const prefixEnd = IMAGE_PREFIX_SIZE + 32;
+    writeFileSync(output, Buffer.concat([
+      markedBytes.subarray(0, header.length), markedBytes.subarray(prefixEnd),
+      markedBytes.subarray(header.length, prefixEnd),
+    ]));
+    bad(run(output), /marker must be the first Wasm section/);
+    await assert.rejects(webBoot('code.wasm'), /marker must be the first Wasm section/);
     good(split(source, output));
     assert.equal(JSON.parse(readFileSync(manifestFile)).chunks.length, 1);
     assert.equal(readdirSync(here).filter((name) => name.endsWith('.bin')).length, 1);
-    good(run(output, '--verify-image'));
+    good(run(output));
     assert.equal(await (await webBoot('code.wasm')).run.done, 0);
 
     for (const [changes, error] of [

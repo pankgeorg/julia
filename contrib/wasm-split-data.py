@@ -224,6 +224,13 @@ def encoded(value):
     return (json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
 
 
+def manifest_identity(manifest):
+    fields = [manifest['version'], manifest['initial_pages'],
+              [[c['name'], c['size'], c['sha256']] for c in manifest['chunks']],
+              [[e['offset'], e['length']] for e in manifest['extents']]]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).digest()
+
+
 def split(source, output, size, separate_debug):
     if any(ord(c) < 32 or c in ':\\' for c in output.name):
         raise ValueError('output name contains an unsupported character')
@@ -232,19 +239,17 @@ def split(source, output, size, separate_debug):
         with tempfile.TemporaryDirectory(dir=output.parent) as temp:
             directory = Path(temp)
             chunks = write_chunks(data, extents, size, directory, output.name)
-            manifest = dict(version=1, initial_pages=pages, chunks=chunks,
+            manifest = dict(version=2, initial_pages=pages, chunks=chunks,
                             extents=[dict(offset=offset, length=length) for offset, length, _ in extents])
-            manifest['id'] = hashlib.sha256(encoded(manifest)).hexdigest()
-            marker = uleb(len(MARKER)) + MARKER + bytes.fromhex(manifest['id'])
+            identity = manifest_identity(manifest)
+            marker = uleb(len(MARKER)) + MARKER + identity
             digest = hashlib.sha256()
             with (directory / output.name).open('wb') as target:
-                target.write(HEADER)
-                digest.update(HEADER)
+                prefix = HEADER + b'\0' + uleb(len(marker)) + marker
+                target.write(prefix)
+                digest.update(prefix)
                 for start, end in code:
                     write_range(target, data, start, end, digest)
-                section = b'\0' + uleb(len(marker)) + marker
-                target.write(section)
-                digest.update(section)
                 manifest['code'] = dict(size=target.tell(), sha256=digest.hexdigest())
             debug_name = output.name + '.debug.wasm'
             if separate_debug:

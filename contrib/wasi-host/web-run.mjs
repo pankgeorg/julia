@@ -31,8 +31,8 @@
 import { ExitStatus } from './kernel.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64, link, deliverInterrupts } from './instance.mjs';
-import { checkImageModule } from './image-data.mjs';
-import { compileImage, fetchImageManifest, webImageData } from './image-data-web.mjs';
+import { imageMarker } from './image-data.mjs';
+import { compileImage, fetchImageManifest } from './image-data-web.mjs';
 import { MemFS, addTar } from './memfs.mjs';
 import { webSystem } from './web.mjs';
 import { measureEngineStack } from './engine-stack.mjs';
@@ -101,18 +101,26 @@ export function compileModule(url) {
   return WebAssembly.compileStreaming(fetch(url));
 }
 
-// Fetch the code and manifest together. A bounded set of data requests can
-// run while the code compiles. The caller owns the cancellation signal.
-export async function loadImage(url, { verify = false, signal } = {}) {
+const splitImages = new WeakMap();
+
+export async function loadImage(url, { verify = true, signal } = {}) {
   const moduleURL = new URL(url, globalThis.location?.href);
-  const response = fetch(moduleURL, { signal });
-  const is64 = urlIs64(moduleURL, signal);
-  response.catch(() => {});
-  is64.catch(() => {});
-  const manifest = await fetchImageManifest(moduleURL, signal);
-  const imageData = manifest ? webImageData(manifest, moduleURL, verify, signal) : null;
-  const [module, wide] = await Promise.all([compileImage(response, moduleURL, manifest, verify), is64]);
-  return { module, is64: wide, imageData };
+  const abort = new AbortController();
+  const loading = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
+  const manifest = fetchImageManifest(moduleURL, loading);
+  manifest.catch(() => {});
+  let imageData;
+  try {
+    const [image, is64] = await Promise.all([
+      compileImage(fetch(moduleURL, { signal: loading }), moduleURL, manifest, verify, loading),
+      urlIs64(moduleURL, loading),
+    ]);
+    ({ imageData } = image);
+    if (imageData) splitImages.set(image.module, imageData);
+    return { module: image.module, is64 };
+  } finally {
+    if (!imageData) abort.abort();
+  }
 }
 
 // Instantiates `module` (a WebAssembly.Module whose memory is 64-bit if
@@ -123,7 +131,7 @@ export async function loadImage(url, { verify = false, signal } = {}) {
 // stop(code), engineStack (engineStackHint's result)}; `done` resolves to the
 // exit status once the module has ended and its output was handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
-  moduleName = null, processes = true, engineStack = null, imageData = null }) {
+  moduleName = null, processes = true, engineStack = null }) {
   let finished = false;
   let done;
   const result = new Promise((resolve) => { done = resolve; });
@@ -147,9 +155,12 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   };
   const julia = juliaHost({ fail: failed });
   let instance;
+  let imageData;
   try {
     linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, hostExtra: julia.imports });
-    checkImageModule(module, imageData?.manifest);
+    const image = splitImages.get(module);
+    if (!image && imageMarker(module) !== null) throw new Error('compiled split image must come from loadImage()');
+    imageData = image?.forInstance();
     engineStack = await engineStackHint(module, engineStack);
     instance = await WebAssembly.instantiate(module, linked.imports);
     await imageData?.initialize(instance);
@@ -161,6 +172,8 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
     julia.dispose();
     linked?.dispose();
     throw e;
+  } finally {
+    imageData?.cancel();
   }
   const { kernel, host } = linked;
   kernel.onTerminate = (signum) => finish(128 + signum);
@@ -175,7 +188,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // calls it. `config`: {module (URL), args, env, bundles: [{url, at}] (tar
 // archives added to the MemFS below `at`), dirs (directories to create),
 // files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
-// pid, engineStack (bytes; measured if absent), verifyImage (SHA-256 checks)}. `out(fd, u8)` receives
+// pid, engineStack (bytes; measured if absent), verifyImage (default true)}. `out(fd, u8)` receives
 // output (u8 is only valid during the call). Returns {run, sys, fs, times,
 // bundleBytes, engineStack} once the module has started; times are
 // milliseconds from the call (`instantiated`: when _start was called).
@@ -212,7 +225,8 @@ export async function boot(config, out) {
     const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},
       engineStack: config.engineStack ?? null });
     times.instantiated = Math.round(run.instantiated - t0);
-    if (image.imageData) times[`placed ${image.imageData.manifest.chunks.length} image data chunks`] = times.instantiated;
+    const split = splitImages.get(image.module);
+    if (split) times[`placed ${split.count} image data chunks`] = times.instantiated;
     mark('first suspension');
     return { run, sys, fs, times, bundleBytes, engineStack: run.engineStack };
   } finally {

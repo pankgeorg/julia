@@ -2,6 +2,13 @@
 
 export const IMAGE_MANIFEST_SUFFIX = '.data.json';
 const MARKER = 'julia.image_data';
+const markerName = new TextEncoder().encode(MARKER);
+// The splitter writes this small custom section first so the web loader
+// can select its verification path without buffering ordinary modules.
+const markerPrefix = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0,
+  0, 1 + markerName.length + 32, markerName.length, ...markerName);
+export const IMAGE_PREFIX_SIZE = markerPrefix.length;
+export const hasImagePrefix = (bytes) => markerPrefix.every((byte, i) => byte === bytes[i]);
 const PAGE = 65536;
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const unsigned = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -12,11 +19,11 @@ export function imageManifest(text, name) {
   const fail = (why) => { throw new Error(`image manifest ${name}: ${why}`); };
   let manifest;
   try { manifest = JSON.parse(text); } catch { fail('invalid JSON'); }
-  if (manifest?.version !== 1) fail('unsupported format version');
-  const { id, initial_pages, code, chunks, extents } = manifest;
+  if (manifest?.version !== 2) fail('unsupported format version');
+  const { initial_pages, code, chunks, extents } = manifest;
   const bytes = initial_pages * PAGE;
   if (!unsigned(initial_pages) || !unsigned(bytes) ||
-      !hash(id) || !positive(code?.size) || !hash(code.sha256) ||
+      !positive(code?.size) || !hash(code.sha256) ||
       !Array.isArray(chunks) || !Array.isArray(extents)) fail('invalid image layout');
   let length = 0;
   for (const extent of extents) {
@@ -39,12 +46,53 @@ export function imageManifest(text, name) {
   return manifest;
 }
 
-export function checkImageModule(module, manifest) {
+export function manifestIdentityBytes({ version, initial_pages, chunks, extents }) {
+  return new TextEncoder().encode(JSON.stringify([version, initial_pages,
+    chunks.map(({ name, size, sha256 }) => [name, size, sha256]),
+    extents.map(({ offset, length }) => [offset, length])]));
+}
+
+export function imageMarker(module) {
   const markers = WebAssembly.Module.customSections(module, MARKER);
-  if (!manifest && markers.length === 0) return;
-  if (!manifest) throw new Error(`split image requires its ${IMAGE_MANIFEST_SUFFIX} manifest`);
-  if (markers.length !== 1 || markers[0].byteLength !== 32 || hex(new Uint8Array(markers[0])) !== manifest.id)
-    throw new Error('image manifest does not match the code module');
+  if (!markers.length) return null;
+  if (markers.length !== 1 || markers[0].byteLength !== 32)
+    throw new Error('invalid split image marker');
+  return hex(new Uint8Array(markers[0]));
+}
+
+export function checkImageIdentity(marker, identity) {
+  if (marker !== identity) throw new Error('image manifest does not match the code module');
+}
+
+export class SplitImageSections {
+  #remaining = 8;
+  #kind = null;
+  #size = 0;
+  #shift = 0;
+
+  scan(bytes) {
+    for (let at = 0; at < bytes.length;) {
+      if (this.#remaining) {
+        const skip = Math.min(this.#remaining, bytes.length - at);
+        this.#remaining -= skip;
+        at += skip;
+      } else if (this.#kind === null) {
+        this.#kind = bytes[at++];
+        const section = { 8: 'start', 11: 'data', 12: 'data-count' }[this.#kind];
+        if (section) throw new Error(`split image contains a Wasm ${section} section`);
+      } else {
+        const byte = bytes[at++];
+        if (this.#shift === 28 && byte > 15) throw new Error('invalid Wasm section length');
+        this.#size += (byte & 127) * 2 ** this.#shift;
+        this.#shift += 7;
+        if (byte < 128) {
+          this.#remaining = this.#size;
+          this.#kind = null;
+          this.#size = this.#shift = 0;
+        }
+      }
+    }
+  }
 }
 
 // Chunks partition the concatenation of the original segments, in Wasm

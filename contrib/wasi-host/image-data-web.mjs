@@ -1,6 +1,8 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-import { IMAGE_MANIFEST_SUFFIX, imageManifest, imageChunks, checkImageSize, checkImageHash, hex } from './image-data.mjs';
+import { IMAGE_MANIFEST_SUFFIX, IMAGE_PREFIX_SIZE, SplitImageSections, hasImagePrefix, imageManifest,
+  manifestIdentityBytes, checkImageIdentity, imageMarker, imageChunks, checkImageSize, checkImageHash,
+  hex } from './image-data.mjs';
 
 const PREFETCH = 4;
 const sha256 = async (bytes) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
@@ -20,52 +22,94 @@ export async function fetchImageManifest(url, signal) {
   return imageManifest(await response.text(), path);
 }
 
-export async function compileImage(response, url, manifest, verify) {
-  if (!manifest) return WebAssembly.compileStreaming(response);
-  const r = await checkedResponse(response, url);
-  const { size, sha256: expected } = manifest.code;
-  if (verify) {
-    const bytes = await r.arrayBuffer();
-    checkImageSize(url, bytes.byteLength, size);
-    checkImageHash(url, await sha256(bytes), expected);
-    return WebAssembly.compile(bytes);
+async function readMarker(response) {
+  const reader = response.clone().body.getReader();
+  const prefix = new Uint8Array(IMAGE_PREFIX_SIZE + 32);
+  let at = 0;
+  try {
+    while (at < prefix.length) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const n = Math.min(value.length, prefix.length - at);
+      prefix.set(value.subarray(0, n), at);
+      at += n;
+    }
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  let received = 0;
-  const body = r.body.pipeThrough(new TransformStream({
-    transform(bytes, out) {
-      received += bytes.length;
-      if (received > size) checkImageSize(url, received, size);
-      out.enqueue(bytes);
-    },
-    flush() { checkImageSize(url, received, size); },
-  }));
-  return WebAssembly.compileStreaming(new Response(body, {
-    headers: { 'Content-Type': r.headers.get('Content-Type') ?? '' },
-  }));
+  return at === prefix.length && hasImagePrefix(prefix) ? hex(prefix.subarray(IMAGE_PREFIX_SIZE)) : null;
 }
 
-export function webImageData(manifest, moduleURL, verify, signal) {
+export async function compileImage(request, url, manifestRequest, verify, signal) {
+  const response = await checkedResponse(request, url);
+  const marker = await readMarker(response);
+  if (marker === null) {
+    const module = await WebAssembly.compileStreaming(response);
+    if (imageMarker(module) !== null) throw new Error('split image marker must be the first Wasm section');
+    return { module };
+  }
+  let preloaded;
+  const manifestReady = manifestRequest.then(async (manifest) => {
+    if (!manifest) throw new Error(`split image requires its ${IMAGE_MANIFEST_SUFFIX} manifest`);
+    checkImageIdentity(marker, await sha256(manifestIdentityBytes(manifest)));
+    if (!signal.aborted) preloaded = webImageData(manifest, url, verify, signal);
+    return manifest;
+  });
+  const sections = new SplitImageSections();
+  let received = 0;
+  const code = new Response(response.body.pipeThrough(new TransformStream({
+    transform(bytes, out) {
+      sections.scan(bytes);
+      received += bytes.length;
+      out.enqueue(bytes);
+    },
+  })), { headers: response.headers });
+  const hash = verify ? code.clone().arrayBuffer().then(sha256) : null;
+  const [module, manifest, digest] = await Promise.all([WebAssembly.compileStreaming(code), manifestReady, hash]);
+  checkImageIdentity(imageMarker(module), marker);
+  checkImageSize(url, received, manifest.code.size);
+  if (verify) checkImageHash(url, digest, manifest.code.sha256);
+  return { module, imageData: {
+    count: manifest.chunks.length,
+    forInstance() {
+      const data = preloaded ?? webImageData(manifest, url, verify);
+      preloaded = null;
+      return data;
+    },
+  } };
+}
+
+function webImageData(manifest, moduleURL, verify, signal) {
+  const abort = new AbortController();
+  signal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
   const pending = [];
   let next = 0;
   const prefetch = () => {
     while (pending.length < PREFETCH && next < manifest.chunks.length) {
       const { name } = manifest.chunks[next++];
       const url = new URL(encodeURIComponent(name), moduleURL);
-      const response = checkedResponse(fetch(url, { signal }), url);
+      const request = fetch(url, { signal }).catch((error) => {
+        throw new Error(`${name}: could not fetch image data (${error.message})`, { cause: error });
+      });
+      const response = checkedResponse(request, url);
       response.catch(() => {});
       pending.push(response);
     }
   };
   prefetch();
   return {
-    manifest,
+    cancel: () => abort.abort(),
     async initialize(instance) {
       for (const { chunk, views } of imageChunks(manifest, instance)) {
         const response = await pending.shift();
+        // A chunk can cross an extent boundary, including overlapping stores.
+        const digestBytes = verify && views.length !== 1 ? new Uint8Array(chunk.size) : null;
         let received = 0, index = 0, used = 0;
         const place = (bytes) => {
-          received += bytes.length;
-          if (received > chunk.size) checkImageSize(chunk.name, received, chunk.size);
+          const end = received + bytes.length;
+          if (end > chunk.size) checkImageSize(chunk.name, end, chunk.size);
+          digestBytes?.set(bytes, received);
+          received = end;
           for (let at = 0; at < bytes.length;) {
             const view = views[index];
             const count = Math.min(view.length - used, bytes.length - at);
@@ -78,19 +122,13 @@ export function webImageData(manifest, moduleURL, verify, signal) {
             }
           }
         };
-        if (verify) {
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          checkImageSize(chunk.name, bytes.length, chunk.size);
-          checkImageHash(chunk.name, await sha256(bytes), chunk.sha256);
-          place(bytes);
-        } else {
-          try {
-            for await (const bytes of response.body) place(bytes);
-          } catch (error) {
-            throw new Error(`${chunk.name}: could not stream image data (${error.message})`, { cause: error });
-          }
-          checkImageSize(chunk.name, received, chunk.size);
+        try {
+          for await (const bytes of response.body) place(bytes);
+        } catch (error) {
+          throw new Error(`${chunk.name}: could not stream image data (${error.message})`, { cause: error });
         }
+        checkImageSize(chunk.name, received, chunk.size);
+        if (verify) checkImageHash(chunk.name, await sha256(digestBytes ?? views[0]), chunk.sha256);
         prefetch();
       }
     },

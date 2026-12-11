@@ -251,7 +251,8 @@ and one data file. Set it to a positive byte count, such as
 `WASI_IMAGE_DATA_SPLIT=24000000`, to limit the size of each data file.
 The launcher still points to `bin/julia.wasm`. Keep that file, its
 `julia.wasm.data.json` manifest and the chunk files together. The Node and
-browser hosts detect the manifest and load all data before Julia starts.
+browser hosts recognize the split marker in the module and load all data
+before Julia starts.
 
 To package an existing linked command, run:
 
@@ -265,13 +266,23 @@ The splitter supports constant-offset active segments in one defined memory
 exported as `memory`. It rejects modules with a Wasm start section or a
 data-count section.
 
-Both hosts check the layout and file sizes. Use `--verify-image` on the Node
-host (or in `WASM_HOST_OPTIONS` for the installed launcher) to verify the
-SHA-256 of the code and each chunk. For the browser, set `config.verifyImage`
-to `true` when calling `boot`. Browser hash verification uses Web Crypto and
-buffers the code and each chunk for hashing. Serve the manifest and chunks
-beside the code URL, and return HTTP 404 for an absent manifest. Serve the
-code with MIME type `application/wasm`.
+Both hosts check the layout and file sizes, recompute the layout digest
+in the module's marker, and verify the SHA-256 of the code and each chunk.
+Deployments that provide file integrity separately can skip file hashes
+with `--no-verify-image` on the Node host (or in `WASM_HOST_OPTIONS` for the
+installed launcher) or `config.verifyImage = false` when calling browser
+`boot`. The browser verifies the code and chunks with Web Crypto. It streams
+chunks into memory and needs an extra chunk buffer when a chunk crosses an
+extent boundary. Serve the manifest and chunks beside the code URL in a
+secure context, and serve the code as `application/wasm`.
+To reuse a compiled split module with browser `start`, obtain it with
+`loadImage`. Each instance loads its own copy of the data into its memory.
+
+Version 2 of the manifest stores the initial memory in 64 KiB pages.
+The first Wasm section, `julia.image_data`, carries the 32-byte SHA-256 of
+compact UTF-8 JSON. The field order is
+`[version, initial_pages, [[name, size, sha256], ...], [[offset, length], ...]]`.
+The code size and hash describe the complete Wasm, including this marker.
 
 The Wasm engine's module size limit applies to the remaining Wasm file,
 including any custom sections kept in it. The data chunks still contribute
