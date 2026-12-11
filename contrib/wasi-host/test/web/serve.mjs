@@ -33,6 +33,7 @@
 //   --browser-flag=F     an extra browser flag (repeatable)
 //   --pref=NAME=JSON     an extra Firefox preference (repeatable)
 //   --file=PATH=FILE     serve FILE at the URL path PATH (repeatable)
+//   --handler=FILE      load a fixture request handler (return true if handled)
 //   --pidfile=FILE       write the browser's process group id to FILE
 //
 // The page talks to the server with POST requests: /log (a line for the
@@ -45,6 +46,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
 const args = process.argv.slice(2);
@@ -64,6 +66,7 @@ for (const a of args) {
   else if (a.startsWith('--query=')) opt.query = a.slice(8);
   else if (a.startsWith('--browser-flag=')) opt.flags.push(a.slice(15));
   else if (a.startsWith('--file=')) { const [u, f] = a.slice(7).split(/=(.*)/s); opt.files.set(u, path.resolve(f)); }
+  else if (a.startsWith('--handler=')) opt.handler = a.slice(10);
   else if (a.startsWith('--pidfile=')) opt.pidfile = a.slice(10);
   else if (a.startsWith('--pref=')) { const [k, v] = a.slice(7).split(/=(.*)/s); opt.prefs[k] = JSON.parse(v); }
   else page = a;
@@ -107,8 +110,11 @@ function body(req) {
   });
 }
 
+const handleFixture = opt.handler && (await import(pathToFileURL(path.resolve(opt.handler)))).default;
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
+  if (handleFixture && await handleFixture(req, res, url)) return;
   if (req.method === 'POST') {
     const b = await body(req);
     res.writeHead(204, headers());
