@@ -1,0 +1,29 @@
+Tuple{typeof(sum), Vector{Float64}}
+Tuple{typeof(maximum), Vector{Float64}}
+Tuple{typeof(cumsum), Vector{Float64}}
+Tuple{typeof(sort), Vector{Float64}}
+Tuple{typeof(findall), Base.Fix2{typeof(>), Float64}, Vector{Float64}}
+Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(+), Tuple{Vector{Float64}, Vector{Float64}}}}
+Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(*), Tuple{Vector{Float64}, Vector{Float64}}}}
+Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(sin), Tuple{Vector{Float64}}}}
+Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(>), Tuple{Vector{Float64}, Float64}}}
+Tuple{typeof(Base.Broadcast.materialize!), Vector{Float64}, Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(+), Tuple{Vector{Float64}, Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(*), Tuple{Float64, Vector{Float64}}}}}}
+Tuple{typeof(Base.collect_similar), Vector{Float64}, Base.Generator{Vector{Float64}, typeof(abs)}}
+Tuple{typeof(Base._unsafe_getindex!), Matrix{Float64}, Matrix{Float64}, StepRange{Int, Int}, Base.Slice{Base.OneTo{Int}}}
+Tuple{typeof(permutedims!), Matrix{Float64}, Matrix{Float64}, Tuple{Int, Int}}
+Tuple{typeof(fill!), Vector{Float64}, Float64}
+Tuple{typeof(vcat), Matrix{Float64}, Matrix{Float64}}
+Tuple{typeof(sum), SubArray{Float64, 2, Matrix{Float64}, Tuple{StepRange{Int, Int}, Base.Slice{Base.OneTo{Int}}}, false}}
+
+Tuple{typeof(Base.require(Base, :LinearAlgebra).LAPACK.chkfinite), Matrix{Float64}}
+Tuple{typeof(Base.require(Base, :LinearAlgebra).LAPACK.chkfinite), Matrix{Float32}}
+Tuple{typeof(Base.require(Base, :LinearAlgebra).LAPACK.chkfinite), Matrix{ComplexF64}}
+Tuple{typeof(Base.require(Base, :LinearAlgebra).LAPACK.chkuplofinite), Matrix{Float64}, Char}
+Tuple{typeof(Base.require(Base, :LinearAlgebra).generic_norm2), Matrix{Float64}}
+Tuple{typeof(copy), Base.require(Base, :LinearAlgebra).Adjoint{Float64, Matrix{Float64}}}
+Tuple{typeof(Base.require(Base, :LinearAlgebra).eigen), Matrix{Float64}}
+Tuple{typeof(Base.require(Base, :LinearAlgebra).BLAS.trsv!), Char, Char, Char, Matrix{Float64}, Vector{Float64}}
+
+Tuple{typeof(Base.require(Base, :Random).rand!), Base.require(Base, :Random).TaskLocalRNG, Vector{Float64}}
+Tuple{typeof(Base.require(Base, :Random).rand!), Base.require(Base, :Random).TaskLocalRNG, Vector{Float32}}
+Tuple{typeof(Base.require(Base, :Random).randn!), Base.require(Base, :Random).TaskLocalRNG, Vector{Float64}}
