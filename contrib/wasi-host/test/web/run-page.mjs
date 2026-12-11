@@ -10,6 +10,7 @@
 //   {"eof": true}                     end of standard input
 //   {"interrupt": true}               an interrupt request (as SIGINT)
 //   {"resize": [COLS, ROWS]}           a terminal resize (SIGWINCH)
+//   {"pageScript": URL, "args": [...]} run a fixture module's default export in the page
 //   {"sleep": S}
 //   {"exit": CODE, "timeout": S}      the module ends with CODE
 // The page reports status 0 if every step passed. A worker whose module
@@ -142,6 +143,15 @@ for (let i = 0; i < steps.length && ok; i++) {
   } else if ('resize' in step) {
     sendControl('resize', ...step.resize);
     await log(`STEP ${i} resize ${step.resize.join('x')} (t=${secs()}s)`);
+  } else if ('pageScript' in step) {
+    try {
+      if (where !== 'page') throw new Error('pageScript requires where=page');
+      const { default: run } = await import(step.pageScript);
+      await run(...(step.args ?? []));
+    } catch (e) {
+      ok = false;
+      await log(`STEP ${i} page script: FAILED: ${errorText(e)}`);
+    }
   } else if ('sleep' in step) {
     await sleep(step.sleep);
   } else if ('exit' in step) {

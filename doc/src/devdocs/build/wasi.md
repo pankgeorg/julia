@@ -463,9 +463,8 @@ module, configure a further build directory with `WASM_RUNTIME_CODEGEN := 1`
 and either the TableGen setting for a source build or a compatible
 `WASI_LLVM_PREFIX` with the WebAssembly backend.
 `make -j4 PYTHON="$python" julia-wasm` links `usr/bin/julia.wasm`, still
-requiring a target image, and exports a growable function table. The Node host
-supplies the service that installs generated code. The browser loader leaves
-code installation disabled.
+requiring a target image, and exports a growable function table. The Node and
+browser hosts supply the service that installs generated code.
 
 In such a command, `--compile` selects when the compiler is asked for code.
 `--compile=no` never asks, whatever a module sets. `--compile=min` asks only
@@ -611,6 +610,23 @@ dedicated worker. Call `boot(config, out)` with the module URL, Julia arguments
 Create the tar with `tar --format=gnu --owner=0 --group=0 -cf julia-share.tar -C "$prefix" share/julia`
 and unpack it at `/julia` in the guest by setting `at` on the bundle entry.
 See the `config` object in `contrib/wasi-host/test/web/cases/e-1plus1.json`.
+
+`boot`, including the worker's start message, and the lower-level `start`
+take an `installCode` option that defaults to `true`. The loader synchronously
+compiles and installs the modules emitted by the guest compiler. A Content
+Security Policy with `script-src` or its `default-src` fallback must allow
+WebAssembly byte compilation in the realm running the host. Include
+`'wasm-unsafe-eval'` in the page's policy or in the worker script's HTTP
+response policy for a URL-backed dedicated worker. See the [Content Security Policy specification](https://www.w3.org/TR/CSP/#can-compile-wasm-bytes).
+
+With `installCode: false`, the guest receives `ENOSYS` and stops asking
+the host to install code. If the engine or its policy refuses to compile a
+generated module, the guest receives status 9 (`host could not compile WASI
+runtime module`). It keeps that method specialization interpreted without
+retrying it if its body can run in the interpreter. This fallback applies to
+code generated after startup. The loader still needs permission to compile
+the command module itself.
+
 The loader preopens the in-memory root and supplies output through `out(fd, bytes)`.
 Supply `config.engineStack` in bytes if the loader cannot measure the engine's
 JSPI stack bound. The web host has no child processes. Its TCP sockets are
@@ -780,4 +796,8 @@ command and standard libraries, `FIXTURES64` for the output of the
 `contrib/wasi-host/test/loop-poll/check.sh` links from the seed of an IR-only
 build at wasm64. A single case uses only its own inputs. The
 `WEB_EXTENDED=1` run also takes the wasm32 output of `build-fixtures.sh` as
-`FIXTURES32`.
+`FIXTURES32`. Set `JIT_INSTALL` to the installation prefix of the compiler
+command and its standard libraries to also check run-time code installation. Use
+`--case jit-install page` or `--case jit-install worker` to check a first call
+and a redefinition. The `jit-install-csp` and `jit-install-throw` page cases
+check that compilation refusal leaves the method running in the interpreter.

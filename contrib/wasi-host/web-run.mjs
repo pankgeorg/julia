@@ -125,13 +125,14 @@ export async function loadImage(url, { verify = true, signal } = {}) {
 
 // Instantiates `module` (a WebAssembly.Module whose memory is 64-bit if
 // `is64`) with the services `sys` (web.mjs) and starts its _start.
+// `installCode` enables synchronous installation of guest-compiled code (default true).
 // `preopens`: [{host, guest}], MemFS directories. `engineStack`: the value
 // for the module's engine_stack export, measured if not given
 // (engineStackHint). Returns {instance, kernel, host, julia, done,
 // stop(code), engineStack (engineStackHint's result)}; `done` resolves to the
 // exit status once the module has ended and its output was handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
-  moduleName = null, processes = true, engineStack = null }) {
+  moduleName = null, processes = true, installCode = true, engineStack = null }) {
   let finished = false;
   let done;
   const result = new Promise((resolve) => { done = resolve; });
@@ -157,7 +158,8 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   let instance;
   let imageData;
   try {
-    linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, hostExtra: julia.imports });
+    linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, installCode,
+      hostExtra: julia.imports });
     const image = splitImages.get(module);
     if (!image && imageMarker(module) !== null) throw new Error('compiled split image must come from loadImage()');
     imageData = image?.forInstance();
@@ -188,7 +190,8 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // calls it. `config`: {module (URL), args, env, bundles: [{url, at}] (tar
 // archives added to the MemFS below `at`), dirs (directories to create),
 // files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
-// pid, engineStack (bytes; measured if absent), verifyImage (default true)}. `out(fd, u8)` receives
+// pid, engineStack (bytes; measured if absent), installCode (default true),
+// verifyImage (default true)}. `out(fd, u8)` receives
 // output (u8 is only valid during the call). Returns {run, sys, fs, times,
 // bundleBytes, engineStack} once the module has started; times are
 // milliseconds from the call (`instantiated`: when _start was called).
@@ -223,7 +226,7 @@ export async function boot(config, out) {
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
     const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},
-      engineStack: config.engineStack ?? null });
+      installCode: config.installCode, engineStack: config.engineStack ?? null });
     times.instantiated = Math.round(run.instantiated - t0);
     const split = splitImages.get(image.module);
     if (split) times[`placed ${split.count} image data chunks`] = times.instantiated;

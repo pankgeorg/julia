@@ -7,7 +7,7 @@
 #   run-web-checks.sh [--quick]
 #   run-web-checks.sh --case CASE WHERE [N] [serve.mjs options...]
 #
-# The first form runs every check; --quick runs each case in a worker only.
+# The first form runs every check; --quick skips the cases that need a page.
 # The second runs cases/CASE.json N times (default 1) in WHERE (worker or
 # page) and reports each run's status, for example
 #   run-web-checks.sh --case e-1plus1 worker 10
@@ -19,6 +19,8 @@
 #   WORK       scratch directory (profiles, outputs)
 #   INSTALL    an installed wasm64 Julia: bin/julia.wasm and share/julia
 #   BUNDLE     optional reusable tar of INSTALL's share/julia (made if missing)
+#   JIT_INSTALL  optional compiler command and standard libraries, in the same layout
+#   JIT_BUNDLE   optional reusable tar for JIT_INSTALL
 #   LOOP64     the directory holding julia.wasm that ../loop-poll/check.sh links
 #              at wasm64 (its OUT/wasm64-O2-register)
 #   FIXTURES64 directory from build-fixtures.sh, for the fatal task stack case
@@ -46,17 +48,25 @@ inputs=()
 case $one in
   '') : "${INSTALL:?}" "${LOOP64:?}" "${FIXTURES64:?}" ;;
   hang) ;;
+  jit-install|jit-install-csp|jit-install-throw) : "${JIT_INSTALL:?}" ;;
   spin-compiled64|stack-canary64) : "${LOOP64:?}" ;;
   fatal-stack-task) : "${FIXTURES64:?}" ;;
 esac
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
 if [[ -n ${INSTALL:-} && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
-      $one != fatal-stack-task ]]; then
+      $one != fatal-stack-task && $one != jit-install* ]]; then
   if [[ -z ${BUNDLE:-} || ! -f $BUNDLE ]]; then
     BUNDLE=${BUNDLE:-"$WORK/julia-share.tar"}
     tar --format=gnu --owner=0 --group=0 -cf "$BUNDLE" -C "$INSTALL" share/julia || exit 2
   fi
   inputs+=(--map=bin-cached="$(realpath "$INSTALL/bin")" --file=/b/julia-share.tar="$(realpath "$BUNDLE")")
+fi
+if [[ -n ${JIT_INSTALL:-} && ( -z $one || $one == jit-install* ) ]]; then
+  if [[ -z ${JIT_BUNDLE:-} || ! -f $JIT_BUNDLE ]]; then
+    JIT_BUNDLE=${JIT_BUNDLE:-"$WORK/jit-share.tar"}
+    tar --dereference --format=gnu --owner=0 --group=0 -cf "$JIT_BUNDLE" -C "$JIT_INSTALL" share/julia || exit 2
+  fi
+  inputs+=(--map=jit-cached="$(realpath "$JIT_INSTALL/bin")" --file=/b/jit-share.tar="$(realpath "$JIT_BUNDLE")")
 fi
 if [[ -n ${LOOP64:-} ]]; then inputs+=(--map=loop64="$(realpath "$LOOP64")"); fi
 if [[ -n ${FIXTURES32:-} ]]; then inputs+=(--map=w3-32="$(realpath "$FIXTURES32")"); fi
@@ -221,6 +231,18 @@ check_services services
 tail -1 "$WORK/dns-check.log" | sed 's/^/  /'
 "$NODE" "$here/loopback-check.mjs" > "$WORK/loopback-check.log" 2>&1 || fail "loopback-check: $(tail -1 "$WORK/loopback-check.log")"
 tail -1 "$WORK/loopback-check.log" | sed 's/^/  /'
+
+if [[ -n ${JIT_INSTALL:-} ]]; then
+  echo "== run-time code installation"
+  for where in $(wheres); do
+    serve jit-install-$where jit-install "$where" || fail "jit-install-$where: status $?"
+  done
+  if [ "$quick" = 0 ]; then
+    for s in jit-install-csp jit-install-throw; do
+      serve "$s" "$s" page || fail "$s: status $?"
+    done
+  fi
+fi
 
 echo "== the REPL on a terminal emulation"
 for s in repl-basic repl-ctrld repl-interrupt; do
