@@ -1,0 +1,58 @@
+{
+ "config": {
+  "module": "/bin-cached/julia.wasm",
+  "args": [
+   "/julia/bin/julia",
+   "--startup-file=no",
+   "--history-file=no",
+   "/srv/persist.jl",
+   "verify",
+   "/srv/expected.txt"
+  ],
+  "env": {
+   "HOME": "/home/web",
+   "PWD": "/home/web",
+   "TMPDIR": "/tmp"
+  },
+  "bundles": [
+   {
+    "url": "/b/julia-share.tar",
+    "at": "/julia"
+   }
+  ],
+  "persist": [
+   {
+    "path": "/home/web",
+    "name": "julia-home"
+   }
+  ],
+  "dirs": [
+   "/tmp",
+   "/srv"
+  ],
+  "files": [
+   {
+    "path": "/julia/bin/julia",
+    "text": "#!/bin/sh\n"
+   },
+   {
+    "path": "/srv/persist.jl",
+    "url": "/h/test/web/persist.jl"
+   },
+   {
+    "path": "/srv/expected.txt",
+    "url": "/expected.txt"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": "PERSIST OK",
+   "timeout": 600
+  },
+  {
+   "exit": 0,
+   "timeout": 60
+  }
+ ]
+}

@@ -35,12 +35,22 @@
 //   --file=PATH=FILE     serve FILE at the URL path PATH (repeatable)
 //   --handler=FILE      load a fixture request handler (return true if handled)
 //   --pidfile=FILE       write the browser's process group id to FILE
+//   --fresh-tab          discard session restore data on a test profile
+//   --port=N             listen on port N (default: any free port). Storage
+//                        belongs to an origin, which includes the port: page
+//                        loads that share stored state on a kept profile
+//                        need the same port.
 //
 // The page talks to the server with POST requests: /log (a line for the
 // log), /out (bytes the module wrote to its standard output), /err (to its
 // standard error), /done (JSON {code}). Every request is answered with
 // "Cache-Control: no-cache" except files under a prefix whose name ends in
-// "-cached", which are cacheable for an hour (code caching).
+// "-cached", which are cacheable for an hour (code caching). POST /kill ends
+// processes with SIGKILL at once, as a crash would: with the body
+// "renderer", the renderer processes only (a tab that crashed or was closed
+// without warning; the browser process, which owns the page's storage,
+// lives on and is then ended as at /done after two seconds); otherwise the
+// browser's whole tree. The server's status is then 0.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -51,7 +61,7 @@ import process from 'node:process';
 
 const args = process.argv.slice(2);
 const opt = { flags: [], maps: [], files: new Map(), isolate: false, timeout: 600, keep: false, out: null, query: '',
-  prefs: {}, pidfile: null };
+  prefs: {}, pidfile: null, port: 0 };
 let page = null;
 for (const a of args) {
   if (a.startsWith('--browser=')) opt.browser = a.slice(10);
@@ -68,6 +78,8 @@ for (const a of args) {
   else if (a.startsWith('--file=')) { const [u, f] = a.slice(7).split(/=(.*)/s); opt.files.set(u, path.resolve(f)); }
   else if (a.startsWith('--handler=')) opt.handler = a.slice(10);
   else if (a.startsWith('--pidfile=')) opt.pidfile = a.slice(10);
+  else if (a === '--fresh-tab') opt.freshTab = true;
+  else if (a.startsWith('--port=')) opt.port = Number(a.slice(7));
   else if (a.startsWith('--pref=')) { const [k, v] = a.slice(7).split(/=(.*)/s); opt.prefs[k] = JSON.parse(v); }
   else page = a;
 }
@@ -80,6 +92,10 @@ if (!opt.keep && fs.existsSync(opt.profile)) {
   process.exit(2);
 }
 fs.mkdirSync(opt.profile, { recursive: true });
+if (opt.freshTab) {
+  for (const d of ['Default/Sessions', 'Default/Current Session', 'Default/Current Tabs', 'sessionstore-backups'])
+    fs.rmSync(path.join(opt.profile, d), { recursive: true, force: true });
+}
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript', '.js': 'text/javascript',
@@ -123,6 +139,7 @@ const server = http.createServer(async (req, res) => {
     else if (url.pathname === '/out') fs.writeSync(outFile, b);
     else if (url.pathname === '/err') process.stderr.write(b);
     else if (url.pathname === '/done') finish(JSON.parse(b.toString()).code);
+    else if (url.pathname === '/kill') crash(b.toString());
     return;
   }
   let file = opt.files.get(url.pathname);
@@ -262,6 +279,34 @@ function finish(code) {
   }, 100);
 }
 
+function crash(what) {
+  if (finished) return;
+  if (what === 'renderer') {
+    if (!haveProc) return finish(1);
+    let n = 0;
+    for (const pid of processes(browser.pid)) {
+      try {
+        if (/--type=renderer|-contentproc/.test(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'))) { process.kill(pid, 'SIGKILL'); n++; }
+      } catch {}
+    }
+    process.stderr.write(`[${stamp()}] killed ${n} renderer processes on request\n`);
+    if (n === 0) return finish(1);
+    finished = true;
+    setTimeout(() => { finished = false; finish(0); }, 2000);
+    return;
+  }
+  finished = true;
+  sample();
+  clearInterval(sampler);
+  process.stderr.write(`[${stamp()}] killed the browser on request\n`);
+  signalTree('SIGKILL');
+  setTimeout(() => {
+    signalTree('SIGKILL');
+    if (leftReport() > 0) process.exitCode = 126;
+    process.exit();
+  }, 500);
+}
+
 for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) {
   process.on(sig, () => {
     process.stderr.write(`[${stamp()}] ${sig}: ending the browser\n`);
@@ -277,7 +322,7 @@ process.on('uncaughtException', (e) => {
 });
 process.on('exit', () => signalTree('SIGKILL'));
 
-server.listen(0, '127.0.0.1', () => {
+server.listen(opt.port, '127.0.0.1', () => {
   const { port } = server.address();
   const url = `http://localhost:${port}${page}${opt.query ? `?${opt.query}` : ''}`;
   process.stderr.write(`[${stamp()}] serving ${url}\n`);
@@ -316,7 +361,7 @@ server.listen(0, '127.0.0.1', () => {
   const logName = path.join(opt.profile, '..', `${path.basename(opt.profile)}.browser.log`);
   const log = fs.openSync(logName, 'w');
   browser = spawn(opt.browser, flags, { stdio: ['ignore', log, log], detached: true });
-  if (opt.pidfile) fs.writeFileSync(opt.pidfile, `${browser.pid}\n`);
+  if (opt.pidfile && browser.pid !== undefined) fs.writeFileSync(opt.pidfile, `${browser.pid}\n`);
   browser.on('exit', (code, signal) => {
     if (!finished) {
       process.stderr.write(`[${stamp()}] browser exited (${code ?? signal}) before the page reported; the end of its log:\n`);

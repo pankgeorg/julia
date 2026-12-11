@@ -12,6 +12,9 @@
 # page) and reports each run's status, for example
 #   run-web-checks.sh --case e-1plus1 worker 10
 #
+#   --case persist worker   reload, crash and offline Pkg in a kept profile
+#   --case persist-store worker   filesystem only, no Julia installation
+#
 # Environment:
 #   BROWSER    browser executable (Chromium, or Firefox if its name says so)
 #   NODE       Node 24 (runs the local server only)
@@ -40,6 +43,10 @@ if [ "${1:-}" = --quick ]; then quick=1; shift
 elif [ "${1:-}" = --case ]; then one=$2; one_where=$3; shift 3
   one_n=1; if [[ "${1:-}" =~ ^[0-9]+$ ]]; then one_n=$1; shift; fi
 fi
+if [[ -z ${BROWSER:-} ]] || ! type -P -- "$BROWSER" >/dev/null || [[ -d $BROWSER ]]; then
+  echo 'SKIP: web checks require an executable BROWSER'
+  exit 0
+fi
 case $one in
   '') : "${INSTALL:?}" "${LOOP64:?}" "${FIXTURES64:?}" ;;
   hang) ;;
@@ -52,13 +59,13 @@ case $one in
   spin-compiled64|stack-canary64) : "${LOOP64:?}" ;;
   fatal-stack-task) : "${FIXTURES64:?}" ;;
 esac
-: "${BROWSER:?set BROWSER}" "${NODE:?set NODE}" "${WORK:?set WORK}"
+: "${NODE:?set NODE}" "${WORK:?set WORK}"
 RUN=${RUN:-}
 mkdir -p "$WORK/profiles" "$WORK/pids"
 WORK=$(realpath "$WORK") || exit 2
 inputs=()
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
-if [[ -n ${INSTALL:-} && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
+if [[ -n ${INSTALL:-} && $one != persist-store && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
       $one != fatal-stack-task && $one != jit-install* ]]; then
   if [[ -z ${BUNDLE:-} || ! -f $BUNDLE ]]; then
     BUNDLE=${BUNDLE:-"$WORK/julia-share.tar"}
@@ -134,15 +141,17 @@ track_check() {
 # of the browser's tree outlive it.
 server() {
   local n=$1; shift
-  rm -rf "$WORK/profiles/$n" "$WORK/profiles/$n.browser.log" "$WORK/pids/$n"
+  local profile=${shared_profile:-$WORK/profiles/$n}
+  if [[ -z ${shared_profile:-} ]]; then rm -rf "$profile" "$profile.browser.log"; fi
+  rm -f "$WORK/pids/$n"
   starting=1
-  (cd "$here" && exec $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$WORK/profiles/$n" \
+  (cd "$here" && exec $RUN "$NODE" serve.mjs --browser="$BROWSER" --profile="$profile" \
     --pidfile="$WORK/pids/$n" "$@") > "$WORK/$n.log" 2>&1 &
   track_check "$!"
   wait "$current"
   local rc=$?
   current=
-  rm -rf "$WORK/profiles/$n"
+  if [[ -z ${shared_profile:-} ]]; then rm -rf "$profile"; fi
   if [ -f "$WORK/pids/$n" ] && pgrep -g "$(cat "$WORK/pids/$n")" > /dev/null; then
     fail "$n: browser processes outlived the server"
     kill -KILL -- "-$(cat "$WORK/pids/$n")" 2> /dev/null
@@ -193,10 +202,39 @@ check_services() {
 
 wheres() { if [ $quick = 1 ]; then echo worker; else echo worker page; fi; }
 
+persistent_cases() {
+  local where=$1
+  shift
+  local shared_profile
+  shared_profile=$(mktemp -d "$WORK/profiles/persist.XXXXXXXX") || return 1
+  local common=(--keep-profile --fresh-tab --port="$((20000 + RANDOM))" "$@")
+  local rc=0
+  if [[ $one == persist-store ]]; then
+    server store-write --map=h=../.. "${common[@]}" --out="$WORK/store.json" \
+      --query="where=$where&step=write" /h/test/web/idbfs-check.html &&
+    server store-verify --map=h=../.. "${common[@]}" --file=/snap="$WORK/store.json" \
+      --query="where=$where&step=verify&expected=/snap" /h/test/web/idbfs-check.html &&
+    server store-client --map=h=../.. "${common[@]}" --query="where=page&step=client" /h/test/web/idbfs-check.html || rc=$?
+  else
+    local c
+    for c in write verify crash-write crash-verify pkg-add pkg-use pkg-quota pkg-retry; do
+      serve "persist-$c" "persist-$c" "$where" "${common[@]}" --file=/expected.txt="$WORK/persist-write.out" ||
+        { rc=$?; break; }
+    done
+    if [[ $rc == 0 ]]; then grep -q 'WebPackage v0.1.0' "$WORK/persist-pkg-use.out" || rc=1; fi
+  fi
+  rm -rf "$shared_profile"
+  return "$rc"
+}
+
 if [ -n "$one" ]; then
   passed=0
   for i in $(seq "$one_n"); do
-    serve "case-$one-$one_where-$i" "$one" "$one_where" "$@"
+    if [[ $one == persist || $one == persist-store ]]; then
+      persistent_cases "$one_where" "$@"
+    else
+      serve "case-$one-$one_where-$i" "$one" "$one_where" "$@"
+    fi
     rc=$?
     if [ $rc -eq 0 ] && [ "$one" = services ]; then check_services "case-$one-$one_where-$i" || rc=1; fi
     echo "run $i of $one_n: status $rc"
