@@ -408,7 +408,7 @@ endif
 # target C runtime, C headers, the foreign-call tables and the link recipe (contrib/wasi-app-tools).
 # It is separate from install for its size. Only the image stages of a compiler-free wasm64 build
 # make the producer it installs.
-.PHONY: install-wasm-app-tools
+.PHONY: install-wasm-app-tools check-wasm-app-tools
 wasi_app_tools_features := $(if $(WASI_IMAGE_FEATURES),$(WASI_IMAGE_FEATURES),+exception-handling$(COMMA)+tail-call)
 ifneq ($(filter install-wasm-app-tools,$(MAKECMDGOALS)),)
 ifneq ($(wasi_image_stages),1)
@@ -427,6 +427,10 @@ install-wasm-app-tools: install
 		--destdir "$(DESTDIR)" --prefix $(abspath $(prefix)) --bindir $(call rel_path,$(prefix),$(bindir)) \
 		--libexecdir $(call rel_path,$(prefix),$(libexecdir)) --libdir $(call rel_path,$(prefix),$(libdir)) \
 		--includedir $(call rel_path,$(prefix),$(includedir)) --datarootdir $(call rel_path,$(prefix),$(datarootdir))
+
+# Builds and runs a trimmed program with the installed application tools only.
+check-wasm-app-tools:
+	$(JULIAHOME)/contrib/wasi-app-tools/check-app.sh $(abspath $(DESTDIR)$(prefix)) $(BUILDROOT)/wasm-app-tools-check
 else
 install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html
 	@$(MAKE) $(QUIET_MAKE) $(JULIA_BUILD_MODE)
