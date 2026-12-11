@@ -9,6 +9,9 @@
 #   literal()           boxed, from a copy of its source that returns a string no other object
 #                       holds or equals, so only compiled code keeps that string alive
 #   mkp(::Int), getw    boxed: build and read a struct with a pointer field and an Int128 field
+#   prefetch(::LLVMPtr)             inferred: llvm.prefetch with literal immediate operands
+#   prefetch_at(::LLVMPtr, ::Int32) inferred: llvm.prefetch with a run-time locality operand,
+#                                   which must be an immediate: the call throws
 # Image check: image-fixture-check.jl.
 
 Core.include(Main, Core.ARGS[2])
@@ -45,6 +48,11 @@ mkp(x::Int) = P(literal(), Int128(x))
 getw(p::P) = p.w
 const pinst = P(Cell{Int}(99), (Int128(0x0123456789abcdef) << 64) | Int128(0xfedcba9876543210))
 
+const BytePtr = Core.LLVMPtr{Int8, 0}
+prefetch(p::BytePtr) = ccall("llvm.prefetch", llvmcall, Cvoid, (BytePtr, Int32, Int32, Int32), p, 0, 3, 1)
+prefetch_at(p::BytePtr, locality::Int32) =
+    ccall("llvm.prefetch", llvmcall, Cvoid, (BytePtr, Int32, Int32, Int32), p, 0, locality, 1)
+
 # literal()'s compiled body returns this template with every byte shifted down by one.
 const literal_template = "b!mjufsbm!sfbdibcmf!pomz!gspn!dpnqjmfe!dpef"
 end
@@ -79,9 +87,11 @@ function collect_fixture(worlds, trim, external_linkage, newmodules, mod_array, 
         push!(codeinfos, ci); push!(codeinfos, src); push!(cis, ci)
     end
     worlds = WasmImageCollect.collection_worlds(worlds)
-    mi = ccall(:jl_get_specialization1, Any, (Any, Csize_t), Tuple{typeof(F.bump), F.Cell{Int}}, worlds[end])
-    pairs, inferred = WasmImageCollect.infer(Any[mi], worlds, 1)
-    isempty(pairs) && WasmImageCollect.fail("bump(::Cell{Int}) was not inferred")
+    mis = Any[ccall(:jl_get_specialization1, Any, (Any, Csize_t), tt, worlds[end])
+               for tt in (Tuple{typeof(F.bump), F.Cell{Int}}, Tuple{typeof(F.prefetch), F.BytePtr},
+                          Tuple{typeof(F.prefetch_at), F.BytePtr, Int32})]
+    pairs, inferred = WasmImageCollect.infer(mis, worlds, 1)
+    length(inferred) >= 3 || WasmImageCollect.fail("bump, prefetch and prefetch_at were not all inferred")
     append!(codeinfos, pairs)
     append!(cis, inferred)
     WasmImageCollect.restore()
