@@ -89,6 +89,8 @@ import { ExitStatus, SIG, SIGNAL_EXIT_GRACE, byteString, byteText, stringBytes, 
 import { nodeSystem } from './node.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64 as memoryType, link, guestPath, deliverInterrupts } from './instance.mjs';
+import { IMAGE_MANIFEST_SUFFIX, hasImagePrefix, imageMarker, SplitImageSections } from './image-data.mjs';
+import { nodeImageData } from './image-data-node.mjs';
 import { imageInputKey, seedInputs } from './seed-inputs.mjs';
 
 export { hostModuleName, guestPath, deliverInterrupts, INTERRUPT_GRACE } from './instance.mjs';
@@ -108,9 +110,18 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
   preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true, inherited = [], self = null,
-  held = [], imageKey = null }) {
+  held = [], imageKey = null, imageData = null }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
+  const marker = imageMarker(module);
+  if (marker !== null) {
+    new SplitImageSections().scan(bytes);
+    if (!hasImagePrefix(bytes)) throw new Error('split image marker must be the first Wasm section');
+    if (!imageData) throw new Error(`split image requires its ${IMAGE_MANIFEST_SUFFIX} manifest`);
+    imageData.checkCode(bytes, marker);
+  } else if (imageData) {
+    throw new Error('image manifest does not match the code module');
+  }
   const sys = nodeSystem({ self, held, emptyStdin: imageKey !== null });
   if (imageKey !== null) Object.assign(sys, seedInputs(imageKey, env.SOURCE_DATE_EPOCH));
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
@@ -119,6 +130,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
   let instance;
   try {
     instance = new WebAssembly.Instance(module, linked.imports);
+    imageData?.initialize(instance);
   } catch (e) {
     linked.dispose();
     throw e;
@@ -130,7 +142,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
 
 const USAGE = 'usage: run.mjs [--dir=HOST[::GUEST]]... [--allow-processes] [--host-env] [--env=NAME[=VALUE]]...\n'
   + '              [--argv0=NAME] [--self-spawn] [--module-name=NAME] [--trace]\n'
-  + '              [--image-dir=HOST::GUEST]...\n'
+  + '              [--image-dir=HOST::GUEST]... [--no-verify-image]\n'
   + '              [--reproducible-image [--image-sources=FILE]] [--] module.wasm [args...]\n';
 
 // What a parent instance sends a child instance on descriptor `fd` before
@@ -205,6 +217,7 @@ async function main(argv) {
   let controlFd = null;
   let selfOnly = false;
   let reproducibleSeed = false;
+  let verifyImage = true;
   let imageSources;
   let signalExitGrace = SIGNAL_EXIT_GRACE;
   let allowProcesses = false, hostEnv = false;
@@ -220,6 +233,7 @@ async function main(argv) {
     else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
     else if (a.startsWith('--argv0=')) argv0 = a.slice('--argv0='.length);
     else if (a === '--self-spawn') selfOnly = true;
+    else if (a === '--no-verify-image') verifyImage = false;
     else if (a === '--reproducible-image') reproducibleSeed = true;
     else if (a.startsWith('--image-sources=')) imageSources = a.slice('--image-sources='.length);
     else if (a.startsWith('--signal-exit-grace-ms=')) {
@@ -355,6 +369,7 @@ async function main(argv) {
     if (allowProcesses) childOptions.push('--allow-processes');
     if (selfOnly) childOptions.push('--self-spawn');
     if (moduleName !== null) childOptions.push(`--module-name=${moduleName}`);
+    if (!verifyImage && !reproducibleSeed) childOptions.push('--no-verify-image');
     if (trace) childOptions.push('--trace');
     const self = {
       command, only: selfOnly,
@@ -363,6 +378,7 @@ async function main(argv) {
       arguments: (fd, args) => [...process.execArgv, realpathSync(process.argv[1]), ...childOptions,
         `--inherit=${fd}`, '--', moduleFile, ...args],
     };
+    const imageData = nodeImageData(moduleFile, verifyImage || reproducibleSeed);
     const bytes = readFileSync(moduleFile);
     const args = [command, ...(control === null ? argv.slice(1) : control.args.map(stringBytes))];
     const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, guestEnv ?? env, imageSources, mapped) : null;
@@ -371,7 +387,7 @@ async function main(argv) {
       args, env: guestEnv ?? env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
       held: controlFd === null ? [] : [controlFd],
-      imageKey,
+      imageKey, imageData,
     });
     inst.kernel.signalExitGrace = signalExitGrace;
     inst.kernel.onTerminate = terminate;
