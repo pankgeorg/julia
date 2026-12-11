@@ -243,6 +243,56 @@ creates have `core.filemode` false. `umask`, `getrlimit` and `setrlimit` fail wi
 at suspension points. The default linear stack is 8 MiB, and the default
 linear-memory limit is 4 GiB at wasm32 and 16 GiB at wasm64.
 
+### Tools for building programs
+
+`make install-wasm-app-tools` installs, on top of `make install` and with the
+same `prefix` and `DESTDIR`, what compiling and linking a program for the
+target needs without the build directory. It adds about 590 MB, so `install`
+leaves it out. Only a compiler-free `wasm64-wasip1` build that makes its own
+image stages has the producer it installs. The goal stops with an error for
+wasm32 and for builds given `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS`.
+
+* `libexec/julia/julia-producer.wasm` is the producer module of the Base
+  stage: the code-generating runtime with Base's heap and code linked in. It
+  runs Julia for the target and writes a program's serialized heap and its
+  unoptimized IR. It holds no standard libraries. A program loads the ones
+  it uses from `share/julia/stdlib` and must declare them in its project, or
+  load them with `using` from `@stdlib`.
+* `libexec/julia/host` holds the native emitter `julia-image` with its shared
+  libraries. It turns the heap and IR into target objects and a manifest.
+* `libexec/julia/wasi-link` links those with the runtime, its libraries and
+  the command entry into a module, as the build links `julia.wasm`.
+* `lib/julia/wasi` holds the runtime and library archives, the command entry
+  object, and the target C runtime and headers with the compiler's builtins.
+  `share/julia/wasi` holds the foreign-call tables, the link scripts and
+  `app-tools.sh`, the recipe the two scripts read.
+* `bin/julia-wasi-config` prints the commands and flags, one argument per
+  line.
+
+The host needs the build's Clang, `wasm-ld`, `llvm-nm`, Node 24 or later and
+Python 3. The recipe names these by the paths the build used. The installation
+can be moved as a whole: the compiler flags name the installed sysroot and
+resource directory relative to the prefix, whether the build used an explicit
+`WASI_SYSROOT`, Clang's default sysroot or the tree's SDK. As with `install`,
+the prefix must not contain spaces.
+
+A program's C entry is `julia_app_main`, which takes the command's arguments
+as `main` does. The installed `main` starts the runtime from the linked
+image, calls it, runs the exit hooks with its result and returns that result
+as the exit status. An uncaught exception is reported on stderr and the
+command exits with status 1. `make check-wasm-app-tools` builds
+`contrib/wasi-app-tools/hello.jl` with `--trim=safe` from the installation
+alone, runs it and checks its arguments, exit status, exit hook and an
+uncaught exception.
+
+`--trim` support is partial. A trimmed program must replace the parts of
+Base's start-up that trimming cannot keep, as `hello.jl` does. Base's own exit
+hook runs the functions registered with `atexit` by dynamic calls, which
+trimming removes, and a trimmed image keeps the hook's binding only while the
+program's code refers to it, so `atexit` functions do not run. Code that
+keeps a call to `Base.donotdelete` fails to link, because the generated call
+does not match the builtin's WebAssembly signature.
+
 ### Optional code generation
 
 For the image-production guest, configure another build directory as above

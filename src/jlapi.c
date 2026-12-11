@@ -112,6 +112,31 @@ JL_DLLEXPORT void jl_init_with_image_handle(void *handle) {
 
     jl_exception_clear();
 }
+#ifdef _OS_WASI_
+/**
+ * @brief Entry point of a WASI command whose program is a C-callable function of its image.
+ *
+ * Starts the runtime from the image linked into the module, calls `entry` with the
+ * command's arguments and, when it returns, runs the exit hooks with its result, as the
+ * REPL entry point does for its program. The command's `main` calls it, so the root
+ * execution is the one the host entered to run the command, and it may suspend
+ * (wasm-host.h). An exception that escapes `entry` exits with status 1 after the hooks.
+ *
+ * @param argc The number of command-line arguments.
+ * @param argv Array of command-line arguments.
+ * @param entry The program, such as the C-callable function an app image defines.
+ * @return The value `entry` returns, the command's exit status.
+ */
+JL_DLLEXPORT int jl_wasi_image_entrypoint(int argc, char *argv[], int (*entry)(int, char *[]))
+{
+    jl_wasm_set_root_suspendable(1);
+    jl_init_with_image_handle(NULL);
+    int ret = entry(argc, argv);
+    jl_atexit_hook(ret);
+    return ret;
+}
+
+#endif
 /**
  * @brief Initialize Julia with a specified system image file.
  *
