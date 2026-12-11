@@ -34,6 +34,7 @@
 
 import { E, POLL, KIND, SIG, PipeEnd, Terminated, unsigned, errnoOf, stringBytes, environmentBytes } from './kernel.mjs';
 import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
+import { HTTP_IO, httpHost } from './http.mjs';
 
 const OP = {
   FD_LEASE: 43,
@@ -111,6 +112,7 @@ function ipv6String(b) {
 
 export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
   const k = kernel;
+  const http = sys.fetch && httpHost(kernel, mem, sys.fetch);
   const S = mem.S;
   const { uid: hostUid, gid: hostGid } = sys.identity();
   const byteEnv = environmentBytes(env);
@@ -822,7 +824,9 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
   }
 
   function io(op, req, reqLen, res, resCap, token) {
-    const h = handlers[(op & ~IO_SYNC) >>> 0];
+    const code = (op & ~IO_SYNC) >>> 0;
+    if (code === HTTP_IO) return http ? http(unsigned(req), unsigned(reqLen), unsigned(res), unsigned(resCap)) : -E.NOSYS;
+    const h = handlers[code];
     if (!h) return -E.NOSYS;
     token = BigInt.asUintN(64, token);
     const sync = (op & IO_SYNC) !== 0;

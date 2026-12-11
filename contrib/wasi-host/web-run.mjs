@@ -191,6 +191,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // archives added to the MemFS below `at`), dirs (directories to create),
 // files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
 // pid, engineStack (bytes; measured if absent), installCode (default true),
+// downloadProxy (optional map of upstream origins to same-origin prefixes),
 // verifyImage (default true)}. `out(fd, u8)` receives
 // output (u8 is only valid during the call). Returns {run, sys, fs, times,
 // bundleBytes, engineStack} once the module has started; times are
@@ -222,7 +223,7 @@ export async function boot(config, out) {
     const image = await loaded;
     mark('compiled');
     const sys = webSystem({
-      fs, terminal: config.terminal ?? null, pid: config.pid ?? 1,
+      fs, terminal: config.terminal ?? null, pid: config.pid ?? 1, downloadProxy: config.downloadProxy,
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
     const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},

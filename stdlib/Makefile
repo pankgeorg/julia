@@ -51,7 +51,7 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
               JuliaSyntaxHighlighting LinearAlgebra
 
 ifeq ($(OS),WASI)
-wasi_stdlib_patch_Downloads := downloads-curl-ssh.patch
+wasi_stdlib_patch_Downloads := downloads-curl-ssh.patch downloads-wasi-http.patch
 wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch linearalgebra-syr-length.patch
 wasi_stdlib_patch_Pkg := pkg-wasi.patch
 endif

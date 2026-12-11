@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>browser Downloads fixture</title>
+<script type="module">
+  const fetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = (url, init) => {
+    if (url instanceof URL && url.origin === location.origin && init?.body instanceof ReadableStream) {
+      // These states are independent of the browser's streaming upload support.
+      if (url.pathname === '/fixture/early-upload')
+        return new Promise((resolve) => setTimeout(() => resolve(new Response(null, { status: 413 })), 50));
+      if (url.pathname === '/fixture/blocked-upload')
+        return new Promise((_, reject) => {
+          if (init.signal.aborted) reject(init.signal.reason);
+          else init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+        });
+    }
+    return fetch(url, init);
+  };
+  await import('./run-page.mjs');
+</script>
