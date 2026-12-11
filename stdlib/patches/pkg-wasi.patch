@@ -1,6 +1,7 @@
 picosat.h declares picosat_assume as returning void; the call must not read a result.
 The WASI Zstd JLL exposes the library and ships no executable.
 The WASI command can decompress gzip and Zstandard using the linked libraries.
+Automatic depot collection does not read a timestamp it did not record when the clock reads less than its delay.
 
 diff --git a/src/Operations.jl b/src/Operations.jl
 --- a/src/Operations.jl
@@ -280,3 +281,15 @@ diff --git a/ext/REPLExt/precompile.jl b/ext/REPLExt/precompile.jl
 -    if Base.generating_output()
 +    # The WASI system image has an offline package workload.
 +    if !(Sys.KERNEL === :WASI && Base.JLOptions().incremental == 0) && Base.generating_output()
+diff --git a/src/Pkg.jl b/src/Pkg.jl
+--- a/src/Pkg.jl
++++ b/src/Pkg.jl
+@@ -1140,7 +1140,7 @@
+         DEPOT_LAST_GC_TIMESTAMPS[depot] = last_gc
+     end
+ 
+-    return if curr_time - DEPOT_LAST_GC_TIMESTAMPS[depot] > delay_secs
++    return if curr_time - get(DEPOT_LAST_GC_TIMESTAMPS, depot, curr_time) > delay_secs
+         printpkgstyle(ctx.io, :Info, "We haven't cleaned this depot up for a bit, running Pkg.gc()...", color = Base.info_color())
+         try
+             Pkg.gc(ctx)
