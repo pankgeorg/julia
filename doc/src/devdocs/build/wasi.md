@@ -613,9 +613,22 @@ and unpack it at `/julia` in the guest by setting `at` on the bundle entry.
 See the `config` object in `contrib/wasi-host/test/web/cases/e-1plus1.json`.
 The loader preopens the in-memory root and supplies output through `out(fd, bytes)`.
 Supply `config.engineStack` in bytes if the loader cannot measure the engine's
-JSPI stack bound. The web host has no child processes or sockets. Name lookup
-handles numeric addresses, `localhost`, and empty or null node names for
-wildcard or loopback addresses.
+JSPI stack bound. The web host has no child processes. Its TCP sockets are
+loopback only: the guest can listen on and connect to `127.0.0.0/8`, `::1`,
+IPv4-mapped loopback and the wildcard addresses within one instance. Binding
+another address fails with `EADDRNOTAVAIL` and connecting to one with
+`ENETUNREACH`. Each direction of a connection holds at most 256 KiB that its
+reader has not read; a non-blocking write takes what fits. The page can open
+a byte stream to a guest listener. In a page that runs the host itself, call
+`connect(port, {address, ondata, ondrain, onend, onclose})` on the object
+`web.mjs` returns (`(await boot(...)).sys` with `boot`). Its `write`
+returns how many bytes the guest took; `ondrain` reports room again. When the
+host runs in a dedicated worker (`web-worker.mjs`), call
+`new WorkerLoopback(worker).connect(port, callbacks)` from `loopback.mjs` on
+the page side, which returns a promise of the same object. The connection is
+refused with `ECONNREFUSED` when nothing listens on the port or its backlog is
+full. Name lookup handles numeric addresses, `localhost`, and empty or null
+node names for wildcard or loopback addresses.
 
 ## Checks
 
