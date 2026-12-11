@@ -25,7 +25,7 @@ mkdir -p "$out"
 run() {
     local module=$1
     shift
-    (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+    (cd "$tree/base" && "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
         "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 \
         "$module" --startup-file=no "$@")
 }

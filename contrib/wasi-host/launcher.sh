@@ -22,6 +22,36 @@
 # Symbolic links to this script are followed with `ls -ld` (POSIX has no
 # readlink); a link whose name or target contains " -> " is not.
 
+run_node() {
+  node=$1
+  shift
+  exec "$node" --stack-size="$stack" --wasm-stack-switching-stack-size="$stack" "$@"
+}
+
+# Leave room on the main thread stack for frames outside V8's budget.
+stack=20480
+limit=$(ulimit -S -s 2>/dev/null) || limit=
+case $limit in
+  unlimited) ;;
+  ''|*[!0-9]*)
+    echo "${0##*/}: cannot determine the host stack limit for Node" >&2
+    exit 1 ;;
+  *)
+    if [ "$limit" -lt 24576 ] && ! ulimit -S -s 24576 2>/dev/null; then
+      if [ "$limit" -lt 2048 ]; then
+        echo "${0##*/}: host stack limit is $limit KiB; Node requires at least 2048 KiB" >&2
+        exit 1
+      fi
+      stack=$((limit - 1024))
+      if [ "$stack" -gt 20480 ]; then stack=20480; fi
+    fi ;;
+esac
+
+# The source launcher also runs the loader directly for image builds and checks.
+case ${0##*/}:${1:-} in
+  launcher.sh:--node) shift; run_node "$@" ;;
+esac
+
 dir=$(cd -- "$(dirname -- "$0")" && pwd -P) || exit 127
 name=$(basename -- "$0")
 self="$dir/$name"
@@ -64,4 +94,4 @@ fi
 
 set -f
 # shellcheck disable=SC2086
-exec "${NODE:-node}" "$host" $WASM_HOST_OPTIONS --argv0="$self" -- "$module" "$@"
+run_node "${NODE:-node}" "$host" $WASM_HOST_OPTIONS --argv0="$self" -- "$module" "$@"

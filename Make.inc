@@ -614,7 +614,7 @@ endif
 endif
 # Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
 # from the image, static data and stack reservation.
-WASI_STACK_SIZE ?= 8388608
+WASI_STACK_SIZE ?= 16777216
 WASI_INITIAL_MEMORY ?=
 WASI_MAX_MEMORY ?= $(if $(filter wasm64,$(ARCH)),17179869184,4294967296)
 WASI_EXPORTS ?= __stack_pointer

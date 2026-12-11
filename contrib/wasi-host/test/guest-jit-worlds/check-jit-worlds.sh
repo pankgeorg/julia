@@ -50,7 +50,7 @@ if [[ -n ${stage:-} && ( ! -f $manifest || $here/image.jl -nt $manifest ||
       $WASI_JULIA_IMAGE_TOOL -nt $manifest ) ]]; then
     rm -rf "$stage"
     mkdir -p "$stage"
-    (cd "$tree/base" && "$node" --stack-size=16384 --wasm-stack-switching-stack-size=16384 \
+    (cd "$tree/base" && "$tree/contrib/wasi-host/launcher.sh" --node "$node" \
         "$tree/contrib/wasi-host/run.mjs" --dir=/ --env=JULIA_NUM_THREADS=1 "$WASI_JULIA_SEED_MODULE" \
         -J "$WASI_JULIA_SEED_HEAP" --compile=min -C "native,$features" --startup-file=no --compress-sysimage=no -g1 -O1 \
         --output-unopt-bc "$stage/stage.a" --output-ji "$stage/stage.ji" "$here/image.jl")

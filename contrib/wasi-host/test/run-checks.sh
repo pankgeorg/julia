@@ -1,9 +1,10 @@
 #!/bin/bash
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 #
-#   run-checks.sh [--width 32|64] [--libuv-tests | --spawn-fds | --fs |
+#   run-checks.sh [--width 32|64] [--stack | --libuv-tests | --spawn-fds | --fs |
 #       --child-output | --pipe-relay | --signal-exit | --signals | --paths |
-#       --gmp-faults | --image-ffi | --split-image | --repl-eof | --julia] WORKDIR
+#       --gmp-faults | --image-ffi | --split-image | --zero-length-pipe |
+#       --repl-eof | --julia] WORKDIR
 #
 # With no selection every host check runs; --libuv-tests adds libuv's own
 # tests to that. The other options select one group. NODE selects Node with
@@ -18,21 +19,26 @@
 # the Julia scripts of the host services on it. --repl-eof selects only the
 # installed Julia terminal EOF check. Both need no runtime build.
 # --split-image needs Python 3 and checks both widths without a runtime build.
+# --stack checks deep calls on an installed wasm64 Julia with the default
+# 16 MiB linear stack and a host stack large enough to exercise it.
 
 set -u
 widths=(32 64)
 group=all
 usage() {
-  sed -n '4,6s/^# *//p' "$0" >&2
+  sed -n '4,7s/^# *//p' "$0" >&2
   exit 2
 }
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --width)
       case ${2:-} in 32|64) widths=("$2"); shift ;; *) usage ;; esac ;;
-    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--split-image|--repl-eof|--julia)
+    --libuv-tests|--spawn-fds|--fs|--child-output|--pipe-relay|--signal-exit|--signals|--paths|--gmp-faults|--image-ffi|--split-image|--zero-length-pipe|--repl-eof|--julia)
       [[ $group == all ]] || usage
       group=${1#--} ;;
+    --stack)
+      [[ $group == all ]] || usage
+      group=stack ;;
     *) usage ;;
   esac
   shift
@@ -43,13 +49,14 @@ START=$PWD
 WORK=$(mkdir -p "$1" && cd "$1" && pwd) || exit 1
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="$HERE/../run.mjs"
-if [[ $group == julia || $group == repl-eof ]]; then
+if [[ $group == julia || $group == repl-eof || $group == stack ]]; then
   : "${INSTALL:?Set INSTALL to an installed wasm64 Julia}"
   if [[ ! -f $INSTALL/bin/julia || ! -x $INSTALL/bin/julia ]]; then
     echo "--$group requires an executable at $INSTALL/bin/julia" >&2
     exit 1
   fi
 fi
+[[ $group != stack ]] || widths=()
 if [[ -n ${INSTALL:-} ]]; then INSTALL=$(cd "$INSTALL" && pwd) || exit 1; fi
 export W3_NODE="$NODE" W3_HOST="$HOST"
 MODULE=$(sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' "$HERE/../../../src/wasm-host.h")
@@ -90,6 +97,10 @@ if [[ $group == all || $group == libuv-tests ]]; then
 fi
 if [[ $group == all || $group == libuv-tests || $group == split-image ]]; then
   check "split image at both memory widths" timeout 30 "$NODE" "$HERE/split-image.mjs"
+fi
+
+if [[ $group == all || $group == zero-length-pipe ]]; then
+  check "zero-length pipe writes" timeout 30 "$NODE" "$HERE/zero-length-pipe.mjs"
 fi
 
 build_fixtures() { # fixture...
@@ -138,7 +149,7 @@ signal_checks() {
      cat out.txt; echo \"status \$s\"; [ \"\$s\" = '141 0' ] && [ \"\$(cat out.txt)\" = y ]"
 }
 
-[[ $group == julia || $group == repl-eof || $group == split-image ]] && widths=()
+[[ $group == julia || $group == repl-eof || $group == split-image || $group == zero-length-pipe ]] && widths=()
 for W in "${widths[@]}"; do
   build_var=RUNTIME_BUILD$W
   build=$(cd "$START" && cd "${!build_var:?"Set $build_var to the configured wasm$W build"}" && pwd) || exit 1
@@ -167,7 +178,7 @@ for W in "${widths[@]}"; do
   fi
   if built image-ffi; then
     check "wasm$W image foreign calls" bash -c "cd '$HERE/../../../base' &&
-      '$NODE' --stack-size=16384 --wasm-stack-switching-stack-size=16384 '$HOST' --dir=/ --env=JULIA_NUM_THREADS=1 \
+      '$HERE/../launcher.sh' --node '$NODE' '$HOST' --dir=/ --env=JULIA_NUM_THREADS=1 \
         '$modules/image-ffi/julia.wasm' --compile=min '$HERE/image-ffi.jl' > '$WORK/image-ffi-$W.out' 2>&1; s=\$?;
       cat '$WORK/image-ffi-$W.out'; [ \$s = 0 ] && grep -qx 'image FFI: dSFMT ($W-bit pointers)' '$WORK/image-ffi-$W.out'"
   fi
@@ -347,9 +358,15 @@ julia_script() {
   [ "$s" = "$want" ] || { echo "status $s, expected $want"; return 1; }
   [ -z "$line" ] || printf '%s\n' "$out" | grep -qxF "$line" || { echo "no line: $line"; return 1; }
 }
-if [[ $group == julia ]]; then
+if [[ $group == julia || $group == stack ]]; then
   mkdir -p "$WORK/julia"
   export NODE JULIA_LOAD_PATH=@:@stdlib JULIA_DEPOT_PATH="$WORK/julia/depot" JULIA_PKG_OFFLINE=true
+fi
+if [[ $group == stack ]]; then
+  check "Julia: recursive calls and parsing on the command and task stacks" \
+    julia_script 0 "stack checks passed" "$HERE/stack-depth.jl"
+fi
+if [[ $group == julia ]]; then
   check "Julia: child standard streams" julia_script 0 "child stdio and exit passed" "$HERE/spawn-stdio.jl"
   check "Julia: child descriptors" julia_script 0 "" "$HERE/spawn-fds.jl"
   check "Julia: TCP echo with a task and a child" julia_script 0 "TCP task and child echo passed on 127.0.0.1" \
