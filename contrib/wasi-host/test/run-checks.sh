@@ -58,7 +58,7 @@ if [[ $group == julia || $group == repl-eof || $group == stack ]]; then
 fi
 [[ $group != stack ]] || widths=()
 if [[ -n ${INSTALL:-} ]]; then INSTALL=$(cd "$INSTALL" && pwd) || exit 1; fi
-export W3_NODE="$NODE" W3_HOST="$HOST"
+export WASI_TEST_NODE="$NODE" WASI_TEST_LOADER="$HOST"
 MODULE=$(sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' "$HERE/../../../src/wasm-host.h")
 [ -n "$MODULE" ] || { echo "src/wasm-host.h defines no JL_WASM_HOST_MODULE"; exit 1; }
 failed=()
@@ -90,6 +90,37 @@ mapping_exit_conflict() {
 
 # The values t8-modes compares with.
 export TEST_UID=$(id -u) TEST_GID=$(id -g) TEST_UMASK=$(umask)
+
+root_chown_error() {
+  local gid=0 error
+  # Guest group zero maps to host 65534 when the process group is zero.
+  if [[ $TEST_GID == 0 ]]; then gid=65534; fi
+  if [[ -r /proc/self/uid_map && -r /proc/self/gid_map ]] &&
+    error=$(awk -v gid="$gid" '
+      FILENAME == ARGV[1] && $1 == 0 && $3 > 0 { uid_mapped = 1 }
+      FILENAME == ARGV[2] && $1 <= gid && gid - $1 < $3 { gid_mapped = 1 }
+      END { print uid_mapped && gid_mapped ? "EPERM" : "EINVAL" }
+    ' /proc/self/uid_map /proc/self/gid_map); then
+    printf '%s\n' "$error"
+  elif [[ $OSTYPE == linux* && $TEST_UID != 0 ]]; then
+    local probe status=0
+    probe=$(mktemp .chown-probe.XXXXXXXX) || return 1
+    "$NODE" - "$probe" "$gid" <<'JS' || status=$?
+const { chownSync } = require('node:fs');
+try {
+  chownSync(process.argv[2], 0, Number(process.argv[3]));
+  throw new Error('host chown to root unexpectedly succeeded');
+} catch (error) {
+  if (error.code !== 'EPERM' && error.code !== 'EINVAL') throw error;
+  console.log(error.code);
+}
+JS
+    rm -- "$probe" || return 1
+    return "$status"
+  else
+    printf '%s\n' EPERM
+  fi
+}
 
 if [[ $group == all || $group == libuv-tests ]]; then
   check "portable modules: no Node import or global, services as listed, loaded without Node" \
@@ -246,10 +277,12 @@ for W in "${widths[@]}"; do
       "! '$NODE' '$HOST' --module-name=$MODULE '$modules/t7-module.wasm' 2> err.txt; s=\$?; cat err.txt; [ \$s = 0 ] && grep -q 'not \"$MODULE\"' err.txt"
   fi
   if built t8-modes; then
+    chown_error=$(root_chown_error) || exit 1
+    modes_env=(--env=TEST_UID --env=TEST_UMASK "--env=TEST_ROOT_CHOWN_ERROR=$chown_error")
     check "wasm$W t8-modes with startup HOME" oks 9 "$NODE" "$HOST" \
-      --dir="$PWD" --env=HOME=/startup-homedir --env=TEST_UID --env=TEST_UMASK "$modules/t8-modes.wasm"
+      --dir="$PWD" --env=HOME=/startup-homedir "${modes_env[@]}" "$modules/t8-modes.wasm"
     check "wasm$W t8-modes without startup HOME" oks 9 "$NODE" "$HOST" \
-      --dir="$PWD" --env=TEST_UID --env=TEST_UMASK "$modules/t8-modes.wasm"
+      --dir="$PWD" "${modes_env[@]}" "$modules/t8-modes.wasm"
   fi
   if [[ $group == all || $group == libuv-tests ]]; then
     check "wasm$W ownership round trip" oks 2 timeout 30 "$NODE" "$HERE/ownership-check.mjs" "$W"
@@ -367,6 +400,8 @@ if [[ $group == stack ]]; then
     julia_script 0 "stack checks passed" "$HERE/stack-depth.jl"
 fi
 if [[ $group == julia ]]; then
+  check "Julia: callbacks with reference fields" \
+    julia_script 0 "reference callbacks passed" "$HERE/guest-jit-ffi/refstruct.jl"
   check "Julia: child standard streams" julia_script 0 "child stdio and exit passed" "$HERE/spawn-stdio.jl"
   check "Julia: child descriptors" julia_script 0 "" "$HERE/spawn-fds.jl"
   check "Julia: TCP echo with a task and a child" julia_script 0 "TCP task and child echo passed on 127.0.0.1" \

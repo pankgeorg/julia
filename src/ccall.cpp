@@ -1749,6 +1749,37 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         ? (jl_unionall_t*)ctx.linfo->def.method->sig
         : NULL;
 
+#ifdef _CPU_WASM_
+    if (jl_wasm_julia_signature(rt, (jl_svec_t*)at)) {
+        if (llvmcall || gc_safe || nreqargs || !symarg.jl_ptr || nccallargs > JL_FFI_MAX_CALLBACK_ARGS) {
+            emit_error(ctx, "ccall: a signature containing Julia references requires a fixed Julia callback");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
+        auto ptr = ctx.types().T_ptr;
+        auto args = emit_static_roots(ctx, std::max<size_t>(1, nccallargs));
+        for (size_t i = 0; i < nccallargs; i++) {
+            Value *slot = ctx.builder.CreateConstGEP1_32(ctx.types().T_prjlvalue, args, i);
+            ctx.builder.CreateStore(boxed(ctx, argv[i]), slot);
+        }
+        Value *env = ConstantPointerNull::get(ptr);
+        Value *params = ConstantPointerNull::get(ctx.types().T_prjlvalue);
+        if (unionall && (ctx.spvals_ptr || jl_svec_len(ctx.linfo->sparam_vals))) {
+            env = literal_pointer_val(ctx, (jl_value_t*)unionall);
+            params = ctx.spvals_ptr ? ctx.spvals_ptr :
+                track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)ctx.linfo->sparam_vals));
+        }
+        auto call = jl_Module->getOrInsertFunction("jl_wasm_call_julia",
+                FunctionType::get(ctx.types().T_prjlvalue, {ptr, ptr, ptr, ptr, ptr, params->getType()}, false));
+        Value *result = ctx.builder.CreateCall(call,
+                {symarg.jl_ptr, literal_pointer_val(ctx, rt), literal_pointer_val(ctx, at), args, env, params},
+                {OperandBundleDef("jl_roots", gc_uses)});
+        jl_value_t *result_type = jl_is_abstract_ref_type(rt) || jl_has_free_typevars(rt) ?
+            (jl_value_t*)jl_any_type : rt;
+        JL_GC_POP();
+        return mark_julia_type(ctx, result, true, result_type);
+    }
+#endif
     if (jl_is_abstract_ref_type(rt)) {
         if (!verify_ref_type(ctx, jl_tparam0(rt), unionall, 0, "ccall")) {
             JL_GC_POP();
