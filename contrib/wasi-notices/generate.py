@@ -21,7 +21,7 @@ LIBRARIES = {
     # archive stem: dependency receipt, display name, license, source, notices in the source tree
     "uv": ("libuv", "libuv", "MIT and bundled notices", "https://github.com/JuliaLang/libuv",
            "LICENSE LICENSE-extra"),
-    "utf8proc": ("utf8proc", "utf8proc", "MIT and Unicode-DFS-2016",
+    "utf8proc": ("utf8proc", "utf8proc", "MIT and Unicode data terms",
                  "https://github.com/JuliaStrings/utf8proc", "LICENSE.md"),
     "gmp": ("gmp", "GMP", "LGPL-3.0-or-later OR GPL-2.0-or-later", "https://gmplib.org/download/gmp/",
             "COPYING COPYING.LESSERv3 COPYINGv2 COPYINGv3"),
@@ -35,12 +35,12 @@ LIBRARIES = {
     "z": ("zlib", "zlib", "Zlib", "https://github.com/madler/zlib", "LICENSE"),
     "zstd": ("zstd", "Zstandard", "BSD-3-Clause OR GPL-2.0-only", "https://github.com/facebook/zstd", "LICENSE COPYING"),
     "picosat": ("libpicosat", "PicoSAT", "MIT", "https://github.com/JuliaLang/PicoSAT", "LICENSE"),
-    "git2": ("libgit2", "libgit2", "GPL-2.0-or-later WITH Libgit2-exception and bundled MIT",
-             "https://github.com/libgit2/libgit2", "COPYING deps/llhttp/LICENSE-MIT"),
+    "git2": ("libgit2", "libgit2", "GPL-2.0-only WITH Libgit2-exception and bundled notices",
+             "https://github.com/libgit2/libgit2", "AUTHORS COPYING deps/llhttp/LICENSE-MIT"),
     "blastrampoline": ("blastrampoline", "libblastrampoline static adapters", "MIT",
                        "https://github.com/JuliaLinearAlgebra/libblastrampoline", "LICENSE.md"),
-    "openblas": ("openblas", "OpenBLAS with its bundled LAPACK", "BSD-3-Clause",
-                 "https://github.com/OpenMathLib/OpenBLAS", "LICENSE GotoBLAS_00License.txt lapack-netlib/LICENSE"),
+    "openblas": ("openblas", "OpenBLAS", "BSD-3-Clause",
+                 "https://github.com/OpenMathLib/OpenBLAS", "LICENSE GotoBLAS_00License.txt"),
 }
 OPENSSL = ("openssl", "OpenSSL", "Apache-2.0", "https://github.com/openssl/openssl", "LICENSE.txt")
 LIBRARIES.update(ssl=OPENSSL, crypto=OPENSSL)
@@ -243,6 +243,14 @@ def linked_notices(notices, args, extra):
                 version, texts = read_source_notices(args, receipt, files.split())
                 if stem == "git2":
                     texts += text_files(HERE / "licenses", ["sha1dc.txt"])
+                if stem == "openblas":
+                    _, lapack = read_source_notices(args, receipt,
+                                                   ["lapack-netlib/LICENSE", "lapack-netlib/CMakeLists.txt"])
+                    fields = dict(re.findall(r"^set\(LAPACK_(MAJOR|MINOR|PATCH)_VERSION\s+(\d+)\)", lapack[1][1], re.M))
+                    release = ".".join(fields[part] for part in ("MAJOR", "MINOR", "PATCH"))
+                    revision = version.removeprefix("openblas-")
+                    add(notices, "LAPACK bundled with OpenBLAS", release, "BSD-3-Clause",
+                        f"{source}/tree/{revision}/lapack-netlib", [display], lapack[:1])
                 add(notices, component, version, terms, source, [display], texts)
                 matched.add(path)
             elif stem in SUITESPARSE:
