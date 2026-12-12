@@ -15,6 +15,7 @@
 #   --case persist worker   reload, crash and offline Pkg in a kept profile
 #   --case persist-reload worker   write and verify after reopening, in a kept profile
 #   --case persist-store worker   filesystem only, no Julia installation
+#   --case packaged-store worker  delayed metadata and split-image digest relay
 #
 # Environment:
 #   BROWSER    browser executable (Chromium, or Firefox if its name says so)
@@ -72,7 +73,7 @@ if [[ ${INSTALLED_WEB_HOST:-0} == 1 ]]; then
   host_maps=(--map=h/test/web=. --map=h="$host")
 fi
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
-if [[ -n ${INSTALL:-} && $one != persist-store && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
+if [[ -n ${INSTALL:-} && $one != persist-store && $one != packaged-store && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
       $one != fatal-stack-task && $one != jit-install* ]]; then
   if [[ -z ${BUNDLE:-} || ! -f $BUNDLE ]]; then
     BUNDLE=${BUNDLE:-"$WORK/julia-share.tar"}
@@ -245,11 +246,22 @@ persistent_cases() {
   return "$rc"
 }
 
+packaged_store_cases() {
+  local common=(--map=h=../.. --handler=packaged-store-server.mjs --timeout=45)
+  local page=/h/test/web/packaged-store.html
+  local query=relay
+  if [[ ${BROWSER##*/} == *firefox* ]]; then query+='&force-digest'; fi
+  server packaged-delay "${common[@]}" "$@" "$page" &&
+    server packaged-relay "${common[@]}" --query="$query" "$@" "$page"
+}
+
 if [ -n "$one" ]; then
   passed=0
   for i in $(seq "$one_n"); do
     if [[ $one == persist || $one == persist-reload || $one == persist-store ]]; then
       persistent_cases "$one_where" "$@"
+    elif [[ $one == packaged-store ]]; then
+      packaged_store_cases "$@"
     else
       serve "case-$one-$one_where-$i" "$one" "$one_where" "$@"
     fi

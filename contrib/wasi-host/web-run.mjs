@@ -75,8 +75,8 @@ export const errorText = (e) => {
 };
 
 // Reads the start of the module at `url` until its memory type is known.
-export async function urlIs64(url, signal) {
-  const response = await fetch(url, { signal });
+export async function urlIs64(url, signal, fetchAsset = globalThis.fetch) {
+  const response = await fetchAsset(url, { signal });
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const reader = response.body.getReader();
   let bytes = new Uint8Array(0);
@@ -104,17 +104,17 @@ export function compileModule(url) {
 
 const splitImages = new WeakMap();
 
-export async function loadImage(url, { verify = true, signal } = {}) {
+export async function loadImage(url, { verify = true, signal, fetchAsset = globalThis.fetch, digest } = {}) {
   const moduleURL = new URL(url, globalThis.location?.href);
   const abort = new AbortController();
   const loading = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-  const manifest = fetchImageManifest(moduleURL, loading);
+  const manifest = fetchImageManifest(moduleURL, loading, fetchAsset);
   manifest.catch(() => {});
   let imageData;
   try {
     const [image, is64] = await Promise.all([
-      compileImage(fetch(moduleURL, { signal: loading }), moduleURL, manifest, verify, loading),
-      urlIs64(moduleURL, loading),
+      compileImage(fetchAsset(moduleURL, { signal: loading }), moduleURL, manifest, verify, loading, fetchAsset, digest),
+      urlIs64(moduleURL, loading, fetchAsset),
     ]);
     ({ imageData } = image);
     if (imageData) splitImages.set(image.module, imageData);
@@ -133,7 +133,7 @@ export async function loadImage(url, { verify = true, signal } = {}) {
 // stop(code), engineStack (engineStackHint's result)}; `done` resolves to the
 // exit status once the module has ended and its output was handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
-  moduleName = null, processes = true, installCode = true, engineStack = null }) {
+  moduleName = null, processes = true, installCode = true, engineStack = null, onMemory }) {
   let finished = false;
   let done;
   const result = new Promise((resolve) => { done = resolve; });
@@ -166,6 +166,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
     imageData = image?.forInstance();
     engineStack = await engineStackHint(module, engineStack);
     instance = await WebAssembly.instantiate(module, linked.imports);
+    if (instance.exports.memory) onMemory?.(instance.exports.memory);
     await imageData?.initialize(instance);
     linked.attach(instance);
     if (typeof instance.exports._start !== 'function') throw new Error('the module exports no _start function');
@@ -213,7 +214,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // Without a `pid`, a module with a persistent mount gets one
 // that differs from the previous session's on that store, so that the pid
 // files that session left behind name a process that no longer exists.
-export async function boot(config, out) {
+export async function boot(config, out, { fetchAsset = globalThis.fetch, digest, onMemory } = {}) {
   const t0 = performance.now();
   const times = {};
   const mark = (what) => { times[what] = Math.round(performance.now() - t0); };
@@ -221,7 +222,7 @@ export async function boot(config, out) {
   const abort = new AbortController();
   const persist = [];
   try {
-    const loaded = loadImage(config.module, { verify: config.verifyImage, signal: abort.signal });
+    const loaded = loadImage(config.module, { verify: config.verifyImage, signal: abort.signal, fetchAsset, digest });
     loaded.catch(() => {});
     if (config.persist?.length && typeof document !== 'undefined') navigator.storage?.persist?.().catch(() => {});
     let dev = 2;
@@ -232,7 +233,7 @@ export async function boot(config, out) {
     }
     let bundleBytes = 0;
     await Promise.all((config.bundles ?? []).map(async ({ url, at }) => {
-      const r = await fetch(url);
+      const r = await fetchAsset(url);
       if (!r.ok) throw new Error(`${url}: ${r.status}`);
       const tar = new Uint8Array(await r.arrayBuffer());
       bundleBytes += tar.length;
@@ -242,7 +243,8 @@ export async function boot(config, out) {
     }));
     for (const d of config.dirs ?? []) if (!fs.seedConflict(d)) fs.mkdirSync(d, { recursive: true });
     for (const { path, text, url } of config.files ?? []) {
-      const bytes = url === undefined ? new TextEncoder().encode(text) : new Uint8Array(await (await fetch(url)).arrayBuffer());
+      const bytes = url === undefined ? new TextEncoder().encode(text)
+        : new Uint8Array(await (await fetchAsset(url)).arrayBuffer());
       fs.addFile(path, bytes);
     }
     for (const path of config.readOnly ?? []) fs.protect(path);
@@ -255,7 +257,7 @@ export async function boot(config, out) {
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
     const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},
-      installCode: config.installCode, engineStack: config.engineStack ?? null });
+      installCode: config.installCode, engineStack: config.engineStack ?? null, onMemory });
     times.instantiated = Math.round(run.instantiated - t0);
     const split = splitImages.get(image.module);
     if (split) times[`placed ${split.count} image data chunks`] = times.instantiated;
