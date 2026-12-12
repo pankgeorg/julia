@@ -74,7 +74,7 @@ new file mode 100644
 index 0000000..dd496d2
 --- /dev/null
 +++ b/src/WASI.jl
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,229 @@
 +import FileWatching: FDWatcher
 +
 +const HTTP_IO = UInt32(44)
@@ -238,7 +238,7 @@ index 0000000..dd496d2
 +    output = something(output, devnull)
 +    progress = p_func(progress, input, output, Int64)
 +    upload_size = Int64(something(arg_read_size(input), content_length(headers, Int64), 0))
-+    response = Response("", String(url), 0, "", Pair{String,String}[])
++    response = Ref{Union{Response,RequestError}}(Response("", String(url), 0, "", Pair{String,String}[]))
 +    debug_message = "Browser fetch: $method $url"
 +    if debug !== nothing
 +        debug("TEXT", debug_message)
@@ -266,8 +266,9 @@ index 0000000..dd496d2
 +                        http_upload(fd, source, progress, upload_size, reading, cancelled) : Int64(0)
 +                    watching = FDWatcher(fd, true, false)
 +                    try
-+                        response, raw_length = http_response(watching, fd)
-+                        total = raw_length ? something(content_length(response.headers, Int64), Int64(0)) : Int64(0)
++                        result, raw_length = http_response(watching, fd)
++                        response[] = result
++                        total = raw_length ? something(content_length(result.headers, Int64), Int64(0)) : Int64(0)
 +                        now = Int64(0)
 +                        progress === nothing || progress(total, now, upload_size, uploaded)
 +                        req = http_command(HTTP_READ, fd)
@@ -295,10 +296,11 @@ index 0000000..dd496d2
 +                end
 +            catch error
 +                error isa BrowserTransferError || rethrow()
-+                response = http_error(url, error.status, response)
-+                throw_error && throw(response)
++                failure = http_error(url, error.status, response[])
++                throw_error && throw(failure)
++                response[] = failure
 +            end
 +        end
 +    end
-+    return response
++    return response[]
 +end
