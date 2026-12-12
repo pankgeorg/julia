@@ -425,12 +425,12 @@ function uv_recvcb(handle::Ptr{Cvoid}, nread::Cssize_t, buf::Ptr{Cvoid}, addr::P
     nothing
 end
 
-function _send_async(sock::UDPSocket, ipaddr::Union{IPv4, IPv6}, port::UInt16, buf)
+function _send_async(sock::UDPSocket, ipaddr::Union{IPv4, IPv6}, port::UInt16, buf, size::UInt32)
     req = Libc.malloc(Base._sizeof_uv_udp_send)
     uv_req_set_data(req, C_NULL) # in case we get interrupted before arriving at the wait call
     host_in = Ref(hton(ipaddr.host))
-    err = ccall(:jl_udp_send, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{Cvoid}, Cint),
-                req, sock, hton(port), host_in, buf, sizeof(buf),
+    err = ccall(:jl_udp_send, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Ptr{Cvoid}, Ptr{UInt8}, UInt32, Ptr{Cvoid}, Cint),
+                req, sock, hton(port), host_in, buf, size,
                 @cfunction(Base.uv_writecb_task, Cvoid, (Ptr{Cvoid}, Cint)),
                 ipaddr isa IPv6)
     if err < 0
@@ -446,12 +446,13 @@ end
 Send `msg` over `socket` to `host:port`.
 """
 function send(sock::UDPSocket, ipaddr::IPAddr, port::Integer, msg)
+    size = UInt32(sizeof(msg))
     # If the socket has not been bound, it will be bound implicitly to ::0 and a random port
     iolock_begin()
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
-    uvw = _send_async(sock, ipaddr, UInt16(port), msg)
+    uvw = _send_async(sock, ipaddr, UInt16(port), msg, size)
     ct = current_task()
     preserve_handle(ct)
     Base.sigatomic_begin()
