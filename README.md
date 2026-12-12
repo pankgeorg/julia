@@ -95,6 +95,9 @@ recommend you use the official Julia binaries instead.
 
 ## Building Julia
 
+For an experimental WebAssembly build, see the [WASI build and run
+guide](doc/src/devdocs/build/wasi.md).
+
 First, make sure you have all the [required
 dependencies](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/build/build.md#required-build-tools-and-external-libraries) installed.
 Then, acquire the source code by cloning the git repository:

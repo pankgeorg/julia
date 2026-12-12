@@ -9,17 +9,25 @@ module for task switching and asynchronous libuv operations (`task_switch`,
 `wait`, `wake`, and `io`). The 64-bit sysroot uses the preview 1 calls with
 `_wasm64` suffixes and 64-bit pointer arguments.
 
+The full wasm64 image runs scripts and the REPL on Node and in a browser.
+It includes Pkg and statically linked numerical libraries. The default command
+interprets Julia code that has no compiled entry in the image. An optional
+build can compile eligible methods at run time. Packages that call native
+libraries need those libraries linked into the module. See
+[Running Julia](#running-julia) for the differences between the two hosts.
+
 ## Prerequisites
 
 * Install the native C and C++ build tools from the [general build
   instructions](build.md#required-build-tools-and-external-libraries),
-  including GNU Make 4.3 or later and CMake. Make builds a native flisp
+  including Git, GNU Make 4.3 or later and CMake 3.23 or later for SuiteSparse.
+  Make builds a native flisp
   and its dependencies in a host prefix to generate the bootstrap data.
   The native compilers default to `gcc` and `g++` and can be set with
   `HOSTCC` and `HOSTCXX`. Python 3.11 or later is needed for the
-  standard-library image preflight, which uses `tomllib`. It also suffices
-  for the WASI link tools. The dependency
-  recipes fetch their sources during the build.
+  standard-library image preflight, which uses `tomllib`, and for the WASI
+  link tools. The target uses OpenBLAS's C translation of LAPACK, so the
+  WASI compiler configuration has no Fortran compiler.
 * The tested toolchain is Clang/LLVM and LLD 23.1.4 from
   `JuliaLang/llvm-project`, tag `julia-23.1.4-2` (revision
   `998dcd33d849921c6d45fba9ae02d89401bc51b3`). The LLVM binaries, including
@@ -32,6 +40,11 @@ module for task switching and asynchronous libuv operations (`task_switch`,
   needs standard WebAssembly exception handling and tail calls. For
   `wasm64-wasip1` it needs Memory64, including 64-bit tables. Node.js
   24.22.1 on AArch64 Linux was tested without feature flags.
+
+For a full wasm64 build with target LLVM already available, budget several
+hours, around 24 GiB of host memory and around 25 GiB of free disk space.
+These are planning estimates for a four-job build with the full standard
+library image.
 
 ### WASI SDK
 
@@ -119,7 +132,7 @@ node=/path/to/node
 python=/path/to/python3
 width=64
 
-make -C "$src" O="$build" configure
+make -C "$src" O="$build" PYTHON="$python" configure
 cat > "$build/Make.user" <<EOF_CONFIG
 XC_HOST := wasm${width}-wasip1
 WASI_TOOLCHAIN_BINDIR := $toolchain
@@ -133,11 +146,17 @@ make -j4 -C "$build" PYTHON="$python" julia-src-release
 ```
 
 Set `width=32` and choose new build and installation paths for wasm32.
-On a fresh build directory, `configure` may print `find` diagnostics for
-`base` and `doc` before it creates the directories.
+On a fresh build directory, `configure` may print an incomplete-arguments
+diagnostic from `relative_path.py` and `find` diagnostics for `base` and `doc`
+before it creates the directories.
 `PYTHON` selects the interpreter for dependency staging, while `WASI_PYTHON`
 selects it for the command link and the image preflight. The checkout needs
 to be writable for the default dependency and standard-library source caches.
+The recipes fetch inputs during the build. Run `make -C "$build/deps" get`
+and `make -C "$build/stdlib" get` to fetch the inputs for the selected target
+configuration ahead of time. The standard-library target downloads JLL
+`StdlibArtifacts.toml` metadata directly into the checkout. The native
+flisp dependencies use a separate cache at `$build/deps/host/srccache`.
 The generated Base files and staged libraries go in the build directory.
 `julia-src-release` builds the static runtime archive
 `usr/lib/libjulia-internal.a` and its dependencies. The release executable
@@ -153,18 +172,17 @@ build in `wasm-bootstrap/wasm64/release/producer` inside the build directory
 and runs the bootstrap stages there: the Compiler seed, the lowered, kernel
 and compiler stages, Base, and the standard libraries (see "Optional code
 generation" below). The command is then linked from the verified manifest of
-the last stage with this build's runtime. The producer needs a target LLVM:
-add `WASI_LLVM_PREFIX` to `Make.user`. To compile and stage target LLVM
-from source, use a separate LLVM-enabled WASI build directory with
-`LLVM_HOST_TABLEGEN` as described below, then point `WASI_LLVM_PREFIX` at
-its `usr` directory. Set `WASI_JULIA_IMAGE` to a native emitter, or leave
-it unset to build one in the sibling `host` directory. The producer
-takes the target settings of this build and records them on first use.
+the last stage with this build's runtime. The producer needs the
+[target LLVM prefix described below](#optional-code-generation). Prepare
+that prefix before starting the full build. The native emitter requires a
+host LLVM with the WebAssembly backend. Make builds this tool in the
+producer's sibling `host` directory by default. To use one built from the
+same checkout with `make julia-image`, set `WASI_JULIA_IMAGE` to its path.
+The producer takes the target settings of this build and records them on first use.
 
 ```sh
 cat >> "$build/Make.user" <<EOF_CONFIG
 WASI_LLVM_PREFIX := /path/to/target-llvm
-WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
 EOF_CONFIG
 
 make -j4 -C "$build" PYTHON="$python"
@@ -274,10 +292,17 @@ is 4 GiB at wasm32 and 16 GiB at wasm64.
 
 ### Installing the image data separately
 
-The default installation uses one WebAssembly module. Set
-`WASI_IMAGE_DATA_SPLIT=single` on `make install` to install the code module
-and one data file. Set it to a positive byte count, such as
-`WASI_IMAGE_DATA_SPLIT=24000000`, to limit the size of each data file.
+The default installation uses one WebAssembly module. To install the code
+and data chunks into a separate prefix, run
+
+```sh
+split_prefix=/path/to/install-wasm64-split
+make -j4 -C "$build" PYTHON="$python" install prefix="$split_prefix" \
+    WASI_IMAGE_DATA_SPLIT=24000000
+```
+
+Give `WASI_IMAGE_DATA_SPLIT` a positive byte count to set the maximum data file
+size, or use `WASI_IMAGE_DATA_SPLIT=single` for one data file.
 The launcher still points to `bin/julia.wasm`. Keep that file, its
 `julia.wasm.data.json` manifest and the chunk files together. The Node and
 browser hosts recognize the split marker in the module and load all data
@@ -380,6 +405,26 @@ with `JULIACODEGEN := LLVM`. The default dependency recipe cross-compiles the
 pinned LLVM IR libraries without a backend. It uses a native `llvm-tblgen`
 23.1.4. Set `LLVM_HOST_TABLEGEN` to its path in `Make.user` or provide a
 matching tool in `usr/host/tools`, the toolchain binary directory, or `PATH`.
+
+To build a target LLVM prefix from source, configure an empty directory
+using the same target, toolchain and SDK settings as the runtime.
+
+```sh
+llvm_build=/path/to/build-target-llvm
+tblgen=/path/to/native-llvm-tblgen
+make -C "$src" O="$llvm_build" PYTHON="$python" configure
+sed 's/^JULIACODEGEN := none$/JULIACODEGEN := LLVM/' "$build/Make.user" \
+    > "$llvm_build/Make.user"
+cat >> "$llvm_build/Make.user" <<EOF_CONFIG
+LLVM_HOST_TABLEGEN := $tblgen
+EOF_CONFIG
+make -j4 -C "$llvm_build/deps" PYTHON="$python" install-llvm
+```
+
+Use `$llvm_build/usr` as `WASI_LLVM_PREFIX`. Run these commands before adding
+`WASI_LLVM_PREFIX` to the runtime's `Make.user`. If you also want a run-time
+compiler, add `LLVM_WASI_CODEGEN := 1` to the LLVM build configuration before
+running `install-llvm`. The resulting prefix can serve both builds.
 
 To reuse a target LLVM, set `WASI_LLVM_PREFIX := /path/to/target-llvm` in
 the new build directory's `Make.user`. Use an absolute path containing only
@@ -501,16 +546,21 @@ hosts supply the service that installs generated code.
 
 #### Building both commands from one image
 
-First run `make` in the compiler-free
-build as above. In the runtime-codegen build, use the same source revision,
-target and build mode and point `WASI_IMAGE_PRODUCER` at that build's completed
-producer. Use `$build` for the compiler-free release build, `$jit_build` for
-the configured runtime-codegen build and `$jit_prefix` for its installation.
+First run `make` in the compiler-free build as above. Use the same source
+revision, SDK, target and build mode in the runtime-codegen build. Point
+`WASI_IMAGE_PRODUCER` at the completed producer and set `jit_llvm` to the
+target LLVM prefix with the WebAssembly backend.
 
 ```sh
+jit_build=/path/to/build-wasm64-jit
+jit_prefix=/path/to/install-wasm64-jit
+jit_llvm=/path/to/target-llvm-with-webassembly-backend
+make -C "$src" O="$jit_build" PYTHON="$python" configure
+sed '/^WASI_LLVM_PREFIX[[:space:]]*:=/d' "$build/Make.user" > "$jit_build/Make.user"
 cat >> "$jit_build/Make.user" <<EOF_CONFIG
+WASM_RUNTIME_CODEGEN := 1
+WASI_LLVM_PREFIX := $jit_llvm
 WASI_IMAGE_PRODUCER := $build/wasm-bootstrap/wasm64/release/producer
-WASI_JULIA_IMAGE := /path/to/native-build/usr/bin/julia-image
 EOF_CONFIG
 
 make -j4 -C "$jit_build" PYTHON="$python" julia-stdlib
@@ -652,8 +702,16 @@ NODE="$node" "$prefix/bin/julia" -e 'println(1+1)'
     "$prefix/bin/julia.wasm" -e 'println(1+1)'
 ```
 
-An installation using the Compiler seed has the bootstrap script entry
-point. Pass it a Julia file containing `println(1+1)` to check the launcher.
+On a terminal, start the full-image REPL and enter `1+1`. Press Ctrl-D to
+exit. To try the script entry point, write a Julia file and pass its path.
+
+```sh
+NODE="$node" "$prefix/bin/julia"
+printf '%s\n' 'println(1+1)' > hello.jl
+NODE="$node" "$prefix/bin/julia" hello.jl
+```
+
+The Compiler seed also accepts a file through its bootstrap script entry point.
 
 The default Node launcher is for trusted modules. It preopens the host's
 root directory, passes the host environment, and lets the guest start and
@@ -710,6 +768,39 @@ dedicated worker. Call `boot(config, out)` with the module URL, Julia arguments
 Create the tar with `tar --format=gnu --owner=0 --group=0 -cf julia-share.tar -C "$prefix" share/julia`
 and unpack it at `/julia` in the guest by setting `at` on the bundle entry.
 See the `config` object in `contrib/wasi-host/test/web/cases/e-1plus1.json`.
+
+To serve a local smoke-test page from the split installation, copy the
+installed module and host files and mount the standard-library bundle.
+
+```sh
+page=$(mktemp -d)
+cp -R "$split_prefix/bin" "$split_prefix/share/wasi-host" "$page/"
+tar --format=gnu --owner=0 --group=0 -cf "$page/julia-share.tar" \
+    -C "$split_prefix" share/julia
+cat > "$page/index.html" <<'EOF_HTML'
+<!doctype html>
+<meta charset="utf-8">
+<title>Julia WASI</title>
+<pre id="output"></pre>
+<script type="module">
+import { boot } from "./wasi-host/web-run.mjs";
+const output = document.getElementById("output");
+const decoder = new TextDecoder();
+const { run } = await boot({
+    module: "./bin/julia.wasm",
+    args: ["/julia/bin/julia", "-e", "println(1+1)"],
+    bundles: [{ url: "./julia-share.tar", at: "/julia" }],
+    files: [{ path: "/julia/bin/julia", text: "#!/bin/sh\n" }],
+}, (fd, bytes) => { output.textContent += decoder.decode(bytes); });
+const status = await run.done;
+if (status !== 0) output.textContent += `Julia exited with status ${status}\n`;
+</script>
+EOF_HTML
+"$python" -m http.server --bind 127.0.0.1 --directory "$page" 8000
+```
+
+Open `http://127.0.0.1:8000/` in a browser that passes the engine probe
+below. The page should print `2`.
 
 `boot`, including the worker's start message, and the lower-level `start`
 take an `installCode` option that defaults to `true`. The loader synchronously
@@ -829,14 +920,17 @@ fixture set and the portable-module and split-image checks.
 `--libuv-tests` adds libuv's own tests. `--split-image` checks split images
 at both widths without a runtime build. `--fs`, `--spawn-fds`,
 `--child-output`, `--pipe-relay`, `--paths`, `--signals`,
-`--signal-exit` and `--gmp-faults` each run one group. `--gmp-faults`
-also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. `--image-ffi` links
+`--signal-exit`, `--zero-length-pipe` and `--gmp-faults` each run one group.
+`--gmp-faults` also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. `--image-ffi` links
 the command with the seed (`wasm-fixture-image-ffi`, see `WASI_JULIA_PRODUCER`
 below) and checks the foreign calls of image code. Set `INSTALL` to an
 installed wasm64 Julia to add its signal exit to `--signal-exit`. `--julia`
 runs the Julia scripts of the host services (child processes and their
 descriptors, sockets, signals, file mappings and file events) on `INSTALL`
-and needs no runtime build. Without `--width` it runs both widths,
+and needs no runtime build. The download checks use the `openssl` command
+for a loopback TLS certificate. `--repl-eof` checks Ctrl-D and needs Python
+with access to a pseudo-terminal. `--stack` checks deep calls on the installed
+command. Without `--width` the build-dependent groups run both widths,
 starting with wasm32. A fixture that fails to build fails the run, and the
 checks that use other fixtures still run. Set `NODE` to the
 Node executable and set `RUNTIME_BUILD32` and `RUNTIME_BUILD64` to the
@@ -850,6 +944,8 @@ work=/path/to/host-checks
 
 NODE="$node" RUNTIME_BUILD32="$build32" RUNTIME_BUILD64="$build64" \
     bash "$src/contrib/wasi-host/test/run-checks.sh" --fs "$work"
+NODE="$node" INSTALL="$prefix" \
+    bash "$src/contrib/wasi-host/test/run-checks.sh" --julia "$work/installed"
 ```
 
 The runner uses `make -C "$build/cli" wasm-fixture-<name>` to build
@@ -892,8 +988,8 @@ browser_work=/path/to/browser-checks
 ```
 
 `contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
-browser fixture in a worker. It uses Bash, GNU `tar` and `pgrep`, Node for the
-local server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
+browser fixture in a worker. It uses Bash, GNU `tar`, `pgrep`, Python 3, Node
+for the local server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
 `NODE` and `WORK`. The standard suite uses `INSTALL` for the installed Julia
 command and standard libraries, `FIXTURES64` for the output of the
 `build-fixtures.sh` command above, and `LOOP64` for the module that
