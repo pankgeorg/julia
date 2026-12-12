@@ -10,7 +10,7 @@ compiled = mode in ("load", "shift")
 for f in (PIProbe.f, PIProbe.g)
     @assert (JITStats.how(f, (Int,)) == :compiled) == compiled
 end
-mode == "compete" && @assert JITStats.how(PIProbe.g, (Int,)) == :interpreted
+mode == "compete" && @assert JITStats.how(PIProbe.f, (Int,)) == :interpreted
 @assert PIProbe.f(1000) == 1001
 @assert PIProbe.g(1000) == 1002
 GC.gc(true)
