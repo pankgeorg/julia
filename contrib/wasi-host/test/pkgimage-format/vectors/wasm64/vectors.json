@@ -1,0 +1,159 @@
+{
+  "R": "b1260f95c941fcad85029fda47531333421c8c609161a3cce23588d6ad1b0173",
+  "K": "deea3959f785384362ad71f57450fa75ecb85b16b6a4d155612dc2da2504ea2a",
+  "manifest": "fd184eb259bd36704263e44dc4c098bbaac5a99769868cc2de2d4b0d855736c0",
+  "ji": {
+    "length": 369,
+    "sha256": "a60187a275840fff67b6b7c85b022545ee8c1d94c44cd0847e481d831da2525c"
+  },
+  "chunks": [
+    {
+      "length": 751,
+      "sha256": "e7fa282bf81b04decbb7050a86a04433aacddf06523a4391a492dfe483e83a10"
+    },
+    {
+      "length": 751,
+      "sha256": "db369f0bfb0b1de14fdf84116f05630d2e47a546b192b20de539833ccaef2aac"
+    }
+  ],
+  "providers": [
+    {
+      "uuid": "22222222222222222222222222222222",
+      "name": "Fixture",
+      "buildId": "00000000fedcba98fedcba9876543210"
+    }
+  ],
+  "required": [
+    {
+      "id": {
+        "uuid": "11111111111111111111111111111111",
+        "name": "Dependency",
+        "buildId": "00000000f0f0aa058000000000000001"
+      },
+      "cache": {
+        "manifest": "af94b895c240fcf43d1a66df9293ebbc75ab9fa610bd68ec90e4fb14f09f9805",
+        "ji": {
+          "length": 326,
+          "sha256": "e0a1aa694bbecc6099e79776ae4acea74d60c99932f517fc9fcb1d7f205a7520"
+        }
+      }
+    },
+    {
+      "id": {
+        "uuid": "00000000000000000000000000000000",
+        "name": "Core",
+        "buildId": "1234567890abcdefb000000000000001"
+      },
+      "cache": null
+    }
+  ],
+  "liveProfile": {
+    "ji": {
+      "cacheFlags": 162,
+      "coverage": 0,
+      "syntax": 1
+    },
+    "codeFlags": 162,
+    "codegen": [
+      "default-passes",
+      "no-instrumentation"
+    ],
+    "preferenceProfile": "default",
+    "syntaxEdition": {
+      "major": 1,
+      "minor": 14
+    }
+  },
+  "placements": [
+    {
+      "chunk": 0,
+      "label": "low",
+      "first": "0000000000000008",
+      "dataBase": "0000000000001000",
+      "rootCells": [
+        "0000000000002000"
+      ],
+      "symbolValues": [
+        "000000000000c800",
+        "0000000000000001"
+      ],
+      "module": "chunk-0-low.wasm",
+      "data": "chunk-0-low-data.bin"
+    },
+    {
+      "chunk": 0,
+      "label": "second",
+      "first": "0000000000000040",
+      "dataBase": "0000000000004000",
+      "rootCells": [
+        "0000000000008000"
+      ],
+      "symbolValues": [
+        "000000000000c800",
+        "0000000000000001"
+      ],
+      "module": "chunk-0-second.wasm",
+      "data": "chunk-0-second-data.bin"
+    },
+    {
+      "chunk": 0,
+      "label": "high",
+      "first": "9000000000000008",
+      "dataBase": "9000000000001000",
+      "rootCells": [
+        "9000000000002000"
+      ],
+      "symbolValues": [
+        "000000000000c800",
+        "0000000000000001"
+      ],
+      "module": "chunk-0-high.wasm",
+      "data": "chunk-0-high-data.bin"
+    },
+    {
+      "chunk": 1,
+      "label": "low",
+      "first": "000000000000000d",
+      "dataBase": "0000000000001040",
+      "rootCells": [
+        "0000000000002040"
+      ],
+      "symbolValues": [
+        "000000000000c800",
+        "0000000000000001"
+      ],
+      "module": "chunk-1-low.wasm",
+      "data": "chunk-1-low-data.bin"
+    },
+    {
+      "chunk": 1,
+      "label": "second",
+      "first": "0000000000000045",
+      "dataBase": "0000000000004040",
+      "rootCells": [
+        "0000000000008040"
+      ],
+      "symbolValues": [
+        "000000000000c800",
+        "0000000000000001"
+      ],
+      "module": "chunk-1-second.wasm",
+      "data": "chunk-1-second-data.bin"
+    },
+    {
+      "chunk": 1,
+      "label": "high",
+      "first": "900000000000000d",
+      "dataBase": "9000000000001000",
+      "rootCells": [
+        "9000000000002000"
+      ],
+      "symbolValues": [
+        "000000000000c800",
+        "0000000000000001"
+      ],
+      "module": "chunk-1-high.wasm",
+      "data": "chunk-1-high-data.bin"
+    }
+  ]
+}
