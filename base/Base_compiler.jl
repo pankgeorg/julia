@@ -381,7 +381,9 @@ const LATEST_EDITION = normalized_edition(
 
 BUILDROOT::String = ""
 DATAROOT::String = ""
-COMPILER_PREINFER::Bool = true
+if ccall(:jl_get_UNAME, Any, ()) === :WASI
+    COMPILER_PREINFER::Bool = true
+end
 const DL_LOAD_PATH = String[]
 
 baremodule BuildSettings end
@@ -395,10 +397,9 @@ function process_sysimg_args!()
                 global BUILDROOT = Core.ARGS[i+1]
             elseif Core.ARGS[i] == "--dataroot"
                 global DATAROOT = Core.ARGS[i+1]
-            elseif Core.ARGS[i] == "--compiler-preinfer" && Core.ARGS[i+1] == "yes"
-                global COMPILER_PREINFER = true
-            elseif Core.ARGS[i] == "--compiler-preinfer" && Core.ARGS[i+1] == "no"
-                global COMPILER_PREINFER = false
+            elseif Core.ARGS[i] == "--compiler-preinfer" && ccall(:jl_get_UNAME, Any, ()) === :WASI &&
+                   (Core.ARGS[i+1] == "yes" || Core.ARGS[i+1] == "no")
+                global COMPILER_PREINFER = Core.ARGS[i+1] == "yes"
             else
                 error(strcat("invalid sysimage argument: ", Core.ARGS[i]))
             end
@@ -415,13 +416,11 @@ using .Compiler.ReinferUtils: ReinferUtils, invalidate_code_for_globalref!
 
 const _return_type = Compiler.return_type
 
-# Enable compiler. Without pre-inference (for a runtime without a JIT, whose interpreter
-# would do it), the compiler's methods are inferred when an image built from this one is
-# compiled.
-if COMPILER_PREINFER
-    Compiler.bootstrap!()
-else
+# Enable compiler
+if ccall(:jl_get_UNAME, Any, ()) === :WASI && !COMPILER_PREINFER
     Compiler.activate_codegen!()
+else
+    Compiler.bootstrap!()
 end
 
 include("flfrontend.jl")
