@@ -51,9 +51,11 @@ using namespace llvm;
 #include <mutex>
 
 #include "jitlayers.h"
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 #include "aotcompile.h"
 #include "llvm-runtime-layout.h"
 #include "passes.h"
+#endif
 #include "serialize.h"
 #include "julia_assert.h"
 #if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
@@ -1171,8 +1173,13 @@ void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvm
     if (llvmmod) {
         data->TSM_ref = unwrap(llvmmod);
     } else {
+#ifdef JL_NO_JIT
         const DataLayout &DL = jl_codegen_target_datalayout();
         const Triple &triple = jl_codegen_target_triple();
+#else
+        const DataLayout &DL = jl_ExecutionEngine->getDataLayout();
+        const Triple &triple = jl_ExecutionEngine->getTargetTriple();
+#endif
         auto ctx = std::make_unique<LLVMContext>();
         auto M = jl_create_llvm_module("text", *ctx, DL, triple);
         ctx->setDiscardValueNames(true);
@@ -1738,13 +1745,26 @@ struct ShardTimers {
 };
 }  // anonymous namespace
 
+#ifdef JL_NO_JIT
+static AOTOutputs add_output_impl(Module &M, std::nullptr_t, ShardTimers &timers,
+        bool unopt, bool opt, bool obj, bool asm_)
+{
+    assert(unopt && !opt && !obj && !asm_);
+    AOTOutputs out;
+    timers.unopt.startTimer();
+    raw_svector_ostream OS(out.unopt);
+    WriteBitcodeToFile(M, OS);
+    timers.unopt.stopTimer();
+    return out;
+}
+#else
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 static void emit_bitcode(Module &M, SmallVectorImpl<char> &buf)
 {
     raw_svector_ostream OS(buf);
     WriteBitcodeToFile(M, OS);
 }
 
-#ifndef JL_NO_JIT
 static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_, bool standalone)
 {
     raw_svector_ostream OS(buf);
@@ -1760,9 +1780,7 @@ static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
     emitter.run(M);
     return Error::success();
 }
-#endif
 
-#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 // The state of a function shrink_wasm_bodies changes: its record, the next
 // alternative to try, and the last applied and the body it was applied to.
 struct WasmShrinkState {
@@ -1842,17 +1860,10 @@ static bool shrink_wasm_bodies(Module &M, const object::WasmObjectFile &obj, Was
     bodies.rounds += changed;
     return changed;
 }
-#endif
 
-// Perform the actual optimization and emission of the output files.
-// Unoptimized bitcode needs no target machine: SourceTM is null when that is the only output.
-static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp, ShardTimers &timers,
+static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
         bool unopt, bool opt, bool obj, bool asm_, int optlevel,
-        const OptimizationOptions &options, bool standalone
-#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
-        , WasmBodyLimit *bodies = nullptr
-#endif
-        ) {
+        const OptimizationOptions &options, bool standalone, WasmBodyLimit *bodies = nullptr) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
     if (unopt) {
@@ -1863,12 +1874,41 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
     if (!opt && !obj && !asm_) {
         return out;
     }
-#ifdef JL_NO_JIT
-    (void)SourceTMp; (void)optlevel; (void)options; (void)standalone;
-    llvm_unreachable("only unoptimized bitcode can be emitted without a JIT");
 #else
-    assert(SourceTMp);
-    TargetMachine &SourceTM = *SourceTMp;
+namespace {
+struct AOTOutputs {
+    SmallVector<char, 0> unopt, opt, obj, asm_;
+};
+}  // anonymous namespace
+
+static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf)
+{
+    raw_svector_ostream OS(buf);
+    PassBuilder PB;
+    AnalysisManagers AM{TM, PB, OptimizationLevel::O0};
+    ModulePassManager MPM;
+    MPM.addPass(BitcodeWriterPass(OS));
+    MPM.run(M, AM.MAM);
+}
+
+static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_)
+{
+    raw_svector_ostream OS(buf);
+    legacy::PassManager emitter;
+    addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
+    auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
+    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
+        jl_safe_printf("ERROR: target does not support generation of %s files\n",
+                       asm_ ? "assembly" : "object");
+    emitter.run(M);
+}
+
+// Perform the actual optimization and emission of the output files
+static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
+        bool unopt, bool opt, bool obj, bool asm_) {
+    assert((unopt || opt || obj || asm_) && "no output requested");
+    AOTOutputs out;
+#endif
     auto TM = std::unique_ptr<TargetMachine>(
         SourceTM.getTarget().createTargetMachine(
             SourceTM.getTargetTriple(),
@@ -1878,7 +1918,19 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
             SourceTM.getRelocationModel(),
             SourceTM.getCodeModel(),
             SourceTM.getOptLevel()));
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
     fixupTM(*TM, optlevel);
+#else
+    fixupTM(*TM);
+    if (unopt) {
+        timers.unopt.startTimer();
+        emit_bitcode(M, *TM, out.unopt);
+        timers.unopt.stopTimer();
+    }
+    if (!opt && !obj && !asm_) {
+        return out;
+    }
+#endif
     assert(!verifyLLVMIR(M));
 
     {
@@ -1893,20 +1945,29 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
                 SourceTM.getRelocationModel(),
                 SourceTM.getCodeModel(),
                 SourceTM.getOptLevel()));
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
         fixupTM(*PMTM, optlevel);
         NewPM optimizer{std::move(PMTM), getOptLevel(optlevel), options};
+#else
+        fixupTM(*PMTM);
+        auto options = OptimizationOptions::defaults(true, true);
+        options.sanitize_memory = jl_options.target_sanitize_memory;
+        options.sanitize_thread = jl_options.target_sanitize_thread;
+        options.sanitize_address = jl_options.target_sanitize_address;
+        NewPM optimizer{std::move(PMTM), getOptLevel(jl_options.opt_level), options};
+#endif
         {
             TimeTraceScope OptimizeScope("AOT Optimize", M.getModuleIdentifier());
             optimizer.run(M);
         }
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
         // Julia's tracked pointers have been lowered, so the backend owns AS10 again.
-        if (M.getTargetTriple().isWasm())
+        if (M.getTargetTriple().isWasm()) {
             M.setDataLayout(TM->createDataLayout());
-#if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
-        if (M.getTargetTriple().isWasm())
             for (Function &F : M)
                 if (!F.isDeclaration())
                     jl_wasm_bound_locals(F);
+        }
 #endif
         assert(!verifyLLVMIR(M));
         bool inject_aliases = false;
@@ -1924,31 +1985,46 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
             // So for now we inject a definition of these functions that calls our runtime
             // functions. We do so after optimization to avoid cloning these functions.
             // Float16 conversion routines
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
             const Triple &triple = M.getTargetTriple();
-            if (triple.isWasm() || (triple.getArch() == Triple::x86_64 && triple.isOSDarwin())) {
-                // The backend's half libcalls pass the integer representation.
-                injectCRTAlias(M, "__gnu_h2f_ieee", "julia_half_to_float",
-                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
-                injectCRTAlias(M, "__extendhfsf2", "julia_half_to_float",
-                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
-                injectCRTAlias(M, "__gnu_f2h_ieee", "julia_float_to_half",
-                        FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-                injectCRTAlias(M, "__truncsfhf2", "julia_float_to_half",
-                        FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-                injectCRTAlias(M, "__truncdfhf2", "julia_double_to_half",
-                        FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
-            } else {
-                injectCRTAlias(M, "__gnu_h2f_ieee", "julia__gnu_h2f_ieee",
-                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
-                injectCRTAlias(M, "__extendhfsf2", "julia__gnu_h2f_ieee",
-                        FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
-                injectCRTAlias(M, "__gnu_f2h_ieee", "julia__gnu_f2h_ieee",
-                        FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-                injectCRTAlias(M, "__truncsfhf2", "julia__gnu_f2h_ieee",
-                        FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
-                injectCRTAlias(M, "__truncdfhf2", "julia__truncdfhf2",
-                        FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
-            }
+            bool soft = triple.isWasm() || (triple.getArch() == Triple::x86_64 && triple.isOSDarwin());
+            auto &ctx = M.getContext();
+            Type *half = soft ? Type::getInt16Ty(ctx) : Type::getHalfTy(ctx);
+            auto *extend = FunctionType::get(Type::getFloatTy(ctx), {half}, false);
+            auto *trunc = FunctionType::get(half, {Type::getFloatTy(ctx)}, false);
+            auto *truncDouble = FunctionType::get(half, {Type::getDoubleTy(ctx)}, false);
+            const char *toFloat = soft ? "julia_half_to_float" : "julia__gnu_h2f_ieee";
+            const char *fromFloat = soft ? "julia_float_to_half" : "julia__gnu_f2h_ieee";
+            injectCRTAlias(M, "__gnu_h2f_ieee", toFloat, extend);
+            injectCRTAlias(M, "__extendhfsf2", toFloat, extend);
+            injectCRTAlias(M, "__gnu_f2h_ieee", fromFloat, trunc);
+            injectCRTAlias(M, "__truncsfhf2", fromFloat, trunc);
+            injectCRTAlias(M, "__truncdfhf2", soft ? "julia_double_to_half" : "julia__truncdfhf2", truncDouble);
+#elif defined(_CPU_X86_64_) && defined(_OS_DARWIN_)
+            // LLVM 16 reverted to soft-float ABI for passing half on x86_64 Darwin
+            // https://github.com/llvm/llvm-project/commit/2bcf51c7f82ca7752d1bba390a2e0cb5fdd05ca9
+            injectCRTAlias(M, "__gnu_h2f_ieee", "julia_half_to_float",
+                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
+            injectCRTAlias(M, "__extendhfsf2", "julia_half_to_float",
+                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getInt16Ty(M.getContext()) }, false));
+            injectCRTAlias(M, "__gnu_f2h_ieee", "julia_float_to_half",
+                    FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+            injectCRTAlias(M, "__truncsfhf2", "julia_float_to_half",
+                    FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+            injectCRTAlias(M, "__truncdfhf2", "julia_double_to_half",
+                    FunctionType::get(Type::getInt16Ty(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
+#else
+            injectCRTAlias(M, "__gnu_h2f_ieee", "julia__gnu_h2f_ieee",
+                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
+            injectCRTAlias(M, "__extendhfsf2", "julia__gnu_h2f_ieee",
+                    FunctionType::get(Type::getFloatTy(M.getContext()), { Type::getHalfTy(M.getContext()) }, false));
+            injectCRTAlias(M, "__gnu_f2h_ieee", "julia__gnu_f2h_ieee",
+                    FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+            injectCRTAlias(M, "__truncsfhf2", "julia__gnu_f2h_ieee",
+                    FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
+            injectCRTAlias(M, "__truncdfhf2", "julia__truncdfhf2",
+                    FunctionType::get(Type::getHalfTy(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
+#endif
 
             // BFloat16 conversion routines
             injectCRTAlias(M, "__truncsfbf2", "julia__truncsfbf2",
@@ -1982,32 +2058,44 @@ static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine *SourceTMp,
 
     if (opt) {
         timers.opt.startTimer();
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
         emit_bitcode(M, out.opt);
+#else
+        emit_bitcode(M, *TM, out.opt);
+#endif
         timers.opt.stopTimer();
     }
 
     if (obj) {
         timers.obj.startTimer();
         TimeTraceScope EmitScope("AOT Emit Object", M.getModuleIdentifier());
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
         // WebAssembly emission records target features in the input module.
         auto objectModule = asm_ && M.getTargetTriple().isWasm() ? CloneModule(M) : nullptr;
         if (auto error = emit_native(objectModule ? *objectModule : M, *TM, out.obj, false, standalone))
             return std::move(error);
+#else
+        emit_native(M, *TM, out.obj, false);
+#endif
         timers.obj.stopTimer();
     }
 
     if (asm_) {
         timers.asm_.startTimer();
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
         if (auto error = emit_native(M, *TM, out.asm_, true, standalone))
             return std::move(error);
+#else
+        emit_native(M, *TM, out.asm_, true);
+#endif
         timers.asm_.stopTimer();
     }
 
     return out;
-#endif
 }
 
-static AOTOutputs add_output_impl(Module &M, TargetMachine *TM, ShardTimers &timers,
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+static AOTOutputs add_output_impl(Module &M, TargetMachine &TM, ShardTimers &timers,
                                   bool unopt, bool opt, bool obj, bool asm_)
 {
     auto options = OptimizationOptions::defaults(true, true);
@@ -2021,18 +2109,18 @@ Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
                                     bool bitcode, bool object, bool assembly)
 {
     ShardTimers timers;
-    return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
+    return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
                            OptimizationOptions::defaults(true, true), true);
 }
 
-#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
                                     bool bitcode, bool object, bool assembly, WasmBodyLimit &bodies)
 {
     ShardTimers timers;
-    return add_output_impl(M, &TM, timers, false, bitcode, object, assembly, optlevel,
+    return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
                            OptimizationOptions::defaults(true, true), true, &bodies);
 }
+#endif
 #endif
 
 // serialize module to bitcode
@@ -2225,7 +2313,11 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 // `jobserver` is non-null the actual thread pool is rationed elastically from
 // the shared imaging token budget.
 template<typename ModuleReleasedFunc>
-static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine *TM, StringRef name, unsigned threads, unsigned workers,
+#ifdef JL_NO_JIT
+static SmallVector<AOTOutputs, 16> add_output(Module &M, std::nullptr_t TM, StringRef name, unsigned threads, unsigned workers,
+#else
+static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, StringRef name, unsigned threads, unsigned workers,
+#endif
                 bool unopt_out, bool opt_out, bool obj_out, bool asm_out,
                 JobserverClient *jobserver, ModuleReleasedFunc module_released) {
     SmallVector<AOTOutputs, 16> outputs(threads);
@@ -2518,6 +2610,7 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 Expected<std::unique_ptr<TargetMachine>> createAOTTargetMachine(
     const Triple &TheTriple, StringRef CPU, StringRef Features, TargetOptions Options, int optlevel)
 {
@@ -2546,6 +2639,7 @@ Expected<std::unique_ptr<TargetMachine>> createAOTTargetMachine(
         return createStringError(inconvertibleErrorCode(), "cannot construct the AOT target machine");
     return machine;
 }
+#endif
 
 static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
@@ -2578,12 +2672,12 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             Str += "10.14.0";
         TheTriple.setOSName(Str);
     }
+#ifdef _OS_WASI_
 #ifdef JL_NO_JIT
     // Without a JIT there is no backend: only unoptimized bitcode is written, for this
     // process's own target, and another process optimizes and compiles it.
     if (bc_fname || obj_fname || asm_fname)
         jl_error("only --output-unopt-bc is supported by a code generator without a JIT");
-    std::unique_ptr<TargetMachine> SourceTM;
     auto [TargetCPU, TargetFeatures] = jl_get_llvm_target(jl_options.cpu_target, true);
     std::string CPU = TargetCPU;
     std::string Features = TargetFeatures;
@@ -2600,9 +2694,38 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string CPU = SourceTM->getTargetCPU().str();
     Features = SourceTM->getTargetFeatureString().str();
 #endif
+#else
+    std::optional<Reloc::Model> RelocModel;
+    if (TheTriple.isOSLinux() || TheTriple.isOSFreeBSD() || TheTriple.isOSOpenBSD()) {
+        RelocModel = Reloc::PIC_;
+    }
+
+    CodeModel::Model CMModel = CodeModel::Small;
+    if (TheTriple.isPPC() || TheTriple.isRISCV() ||
+        (TheTriple.isX86() && TheTriple.isArch64Bit() && TheTriple.isOSLinux())) {
+        // On PPC the small model is limited to 16bit offsets. For very large images the small code model
+        CMModel = CodeModel::Medium; //  isn't good enough on x86 so use Medium, it has no cost because only the image goes in .ldata
+    }
+    std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
+    if (TheTriple.isRISCV())
+        Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
+    std::unique_ptr<TargetMachine> SourceTM(
+        jl_ExecutionEngine->getTarget().createTargetMachine(
+            TheTriple,
+            jl_ExecutionEngine->getTargetCPU(),
+            Features,
+            jl_ExecutionEngine->getTargetOptions(),
+            RelocModel,
+            CMModel,
+            CodeGenOptLevelFor(jl_options.opt_level) // respect the command-line -O flag
+            ));
+    fixupTM(*SourceTM);
+    auto DL = jl_create_datalayout(*SourceTM);
+#endif
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
 
+#ifdef _OS_WASI_
     auto prepareWasmModule = [&](Module &M) {
         if (!TheTriple.isWasm())
             return;
@@ -2616,9 +2739,14 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                         ConstantInt::get(Type::getInt32Ty(C), checksum));
         applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
     };
+#endif
 
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
-        return add_output(M, SourceTM.get(), name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+#ifdef JL_NO_JIT
+        return add_output(M, nullptr, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+#else
+        return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+#endif
     };
 
     SmallVector<AOTOutputs, 16> sysimg_outputs;
@@ -2631,7 +2759,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         Module sysimgM("sysimg", Context);
         sysimgM.setTargetTriple(TheTriple);
         sysimgM.setDataLayout(DL);
+#ifdef _OS_WASI_
         prepareWasmModule(sysimgM);
+#endif
         sysimgM.setStackProtectorGuard(StackProtectorGuard);
         sysimgM.setOverrideStackAlignment(OverrideStackAlignment);
 
@@ -2654,6 +2784,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             ios_close(z);
             free(z);
         }
+#ifdef _OS_WASI_
         else if (TheTriple.isWasm()) {
             // The separately written heap is linked into the WebAssembly module as data,
             // defined by another member at least this aligned.
@@ -2664,12 +2795,14 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true, GlobalVariable::ExternalLinkage,
                                nullptr, "jl_system_image_size");
         }
+#endif
 
         Constant *checksum_val = ConstantInt::get(Type::getInt32Ty(Context), checksum);
         addComdat(new GlobalVariable(sysimgM, checksum_val->getType(), true,
                                      GlobalVariable::ExternalLinkage,
                                      checksum_val, "jl_system_image_checksum"), TheTriple);
 
+#ifdef _OS_WASI_
         Constant *unpack;
         if (TheTriple.isWasm()) {
             auto *ptr = PointerType::getUnqual(Context);
@@ -2680,6 +2813,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             unpack = new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true,
                                         GlobalValue::ExternalLinkage, nullptr, unpack_func);
         }
+#else
+        auto unpack =
+            new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true,
+                               GlobalVariable::ExternalLinkage, nullptr, unpack_func);
+#endif
         addComdat(new GlobalVariable(sysimgM, PointerType::getUnqual(Context), true,
                                      GlobalVariable::ExternalLinkage, unpack,
                                      "jl_image_unpack"),
@@ -2709,7 +2847,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Setup);
         dataM.setDataLayout(DL);
+#ifdef _OS_WASI_
         prepareWasmModule(dataM);
+#endif
         dataM.setPICLevel(PICLevel::BigPIC);
 #ifdef _OS_WASI_
         auto &Context = dataM.getContext();
@@ -2790,7 +2930,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             // let the compiler know we are going to internalize a copy of this,
             // if it has a current usage with ExternalLinkage
             auto jl_small_typeof_copy = dataM.getGlobalVariable("jl_small_typeof");
+#ifdef _OS_WASI_
             if (jl_small_typeof_copy && !TheTriple.isOSWASI()) {
+#else
+            if (jl_small_typeof_copy) {
+#endif
                 jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
                 jl_small_typeof_copy->setDSOLocal(true);
                 jl_small_typeof_copy->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
@@ -2818,7 +2962,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         Module metadataM("metadata", Context);
         metadataM.setTargetTriple(TheTriple);
         metadataM.setDataLayout(DL);
+#ifdef _OS_WASI_
         prepareWasmModule(metadataM);
+#endif
         metadataM.setStackProtectorGuard(StackProtectorGuard);
         metadataM.setOverrideStackAlignment(OverrideStackAlignment);
 
@@ -2862,6 +3008,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
             auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));
+#ifdef _OS_WASI_
             const bool shared_small_typeof = TheTriple.isOSWASI();
             auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
                                                         GlobalVariable::ExternalLinkage,
@@ -2871,6 +3018,14 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                 jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
                 jl_small_typeof_copy->setDSOLocal(true);
             }
+#else
+            auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
+                                                        GlobalVariable::ExternalLinkage,
+                                                        Constant::getNullValue(AT),
+                                                        "jl_small_typeof");
+            jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
+            jl_small_typeof_copy->setDSOLocal(true);
+#endif
 
             // Create CPU target string constant.
             // Don't store "sysimage" keyword — store the actual resolved target string.
@@ -3070,8 +3225,13 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
     dump->TSM = nullptr;
     dump->pass_output = nullptr;
     if (src && jl_is_code_info(src)) {
+#ifdef JL_NO_JIT
         const auto &DL = jl_codegen_target_datalayout();
         const auto &TT = jl_codegen_target_triple();
+#else
+        const auto &DL = jl_ExecutionEngine->getDataLayout();
+        const auto &TT = jl_ExecutionEngine->getTargetTriple();
+#endif
         auto ctx = std::make_unique<LLVMContext>();
         auto mod = jl_create_llvm_module(name_from_method_instance(mi), *ctx, DL, TT);
         jl_codegen_output_t output{*mod};

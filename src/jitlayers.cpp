@@ -1865,9 +1865,15 @@ void optimizeDLSyms(Module &M) {
     JuliaOJIT::DLSymOptimizer(true)(M);
 }
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 void fixupTM(TargetMachine &TM, int optlevel) {
     auto TheTriple = TM.getTargetTriple();
     if (optlevel < 2) {
+#else
+void fixupTM(TargetMachine &TM) {
+    auto TheTriple = TM.getTargetTriple();
+    if (jl_options.opt_level < 2) {
+#endif
         // Try GlobalISel on AArch64 - it's the default in LLVM at -O0 and
         // is apparently generally faster than SelectionDAG while producing good code.
         // Use fallback mode so unsupported patterns fall back to SelectionDAG.
@@ -1886,10 +1892,18 @@ void fixupTM(TargetMachine &TM, int optlevel) {
 }
 
 llvm::DataLayout jl_create_datalayout(TargetMachine &TM) {
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
     return jl_create_datalayout(TM.getTargetTriple(), TM.createDataLayout());
+#else
+    // Mark our address spaces as non-integral
+    auto jl_data_layout = TM.createDataLayout();
+    jl_data_layout = DataLayout(jl_data_layout.getStringRepresentation() + "-ni:10:11:12:13");
+    return jl_data_layout;
+#endif
 }
 #endif
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 llvm::DataLayout jl_create_datalayout(const Triple &TT, const DataLayout &layout) {
     // Mark our address spaces as non-integral
     if (!TT.isWasm())
@@ -1915,10 +1929,10 @@ llvm::DataLayout jl_create_datalayout(const Triple &TT, const DataLayout &layout
     }
     return DataLayout(result);
 }
-
-JuliaOJIT *jl_ExecutionEngine;
+#endif
 
 #ifdef JL_NO_JIT
+JuliaOJIT *jl_ExecutionEngine;
 // Without a backend, the layout comes from the triple (TargetParser), which is the
 // layout the target's backend would report.
 static const Triple &process_target_triple() JL_NOTSAFEPOINT
@@ -1937,15 +1951,6 @@ const DataLayout &jl_codegen_target_datalayout()
     return DL;
 }
 #else
-const Triple &jl_codegen_target_triple()
-{
-    return jl_ExecutionEngine->getTargetTriple();
-}
-const DataLayout &jl_codegen_target_datalayout()
-{
-    return jl_ExecutionEngine->getDataLayout();
-}
-
 JuliaOJIT::JuliaOJIT()
   : TM(createTargetMachine()),
     DL(jl_create_datalayout(*TM)),
@@ -2811,6 +2816,8 @@ void JuliaOJIT::shutdown()
     OCache.shutdown();
 }
 
+JuliaOJIT *jl_ExecutionEngine;
+
 //TargetMachine pass-through methods
 
 std::unique_ptr<TargetMachine> JuliaOJIT::cloneTargetMachine() const
@@ -2940,15 +2947,11 @@ void add_shared_named_global(StringRef name, void *addr)
 #endif
 }
 
-// API for adding bytes to record being owned by the JIT
+#ifdef JL_NO_JIT
 void jl_jit_add_bytes(size_t bytes)
 {
-#ifndef JL_NO_JIT
-    jl_ExecutionEngine->addBytes(bytes);
-#endif
 }
-
-#ifndef JL_NO_JIT
+#else
 extern "C" JL_DLLEXPORT_CODEGEN
 size_t jl_jit_total_bytes_impl(void)
 {
@@ -2996,6 +2999,11 @@ const char *jl_objcache_compact_impl(const char *dir) JL_CANSAFEPOINT_ENTER_LEAV
     return Err.empty() ? nullptr : Err.c_str();
 }
 
+// API for adding bytes to record being owned by the JIT
+void jl_jit_add_bytes(size_t bytes)
+{
+    jl_ExecutionEngine->addBytes(bytes);
+}
 
 
 extern "C" JL_DLLEXPORT_CODEGEN

@@ -118,7 +118,7 @@ CODEGEN_SRCS += wasm-loop-poll wasm-setjmp
 endif
 endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
-CODEGEN_SRCS_HASH := $(SRCDIR)/llvm-runtime-layout.h $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
+CODEGEN_SRCS_HASH := $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 CODEGEN_SRCS_HASH += $(SRCDIR)/gc-mmtk/llvm-final-gc-lowering-mmtk.cpp
 endif
@@ -591,8 +591,8 @@ $(BUILDDIR)/julia_flisp.boot: $(addprefix $(SRCDIR)/,jlfrontend.scm flisp/aliase
 # additional dependency links
 $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(BUILDDIR)/jl_static_codegen_fallbacks.inc
 $(BUILDDIR)/codegen-stubs.o $(BUILDDIR)/codegen-stubs.dbg.obj $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(addprefix $(SRCDIR)/,intrinsics.h llvm-julia-passes.inc)
-$(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(SRCDIR)/aotcompile.h
 ifeq ($(OS),WASI)
+$(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(SRCDIR)/aotcompile.h
 $(BUILDDIR)/codegen.static.o $(BUILDDIR)/codegen.static.dbg.obj: $(addprefix $(SRCDIR)/,\
 	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h wasm-limits.h)
 $(BUILDDIR)/aotcompile.static.o $(BUILDDIR)/aotcompile.static.dbg.obj: $(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h)
@@ -861,24 +861,20 @@ $(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSIN
 $(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h $(SRCDIR)/wasm-limits.h
 
 IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
-# The emitter's aotcompile also keeps the wasm functions it emits within the limits of wasm
-# engines and sizes their frame records.
-# Its optimization pipeline puts the polls of compiled loops in for wasm, and keeps the
-# values live across a setjmp in memory.
-IMAGE_OBJS := $(filter-out $(BUILDDIR)/aotcompile.o $(BUILDDIR)/pipeline.o,$(IMAGE_OBJS)) $(BUILDDIR)/aotcompile.image.o \
-	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/pipeline.image.o $(BUILDDIR)/wasm-loop-poll.o \
-	$(BUILDDIR)/wasm-setjmp.o
-$(BUILDDIR)/aotcompile.image.o $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/pipeline.image.o $(BUILDDIR)/wasm-loop-poll.o $(BUILDDIR)/wasm-setjmp.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+IMAGE_SRCS := aotcompile jitlayers pipeline
+IMAGE_OBJS := $(filter-out $(IMAGE_SRCS:%=$(BUILDDIR)/%.o),$(IMAGE_OBJS)) $(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o) \
+	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/wasm-loop-poll.o $(BUILDDIR)/wasm-setjmp.o
+$(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o) $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/wasm-loop-poll.o $(BUILDDIR)/wasm-setjmp.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
 $(BUILDDIR)/wasm-limits.o: $(SRCDIR)/wasm-limits.h
 $(BUILDDIR)/wasm-frames.o: $(SRCDIR)/aotcompile.h
 $(BUILDDIR)/wasm-loop-poll.o: $(SRCDIR)/wasm-loop-poll.h
 $(BUILDDIR)/wasm-setjmp.o: $(SRCDIR)/wasm-setjmp.h
-$(BUILDDIR)/pipeline.image.o: $(SRCDIR)/pipeline.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
-		$(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc wasm-loop-poll.h wasm-setjmp.h) | $(BUILDDIR)
+$(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o): $(BUILDDIR)/%.image.o: $(SRCDIR)/%.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
+		$(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h llvm-runtime-layout.h objcache.h) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
-$(BUILDDIR)/aotcompile.image.o: $(SRCDIR)/aotcompile.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
-		$(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h) | $(BUILDDIR)
-	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
+$(BUILDDIR)/jitlayers.image.o: $(addprefix $(SRCDIR)/,julia-task-dispatcher.h processor.h)
+$(BUILDDIR)/pipeline.image.o: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc wasm-loop-poll.h wasm-setjmp.h)
+$(BUILDDIR)/aotcompile.image.o: $(addprefix $(SRCDIR)/,aotcompile.h serialize.h processor.h wasm-limits.h)
 ifneq ($(USE_SYSTEM_LMDB),1)
 $(build_bindir)/julia-image$(EXE): $(LIBLMDB)
 endif
