@@ -21,8 +21,8 @@ static int wasm_boxed_union(jl_value_t *t)
 {
     return jl_is_uniontype(t) && !jl_has_free_typevars(t) && !jl_stored_inline(t);
 }
-#endif
 
+#endif
 static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT
 {
     if (jl_is_svec(rt))
