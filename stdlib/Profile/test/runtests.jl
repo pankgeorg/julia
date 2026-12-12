@@ -143,11 +143,15 @@ end
             @ccall jl_gc_safe_leave(gc_state::Int8)::Cvoid
             err == 0 || Base.uv_error("uv_thread_join", err)
         end
-        run_foreign_thread()
+        Sys.KERNEL === :WASI || run_foreign_thread()
         @assert current_task() in @ccall jl_live_tasks()::Vector{Any}
         @profile_walltime sum(sin, 1:10^7)
         print("done")
         """
+    if Sys.KERNEL === :WASI
+        # WASI preview 1 cannot create a foreign thread to adopt.
+        @test_skip run_foreign_thread()
+    end
     @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "done"
 end
 
