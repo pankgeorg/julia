@@ -596,6 +596,7 @@ $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(B
 $(BUILDDIR)/codegen-stubs.o $(BUILDDIR)/codegen-stubs.dbg.obj $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(addprefix $(SRCDIR)/,intrinsics.h llvm-julia-passes.inc)
 ifeq ($(OS),WASI)
 $(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/codegen.o $(BUILDDIR)/codegen.dbg.obj: $(SRCDIR)/aotcompile.h
 $(BUILDDIR)/codegen.static.o $(BUILDDIR)/codegen.static.dbg.obj: $(addprefix $(SRCDIR)/,\
 	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h wasm-limits.h)
 $(BUILDDIR)/aotcompile.static.o $(BUILDDIR)/aotcompile.static.dbg.obj: $(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h)
@@ -610,7 +611,7 @@ $(BUILDDIR)/ast.o $(BUILDDIR)/ast.dbg.obj $(BUILDDIR)/ast.static.o $(BUILDDIR)/a
 $(BUILDDIR)/builtins.o $(BUILDDIR)/builtins.dbg.obj $(BUILDDIR)/builtins.static.o $(BUILDDIR)/builtins.static.dbg.obj: $(addprefix $(SRCDIR)/,iddict.c idset.c builtin_proto.h intrinsics.h)
 $(BUILDDIR)/cgmemmgr.o $(BUILDDIR)/cgmemmgr.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/codegen.o $(BUILDDIR)/codegen.dbg.obj: $(addprefix $(SRCDIR)/,\
-	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp processor.h builtin_proto.h) \
+	intrinsics.cpp jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp processor.h builtin_proto.h) \
 	$(filter-out $(SRCDIR)/abi_wasm.cpp,$(wildcard $(SRCDIR)/abi_*.cpp))
 $(BUILDDIR)/crc32c.o $(BUILDDIR)/crc32c.dbg.obj $(BUILDDIR)/crc32c.static.o $(BUILDDIR)/crc32c.static.dbg.obj: $(SRCDIR)/crc32c-tables.c $(SRCDIR)/processor.h
 $(BUILDDIR)/datatype.o $(BUILDDIR)/datatype.dbg.obj $(BUILDDIR)/datatype.static.o $(BUILDDIR)/datatype.static.dbg.obj: $(SRCDIR)/support/htable.h $(SRCDIR)/support/htable.inc
