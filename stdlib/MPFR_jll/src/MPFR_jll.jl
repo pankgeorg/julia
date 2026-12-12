@@ -29,7 +29,9 @@ const libmpfr = LazyLibrary(
     else
         error("MPFR_jll: Library 'libmpfr' is not available for $(Sys.KERNEL)")
     end,
-    dependencies = if Sys.iswindows()
+    dependencies = if Sys.KERNEL === :WASI
+        LazyLibrary[]
+    elseif Sys.iswindows()
         LazyLibrary[libgmp, libgcc_s]
     else
         LazyLibrary[libgmp]
