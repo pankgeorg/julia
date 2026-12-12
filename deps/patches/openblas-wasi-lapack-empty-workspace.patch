@@ -1,0 +1,108 @@
+--- a/lapack-netlib/SRC/cgelqf.c
++++ b/lapack-netlib/SRC/cgelqf.c
+@@ -631 +631,2 @@
+-/* >          The dimension of the array WORK.  LWORK >= f2cmax(1,M). */
++/* >          The dimension of the array WORK.  LWORK >= 1, and if N > 0, */
++/* >          LWORK >= f2cmax(1,M). */
+@@ -726,2 +726,0 @@
+-    lwkopt = *m * nb;
+-    work[1].r = (real) lwkopt, work[1].i = 0.f;
+@@ -735 +734 @@
+-    } else if (*lwork < f2cmax(1,*m) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+@@ -742 +741,6 @@
+-    } else if (lquery) {
++    }
++
++    k = f2cmin(*m,*n);
++    if (lquery) {
++	lwkopt = k == 0 ? 1 : *m * nb;
++	work[1].r = (real) lwkopt, work[1].i = 0.f;
+@@ -748 +751,0 @@
+-    k = f2cmin(*m,*n);
+--- a/lapack-netlib/SRC/chetrd.c
++++ b/lapack-netlib/SRC/chetrd.c
+@@ -797 +797 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/dgelqf.c
++++ b/lapack-netlib/SRC/dgelqf.c
+@@ -614 +614,2 @@
+-/* >          The dimension of the array WORK.  LWORK >= f2cmax(1,M). */
++/* >          The dimension of the array WORK.  LWORK >= 1, and if N > 0, */
++/* >          LWORK >= f2cmax(1,M). */
+@@ -710,2 +710,0 @@
+-    lwkopt = *m * nb;
+-    work[1] = (doublereal) lwkopt;
+@@ -719 +718 @@
+-    } else if (*lwork < f2cmax(1,*m) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+@@ -726 +725,6 @@
+-    } else if (lquery) {
++    }
++
++    k = f2cmin(*m,*n);
++    if (lquery) {
++	lwkopt = k == 0 ? 1 : *m * nb;
++	work[1] = (doublereal) lwkopt;
+@@ -732 +735,0 @@
+-    k = f2cmin(*m,*n);
+--- a/lapack-netlib/SRC/dsytrd.c
++++ b/lapack-netlib/SRC/dsytrd.c
+@@ -781 +781 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/sgelqf.c
++++ b/lapack-netlib/SRC/sgelqf.c
+@@ -362 +362,2 @@
+-/* >          The dimension of the array WORK.  LWORK >= f2cmax(1,M). */
++/* >          The dimension of the array WORK.  LWORK >= 1, and if N > 0, */
++/* >          LWORK >= f2cmax(1,M). */
+@@ -456,2 +456,0 @@
+-    lwkopt = *m * nb;
+-    work[1] = (real) lwkopt;
+@@ -465 +464 @@
+-    } else if (*lwork < f2cmax(1,*m) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+@@ -472 +471,6 @@
+-    } else if (lquery) {
++    }
++
++    k = f2cmin(*m,*n);
++    if (lquery) {
++	lwkopt = k == 0 ? 1 : *m * nb;
++	work[1] = (real) lwkopt;
+@@ -478 +481,0 @@
+-    k = f2cmin(*m,*n);
+--- a/lapack-netlib/SRC/ssytrd.c
++++ b/lapack-netlib/SRC/ssytrd.c
+@@ -781 +781 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/zgelqf.c
++++ b/lapack-netlib/SRC/zgelqf.c
+@@ -631 +631,2 @@
+-/* >          The dimension of the array WORK.  LWORK >= f2cmax(1,M). */
++/* >          The dimension of the array WORK.  LWORK >= 1, and if N > 0, */
++/* >          LWORK >= f2cmax(1,M). */
+@@ -729,2 +729,0 @@
+-    lwkopt = *m * nb;
+-    work[1].r = (doublereal) lwkopt, work[1].i = 0.;
+@@ -738 +737 @@
+-    } else if (*lwork < f2cmax(1,*m) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+@@ -745 +744,6 @@
+-    } else if (lquery) {
++    }
++
++    k = f2cmin(*m,*n);
++    if (lquery) {
++	lwkopt = k == 0 ? 1 : *m * nb;
++	work[1].r = (doublereal) lwkopt, work[1].i = 0.;
+@@ -751 +754,0 @@
+-    k = f2cmin(*m,*n);
+--- a/lapack-netlib/SRC/zhetrd.c
++++ b/lapack-netlib/SRC/zhetrd.c
+@@ -798 +798 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);

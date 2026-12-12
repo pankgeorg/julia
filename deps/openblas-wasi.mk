@@ -20,7 +20,12 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)
 	cd $(dir $@) && $(foreach p,$(OPENBLAS_WASI_PATCHES),patch -p1 -f < $(SRCDIR)/patches/$p.patch &&) true
 	echo 1 > $@
 
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied \
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-workspace-patched: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied | \
+		$(SRCDIR)/patches/openblas-wasi-lapack-empty-workspace.patch
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/openblas-wasi-lapack-empty-workspace.patch
+	echo 1 > $@
+
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-workspace-patched \
 		$(SRCDIR)/tools/openblas-c-lapack-prototypes.py
 	$(PYTHON) -I $(SRCDIR)/tools/openblas-c-lapack-prototypes.py $(dir $@)
 	echo 1 > $@
