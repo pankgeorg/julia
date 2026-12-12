@@ -7,7 +7,7 @@ import { codeInstaller } from '../../code-install.mjs';
 import { manifestIdentityBytes } from '../../image-data.mjs';
 import {
   PackageImageError, decodeChunk, decodeRecord, encodeChunk, encodeRecord, prepareChunk, readJiHeader,
-  recordDigest, sha256, verifyDependency, verifyPair, verifyRuntime,
+  recordDigest, sha256, verifyDataPair, verifyDependency, verifyPair, verifyRuntime,
 } from '../../pkgimage-format.mjs';
 import { binding, encoding, invoke, reference, returns, root, section } from '../../pkgimage-chunk.mjs';
 
@@ -61,6 +61,7 @@ const buildId = (hi, lo) => hi.toString(16).padStart(16, '0') + lo.toString(16).
 const idWords = s => [s.slice(0, 16), s.slice(16)].map(x => number(BigInt('0x' + x), 8));
 const packageUuid = '22'.repeat(16);
 const depUuid = '11'.repeat(16);
+const weakUuid = '44'.repeat(16);
 const owner = { uuid: packageUuid, name: 'Fixture', buildId: buildId(0xfedcba98n, 0xfedcba9876543210n) };
 const companionModule = { uuid: '33'.repeat(16), name: 'FixtureExt', buildId: buildId(0xfedcba98n, 0xdeadbeef76543210n) };
 const dep = { uuid: depUuid, name: 'Dependency', buildId: buildId(0xf0f0aa05n, 0x8000000000000001n) };
@@ -167,9 +168,11 @@ async function chunkFor(bits, ordinal, runtime, request, ji, builtin = false) {
 const blob = async bytes => ({ length: bytes.length, sha256: await sha256(bytes) });
 const graph = [
   { uuid: depUuid, name: 'Dependency', kind: 'package', version: '1.0.0', tree: '41'.repeat(20),
-    source: 'a1'.repeat(32), deps: [], weakDeps: [], extensions: [] },
+    source: 'a1'.repeat(32), deps: [], weakDeps: [weakUuid], extensions: [] },
   { uuid: packageUuid, name: 'Fixture', kind: 'package', version: '2.0.0', tree: '42'.repeat(20),
     source: 'a2'.repeat(32), deps: [depUuid], weakDeps: [], extensions: [] },
+  { uuid: weakUuid, name: 'WeakDependency', kind: 'package', version: '1.0.0', tree: '43'.repeat(20),
+    source: 'a3'.repeat(32), deps: [], weakDeps: [], extensions: [] },
 ];
 function moduleForRuntime(bits) {
   const limits = bits === 64 ? 4 : 0;
@@ -272,8 +275,10 @@ for (const bits of [32, 64]) {
   const depJi = jiBytes(bits, r.jiAbi, [dep], [core], profile.ji);
   const prefSha = await sha256(preferences);
   const systemDep = { id: core, cache: null };
+  const depRequest = { ...k, package: depUuid, graph: [graph[0], graph[2]] };
+  const depRequestRecord = encodeRecord('request', depRequest);
   const depManifest = {
-    runtime: R, request: await recordDigest('request', { ...k, package: depUuid, graph: [graph[0]] }),
+    runtime: R, request: await sha256(depRequestRecord),
     target: r.target, profile, providers: [dep], required: [systemDep], preferences: prefSha,
     ji: await blob(depJi), chunks: [], omissions: [{ ordinal: 17, reason: 'NO_IR' }],
   };
@@ -334,8 +339,13 @@ for (const bits of [32, 64]) {
   const wrongSplit = encodeRecord('runtime', { ...splitR, split: { ...splitR.split, layout: 'f0'.repeat(32) } });
   await assert.rejects(verifyRuntime({ ...splitPair, record: wrongSplit, expectedRuntime: await sha256(wrongSplit) }),
     reject('RUNTIME'));
+  const data = await verifyDataPair(pair);
   const loaded = await verifyPair(pair);
-  assert.deepEqual(await verifyDependency(loaded.manifest, 0, depRecord), depManifest);
+  assert.deepEqual(await verifyDependency(data, 0, depRecord, depRequestRecord), depManifest);
+  assert.deepEqual((await verifyDataPair({
+    ...pair, requestRecord: depRequestRecord, expectedRequest: depManifest.request,
+    manifestRecord: depRecord, expectedManifest: await sha256(depRecord), ji: depJi,
+  })).manifest, depManifest);
 
   const high = bits === 64 ? 0x9000000000000000n : 0x90000000n;
   const placements = [];
@@ -380,10 +390,10 @@ for (const bits of [32, 64]) {
   await assert.rejects(replaceManifest({ ...m, ji: { ...jiRef, length: ji.length + 1 } }), reject('LENGTH'));
   await assert.rejects(verifyPair({ ...pair, chunks: [...chunks].reverse() }), reject('HASH'));
   await assert.rejects(verifyPair({ ...pair, ji: changed(ji, b => { b[b.length - 1] ^= 1; }) }), reject('HASH'));
-  await assert.rejects(verifyDependency(m, 0, encodeRecord('manifest', { ...depManifest, runtime: 'ff'.repeat(32) })),
+  await assert.rejects(verifyDependency(data, 0, encodeRecord('manifest', { ...depManifest, runtime: 'ff'.repeat(32) }),
+    depRequestRecord),
     reject('RUNTIME'));
-  await assert.rejects(verifyDependency(m, 0, encodeRecord('manifest', { ...depManifest,
-    providers: [{ ...dep, buildId: owner.buildId }] })), reject('DEPENDENCY'));
+  await assert.rejects(verifyDependency(data, 0, depRecord, requestRecord), reject('DEPENDENCY'));
 
   const newer = jiBytes(bits, r.jiAbi, [owner], [dep, core], profile.ji, 0x44);
   const newerRef = await blob(newer);
@@ -397,16 +407,63 @@ for (const bits of [32, 64]) {
   await assert.rejects(replaceManifest({ ...m, chunks: [await blob(mixed), m.chunks[1]] },
     { chunks: [mixed, chunks[1]] }), reject('RUNTIME'));
 
-  const unknownRuntimeRecord = encodeRecord('runtime', { ...r, identityAbi: '00'.repeat(32) });
-  const unknownR = await sha256(unknownRuntimeRecord);
-  const unknownRequestRecord = encodeRecord('request', { ...k, runtime: unknownR });
-  const unknownK = await sha256(unknownRequestRecord);
-  const unknownChunks = inputs.map(chunk => encodeChunk({ ...chunk, runtime: unknownR, request: unknownK }));
-  await assert.rejects(replaceManifest({ ...m, runtime: unknownR, request: unknownK,
-    chunks: await Promise.all(unknownChunks.map(blob)) }, {
-    runtimeRecord: unknownRuntimeRecord, expectedRuntime: unknownR,
-    requestRecord: unknownRequestRecord, expectedRequest: unknownK, chunks: unknownChunks,
-  }), reject('IDENTITY'));
+  const rejections = {};
+  const rejectionPair = async (label, runtime, request, code) => {
+    const badRuntimeRecord = encodeRecord('runtime', runtime);
+    const R = await sha256(badRuntimeRecord);
+    const badRequestRecord = encodeRecord('request', { ...request, runtime: R });
+    const K = await sha256(badRequestRecord);
+    const badChunks = inputs.map(chunk => encodeChunk({ ...chunk, runtime: R, request: K }));
+    const badManifestRecord = encodeRecord('manifest', { ...m, runtime: R, request: K,
+      chunks: await Promise.all(badChunks.map(blob)) });
+    const manifest = await sha256(badManifestRecord);
+    const runtimeFile = R === pair.expectedRuntime ? 'runtime.bin' : label + '-runtime.bin';
+    const requestFile = label + '-request.bin', manifestFile = label + '-manifest.bin';
+    const chunkFiles = badChunks.map((_, i) => label + '-chunk-' + i + '.bin');
+    if (R !== pair.expectedRuntime) file(bits, runtimeFile, badRuntimeRecord);
+    file(bits, requestFile, badRequestRecord);
+    file(bits, manifestFile, badManifestRecord);
+    badChunks.forEach((bytes, i) => file(bits, chunkFiles[i], bytes));
+    rejections[label] = { code, R, K, manifest, runtimeFile, requestFile, manifestFile, chunkFiles };
+    const badPair = { ...pair, runtimeRecord: badRuntimeRecord, expectedRuntime: R,
+      requestRecord: badRequestRecord, expectedRequest: K, manifestRecord: badManifestRecord,
+      expectedManifest: manifest, chunks: badChunks };
+    await assert.rejects(verifyPair(badPair), reject(code));
+    return badPair;
+  };
+  const unknownIdentity = await rejectionPair('unknown-identity', { ...r, identityAbi: '00'.repeat(32) }, k, 'IDENTITY');
+  assert.deepEqual((await verifyDataPair(unknownIdentity)).manifest.ji, jiRef);
+  await rejectionPair('missing-dependency', r, { ...k, graph: [{ ...graph[1], deps: [] }] }, 'DEPENDENCY');
+
+  async function childWith(request, change = {}) {
+    const requestRecord = encodeRecord('request', request);
+    const manifestRecord = encodeRecord('manifest', { ...depManifest, ...change, request: await sha256(requestRecord) });
+    const required = [{ ...m.required[0], cache: { ...m.required[0].cache, manifest: await sha256(manifestRecord) } },
+      systemDep];
+    return { requestRecord, manifestRecord, parentRecord: encodeRecord('manifest', { ...m, required }) };
+  }
+  const wrongTree = await childWith({ ...depRequest, graph: [{ ...graph[0], tree: 'aa'.repeat(20) }, graph[2]] });
+  const wrongTreeHash = await sha256(wrongTree.parentRecord);
+  const wrongTreeParent = await verifyDataPair({ ...pair, manifestRecord: wrongTree.parentRecord, expectedManifest: wrongTreeHash });
+  await assert.rejects(verifyDependency(wrongTreeParent, 0, wrongTree.manifestRecord, wrongTree.requestRecord),
+    reject('DEPENDENCY'));
+  file(bits, 'wrong-tree-request.bin', wrongTree.requestRecord);
+  file(bits, 'wrong-tree-dependency.bin', wrongTree.manifestRecord);
+  file(bits, 'wrong-tree-manifest.bin', wrongTree.parentRecord);
+  rejections['wrong-tree'] = { code: 'DEPENDENCY', manifest: wrongTreeHash, manifestFile: 'wrong-tree-manifest.bin',
+    dependencyManifestFile: 'wrong-tree-dependency.bin', dependencyRequestFile: 'wrong-tree-request.bin', requiredIndex: 0 };
+
+  for (const mismatch of [
+    await childWith(depRequest, { providers: [{ ...dep, buildId: owner.buildId }] }),
+    await childWith(depRequest, { providers: [{ ...dep, name: 'Other' }, dep] }),
+    await childWith({ ...depRequest, graph: [graph[0]] }),
+  ]) {
+    const parent = await verifyDataPair({
+      ...pair, manifestRecord: mismatch.parentRecord, expectedManifest: await sha256(mismatch.parentRecord),
+    });
+    await assert.rejects(verifyDependency(parent, 0, mismatch.manifestRecord, mismatch.requestRecord),
+      reject('DEPENDENCY'));
+  }
 
   const badOrder = encodeChunk({ ...inputs[0], ordinal: 1 });
   await assert.rejects(replaceManifest({ ...m, chunks: [await blob(badOrder), m.chunks[1]] },
@@ -445,6 +502,7 @@ for (const bits of [32, 64]) {
   file(bits, 'request.bin', requestRecord);
   file(bits, 'manifest.bin', manifestRecord);
   file(bits, 'dependency.bin', depRecord);
+  file(bits, 'dependency-request.bin', depRequestRecord);
   file(bits, 'boot.wasm', runtimeCode);
   file(bits, 'package-ji.bin', ji);
   file(bits, 'dependency-ji.bin', depJi);
@@ -452,7 +510,7 @@ for (const bits of [32, 64]) {
   chunks.forEach((bytes, i) => file(bits, 'chunk-' + i + '.bin', bytes));
   file(bits, 'vectors.json', utf8(JSON.stringify({
     R, K, manifest: expectedManifest, ji: m.ji, chunks: m.chunks, providers: m.providers,
-    required: m.required, liveProfile: profile, placements,
+    required: m.required, liveProfile: profile, placements, rejections,
   }, null, 2) + '\n'));
   console.log('wasm%d: 2 chunks (%s bytes), %d truncations, two base ranges, io(41) installs; R=%s K=%s manifest=%s',
     bits, chunks.map(b => b.length).join(', '), chunks.reduce((n, b) => n + b.length, 0), R, K, expectedManifest);

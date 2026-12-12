@@ -1,7 +1,7 @@
 {
   "R": "b1260f95c941fcad85029fda47531333421c8c609161a3cce23588d6ad1b0173",
-  "K": "deea3959f785384362ad71f57450fa75ecb85b16b6a4d155612dc2da2504ea2a",
-  "manifest": "fd184eb259bd36704263e44dc4c098bbaac5a99769868cc2de2d4b0d855736c0",
+  "K": "0eb03a72bd35cc477c4366d81157df3cabeb8734fb5e5a7e5c971b319804fe76",
+  "manifest": "a06e84718d9fcfb4770dcebc0e7cd507abef7dacd4bbbc1cd247a5bbb6ebf99b",
   "ji": {
     "length": 369,
     "sha256": "a60187a275840fff67b6b7c85b022545ee8c1d94c44cd0847e481d831da2525c"
@@ -9,11 +9,11 @@
   "chunks": [
     {
       "length": 751,
-      "sha256": "e7fa282bf81b04decbb7050a86a04433aacddf06523a4391a492dfe483e83a10"
+      "sha256": "291d45eb2586d59ad2dd2e006f0fee42a16828084b866f984d65bee7fe5585e1"
     },
     {
       "length": 751,
-      "sha256": "db369f0bfb0b1de14fdf84116f05630d2e47a546b192b20de539833ccaef2aac"
+      "sha256": "bf2a40cb4115bdde988a16ecaa81c29a8695acaf232921a734e3a5e9b6274598"
     }
   ],
   "providers": [
@@ -31,7 +31,7 @@
         "buildId": "00000000f0f0aa058000000000000001"
       },
       "cache": {
-        "manifest": "af94b895c240fcf43d1a66df9293ebbc75ab9fa610bd68ec90e4fb14f09f9805",
+        "manifest": "eda660bace820f098635b046fd3f65a8ed26213b31d7e2383fffa29c75a5a02a",
         "ji": {
           "length": 326,
           "sha256": "e0a1aa694bbecc6099e79776ae4acea74d60c99932f517fc9fcb1d7f205a7520"
@@ -155,5 +155,41 @@
       "module": "chunk-1-high.wasm",
       "data": "chunk-1-high-data.bin"
     }
-  ]
+  ],
+  "rejections": {
+    "unknown-identity": {
+      "code": "IDENTITY",
+      "R": "274267ec53a61bc9fff2eccafff45846720f3eb3660ab5d4c2bf3501ae9b1992",
+      "K": "34aed1e8f99b412fd6ec010ee3d40e7d0afe2fbcb8ec751de5d963f170c144e8",
+      "manifest": "a40979e319832e523fbe8f6ae750d168b9896ad60b849b2cf08ea8fda289da76",
+      "runtimeFile": "unknown-identity-runtime.bin",
+      "requestFile": "unknown-identity-request.bin",
+      "manifestFile": "unknown-identity-manifest.bin",
+      "chunkFiles": [
+        "unknown-identity-chunk-0.bin",
+        "unknown-identity-chunk-1.bin"
+      ]
+    },
+    "missing-dependency": {
+      "code": "DEPENDENCY",
+      "R": "b1260f95c941fcad85029fda47531333421c8c609161a3cce23588d6ad1b0173",
+      "K": "d0263fc5588bc0e5b50751b5322dd188290169546c8f025c8ff694cc33c62c2d",
+      "manifest": "9a444cfaebe33512a20783b0dc37d7d23d973be2bbf9bf217fba67fb821c5aa6",
+      "runtimeFile": "runtime.bin",
+      "requestFile": "missing-dependency-request.bin",
+      "manifestFile": "missing-dependency-manifest.bin",
+      "chunkFiles": [
+        "missing-dependency-chunk-0.bin",
+        "missing-dependency-chunk-1.bin"
+      ]
+    },
+    "wrong-tree": {
+      "code": "DEPENDENCY",
+      "manifest": "216ba4a4c734cf878a9453b17c44e8b50348a2397c4e7736ccf33c886dceebc9",
+      "manifestFile": "wrong-tree-manifest.bin",
+      "dependencyManifestFile": "wrong-tree-dependency.bin",
+      "dependencyRequestFile": "wrong-tree-request.bin",
+      "requiredIndex": 0
+    }
+  }
 }

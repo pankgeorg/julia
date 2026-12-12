@@ -169,13 +169,29 @@ does not apply to saved code.
 
 For module lists use the exact name and UUID. Never alphabetize provider or
 required entries or derive required order from the resolved source graph.
-Record every module in Julia's required list, including any beyond the
-package's declared direct dependencies. For cache-backed requirements verify
-the child's manifest R, digest and matching provider build ID, plus the
-child's exact `.ji` reference. Verify the entire closure for the selected
-generation before admitting caches, then compare the already-loaded modules
-with the same required identities before attachment. A different generation
-is ineligible even if package versions match.
+Record every module in Julia's required list, including transitive modules.
+Each cache-backed required ID must have an exact UUID and name match in K's
+graph. Its authenticated child manifest must bind the same R, the selected
+manifest digest and `.ji` reference, and the exact required ID as its primary
+provider. Hash the child request bytes and match that digest to the child
+manifest. Its root UUID must be the required UUID, and its R and profile
+must agree with its own manifest.
+
+The child request's graph must equal the UUID-sorted subgraph reachable from
+that UUID in the parent request. Follow hard edges and weak edges with
+selected nodes. Compare every node, including UUID, name, kind, version,
+tree, source digest, edges and extension eligibility. Extension declarations
+describe eligibility and triggers of the declaring node. V1 cache-backed
+requirements use primary package/stdlib identities only. An extension alias
+or secondary provider alone cannot satisfy one. An extension supplied by the
+boot image may satisfy a null-cache requirement through an exact R module
+ID. Unmodeled requirements or mismatched sources, resolutions or generations
+fail with `DEPENDENCY`.
+
+Verify every child `.ji` and every cache-backed edge recursively before
+admitting the selected closure, then compare already-loaded modules with the
+same required identities before attachment. A different generation is
+ineligible even if package versions match.
 
 Compare exact trusted metadata, lengths and hashes before exposing files.
 `readJiHeader` checks the bounded incremental prefix, the standalone marker
@@ -357,7 +373,7 @@ distinct from the numeric status of `io(41)`.
 | `FLAGS`, `WIDTH`, `RANGE`, `LIMIT` | Incorrect profile or nonzero reserved bits, incompatible widths, invalid scalar/index or configured resource limit. |
 | `LENGTH`, `ORDER`, `DUPLICATE` | Truncation/trailing bytes or invalid section length, noncanonical order, duplicate object. |
 | `RUNTIME`, `REQUEST`, `HASH`, `JI` | Mixed R, mixed K, integrity mismatch or wrong/unsupported Julia cache pairing. |
-| `PROVIDER`, `DEPENDENCY`, `IDENTITY` | Provider or required module order/generation mismatch, or unsupported witness ABI or failed live CI identity. |
+| `PROVIDER`, `DEPENDENCY`, `IDENTITY` | Provider order or ID mismatch, required module order or graph/generation mismatch, or unsupported witness ABI or failed live CI identity. |
 | `WASM`, `SIGNATURE`, `UNRESOLVED` | Template shape, incompatible function/tag type or missing verified static slot/data symbol. |
 | `FIXUP`, `OVERLAP`, `OVERFLOW`, `ROOT` | Invalid target or placeholder/range, overlapping fixups, target arithmetic overflow, or missing/unsupported frame-cell provenance. |
 | `UNAVAILABLE`, `BUSY`, `TABLE_FULL`, `STACK` | Installer unavailable or active, or insufficient live slot or stack budget. |
@@ -371,8 +387,16 @@ independently valid data cache can still restore normally.
 ## Reference implementation and vectors
 
 `pkgimage-format.mjs` exposes `encodeRecord`, `decodeRecord`,
-`recordDigest`, `verifyRuntime`, `readJiHeader`, `verifyDependency` and
-`verifyPair`. `encodeChunk`, `decodeChunk`, and `prepareChunk` are also
+`recordDigest`, `verifyRuntime`, `readJiHeader`, `verifyDataPair`,
+`verifyDependency` and `verifyPair`. `verifyDataPair` authenticates R, K
+and the manifest, verifies the exact `.ji`, and returns
+`{runtime,request,manifest}` before any optional code checks. `verifyPair`
+also validates the live profile and optional chunks. Call
+`verifyDependency(parent, index, childManifestBytes, childRequestBytes)`
+with that verified parent receipt and the ordered required index. It checks
+one link and returns the decoded child manifest. Run `verifyDataPair` on
+each child's data and walk its required links before admitting the closure.
+`encodeChunk`, `decodeChunk`, and `prepareChunk` are also
 exported there. The latter takes `{first,dataBase,rootCells,symbolValues}`.
 Live addresses and slots are JS BigInt at both widths. These arrays are
 indexed by ROOTS and R symbol indices. An unused symbol can be null.
@@ -392,6 +416,11 @@ for execution through `io(41)`. Golden placement Wasm and data files include
 two live base ranges and a signed-boundary vector for each width. The
 `first`, `dataBase`, `rootCells` and `symbolValues` fields of the JSON
 receipt are fixed-width lowercase hex words or null.
+The `dependency-request.bin` file supplies the child's authenticated request.
+The receipt's `rejections` entries name the replacement records and chunks
+for an unknown identity ABI, a missing graph member and an exact dependency
+generation built for the wrong tree. Use the main receipt and files for
+inputs that a rejection entry does not override.
 
 Run the fixture with Node 24 from the Julia tree.
 

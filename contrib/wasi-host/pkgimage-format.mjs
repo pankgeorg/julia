@@ -225,8 +225,13 @@ function request(value) {
   eachOrdered(value.graph, graphNode, node => node.uuid);
   const graph = new Map(value.graph.map(node => [node.uuid, node]));
   requireImage(graph.has(value.package), 'DEPENDENCY', 'request lacks its package');
-  const seen = new Set([value.package]);
-  const pending = [value.package];
+  requireImage(reachableGraph(graph, value.package).size === graph.size,
+    'DEPENDENCY', 'request graph contains unreachable packages');
+}
+
+function reachableGraph(graph, root) {
+  const seen = new Set([root]);
+  const pending = [root];
   while (pending.length) {
     const node = graph.get(pending.pop());
     requireImage(node.deps.every(id => graph.has(id)), 'DEPENDENCY', 'request lacks a hard dependency');
@@ -239,7 +244,7 @@ function request(value) {
       }
     }
   }
-  requireImage(seen.size === graph.size, 'DEPENDENCY', 'request graph contains unreachable packages');
+  return seen;
 }
 
 function orderedModules(values, validate) {
@@ -509,8 +514,8 @@ function sameProfile(a, b) {
 }
 
 // Call with authenticated hashes and immutable byte views.
-export async function verifyPair({ runtimeRecord, requestRecord, manifestRecord, expectedRuntime,
-  expectedRequest, expectedManifest, liveProfile, ji, chunks }) {
+export async function verifyDataPair({ runtimeRecord, requestRecord, manifestRecord, expectedRuntime,
+  expectedRequest, expectedManifest, ji }) {
   digest(expectedRuntime);
   digest(expectedRequest);
   digest(expectedManifest);
@@ -524,17 +529,18 @@ export async function verifyPair({ runtimeRecord, requestRecord, manifestRecord,
   requireImage(await sha256(manifestRecord) === expectedManifest, 'HASH', 'manifest hash mismatch');
   requireImage(m.target.pointerBits === r.target.pointerBits && m.target.tableBits === r.target.tableBits,
     'WIDTH', 'manifest target mismatch');
-  profile(liveProfile);
-  requireImage(sameProfile(k.profile, m.profile) && sameProfile(m.profile, liveProfile),
-    'FLAGS', 'exact code profile mismatch');
+  requireImage(sameProfile(k.profile, m.profile), 'FLAGS', 'request and manifest profile mismatch');
 
   const sys = new Map(r.systemModules.map(id => [moduleKey(id), id]));
+  const graph = new Map(k.graph.map(node => [node.uuid, node]));
   for (const dep of m.required) {
     const system = sys.get(moduleKey(dep.id));
     requireImage(system ? dep.cache === null && sameModule(system, dep.id) : dep.cache !== null,
       'DEPENDENCY', 'dependency does not match runtime supply');
+    if (dep.cache !== null)
+      requireImage(graph.get(dep.id.uuid)?.name === dep.id.name, 'DEPENDENCY', 'dependency absent from the request graph');
   }
-  const primary = k.graph.find(node => node.uuid === k.package);
+  const primary = graph.get(k.package);
   requireImage(m.providers[0].uuid === primary.uuid && m.providers[0].name === primary.name,
     'JI', 'manifest provider does not match the request');
   await checkBlob(m.ji, ji, '.ji');
@@ -544,7 +550,13 @@ export async function verifyPair({ runtimeRecord, requestRecord, manifestRecord,
     'DEPENDENCY', '.ji dependency order or ID mismatch');
   requireImage(sameFlags(m.profile.ji, header.flags), 'FLAGS', '.ji header flags mismatch');
   requireImage(await sha256(header.preferences) === m.preferences, 'HASH', '.ji preferences hash mismatch');
+  return { runtime: r, request: k, manifest: m };
+}
 
+export async function verifyPair({ liveProfile, chunks, ...data }) {
+  const { runtime: r, request: k, manifest: m } = await verifyDataPair(data);
+  profile(liveProfile);
+  requireImage(sameProfile(m.profile, liveProfile), 'FLAGS', 'exact code profile mismatch');
   requireImage(m.chunks.length === 0 || r.identityAbi === identityAbiV1,
     'IDENTITY', 'unsupported companion identity ABI');
   requireImage(list(chunks, limits.chunks).length === m.chunks.length, 'LENGTH', 'chunk count mismatch');
@@ -570,13 +582,26 @@ export async function verifyPair({ runtimeRecord, requestRecord, manifestRecord,
   return { runtime: r, request: k, manifest: m, chunks: decoded };
 }
 
-export async function verifyDependency(parent, index, dependencyRecord) {
-  const dep = parent.required[uint(index, parent.required.length - 1)];
+export async function verifyDependency({ request, manifest }, index, dependencyRecord, dependencyRequestRecord) {
+  const dep = manifest.required[uint(index, manifest.required.length - 1)];
   requireImage(dep.cache !== null, 'DEPENDENCY', 'dependency supplied by the runtime');
   const child = decodeRecord('manifest', dependencyRecord);
-  requireImage(child.runtime === parent.runtime, 'RUNTIME', 'dependency runtime mismatch');
+  requireImage(child.runtime === manifest.runtime, 'RUNTIME', 'dependency runtime mismatch');
   requireImage(await sha256(dependencyRecord) === dep.cache.manifest &&
     child.ji.sha256 === dep.cache.ji.sha256 && child.ji.length === dep.cache.ji.length &&
-    child.providers.some(id => sameModule(id, dep.id)), 'DEPENDENCY', 'dependency generation mismatch');
+    sameModule(child.providers[0], dep.id), 'DEPENDENCY', 'dependency generation mismatch');
+  const childRequest = decodeRecord('request', dependencyRequestRecord);
+  requireImage(childRequest.runtime === child.runtime, 'RUNTIME', 'dependency request runtime mismatch');
+  requireImage(await sha256(dependencyRequestRecord) === child.request && childRequest.package === dep.id.uuid,
+    'DEPENDENCY', 'dependency request does not match the selected generation');
+  requireImage(sameProfile(childRequest.profile, child.profile), 'FLAGS', 'dependency request profile mismatch');
+
+  const graph = new Map(request.graph.map(node => [node.uuid, node]));
+  requireImage(graph.get(dep.id.uuid)?.name === dep.id.name, 'DEPENDENCY', 'dependency absent from the parent graph');
+  const reachable = reachableGraph(graph, dep.id.uuid);
+  const expected = request.graph.filter(node => reachable.has(node.uuid));
+  // Decoded metadata maps have canonical key order.
+  requireImage(JSON.stringify(childRequest.graph) === JSON.stringify(expected),
+    'DEPENDENCY', 'dependency source or resolved graph mismatch');
   return child;
 }
