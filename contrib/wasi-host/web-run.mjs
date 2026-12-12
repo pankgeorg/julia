@@ -28,7 +28,7 @@
 // entered again). Unlike Node, a page has no "nothing left to do" moment, so
 // a wait that nothing can end is not detected.
 
-import { ExitStatus } from './kernel.mjs';
+import { ExitStatus, environmentBytes } from './kernel.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64, link, deliverInterrupts } from './instance.mjs';
 import { imageMarker } from './image-data.mjs';
@@ -159,6 +159,10 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   let instance;
   let imageData;
   try {
+    if (!processes || sys.canSpawn === false) {
+      env = ['JULIA_WASI_NO_SPAWN=1', ...environmentBytes(env).filter(
+        (entry) => !entry.startsWith('JULIA_WASI_NO_SPAWN='))];
+    }
     linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, installCode,
       hostExtra: julia.imports });
     const image = splitImages.get(module);

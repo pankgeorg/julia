@@ -2061,7 +2061,7 @@ function current_coverage_path()
     return unsafe_string(opts.tracked_path)
 end
 # reflecting jloptions.c defaults
-const DefaultCacheFlags = CacheFlags(use_pkgimages=true, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, coverage=0)
+const DefaultCacheFlags = CacheFlags(use_pkgimages=Sys.KERNEL !== :WASI, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, coverage=0)
 
 function _cacheflag_to_uint8(cf::CacheFlags)::UInt8
     f = UInt8(0)
