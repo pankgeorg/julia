@@ -52,7 +52,7 @@ static void test_create_modes(void) {
   uv_stat_t st;
   int fd;
 
-  CHECK_EQ(uv_fs_mkdtemp(NULL, &req, "w3modes-XXXXXX", NULL), 0);
+  CHECK_EQ(uv_fs_mkdtemp(NULL, &req, "uv-modes-XXXXXX", NULL), 0);
   snprintf(dir, sizeof(dir), "%s", req.path);
   uv_fs_req_cleanup(&req);
   st = stat_of(dir);

@@ -58,7 +58,7 @@ if [[ $group == julia || $group == repl-eof || $group == stack ]]; then
 fi
 [[ $group != stack ]] || widths=()
 if [[ -n ${INSTALL:-} ]]; then INSTALL=$(cd "$INSTALL" && pwd) || exit 1; fi
-export W3_NODE="$NODE" W3_HOST="$HOST"
+export WASI_TEST_NODE="$NODE" WASI_TEST_LOADER="$HOST"
 MODULE=$(sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' "$HERE/../../../src/wasm-host.h")
 [ -n "$MODULE" ] || { echo "src/wasm-host.h defines no JL_WASM_HOST_MODULE"; exit 1; }
 failed=()

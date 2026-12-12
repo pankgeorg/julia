@@ -4,7 +4,7 @@
  * working directory, exit status, termination by uv_process_kill, a missing
  * program, and the loader starting this module again as a child (what
  * Base.julia_cmd() needs). The last case reads the loader's command from
- * the environment: W3_NODE (node) and W3_HOST (run.mjs). */
+ * the environment: WASI_TEST_NODE (node) and WASI_TEST_LOADER (run.mjs). */
 
 #include "check.h"
 
@@ -288,12 +288,12 @@ static void test_shared_output(const char* node, int close_early) {
 
 static void test_self(const char* self) {
   child_t c;
-  const char* node = getenv("W3_NODE");
-  const char* host = getenv("W3_HOST");
+  const char* node = getenv("WASI_TEST_NODE");
+  const char* host = getenv("WASI_TEST_LOADER");
   char* argv[] = { (char*) node, (char*) host, (char*) self, "child", NULL };
 
   if (node == NULL || host == NULL) {
-    printf("   (W3_NODE/W3_HOST not set: loader self-spawn skipped)\n");
+    printf("   (WASI_TEST_NODE/WASI_TEST_LOADER not set: loader self-spawn skipped)\n");
     return;
   }
   CHECK_EQ(run(&c, argv, NULL, NULL, "question\n"), 0);
@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
   test_kill();
   test_missing();
   test_inherit();
-  const char* node = getenv("W3_NODE");
+  const char* node = getenv("WASI_TEST_NODE");
   if (node != NULL) {
     test_shared_output(node, 0);
     test_shared_output(node, 1);
