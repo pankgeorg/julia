@@ -190,9 +190,13 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // Everything from a description to a running module, in the realm that
 // calls it. `config`: {module (URL), args, env, bundles: [{url, at}] (tar
 // archives added to the MemFS below `at`), dirs (directories to create),
-// files: [{path, text} or {path, url}], terminal ({cols, rows} or null),
-// pid, engineStack (bytes; measured if absent), installCode (default true),
-// downloadProxy (optional map of upstream origins to same-origin prefixes),
+// files: [{path, text} or {path, url}], readOnly: [path] (MemFS subtrees
+// protected after seeding, excluding mounted devices. Configured paths
+// must have no symbolic links in any component. Links within the subtree
+// are protected, and their targets keep their own protections), terminal
+// ({cols, rows} or null), pid, engineStack (bytes; measured if absent), installCode (default true),
+// downloadProxy (optional map of upstream origins to same-origin HTTP(S) prefixes),
+// downloadOrigin (optional HTTP(S) origin for guest downloads, without redirects),
 // verifyImage (default true), persist: [{path, name, ...}] (directories kept
 // in IndexedDB stores: idbfs.mjs mountPersistent's options, mounted before
 // `dirs` and `files` are made)}. For atomic publication from TMPDIR, use
@@ -241,11 +245,12 @@ export async function boot(config, out) {
       const bytes = url === undefined ? new TextEncoder().encode(text) : new Uint8Array(await (await fetch(url)).arrayBuffer());
       fs.addFile(path, bytes);
     }
+    for (const path of config.readOnly ?? []) fs.protect(path);
     const image = await loaded;
     mark('compiled');
     const session = persist.find((m) => m.persistent)?.session;
     const sys = webSystem({
-      downloadProxy: config.downloadProxy,
+      downloadProxy: config.downloadProxy, downloadOrigin: config.downloadOrigin,
       fs, terminal: config.terminal ?? null, pid: config.pid ?? (session ? 100 + (session % 1000000) : 1),
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
