@@ -534,6 +534,29 @@ async function stepClient() {
   check(first.fs.readdirSync(a.path).includes('keep'), 'clear preflight');
   await first.close();
 
+  const tree = { ...a, name: STORE + '-seed', temporary: '/tmp', seed: { path: '/opt/app', name: 'v1' } };
+  const seed = async (quota) => {
+    const { run, fs } = await boot({ ...config, persist: [{ ...tree, quota }], files: [
+      { path: '/opt/app/env/project', text: 'data' }, { path: '/opt/app/env/manifest', text: 'versions' },
+    ] }, () => {});
+    await run.done;
+    return fs;
+  };
+  await seed(5).then(() => check(false, 'seed exceeded quota'),
+    e => check(e.code === 'ENOSPC', 'unexpected seed error'));
+  const seeded = await seed();
+  check(seeded.readlinkSync('/opt/app') === '/first/v1', 'wrong seed target');
+  check(seeded.statSync('/opt/app/env/manifest').size === 8, 'partial seed survived quota failure');
+  const edit = new MemFS();
+  const writable = await mountPersistent(edit, tree.path, tree);
+  edit.unlinkSync('/first/v1/env/manifest');
+  edit.closeSync(edit.openSync('/first/v1/env/project', 'w'));
+  await writable.close();
+  const reopened = await seed();
+  check(reopened.readdirSync('/opt/app/env').join() === 'project', 'deleted seed file restored');
+  check(reopened.statSync('/opt/app/env/project').size === 0, 'edited seed file replaced');
+  await deleteStore(tree.name);
+
   const final = { ...a, name: STORE + '-final' };
   const writeBatch = PersistentMount.prototype.writeBatch;
   try {
