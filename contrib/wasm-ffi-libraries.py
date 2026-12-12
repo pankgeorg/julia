@@ -272,8 +272,11 @@ def renamed_symbols(maps, libraries):
         if aliases not in groups or aliases in renamed:
             sys.exit(f'{path}: expected a single symbol map for a described library: {aliases}')
         symbols = {}
-        for line in Path(path).read_text().splitlines():
-            public, actual = line.split()
+        for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+            fields = line.split()
+            if len(fields) != 2:
+                sys.exit(f'{path}:{number}: expected public and target symbols for {aliases}')
+            public, actual = fields
             if public in symbols:
                 sys.exit(f'{path}: duplicate public symbol {public}')
             symbols[public] = actual
@@ -322,7 +325,7 @@ def write_descriptor(args):
 
     print('''#include <stddef.h>
 #include <stdint.h>
-typedef struct { const char *name; void *address; const char *signature; const char *pointers; } jl_linked_symbol_t;
+typedef struct { const char *name; void *address; const char *signature; const char *pointers; int qualified_only; } jl_linked_symbol_t;
 typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
 typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
     counts = []
@@ -332,7 +335,7 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
         public_symbols = {name: name for name in actual_symbols}
         for public, actual in renamed.get(aliases, {}).items():
             if actual not in actual_symbols:
-                continue
+                sys.exit(f'{aliases}: alias {public} targets {actual}, which has no usable descriptor entry')
             if public in public_symbols and public_symbols[public] != actual:
                 sys.exit(f'{aliases}: conflicting definition for public symbol {public}')
             public_symbols[public] = actual
@@ -356,7 +359,8 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
                 signature = json.dumps(signatures.get(name, functions_by_name[name] + '?'))
                 if name in signatures:
                     mask = json.dumps(pointers[name])
-            print(f'    {{ {json.dumps(public)}, (void *)&ffi_{index}_{number}, {signature}, {mask} }},')
+            qualified_only = int(public != name)
+            print(f'    {{ {json.dumps(public)}, (void *)&ffi_{index}_{number}, {signature}, {mask}, {qualified_only} }},')
         print('};')
     print('static const jl_linked_library_t libraries[] = {')
     for index, count in enumerate(counts):
