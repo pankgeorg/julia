@@ -11,6 +11,11 @@ if Sys.KERNEL === :WASI
     get_libuv_path() = libuv.path
     eager_mode() = dlopen(libuv)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libuv"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libuv is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 end  # module LibUV_jll

@@ -30,7 +30,12 @@ const libdSFMT = LazyLibrary(
 function eager_mode()
     dlopen(libdSFMT)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libdSFMT"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libdSFMT is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libdSFMT_path() = libdSFMT_path

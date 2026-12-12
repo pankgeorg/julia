@@ -244,22 +244,44 @@ def write_link_flags(args):
         print(f'--undefined={name}')
 
 
-def check_variadic_calls(module, calls, libraries, signatures):
-    libraries = [(aliases.split(','), symbols) for aliases, symbols in libraries]
+def check_variadic_calls(module, calls, libraries, signatures, renamed):
+    libraries = [(aliases, aliases.split(','), symbols) for aliases, symbols in libraries]
     for lib, name in sorted(calls):
         symbol = name.decode(errors='surrogateescape')
-        sig = signatures.get(symbol)
-        if not sig or sig.endswith('.'):
-            continue
+        actual = symbol
         if lib:
             basename = lib.decode(errors='surrogateescape').rsplit('/', 1)[-1]
-            symbols = next((symbols for aliases, symbols in libraries if any(
-                basename == alias or basename == alias + '.so' or basename.startswith(alias + '.so.')
-                for alias in aliases)), ())
-            if symbol not in symbols:
+            for group, aliases, symbols in libraries:
+                if any(basename == alias or basename == alias + '.so' or basename.startswith(alias + '.so.')
+                       for alias in aliases):
+                    actual = renamed.get(group, {}).get(symbol, symbol)
+                    if actual not in symbols:
+                        actual = None
+                    break
+            else:
                 continue
-        sys.exit(f'{module}: ccall: {symbol} is declared variadic, but its linked definition is non-variadic')
+        sig = signatures.get(actual)
+        if sig and not sig.endswith('.'):
+            sys.exit(f'{module}: ccall: {symbol} is declared variadic, but its linked definition is non-variadic')
 
+
+def renamed_symbols(maps, libraries):
+    groups = {aliases for aliases, _ in libraries}
+    renamed = {}
+    for aliases, path in maps:
+        if aliases not in groups or aliases in renamed:
+            sys.exit(f'{path}: expected a single symbol map for a described library: {aliases}')
+        symbols = {}
+        for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+            fields = line.split()
+            if len(fields) != 2:
+                sys.exit(f'{path}:{number}: expected public and target symbols for {aliases}')
+            public, actual = fields
+            if public in symbols:
+                sys.exit(f'{path}: duplicate public symbol {public}')
+            symbols[public] = actual
+        renamed[aliases] = symbols
+    return renamed
 
 def write_descriptor(args):
     functions_by_name, intptr, variadic_calls = linked_functions(args.module)
@@ -290,7 +312,8 @@ def write_descriptor(args):
             signatures[name] = actual
         elif actual.endswith(intptr) and declarations.get(name) == {actual[:-1] + '.'}:
             signatures[name] = actual[:-1] + '.'
-    check_variadic_calls(args.module, variadic_calls, libraries, signatures)
+    renamed = renamed_symbols(args.library_symbol_map, libraries)
+    check_variadic_calls(args.module, variadic_calls, libraries, signatures, renamed)
     missing = roots.difference(signatures, *data.values())
     if missing:
         print('WASM FFI: rooted symbols without usable descriptor entries:', file=sys.stderr)
@@ -302,15 +325,23 @@ def write_descriptor(args):
 
     print('''#include <stddef.h>
 #include <stdint.h>
-typedef struct { const char *name; void *address; const char *signature; const char *pointers; } jl_linked_symbol_t;
+typedef struct { const char *name; void *address; const char *signature; const char *pointers; int qualified_only; } jl_linked_symbol_t;
 typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
 typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
     counts = []
     for index, (aliases, functions) in enumerate(libraries):
         functions = functions - unsupported
-        symbols = sorted(functions | data.get(aliases, set()))
+        actual_symbols = functions | data.get(aliases, set())
+        public_symbols = {name: name for name in actual_symbols}
+        for public, actual in renamed.get(aliases, {}).items():
+            if actual not in actual_symbols:
+                sys.exit(f'{aliases}: alias {public} targets {actual}, which has no usable descriptor entry')
+            if public in public_symbols and public_symbols[public] != actual:
+                sys.exit(f'{aliases}: conflicting definition for public symbol {public}')
+            public_symbols[public] = actual
+        symbols = sorted(public_symbols.items())
         counts.append(len(symbols))
-        for number, name in enumerate(symbols):
+        for number, (_, name) in enumerate(symbols):
             label = f'ffi_{index}_{number}'
             asm_name = f'__asm__("{name}")'
             if name in functions:
@@ -322,13 +353,14 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
         names = ', '.join(json.dumps(alias) for alias in aliases.split(','))
         print(f'static const char *const names{index}[] = {{ {names}, NULL }};')
         print(f'static const jl_linked_symbol_t symbols{index}[] = {{')
-        for number, name in enumerate(symbols):
+        for number, (public, name) in enumerate(symbols):
             signature = mask = 'NULL'
             if name in functions:
                 signature = json.dumps(signatures.get(name, functions_by_name[name] + '?'))
                 if name in signatures:
                     mask = json.dumps(pointers[name])
-            print(f'    {{ "{name}", (void *)&ffi_{index}_{number}, {signature}, {mask} }},')
+            qualified_only = int(public != name)
+            print(f'    {{ {json.dumps(public)}, (void *)&ffi_{index}_{number}, {signature}, {mask}, {qualified_only} }},')
         print('};')
     print('static const jl_linked_library_t libraries[] = {')
     for index, count in enumerate(counts):
@@ -364,6 +396,7 @@ def main():
     descriptor.add_argument('--roots', required=True)
     descriptor.add_argument('module')
     descriptor.add_argument('--library-data', nargs=2, action='append', default=[])
+    descriptor.add_argument('--library-symbol-map', nargs=2, action='append', default=[])
     descriptor.set_defaults(run=write_descriptor)
     args = parser.parse_args()
     args.run(args)

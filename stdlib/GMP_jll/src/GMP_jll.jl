@@ -58,7 +58,16 @@ function eager_mode()
     dlopen(libgmp)
     Sys.KERNEL !== :WASI && dlopen(libgmpxx)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = is_available("libgmp")
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason(product::AbstractString="libgmp")
+        product in ("libgmp", "libgmpxx") || throw(ArgumentError("Unknown GMP product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessors
 get_libgmp_path() = libgmp_path

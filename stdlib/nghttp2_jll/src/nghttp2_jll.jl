@@ -38,7 +38,12 @@ function eager_mode()
     end
     dlopen(libnghttp2)
 end
-is_available() = Sys.KERNEL !== :WASI
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libnghttp2"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libnghttp2 is not linked into this WASI image"
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessor
 get_libnghttp2_path() = libnghttp2_path
