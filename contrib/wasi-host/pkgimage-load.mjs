@@ -1,6 +1,6 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-import { readJiHeader, verifyPair } from './pkgimage-format.mjs';
+import { readJiHeader, verifyPair, verifyPairSync } from './pkgimage-format.mjs';
 import { Writer, hex, requireImage, unhex, utf8 } from './pkgimage-wire.mjs';
 
 export const leafProfile = {
@@ -47,7 +47,14 @@ function project(runtime, m, chunks) {
 // The caller authenticates the running module and pins R, K and the manifest.
 // All input views must be immutable through verification.
 export async function packageImage(input) {
-  const { runtime, request, manifest } = await verifyPair({ ...input, liveProfile: leafProfile });
+  return lookupFor(input, await verifyPair({ ...input, liveProfile: leafProfile }));
+}
+
+export function packageImageSync(input, hash) {
+  return lookupFor(input, verifyPairSync({ ...input, liveProfile: leafProfile }, hash));
+}
+
+function lookupFor(input, { runtime, request, manifest }) {
   requireImage(runtime.variant === 'jit' && request.graph.length === 1 && manifest.providers.length === 1 &&
     manifest.required.every(dep => dep.cache === null), 'DEPENDENCY', 'expected a system-only leaf');
   requireImage(!readJiHeader(input.ji, runtime).preferences.length, 'FLAGS', 'unsupported preference inputs');

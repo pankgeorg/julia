@@ -386,14 +386,12 @@ async function main(argv) {
     const args = [command, ...(control === null ? argv.slice(1) : control.args.map(stringBytes))];
     const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, guestEnv ?? env, imageSources, mapped) : null;
     let packageImage = null;
-    if (packageOption && !imageData && !reproducibleSeed && args.includes('--pkgimages=existing') &&
-        !args.includes('--compiled-modules=no') && !args.includes('--pkgimages=no')) {
-      try {
-        const { localPackageImage } = await import('./pkgimage-node.mjs');
-        packageImage = await localPackageImage(bytes, packageOption);
-      } catch (e) {
-        if (trace) process.stderr.write(`[host] package image skipped: ${e.message}\n`);
-      }
+    if (packageOption && !imageData && !reproducibleSeed) {
+      // Only a restore allowed by Julia's parsed options issues io(47).
+      const { localPackageLookup } = await import('./pkgimage-node.mjs');
+      packageImage = localPackageLookup(bytes, packageOption, error => {
+        if (trace) process.stderr.write(`[host] package image skipped: ${error.message}\n`);
+      });
     }
     instantiated = true;
     inst = instantiate(bytes, {

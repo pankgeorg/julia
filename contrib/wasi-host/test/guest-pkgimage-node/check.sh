@@ -55,9 +55,36 @@ consume off "${existing[@]}" --compile=no
 for mode in tier off witness-tier witness-off shift-tier shift-off data force disabled; do
     "${node[@]}" "$here/host.mjs" "$exe" "$cache" "$pin" "$mode"
 done
-consume opt-out --pkgimages=no --compiled-modules=existing --compile=no
-consume bypass --pkgimages=existing --compiled-modules=no --compile=no
-consume default --compiled-modules=existing --compile=no
+# A missing receipt makes even an unsuccessful open visible under --trace.
+options() {
+    local label=$1 expected=$2
+    shift 2
+    local log=options-$label.log
+    WASM_HOST_OPTIONS="--trace --pkgimage=$pin:$PWD/missing.ji" "$exe" --startup-file=no --compile=no \
+        --compiled-modules=existing "$@" 2>"$log"
+    if [[ $expected == read ]]; then
+        grep -q 'package image skipped: .*ENOENT.*receipt.json' "$log"
+    elif grep -Eq 'package image skipped:|io op=47 ' "$log"; then
+        echo "unexpected sidecar access for $label" >&2
+        exit 1
+    fi
+    echo "options $label $expected"
+}
+probe=("$here/probe.jl" opt-out "$cache")
+options missing read --pkgimages=existing "${probe[@]}"
+options default skip "$here/probe.jl" default "$cache"
+options no skip --pkgimages=no "${probe[@]}"
+options last-no skip --pkgimages=existing --pkgimages no "${probe[@]}"
+options bypass skip --pkgimages=existing --compiled-modules=no "$here/probe.jl" bypass "$cache"
+options spaced-bypass skip --pkgimages=existing --compiled-modules no "$here/probe.jl" bypass "$cache"
+options argument skip -- "${probe[@]}" --pkgimages=existing
+options value skip --trace-compile --pkgimages=existing "${probe[@]}"
+consume off --compile=no --pkgimages existing
+consume off --compile=no --pkgimages=no --pkgimages=existing
+consume off --compile=no --compiled-modules=no --compiled-modules existing --pkgimages=existing
+consume off --compile=no --pkgimages=existing --trace-compile --pkgimages=no
+WASM_HOST_OPTIONS="--pkgimage=$pin:$cache" "$exe" --startup-file=no --compile=no --pkgimages=existing \
+    -- "$here/probe.jl" off "$cache" --pkgimages=no --compiled-modules=no
 consume flags "${existing[@]}" --compile=no -O1
 if "$exe" --pkgimages=yes -e 'using PCLeaf' > yes.log 2>&1; then exit 1; fi
 grep -F -- '--pkgimages=yes is unsupported on WASI' yes.log

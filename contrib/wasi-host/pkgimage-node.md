@@ -42,7 +42,10 @@ the code replace its trust anchor too. Pinning only authorizes the optional
 code. The underlying depot, source and .ji have the usual local Julia trust
 requirements. Never put unverified downloads into a depot.
 
-The host checks the pin before parsing receipt.json. Only expectedRuntime,
+Julia's parsed options govern access. The host opens no sidecar until
+Julia requests code for a restored cache. This requires effective
+`--pkgimages=existing` with compiled modules enabled. The host checks
+the pin before parsing receipt.json. Only expectedRuntime,
 expectedRequest and expectedManifest supply digests. The hash of the actual
 boot module binds the monolithic code and data. The reader accepts one
 provider, dependencies supplied by that runtime, the producer's leaf profile
@@ -68,7 +71,10 @@ After successful backedge verification, synchronous io operation 47 takes
 the 32-byte SHA-256 of the .ji buffer restored by Julia and token zero.
 A zero-capacity query returns the receipt size or zero on miss. A second
 call with exactly that capacity copies the receipt and returns the same
-size. No filesystem access, host reentry or suspension occurs here.
+size. The CLI admits its local pair synchronously on the first query,
+caching either a verified lookup or a miss for this launch. Subsequent
+queries use memory only. Embedders can admit ahead of time. Neither path
+suspends or calls back into Julia during lookup.
 
 The projection contains version 1, pointer bits, code flags and SjLj as
 four bytes, then symbol and chunk counts as little-endian u16, R, K and

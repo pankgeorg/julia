@@ -5,7 +5,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodeRecord, limits } from './pkgimage-format.mjs';
 import { requireImage } from './pkgimage-wire.mjs';
-import { packageImage } from './pkgimage-load.mjs';
+import { packageImageSync } from './pkgimage-load.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -27,6 +27,25 @@ function read(file, limit) {
 }
 
 export async function localPackageImage(code, option) {
+  return admit(code, option);
+}
+
+export function localPackageLookup(code, option, onError) {
+  let lookup;
+  return (...args) => {
+    if (lookup === undefined) {
+      try {
+        lookup = admit(code, option);
+      } catch (error) {
+        lookup = null;
+        onError?.(error);
+      }
+    }
+    return lookup ? lookup(...args) : 0;
+  };
+}
+
+function admit(code, option) {
   requireImage(/^[0-9a-f]{64}:.+\.ji$/.test(option), 'SCHEMA', 'expected SHA256:CACHE.ji');
   const cache = option.slice(65);
   const sidecar = (name, cap = limits.metadata) => read(join(cache + '.wasm', name), cap);
@@ -45,6 +64,6 @@ export async function localPackageImage(code, option) {
   const requestRecord = sidecar('request.bin');
   const ji = read(cache, limits.ji);
   const chunks = m.chunks.map(({ length }, i) => sidecar('chunk-' + i + '.bin', length));
-  return packageImage({ runtimeRecord, requestRecord, manifestRecord, ji, chunks,
-    expectedRuntime, expectedRequest, expectedManifest });
+  return packageImageSync({ runtimeRecord, requestRecord, manifestRecord, ji, chunks,
+    expectedRuntime, expectedRequest, expectedManifest }, hash);
 }
