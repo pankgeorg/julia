@@ -1302,8 +1302,8 @@ void jl_wasm_profile_interp(void *stateend, const char **name, const char **file
     *file = di ? jl_cdi_file(di) : NULL;
     *line = di ? jl_cdi_firstxy(di, s->ip + 1).first : -1;
 }
-#endif
 
+#endif
 JL_DLLEXPORT size_t jl_capture_interp_frame(jl_bt_element_t *bt_entry,
         void *stateend, size_t space_remaining)
 {
