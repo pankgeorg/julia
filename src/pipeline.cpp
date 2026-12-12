@@ -1057,7 +1057,10 @@ void NewPM::run(Module &M) {
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     ModulePassManager MPM = createMPM(PB, O, options, TM.get());
 #ifndef __clang_gcanalyzer__ /* the analyzer cannot prove we have not added instrumentation callbacks with safepoints */
-    MPM.run(M, MAM);
+    if (M.getTargetTriple().isWasm())
+        MPM.run(M, MAM);
+    else
+        runJuliaNativePipeline(MPM, M, MAM);
 #endif
 }
 
@@ -1230,7 +1233,7 @@ public:
 
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
         if (!M.getTargetTriple().isWasm()) {
-            nativePipeline.run(M, AM);
+            runJuliaNativePipeline(nativePipeline, M, AM);
             // The inner manager already invalidated analyses in this same cache.
             return PreservedAnalyses::allInSet<AllAnalysesOn<Module>>();
         }
