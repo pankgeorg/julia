@@ -3175,6 +3175,11 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_heap_snapshot_record_gc_roots((jl_value_t*)_jl_debug_method_invalidation, "debug_method_invalidation");
     gc_try_claim_and_push(mq, jl_ext_backinterferences, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_ext_backinterferences, "ext_backinterferences");
+    // the callables the runtime calls back into: the setters store any object
+    gc_try_claim_and_push(mq, jl_typeinf_func, NULL);
+    gc_heap_snapshot_record_gc_roots(jl_typeinf_func, "typeinf_func");
+    gc_try_claim_and_push(mq, jl_collect_and_infer_func, NULL);
+    gc_heap_snapshot_record_gc_roots(jl_collect_and_infer_func, "collect_and_infer_func");
     // constants
     gc_try_claim_and_push(mq, jl_emptytuple_type, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_emptytuple_type, "emptytuple_type");
