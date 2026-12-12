@@ -814,7 +814,7 @@ end
         false
     catch e
         isa(e, SystemError) || rethrow()
-        @test e.errnum == 2
+        @test e.errnum == Libc.ENOENT
         @test startswith(sprint(showerror, e), "SystemError: opening file \"this file is not expected to exist\"")
         true
     end
