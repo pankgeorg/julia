@@ -1,6 +1,6 @@
 {
  "config": {
-  "module": "/w3-32/signal-watch.wasm",
+  "module": "/fixtures32/signal-watch.wasm",
   "args": ["signal-watch", "close-before-poll"],
   "env": {"PWD": "/base", "HOME": "/"},
   "dirs": ["/base"],
