@@ -3,11 +3,26 @@
 <title>browser Downloads fixture</title>
 <script type="module">
   const fetch = globalThis.fetch.bind(globalThis);
-  // Prime the browser's HTTP cache before starting the guest.
-  const cached = await fetch('/fixture/cache-listing', { credentials: 'omit', referrerPolicy: 'no-referrer' });
-  if (await cached.text() !== '<!doctype html><title>Fallback</title>') throw new Error('expected the fallback page');
+  const fallback = '<!doctype html><title>Fallback</title>';
+  const setupFailed = async (message) => {
+    const post = (path, body) => fetch(path, { method: 'POST', body });
+    await post('/err', `fixture setup failed: ${message}\n`);
+    await post('/done', JSON.stringify({ code: 1 }));
+    throw new Error(message);
+  };
+  // The origin serves the fallback page once, fresh for a day, and the listing
+  // afterwards: a default-mode Fetch reads the fallback only from the HTTP cache.
+  const readListing = async () =>
+    (await fetch('/fixture/cache-listing', { credentials: 'omit', referrerPolicy: 'no-referrer' })).text();
+  const cacheHit = async (when) => {
+    if (await readListing() !== fallback) await setupFailed(`the fallback page is not in the browser's HTTP cache ${when}`);
+  };
+  if (await readListing() !== fallback) await setupFailed('the origin did not serve the fallback page first');
+  await cacheHit('before the guest starts');
 
-  globalThis.fetch = (url, init) => {
+  globalThis.fetch = async (url, init) => {
+    if (url instanceof URL && url.origin === location.origin && url.pathname === '/fixture/cache-listing')
+      await cacheHit('before a guest request');
     if (url instanceof URL && url.origin === location.origin && init?.body instanceof ReadableStream) {
       // These states are independent of the browser's streaming upload support.
       if (url.pathname === '/fixture/early-upload')

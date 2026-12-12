@@ -25,6 +25,7 @@ export default async function handle(req, res, url) {
     res.writeHead(200, {
       'Content-Type': 'text/html',
       'Content-Length': Buffer.byteLength(html),
+      'Cache-Control': 'max-age=86400',
       'Last-Modified': new Date(Date.now() - 150 * 86400_000).toUTCString(),
       ETag: '"fallback"',
     });
