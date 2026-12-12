@@ -4,7 +4,12 @@ set -euo pipefail
 
 fail() { echo "julia-wasm-image: $*" >&2; exit 1; }
 usage="usage: julia-wasm-image PROJECT OUTPUT [--compiler=no|yes|both] [--precompile FILE] [--browser] [--allow-adapted] [--check]"
-[[ ${1:-} != --help ]] || { echo "$usage"; exit 0; }
+if [[ ${1:-} == --help ]]; then
+    echo "$usage"
+    echo "Use a matching native JULIA, a populated JULIA_DEPOT_PATH and Linux with unshare."
+    echo "Run --check first. Allow 10+ GiB in TMPDIR. --allow-adapted accepts unverified inputs."
+    exit 0
+fi
 [[ $# -ge 2 ]] || fail "$usage"
 project=$1 out=$2 compiler=no hints= check=0 browser=0 adapted=no
 shift 2
@@ -36,9 +41,9 @@ while [[ ! -e $parent ]]; do parent=$(dirname "$parent"); done
 [[ -d $parent && -w $parent ]] || fail "output parent is not writable: $parent"
 node=${NODE:-$wasi_node}
 require_tool() {
-    local tool
+    local tool path
     for tool; do
-        [[ -x $(type -P -- "$tool") ]] || fail "missing executable: $tool"
+        path=$(type -P -- "$tool") && [[ -f $path && -x $path ]] || fail "missing executable: $tool"
     done
 }
 require_file() {
@@ -66,6 +71,8 @@ check_link() (
 )
 require_tool unshare "${JULIA:-julia}" "$node" "$wasi_python" "$wasi_emitter" "$wasi_share/launcher.sh"
 require_file "$wasi_producer" "$wasi_host" "$wasi_share"/{runtime-layout.txt,wasm-image-stage.py,wasm-split-data.py,verify-project.jl}
+require_file "$tools"/{base.jl,collector.jl,stdlib.jl,stdlib-full.txt,stdlib-precompile.jl,precompile-roots.jl} \
+    "$tools"/{prepare-project.jl,project.jl} "$tools/frontend-roots-$wasi_arch.txt"
 if [[ $compiler != yes ]]; then check_link no; fi
 if [[ $compiler != no ]]; then check_link yes; fi
 if (( browser )); then require_tool tar; fi
