@@ -397,6 +397,17 @@ for (const bits of [32, 64]) {
   await assert.rejects(replaceManifest({ ...m, chunks: [await blob(mixed), m.chunks[1]] },
     { chunks: [mixed, chunks[1]] }), reject('RUNTIME'));
 
+  const unknownRuntimeRecord = encodeRecord('runtime', { ...r, identityAbi: '00'.repeat(32) });
+  const unknownR = await sha256(unknownRuntimeRecord);
+  const unknownRequestRecord = encodeRecord('request', { ...k, runtime: unknownR });
+  const unknownK = await sha256(unknownRequestRecord);
+  const unknownChunks = inputs.map(chunk => encodeChunk({ ...chunk, runtime: unknownR, request: unknownK }));
+  await assert.rejects(replaceManifest({ ...m, runtime: unknownR, request: unknownK,
+    chunks: await Promise.all(unknownChunks.map(blob)) }, {
+    runtimeRecord: unknownRuntimeRecord, expectedRuntime: unknownR,
+    requestRecord: unknownRequestRecord, expectedRequest: unknownK, chunks: unknownChunks,
+  }), reject('IDENTITY'));
+
   const badOrder = encodeChunk({ ...inputs[0], ordinal: 1 });
   await assert.rejects(replaceManifest({ ...m, chunks: [await blob(badOrder), m.chunks[1]] },
     { chunks: [badOrder, chunks[1]] }), reject('ORDER'));

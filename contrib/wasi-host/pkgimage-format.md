@@ -15,9 +15,13 @@ after backedge verification, and reporting omissions. A CI may appear at most
 once across the result's installed entries. If several ordinals resolve to the
 same live CI, the publication transaction also rejects the alias.
 
-The first identity ABI is `julia-wasm-ci-v1`. Its R `identityAbi` is SHA-256
-of exactly those 16 ASCII bytes. The 32-byte witness is SHA-256 of this
-127-byte concatenation, without terminators or padding.
+The v1 code installer requires R's `identityAbi` to equal the SHA-256 of
+the 16 ASCII bytes `julia-wasm-ci-v1`
+(`25dce955cda10a1887a1403eefafa7eccde283337752fceb6466e9805a963daa`).
+Check this after authenticating R, before interpreting witnesses, resolving
+roots or reserving slots. Reject any other digest as `IDENTITY`. An
+independently valid data cache can still restore. The 32-byte witness is
+SHA-256 of this 127-byte concatenation, without terminators or padding.
 
 | Bytes | Field |
 | ---: | --- |
@@ -353,7 +357,7 @@ distinct from the numeric status of `io(41)`.
 | `FLAGS`, `WIDTH`, `RANGE`, `LIMIT` | Incorrect profile or nonzero reserved bits, incompatible widths, invalid scalar/index or configured resource limit. |
 | `LENGTH`, `ORDER`, `DUPLICATE` | Truncation/trailing bytes or invalid section length, noncanonical order, duplicate object. |
 | `RUNTIME`, `REQUEST`, `HASH`, `JI` | Mixed R, mixed K, integrity mismatch or wrong/unsupported Julia cache pairing. |
-| `PROVIDER`, `DEPENDENCY`, `IDENTITY` | Provider or required module order/generation mismatch, or failed live CI identity. |
+| `PROVIDER`, `DEPENDENCY`, `IDENTITY` | Provider or required module order/generation mismatch, or unsupported witness ABI or failed live CI identity. |
 | `WASM`, `SIGNATURE`, `UNRESOLVED` | Template shape, incompatible function/tag type or missing verified static slot/data symbol. |
 | `FIXUP`, `OVERLAP`, `OVERFLOW`, `ROOT` | Invalid target or placeholder/range, overlapping fixups, target arithmetic overflow, or missing/unsupported frame-cell provenance. |
 | `UNAVAILABLE`, `BUSY`, `TABLE_FULL`, `STACK` | Installer unavailable or active, or insufficient live slot or stack budget. |

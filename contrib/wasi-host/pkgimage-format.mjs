@@ -15,6 +15,7 @@ const recordKinds = Object.freeze({ runtime: 1, request: 2, manifest: 3 });
 const tags = Object.freeze({ nil: 0, no: 1, yes: 2, uint: 3, text: 4, list: 5, map: 6 });
 const jiMagic = Uint8Array.of(0xfb, 0x6a, 0x6c, 0x69, 13, 10, 26, 10);
 const zeroUuid = '0'.repeat(32);
+const identityAbiV1 = '25dce955cda10a1887a1403eefafa7eccde283337752fceb6466e9805a963daa';
 
 function fields(object, ...keys) {
   requireImage(object !== null && typeof object === 'object' && !Array.isArray(object) &&
@@ -544,6 +545,8 @@ export async function verifyPair({ runtimeRecord, requestRecord, manifestRecord,
   requireImage(sameFlags(m.profile.ji, header.flags), 'FLAGS', '.ji header flags mismatch');
   requireImage(await sha256(header.preferences) === m.preferences, 'HASH', '.ji preferences hash mismatch');
 
+  requireImage(m.chunks.length === 0 || r.identityAbi === identityAbiV1,
+    'IDENTITY', 'unsupported companion identity ABI');
   requireImage(list(chunks, limits.chunks).length === m.chunks.length, 'LENGTH', 'chunk count mismatch');
   const decoded = [];
   const ordinals = new Set(m.omissions.map(omission => omission.ordinal));
