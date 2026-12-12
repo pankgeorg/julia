@@ -5558,8 +5558,12 @@ STATIC_INLINE jl_value_t *jl_wasm_try_tier(jl_value_t *f, jl_value_t **args, uin
 {
     if (invoke == jl_fptr_interpret_call && jl_wasm_tier_entry) {
         jl_code_instance_t *compiled = jl_wasm_tier_entry(f, args, nargs, ci);
-        if (compiled)
-            return jl_atomic_load_acquire(&compiled->invoke)(f, args, nargs, compiled);
+        if (compiled) {
+            JL_GC_PUSH1(&compiled);
+            jl_value_t *result = jl_atomic_load_acquire(&compiled->invoke)(f, args, nargs, compiled);
+            JL_GC_POP();
+            return result;
+        }
     }
     else if ((invoke == jl_fptr_args || invoke == jl_fptr_sparam) &&
              jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&ci->inferred))
