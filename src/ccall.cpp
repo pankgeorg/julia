@@ -1102,7 +1102,20 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             JL_GC_POP();
             return jl_cgval_t();
         }
-        assert(!f->isDeclaration());
+        if (f->isDeclaration()) {
+            emit_error(ctx, "Malformed llvmcall: the entry function has no body");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
+        if (f->isVarArg() || f->arg_size() != nargt) {
+            std::string message;
+            raw_string_ostream stream(message);
+            stream << "Malformed llvmcall: the entry function has the type " << *f->getFunctionType()
+                   << ", but the call passes " << nargt << " arguments";
+            emit_error(ctx, stream.str());
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
         f->setName(ir_name);
     }
 
@@ -1173,7 +1186,15 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     }
 
     // verify the function type
-    assert(f->getReturnType() == rettype);
+    if (f->getReturnType() != rettype) {
+        std::string message;
+        raw_string_ostream stream(message);
+        stream << "Malformed llvmcall: return type " << *f->getReturnType()
+               << " does not match declared return type " << *rettype;
+        emit_error(ctx, stream.str());
+        JL_GC_POP();
+        return jl_cgval_t();
+    }
     int i = 0;
     for (SmallVector<Type *, 0>::iterator it = argtypes.begin(); it != argtypes.end();
          ++it, ++i) {
