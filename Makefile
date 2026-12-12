@@ -394,6 +394,7 @@ else
 install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
+	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt
 ifneq ($(strip $(WASI_IMAGE_DATA_SPLIT)),)
 	umask 022; $(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-split-data.py --chunk-size $(call shell_escape,$(WASI_IMAGE_DATA_SPLIT)) \
 		$(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
@@ -409,6 +410,15 @@ endif
 	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
 	cp -pR -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
 	rm -f $(addprefix $(DESTDIR)$(datarootdir)/julia/base/,Makefile *.jl.d)
+	$(WASI_PYTHON) $(JULIAHOME)/contrib/wasi-notices/generate.py \
+		--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) --revision $(JULIA_COMMIT) \
+		--julia-dir $(DESTDIR)$(datarootdir)/julia --cache $(or $(SRCCACHE),$(JULIAHOME)/deps/srccache) \
+		--build-libdir $(build_libdir) --build-prefix $(build_prefix) \
+		--llvm-libdir $(if $(WASI_LLVM_PREFIX),$(abspath $(WASI_LLVM_PREFIX))/lib,$(build_libdir)) \
+		--llvm-libraries $(call shell_escape,$(LLVM_WASI_LIBS)) \
+		$(if $(or $(filter 0,$(USE_SYSTEM_WASI_SDK)),$(filter 1,$(WASI_PINNED_SDK_NOTICES))),--pinned-sdk) \
+		$(if $(WASI_NOTICE_MANIFEST),--extra $(call shell_escape,$(abspath $(WASI_NOTICE_MANIFEST)))) \
+		$(if $(WASI_IMAGE_OBJECTS),--image $(call shell_escape,$(abspath $(WASI_IMAGE_OBJECTS))))
 endif
 # What compiling and linking a program for this target needs without the build directory: the
 # producer module of the stage before the standard libraries (the code generating runtime with that

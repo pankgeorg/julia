@@ -137,6 +137,7 @@ cat > "$build/Make.user" <<EOF_CONFIG
 XC_HOST := wasm${width}-wasip1
 WASI_TOOLCHAIN_BINDIR := $toolchain
 WASI_SYSROOT := $sysroot
+WASI_PINNED_SDK_NOTICES := 1
 WASI_NODE := $node
 WASI_PYTHON := $python
 JULIACODEGEN := none
@@ -194,6 +195,25 @@ expects the data and configuration directories at `../share` and `../etc`
 relative to the executable directory. `make install` checks those relative
 paths. Set `prefix` and `DESTDIR` to place the installation. The installation
 can be moved as a whole.
+
+The WASI install writes `share/julia/THIRD-PARTY-NOTICES.txt`. It reads the
+command's link configuration, resolves the compiler driver's implicit inputs,
+and includes notices for the archives, installed standard libraries and bundled
+artifacts. Keep the dependency source directories and the build's receipts
+available until installation finishes.
+
+`WASI_PINNED_SDK_NOTICES=1` declares that an external SDK uses the SDK source
+revisions and runtime composition documented above. A build with
+`USE_SYSTEM_WASI_SDK=0` selects those notices automatically. For a different SDK
+or additional archives, set `WASI_NOTICE_MANIFEST` to a TOML file with one
+`[[component]]` table per component. Each table needs `name`, `version`,
+`license`, `source`, `inputs` and `texts`. Use a source URL and arrays of input
+paths and full licence text paths. Relative paths resolve from the manifest
+directory. A shared archive can appear in more than one component table.
+When supplying a custom image, add an entry for its object to record any
+additional components baked into it. A manifest-linked image's relocated
+input is `cli/wasm-release/image.o` in the build directory (use `wasm-debug`
+for a debug build).
 
 Building the full image from scratch takes substantial time to infer and emit
 code. The Base-stage guest can use substantial memory while building its
