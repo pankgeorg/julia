@@ -4,6 +4,7 @@
 <script type="module">
 // serve.mjs --map=h=../.. --handler=download-policy-server.mjs
 //           --query=case=blob-proxy /h/test/web/download-policy.html
+// Select --query=case=download-origin for the guest download policy.
 const test = new URLSearchParams(location.search).get('case');
 const moduleURL = new URL('download-policy-check.mjs', import.meta.url).href;
 const source = `import(${JSON.stringify(moduleURL)})

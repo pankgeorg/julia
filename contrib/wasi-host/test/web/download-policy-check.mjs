@@ -39,6 +39,13 @@ export async function run(test, origin) {
     await returns(fetchFrom({ downloadProxy: { [upstream]: prefix } }, upstreamURL), prefix + '/body?query=1');
     await returns(fetchFrom({ downloadProxy: { [upstream]: origin + prefix } }, upstreamURL), prefix + '/body?query=1');
     await rejects(fetchFrom({ downloadProxy: { [upstream]: foreign + prefix } }, upstreamURL), /proxy must be same-origin/);
+  } else if (test === 'download-origin') {
+    const opts = { downloadOrigin: origin, downloadProxy: { [upstream]: origin + prefix } };
+    await returns(fetchFrom(opts, origin + prefix + '/body'), prefix + '/body');
+    await returns(fetchFrom(opts, upstreamURL), prefix + '/body?query=1');
+    await rejects(fetchFrom(opts, origin + prefix + '/redirect'));
+    await rejects(fetchFrom(opts, foreign + prefix + '/body'), /outside the configured origin/);
+    await returns(fetchFrom({}, origin + prefix + '/redirect'), prefix + '/body');
   } else {
     throw new Error(`unknown download check ${test}`);
   }

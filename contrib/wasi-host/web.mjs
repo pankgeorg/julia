@@ -161,8 +161,10 @@ function immediates() {
 
 // The services. `fs` is the file system (a MemFS); `terminal` is
 // {cols, rows} if the standard streams are a terminal, else null; `stdout`
-// and `stderr` receive output; `pid` is the module's process id. Returns
-// the `sys` object, with, beside node.mjs's services:
+// and `stderr` receive output; `pid` is the module's process id. An
+// optional `downloadOrigin` (an HTTP(S) URL's origin) restricts guest
+// downloads after proxy mapping and refuses all redirects. Returns the
+// `sys` object, with, beside node.mjs's services:
 //   input(u8), endInput()   bytes for standard input; on a terminal the
 //                           interrupt character (3) is an interrupt in
 //                           normal mode, and in raw mode when the module is
@@ -173,7 +175,10 @@ function immediates() {
 //   resize(cols, rows)      a new terminal size (SIGWINCH to listeners)
 //   connect(port, options)  a byte stream to the module's listening socket
 //                           on loopback port `port` (Loopback.connect)
-export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () => {}, pid = 1, hostname = 'localhost', downloadProxy = {} }) {
+export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () => {}, pid = 1, hostname = 'localhost',
+  downloadProxy = {}, downloadOrigin = null }) {
+  if (downloadOrigin !== null && (!/^https?:\/\//.test(downloadOrigin) || new URL(downloadOrigin).origin !== downloadOrigin))
+    throw new TypeError('downloadOrigin must be an HTTP(S) origin');
   const im = immediates();
   const signals = new Map();
   const channels = [];
@@ -201,7 +206,13 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
         proxy.search = url.search;
         const headers = new Headers(init.headers);
         for (const name of ['Authorization', 'Proxy-Authorization', 'Cookie', 'Cookie2']) headers.delete(name);
-        return globalThis.fetch(proxy, { ...init, headers, redirect: 'error' });
+        url = proxy;
+        init = { ...init, headers, redirect: 'error' };
+      }
+      if (downloadOrigin !== null) {
+        if (url.origin !== downloadOrigin || (url.protocol !== 'http:' && url.protocol !== 'https:'))
+          throw new TypeError('download is outside the configured origin');
+        init = { ...init, redirect: 'error' };
       }
       return globalThis.fetch(url, init);
     },
