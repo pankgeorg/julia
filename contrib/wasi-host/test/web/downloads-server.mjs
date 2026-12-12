@@ -13,11 +13,25 @@ let revision = 1;
 let parallel = 0;
 const stalls = new Map();
 let redirectHits = 0;
+let servedFallback = false;
 
 export default async function handle(req, res, url) {
   const path = url.pathname;
   if (!path.startsWith('/fixture/')) return false;
   const name = path.slice('/fixture/'.length);
+  if (name === 'cache-listing' && !servedFallback) {
+    servedFallback = true;
+    const html = '<!doctype html><title>Fallback</title>';
+    res.writeHead(200, {
+      'Content-Type': 'text/html',
+      'Content-Length': Buffer.byteLength(html),
+      'Cache-Control': 'max-age=86400',
+      'Last-Modified': new Date(Date.now() - 150 * 86400_000).toUTCString(),
+      ETag: '"fallback"',
+    });
+    res.end(html);
+    return true;
+  }
   res.setHeader('Cache-Control', 'no-store');
   if (name === 'redirect') {
     res.writeHead(302, { Location: 'body' });
@@ -76,7 +90,7 @@ export default async function handle(req, res, url) {
   } else if (name === 'advance') {
     revision = 2;
     res.end();
-  } else if (name === 'registries' || /^registries\.(conservative|eager)$/.test(name)) {
+  } else if (name === 'cache-listing' || name === 'registries' || /^registries\.(conservative|eager)$/.test(name)) {
     res.end(await readFile(join(fixture, `listing-${revision}`)));
   } else if (/^(registry\/[0-9a-f-]{36}|package\/[0-9a-f-]{36}|artifact)\/[0-9a-f]{40}$/.test(name)) {
     const file = join(fixture, name);
