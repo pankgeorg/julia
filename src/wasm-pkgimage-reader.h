@@ -50,7 +50,7 @@ typedef struct {
     uint32_t slots, step, step_out, nentries, nbindings, bytes;
     jl_pi_entry_t *entries;
     jl_wasm_binding_t *bindings;
-    uint8_t *module, *data;
+    uint8_t *module, *data, *wire;
     jl_wasm_reservation_t reservation;
 } jl_pi_chunk_t;
 

@@ -98,6 +98,7 @@ static jl_pi_reason_t directory(reader_t *r, jl_pi_chunk_t *c, const uint8_t *p,
     c->nbindings = s[IMPORTS].n;
     c->nentries = s[ENTRIES].n;
     REQUIRE(c->nbindings >= 2 && c->nentries * 2 <= c->slots, RANGE);
+    REQUIRE(c->nbindings <= JL_WASM_INSTALL_BINDINGS_MAX, LIMIT);
     c->step = u32(s[STEPS].p);
     c->step_out = u32(s[STEPS].p + 4);
     REQUIRE(c->step <= MB && c->step_out <= MB, LIMIT);
@@ -113,9 +114,10 @@ static jl_pi_reason_t directory(reader_t *r, jl_pi_chunk_t *c, const uint8_t *p,
         memcpy(c->data, s[DATA].p + 8, size);
     }
     c->module = (uint8_t*)malloc(c->bytes);
-    c->bindings = (jl_wasm_binding_t*)calloc(c->nbindings, sizeof(*c->bindings));
+    c->wire = (uint8_t*)calloc(1, JL_WASM_INSTALL_WIRE_BYTES(c->nbindings));
     c->entries = (jl_pi_entry_t*)calloc(c->nentries, sizeof(*c->entries));
-    REQUIRE(c->module && c->bindings && c->entries, OUT_OF_MEMORY);
+    REQUIRE(c->module && c->wire && c->entries, OUT_OF_MEMORY);
+    c->bindings = (jl_wasm_binding_t*)(c->wire + JL_WASM_INSTALL_HEADER);
     memcpy(c->module, s[WASM].p, c->bytes);
     return JL_PI_OK;
 }
@@ -501,7 +503,7 @@ jl_pi_reason_t jl_pi_stage(jl_pi_chunk_t *c)
     CHECK(jl_pi_status(jl_wasm_reserve(&c->reservation, c->first, c->slots)));
     jl_wasm_install_reply_t reply;
     return jl_pi_status(jl_wasm_install_code(&c->reservation, c->module, c->bytes,
-                                             c->bindings, c->nbindings, &reply));
+                                             c->wire, c->nbindings, &reply));
 }
 
 void jl_pi_release(jl_pi_chunk_t *c, int committed)
@@ -512,8 +514,9 @@ void jl_pi_release(jl_pi_chunk_t *c, int committed)
         free(c->data);
     }
     free(c->module);
-    free(c->bindings);
+    free(c->wire);
     c->module = NULL;
+    c->wire = NULL;
     c->bindings = NULL;
 }
 #endif

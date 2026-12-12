@@ -50,6 +50,7 @@ typedef struct {
 } request_t;
 
 _Static_assert(sizeof(request_t) == JL_WASM_INSTALL_HEADER && offsetof(request_t, bindings) == 40 &&
+               JL_WASM_INSTALL_WIRE_BYTES(JL_WASM_INSTALL_BINDINGS_MAX) <= JL_WASM_CHUNK_LIMIT &&
                sizeof(jl_wasm_binding_t) == 16 && sizeof(jl_wasm_install_reply_t) == 16, "io(41) ABI");
 
 JL_WASM_HOST_IMPORT("io")
@@ -93,7 +94,7 @@ void jl_wasm_retire(jl_wasm_reservation_t *r)
     }
 }
 
-static jl_wasm_install_status_t transact(request_t *req, size_t bytes, jl_wasm_install_reply_t *reply)
+static jl_wasm_install_status_t transact(const void *req, size_t bytes, jl_wasm_install_reply_t *reply)
 {
     int32_t result = jl_wasm_jit_io(41, req, bytes, reply, sizeof(*reply), 0);
     if (result == -ENOSYS)
@@ -111,21 +112,13 @@ jl_wasm_install_status_t jl_wasm_install_probe(void)
 }
 
 jl_wasm_install_status_t jl_wasm_install_code(const jl_wasm_reservation_t *r,
-    const void *module, size_t size, const jl_wasm_binding_t *bindings, size_t count,
-    jl_wasm_install_reply_t *reply)
+    const void *module, size_t size, void *wire, size_t count, jl_wasm_install_reply_t *reply)
 {
-    if (size > JL_WASM_CHUNK_LIMIT || count > (JL_WASM_CHUNK_LIMIT - sizeof(request_t)) / sizeof(*bindings))
+    if (size > JL_WASM_CHUNK_LIMIT || count > JL_WASM_INSTALL_BINDINGS_MAX)
         return JL_WASM_INSTALL_LIMIT;
-    size_t bytes = sizeof(request_t) + count * sizeof(*bindings);
-    request_t *req = (request_t*)malloc(bytes);
-    if (!req)
-        return JL_WASM_INSTALL_OOM;
-    *req = (request_t){JL_WASM_INSTALL_VERSION, 1, 8 * sizeof(uintptr_t), r->count,
-                       r->first, (uintptr_t)module, size, count, 0};
-    if (count)
-        memcpy(req + 1, bindings, count * sizeof(*bindings));
-    jl_wasm_install_status_t status = transact(req, bytes, reply);
-    free(req);
-    return status;
+    request_t req = {JL_WASM_INSTALL_VERSION, 1, 8 * sizeof(uintptr_t), r->count,
+                     r->first, (uintptr_t)module, size, count, 0};
+    memcpy(wire, &req, sizeof(req));
+    return transact(wire, JL_WASM_INSTALL_WIRE_BYTES(count), reply);
 }
 #endif

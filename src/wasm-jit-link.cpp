@@ -618,9 +618,12 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
     if (status != Status::Ok)
         return status;
 
+    SmallVector<char, 256> wire(JL_WASM_INSTALL_WIRE_BYTES(bindings.size()));
+    if (!bindings.empty())
+        memcpy(wire.data() + JL_WASM_INSTALL_HEADER, bindings.data(), bindings.size() * sizeof(Binding));
     jl_wasm_install_reply_t reply{};
     status = static_cast<Status>(jl_wasm_install_code(&reservation.held, module.data(), module.size(),
-                                                      bindings.data(), bindings.size(), &reply));
+                                                      wire.data(), bindings.size(), &reply));
     stats.host_compile_ns = reply.compile_ns;
     stats.host_instantiate_ns = reply.instantiate_ns;
     if (status == Status::Ok && publishable && !publishable())

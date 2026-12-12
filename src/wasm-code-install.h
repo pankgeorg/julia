@@ -13,8 +13,11 @@ extern "C" {
 
 enum {
     JL_WASM_INSTALL_VERSION = 1, JL_WASM_SLOT_LIMIT = 65536,
-    JL_WASM_CHUNK_LIMIT = 1024 * 1024, JL_WASM_INSTALL_HEADER = 48
+    JL_WASM_CHUNK_LIMIT = 1024 * 1024, JL_WASM_INSTALL_HEADER = 48,
+    JL_WASM_INSTALL_BINDINGS_MAX = (JL_WASM_CHUNK_LIMIT - JL_WASM_INSTALL_HEADER) / 16
 };
+
+#define JL_WASM_INSTALL_WIRE_BYTES(count) (JL_WASM_INSTALL_HEADER + (size_t)(count) * 16)
 
 typedef enum {
     JL_WASM_INSTALL_OK, JL_WASM_INSTALL_UNAVAILABLE, JL_WASM_INSTALL_BAD_OBJECT,
@@ -47,9 +50,10 @@ uint32_t jl_wasm_slots_retired(void);
 jl_wasm_install_status_t jl_wasm_install_probe(void);
 jl_wasm_install_status_t jl_wasm_reserve(jl_wasm_reservation_t *r, uintptr_t first, uint32_t count);
 void jl_wasm_retire(jl_wasm_reservation_t *r);
+// `wire` holds JL_WASM_INSTALL_WIRE_BYTES(count) bytes: the header, written here without
+// allocating, followed by the caller's `count` bindings.
 jl_wasm_install_status_t jl_wasm_install_code(const jl_wasm_reservation_t *r,
-    const void *module, size_t size, const jl_wasm_binding_t *bindings, size_t count,
-    jl_wasm_install_reply_t *reply);
+    const void *module, size_t size, void *wire, size_t count, jl_wasm_install_reply_t *reply);
 
 #ifdef __cplusplus
 }
