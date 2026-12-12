@@ -20,6 +20,10 @@ import { FileDesc, seekTo, fileId, byteFileSystem } from './wasi.mjs';
 
 const pathBuffer = (p) => Buffer.from(p, 'latin1');
 const guestFS = byteFileSystem(fs, pathBuffer);
+const linux = process.platform === 'linux';
+const fdPath = (fd) => `/proc/self/fd/${fd}`;
+// Linux O_PATH lets a searchable directory serve as cwd without read access.
+const searchFlags = (linux ? 0x200000 : fs.constants.O_RDONLY) | fs.constants.O_DIRECTORY;
 
 // Node's process and socket APIs take text. Refuse a byte string if the
 // UTF-8 conversion would change it.
@@ -1011,6 +1015,26 @@ export function nodeSystem({ self = null, held = [], emptyStdin = false } = {}) 
   let raw = false;
   const sys = {
     fs: guestFS,
+    openSearchDirectory(path) {
+      const fd = guestFS.openSync(path, searchFlags);
+      try {
+        guestFS.accessSync(linux ? fdPath(fd) + '/.' : path, fs.constants.X_OK);
+        return fd;
+      } catch (e) {
+        fs.closeSync(fd);
+        throw e;
+      }
+    },
+    directoryPath(fd, parent, knownPath) {
+      if (!linux)
+        return knownPath === undefined ? null
+          : byteString(fs.realpathSync.native(pathBuffer(knownPath), { encoding: 'buffer' }));
+      if (!parent) return byteString(fs.readlinkSync(fdPath(fd), { encoding: 'buffer' }));
+      const ancestor = fs.openSync(fdPath(fd) + '/..', searchFlags);
+      try { return byteString(fs.readlinkSync(fdPath(ancestor), { encoding: 'buffer' })); }
+      finally { fs.closeSync(ancestor); }
+    },
+    openDirectoryFd: linux ? (fd, flags) => fs.openSync(fdPath(fd) + '/.', flags) : null,
     monotonicNs: () => process.hrtime.bigint(),
     cpuNs: () => { const u = process.cpuUsage(); return BigInt(u.user + u.system) * 1000n; },
     now: () => performance.now(),
@@ -1110,12 +1134,13 @@ export function nodeSystem({ self = null, held = [], emptyStdin = false } = {}) 
       const fail = (status) => queueMicrotask(() => started(status, 0));
       const own = self !== null && req.file === byteText(self.command);
       if (!own && self?.only) return fail(-E.NOSYS);
+      if (req.cwdFd !== null && (own || !linux)) return fail(-E.NOENT);
       const file = own ? process.execPath : nativeText(req.file);
       const argv = own ? [] : req.argv.map(nativeText);
       const variables = own || req.env === null ? null : req.env.map(nativeText);
-      const cwd = nativeText(req.cwd);
+      const cwd = req.cwdFd === null ? nativeText(req.cwd) : `/proc/${process.pid}/fd/${req.cwdFd}`;
       if (file === null || argv.includes(null) || variables?.includes(null) ||
-          (cwd === null && process.platform !== 'linux')) return fail(-E.ILSEQ);
+          (cwd === null && !linux)) return fail(-E.ILSEQ);
       if (own && [req.uid, req.gid].some((id) => id !== null && id !== WASI_ID))
         return fail(-E.PERM);
       const stdio = [];
@@ -1209,7 +1234,7 @@ export function nodeSystem({ self = null, held = [], emptyStdin = false } = {}) 
           inputFds.push(stdio[i]);
         }
         if (cwd === null) {
-          const fd = fs.openSync(pathBuffer(req.cwd), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+          const fd = fs.openSync(pathBuffer(req.cwd), searchFlags);
           inputFds.push(fd);
           options.cwd = `/proc/${process.pid}/fd/${fd}`;
         }

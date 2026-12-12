@@ -33,7 +33,7 @@
 // because Node has its own action for it.
 
 import { E, POLL, KIND, SIG, PipeEnd, Terminated, unsigned, errnoOf, stringBytes, environmentBytes } from './kernel.mjs';
-import { resolveAt, resolveGuest, guestPreopen, openAt } from './wasi.mjs';
+import { resolveAt, resolvePathAt, resolveGuest, guestPreopen, openAt, cwdGuestPath, pathInMount, detachedDot } from './wasi.mjs';
 import { HTTP_IO, httpHost } from './http.mjs';
 
 const OP = {
@@ -44,7 +44,7 @@ const OP = {
   FDINFO: 19, TTY_MODE: 20, TTY_SIZE: 21, SIGNAL: 22, FS_WATCH: 23,
   FS_UNWATCH: 24, SYSINFO: 25, DUP: 26, SHUTDOWN: 27, NREAD: 28, FORGET: 29,
   EVENTS: 30, STAT: 31, CHMOD: 32, CHOWN: 33, ACCESS: 34, STATFS: 35, OPEN: 36,
-  MKDIR: 37, DUP2: 38, IFADDRS: 39, MCAST: 40, HOME: 42,
+  MKDIR: 37, DUP2: 38, IFADDRS: 39, MCAST: 40, HOME: 42, CHDIR: 45, CWD: 46,
 };
 const PATH_FOLLOW = 1, PATH_EMPTY = 2;
 const OPEN = { READ: 1, WRITE: 2, CREAT: 4, EXCL: 8, TRUNC: 16, DIRECTORY: 32, APPEND: 64, NONBLOCK: 128, SYNC: 256, DSYNC: 512 };
@@ -118,6 +118,7 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
   const byteEnv = environmentBytes(env);
   const home = stringBytes(byteEnv.find((v) => v.startsWith('HOME='))?.slice(5) ?? '/');
   const cwd = byteEnv.find((v) => v.startsWith('PWD='))?.slice(4) ?? '/';
+  let cwdFd = -1;
   const queue = [];                // events for loop polls, not yet returned
   const watches = new Map();       // fd -> UV__WASI_POLL_* bits
   const leases = new Map();
@@ -188,25 +189,44 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
   // -errno. Other addresses as they are.
   const hostAddr = (a, follow) => {
     if (a.family !== 'local' || !a.path) return a;
-    const host = resolveGuest(k, sys, a.path, follow);
-    return typeof host === 'number' ? host : { ...a, host };
+    if (a.path.startsWith('/')) {
+      const host = resolveGuest(k, sys, a.path, follow);
+      return typeof host === 'number' ? host : { ...a, host };
+    }
+    const at = fileAtCwd(a.path);
+    if (at === null) return -E.NOENT;
+    const target = resolvePathAt(sys, at.desc, at.rel, follow);
+    if (typeof target === 'number') return target;
+    const base = cwdFd < 0 ? '/' : cwdGuestPath(sys, at.desc);
+    const path = typeof base === 'number' ? pathInMount(target.desc, target.path)
+      : (base.endsWith('/') ? base : base + '/') + a.path;
+    return path.length < 112 ? { ...a, path, host: target.path } : -E.NAMETOOLONG;
   };
 
   // The file a path record at req names: {desc} (UV__WASI_PATH_EMPTY) or
   // {path} on the host, or -errno. With `follow`, a link in the last
   // component is followed whatever the record says (for operations the
   // host can only do on a link's target).
-  const pathTarget = (req, follow = false) => {
+  const pathRecord = (req) => mem.path(mem.size(req + 8), mem.size(req + 8 + S));
+  const pathTarget = (req, follow = false, stat = false) => {
     const d = k.get(mem.i32(req));
     if (!d) return -E.BADF;
     const flags = mem.u32(req + 4);
     if (flags & PATH_EMPTY) return { desc: d };
     follow = follow || (flags & PATH_FOLLOW) !== 0;
-    const path = resolveAt(sys, d, mem.path(mem.size(req + 8), mem.size(req + 8 + S)), follow);
+    const rel = pathRecord(req);
+    if (stat && detachedDot(d, rel)) return { desc: d };
+    const path = resolveAt(sys, d, rel, follow);
     return typeof path === 'number' ? path : { path, follow };
   };
   const PATH_HDR = 8 + 2 * S;
   const guard = (f) => { try { return f(); } catch (e) { return -errnoOf(e); } };
+  const fileAtCwd = (path) => {
+    if (!path) return null;
+    if (path.startsWith('/')) return guestPreopen(k, path);
+    if (cwdFd >= 0) return { desc: k.get(cwdFd), rel: path };
+    return guestPreopen(k, '/' + path);
+  };
   const nativeFd = (d) => (typeof d.nfd === 'number' ? d.nfd : null);
   const writeStat = (res, st) => {
     const p = Number(res);
@@ -454,13 +474,19 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
         stdio.push(d);
       }
       if (!processes) return -E.PERM;
-      const dir = resolveGuest(k, sys, ptr(5) ? mem.cstr(ptr(5)) : cwd, true);
-      if (typeof dir === 'number') return dir;
+      const path = ptr(5) ? mem.cstr(ptr(5)) : '';
+      const dir = fileAtCwd(path || (cwdFd >= 0 ? '.' : cwd));
+      if (dir === null) return -E.NOENT;
+      const detached = guard(() => detachedDot(dir.desc, dir.rel));
+      if (typeof detached === 'number') return detached;
+      const host = detached ? null : resolveAt(sys, dir.desc, dir.rel, true);
+      if (typeof host === 'number') return host;
       const spec = {
         file: mem.cstr(ptr(0)),
         argv: mem.cstrs(ptr(1), argc),
         env: (flags & 2) ? mem.cstrs(ptr(3), envc) : byteEnv,
-        cwd: dir,
+        cwd: host,
+        cwdFd: detached ? dir.desc.nfd : null,
         stdio,
         detached: (flags & 1) !== 0, hide: (flags & 4) !== 0, verbatim: (flags & 8) !== 0,
         uid: uid === NO_ID ? null : uid, gid: gid === NO_ID ? null : gid,
@@ -607,10 +633,12 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
     [OP.FS_WATCH](req, res, token) {
       const guest = mem.path(mem.size(req), mem.size(Number(req) + S));
       const recursive = (mem.u32(Number(req) + 2 * S) & 1) !== 0;
-      const path = resolveGuest(k, sys, guest, true);
-      if (typeof path === 'number') return path;
-      if (recursive && guestPreopen(k, guest).desc.root !== '/') return -E.NOTSUP;
-      const w = sys.watch(path, recursive, (status, bits, name) => {
+      const at = fileAtCwd(guest);
+      if (at === null) return -E.NOENT;
+      const target = resolvePathAt(sys, at.desc, at.rel, true);
+      if (typeof target === 'number') return target;
+      if (recursive && target.desc.root !== '/') return -E.NOTSUP;
+      const w = sys.watch(target.path, recursive, (status, bits, name) => {
         if (watchers.get(token) !== w) return;
         if (status < 0) return emit(token, EV.FS, status, 0);
         if (name !== null) {
@@ -679,9 +707,9 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
       return take === null ? -E.INVAL : take();
     },
     [OP.STAT](req, res) {
-      const t = pathTarget(req);
-      if (typeof t === 'number') return t;
       return guard(() => {
+        const t = pathTarget(req, false, true);
+        if (typeof t === 'number') return t;
         let st;
         if (t.desc) st = typeof t.desc.stat === 'function' ? t.desc.stat() : streamStat(t.desc);
         else st = (t.follow ? sys.fs.statSync : sys.fs.lstatSync)(t.path, { bigint: true });
@@ -753,6 +781,42 @@ export function uvHost({ mem, kernel, sys, is64, processes = true, env = {} }) {
       }, mode);
       if (typeof r === 'number') return r;
       mem.setI32(res, k.alloc(r));
+      return DONE;
+    },
+    [OP.CHDIR](req, res) {
+      return guard(() => {
+        const d = k.get(mem.i32(req));
+        if (!d) return -E.BADF;
+        if (!d.mount) return -E.PERM;
+        const rel = pathRecord(req);
+        if (!detachedDot(d, rel) || d !== k.get(cwdFd)) {
+          const next = openAt(sys, d, rel, { directory: true, follow: true, search: true });
+          if (typeof next === 'number') return next;
+          next.cwd = k;
+          try {
+            next.path = sys.directoryPath?.(next.nfd, false, next.path) ?? next.path;
+            const name = cwdGuestPath(sys, next);
+            if (typeof name === 'number') return name;
+            const old = cwdFd;
+            cwdFd = k.alloc(next);
+            if (old >= 0) k.close(old);
+          } finally {
+            if (next.refs === 0) next.release();
+          }
+        }
+        mem.setI32(res, cwdFd);
+        return DONE;
+      });
+    },
+    [OP.CWD](req, res, token, resCap) {
+      const d = k.get(cwdFd);
+      if (cwdFd >= 0 && !d?.cwd) return -E.BADF;
+      const path = d ? cwdGuestPath(sys, d) : '/';
+      if (typeof path === 'number') return path;
+      const size = path.length + 1;
+      if (resCap === 0) return size;
+      if (resCap < size) return -E.RANGE;
+      mem.u8.set(stringBytes(path + '\0'), Number(res));
       return DONE;
     },
     [OP.MKDIR](req) {

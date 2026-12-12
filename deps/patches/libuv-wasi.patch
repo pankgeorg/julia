@@ -441,7 +441,6 @@ index 489b6aa1..a293ca15 100644
 
  static void uv__cpu_relax(void) {
 diff --git a/src/unix/core.c b/src/unix/core.c
-index cfd4c7a2..655dfb4d 100644
 --- a/src/unix/core.c
 +++ b/src/unix/core.c
 @@ -40,8 +40,12 @@
@@ -640,7 +639,6 @@ index 80b3333a..d83b2d01 100644
  int uv_dlopen(const char* filename, uv_lib_t* lib) {
    dlerror(); /* Reset error status. */
 diff --git a/src/unix/fs.c b/src/unix/fs.c
-index 60a7f0b0..a05490b7 100644
 --- a/src/unix/fs.c
 +++ b/src/unix/fs.c
 @@ -140,7 +140,8 @@ static void uv__prepare_setattrlist_args(uv_fs_t* req,
@@ -716,7 +714,6 @@ index 60a7f0b0..a05490b7 100644
      X(SENDFILE, uv__fs_sendfile(req));
      X(STAT, uv__fs_stat(req->path, &req->statbuf));
 diff --git a/src/unix/internal.h b/src/unix/internal.h
-index 7768c2d0..aec1be39 100644
 --- a/src/unix/internal.h
 +++ b/src/unix/internal.h
 @@ -54,6 +54,10 @@
@@ -730,7 +727,7 @@ index 7768c2d0..aec1be39 100644
  #if defined(__sun)
  # include <sys/port.h>
  # include <port.h>
-@@ -226,10 +230,12 @@ struct uv__statx {
+@@ -226,12 +230,14 @@ struct uv__statx {
   * Libuv uses uv__nonblock_fcntl() directly sometimes so ensure that it
   * commutes with uv__nonblock().
   */
@@ -744,6 +741,8 @@ index 7768c2d0..aec1be39 100644
 
  /* core */
  int uv__cloexec(int fd, int set);
+ int uv__nonblock_ioctl(int fd, int set);
+ int uv__nonblock_fcntl(int fd, int set);
 diff --git a/src/unix/random-getentropy.c b/src/unix/random-getentropy.c
 index c45d9fd4..1d3882c5 100644
 --- a/src/unix/random-getentropy.c
@@ -1345,7 +1344,7 @@ new file mode 100644
 index 00000000..aff6a7ec
 --- /dev/null
 +++ b/src/unix/wasi-host.h
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,649 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1438,10 +1437,10 @@ index 00000000..aff6a7ec
 + * component, following symbolic links, without leaving the preopened
 + * directory: an escape through ".." or a link fails with -EPERM. A
 + * directory descriptor whose directory has moved since it was opened
-+ * fails with -ESTALE. ACCESS and STATFS follow a link in the last
-+ * component whatever the record's flags say. The module's other absolute
-+ * paths (a local socket's address, a watched path, a child's working
-+ * directory) are mapped through the preopens in the same way; a recursive
++ * fails with -ESTALE, except the working directory retained by CHDIR.
++ * ACCESS and STATFS follow a link in the last component whatever the
++ * record's flags say. Other absolute paths are mapped through the
++ * preopens, and relative SPAWN and FS_WATCH paths use the cwd; a recursive
 + * FS_WATCH below a preopen the host cannot keep it inside fails with
 + * -ENOTSUP. Children run outside this name space: SPAWN's file,
 + * arguments and environment go to the host as they are. A host that
@@ -1557,9 +1556,8 @@ index 00000000..aff6a7ec
 +
 +/* Address record, 144 bytes. family: 0 none, 1 IPv4, 2 IPv6, 3 local
 + * (path). IPv4 addresses are in addr[0..3], network order. A local path
-+ * is absolute in the module's file name space, which the host maps onto
-+ * its own through the preopened directories; the empty path is an unnamed
-+ * socket. */
++ * uses the module's file name space or is relative to its working
++ * directory; the empty path is an unnamed socket. */
 +typedef struct {
 +  uint16_t family;
 +  uint16_t port;
@@ -1644,7 +1642,7 @@ index 00000000..aff6a7ec
 +   * event with value = signum. */
 +  UV__WASI_OP_SIGNAL = 22,
 +  /* {path P, path_len P, flags u32} -> {} ; FS events carry token. The
-+   * path is absolute, as a local address's. */
++   * path is absolute or relative to the working directory. */
 +  UV__WASI_OP_FS_WATCH = 23,
 +  /* {token u64} -> {} */
 +  UV__WASI_OP_FS_UNWATCH = 24,
@@ -1698,7 +1696,12 @@ index 00000000..aff6a7ec
 +  UV__WASI_OP_HOME = 42,
 +  /* {lease u64, fd i32, pad} -> same layout when acquiring (lease zero).
 +   * A nonzero lease checks ownership of the slot and returns -EBADF if lost. */
-+  UV__WASI_OP_FD_LEASE = 43
++  UV__WASI_OP_FD_LEASE = 43,
++  /* Operation 44 is reserved for host HTTP. */
++  /* {path} -> {fd i32}; replace the working directory on success. */
++  UV__WASI_OP_CHDIR = 45,
++  /* {} -> {working directory as a C string}, or its size with zero capacity. */
++  UV__WASI_OP_CWD = 46
 +};
 +
 +typedef struct {
@@ -1867,8 +1870,8 @@ index 00000000..aff6a7ec
 +} uv__wasi_stdio_t;
 +
 +/* SPAWN request. Strings are NUL-terminated; argv and env are arrays of P
-+ * string pointers of the given counts. flags: UV__WASI_SPAWN_*. cwd, if
-+ * not NULL, is absolute, as a local address's. */
++ * string pointers of the given counts. flags: UV__WASI_SPAWN_*. A NULL
++ * or empty cwd inherits the working directory. */
 +typedef struct {
 +  uintptr_t file;
 +  uintptr_t argv;
@@ -1996,7 +1999,7 @@ new file mode 100644
 index 00000000..a626607f
 --- /dev/null
 +++ b/src/unix/wasi-process.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,304 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2124,13 +2127,6 @@ index 00000000..a626607f
 +}
 +
 +
-+/* The child starts in the module's working directory, which only the module
-+ * knows (wasi-libc keeps it). */
-+static char* uv__process_cwd(const char* cwd) {
-+  return uv__wasi_abspath(cwd != NULL && cwd[0] != '\0' ? cwd : ".");
-+}
-+
-+
 +int uv_spawn(uv_loop_t* loop,
 +             uv_process_t* process,
 +             const uv_process_options_t* options) {
@@ -2141,7 +2137,6 @@ index 00000000..a626607f
 +  int (*pipes)[2];
 +  int stdio_count;
 +  uint64_t pid;
-+  char* cwd;
 +  int exec_errorno;
 +  int err;
 +  int i;
@@ -2169,7 +2164,6 @@ index 00000000..a626607f
 +    stdio_count = 3;
 +
 +  err = UV_ENOMEM;
-+  cwd = NULL;
 +  pipes = pipes_storage;
 +  stdio = stdio_storage;
 +  if (stdio_count > (int) ARRAY_SIZE(pipes_storage)) {
@@ -2196,11 +2190,6 @@ index 00000000..a626607f
 +    stdio[i].fd = pipes[i][1];
 +  }
 +
-+  err = UV_ENOMEM;
-+  cwd = uv__process_cwd(options->cwd);
-+  if (cwd == NULL)
-+    goto error;
-+
 +  memset(&req, 0, sizeof(req));
 +  req.file = (uintptr_t) options->file;
 +  req.argv = (uintptr_t) options->args;
@@ -2209,7 +2198,8 @@ index 00000000..a626607f
 +   * environment, which may differ from the host process's. */
 +  req.env = (uintptr_t) (options->env != NULL ? options->env : environ);
 +  req.envc = uv__process_count((char**) req.env);
-+  req.cwd = (uintptr_t) cwd;
++  req.cwd = (uintptr_t) (options->cwd != NULL && options->cwd[0] != '\0'
++                         ? options->cwd : ".");
 +  req.stdio = (uintptr_t) stdio;
 +  req.stdio_count = stdio_count;
 +  req.flags = UV__WASI_SPAWN_ENV;
@@ -2227,8 +2217,6 @@ index 00000000..a626607f
 +
 +  exec_errorno = uv__wasi_io_sync(UV__WASI_OP_SPAWN, &req, sizeof(req),
 +                                  NULL, 0, &pid);
-+  uv__free(cwd);
-+  cwd = NULL;
 +
 +  if (exec_errorno == 0) {
 +    process->pid = (int) pid;
@@ -2256,7 +2244,6 @@ index 00000000..a626607f
 +  return exec_errorno;
 +
 +error:
-+  uv__free(cwd);
 +  if (pipes != NULL) {
 +    for (i = 0; i < stdio_count; i++) {
 +      if (i < options->stdio_count)
@@ -2602,7 +2589,7 @@ new file mode 100644
 index 00000000..cd0e0165
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.c
-@@ -0,0 +1,1206 @@
+@@ -0,0 +1,1284 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -2729,7 +2716,6 @@ index 00000000..cd0e0165
 +  const struct sockaddr_in* in;
 +  const struct sockaddr_in6* in6;
 +  const struct sockaddr_un* un;
-+  size_t cwd;
 +  size_t n;
 +
 +  memset(out, 0, sizeof(*out));
@@ -2771,21 +2757,10 @@ index 00000000..cd0e0165
 +    out->family = UV__WASI_AF_LOCAL;
 +    if (n == 0)
 +      return 0;
-+    /* Relative to the module's working directory, which only the module
-+     * knows. */
-+    if (un->sun_path[0] != '/') {
-+      if (getcwd(out->path, sizeof(out->path)) == NULL)
-+        return UV__ERR(errno == ERANGE ? ENAMETOOLONG : errno);
-+      cwd = strlen(out->path);
-+      if (cwd > 0 && out->path[cwd - 1] != '/')
-+        out->path[cwd++] = '/';
-+    } else {
-+      cwd = 0;
-+    }
-+    if (cwd + n >= sizeof(out->path))
++    if (n >= sizeof(out->path))
 +      return UV_ENAMETOOLONG;
-+    memcpy(out->path + cwd, un->sun_path, n);
-+    out->path_len = cwd + n;
++    memcpy(out->path, un->sun_path, n);
++    out->path_len = n;
 +    return 0;
 +  default:
 +    return UV_EAFNOSUPPORT;
@@ -3534,8 +3509,8 @@ index 00000000..cd0e0165
 +}
 +
 +
-+/* The request naming `path`: the preopened directory it lies in and the
-+ * path relative to it, which is stored in buf. */
++/* The directory descriptor and relative path for a guest lookup.
++ * The relative path is stored in buf. */
 +static int uv__wasi_path_req(uv__wasi_path_t* req,
 +                             const char* path,
 +                             uint32_t flags,
@@ -3561,6 +3536,96 @@ index 00000000..cd0e0165
 +  req->path = (uintptr_t) rel;
 +  req->path_len = strlen(rel);
 +  return 0;
++}
++
++
++/* Both libc and libuv resolve relative paths against the same directory. */
++static int uv__wasi_cwd_fd = -1;
++
++
++int __wasilibc_find_relpath_alloc(const char* path,
++                                 const char** prefix,
++                                 char** rel,
++                                 size_t* capacity,
++                                 int can_realloc) {
++  const char* relative;
++  char* buf;
++  size_t size;
++  int fd;
++
++  if (path[0] == '\0') {
++    errno = ENOENT;
++    return -1;
++  }
++  if (path[0] != '/' && uv__wasi_cwd_fd >= 0) {
++    fd = uv__wasi_cwd_fd;
++    *prefix = "";
++    relative = path;
++  } else {
++    fd = __wasilibc_find_abspath(path, prefix, &relative);
++    if (fd < 0)
++      return -1;
++  }
++
++  size = strlen(relative) + 1;
++  if (*capacity < size) {
++    if (!can_realloc) {
++      errno = ERANGE;
++      return -1;
++    }
++    buf = realloc(*rel, size);
++    if (buf == NULL)
++      return -1;
++    *rel = buf;
++    *capacity = size;
++  }
++  memcpy(*rel, relative, size);
++  return fd;
++}
++
++
++int chdir(const char* path) {
++  uv__wasi_path_t req;
++  char rel[PATH_MAX];
++  int32_t fd;
++  int r;
++
++  if (uv__wasi_path_req(&req, path, UV__WASI_PATH_FOLLOW, rel, sizeof(rel)))
++    return -1;
++  r = uv__wasi_io(UV__WASI_OP_CHDIR, &req, sizeof(req), &fd, sizeof(fd));
++  if (r < 0)
++    return uv__wasi_ret(r);
++  uv__wasi_cwd_fd = fd;
++  return 0;
++}
++
++
++char* getcwd(char* buf, size_t size) {
++  char* allocated;
++  int r;
++
++  allocated = NULL;
++  if (buf == NULL) {
++    if (size == 0) {
++      r = uv__wasi_io(UV__WASI_OP_CWD, NULL, 0, NULL, 0);
++      if (r < 0) {
++        errno = -r;
++        return NULL;
++      }
++      size = r;
++    }
++    allocated = malloc(size);
++    if (allocated == NULL)
++      return NULL;
++    buf = allocated;
++  }
++  r = size ? uv__wasi_io(UV__WASI_OP_CWD, NULL, 0, buf, size) : -ERANGE;
++  if (r < 0) {
++    free(allocated);
++    errno = -r;
++    return NULL;
++  }
++  return buf;
 +}
 +
 +
@@ -3814,7 +3879,7 @@ new file mode 100644
 index 00000000..3cc25dc0
 --- /dev/null
 +++ b/src/unix/wasi-syscalls.h
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,291 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4104,7 +4169,6 @@ index 00000000..3cc25dc0
 +uv_pid_t uv__wasi_getppid(void);
 +int uv__wasi_ncpu(void);
 +int uv__wasi_cancel(uv_req_t* req);
-+char* uv__wasi_abspath(const char* path);
 +
 +#endif /* UV_WASI_SYSCALLS_H_ */
 diff --git a/src/unix/wasi-tty.c b/src/unix/wasi-tty.c
@@ -4298,7 +4362,7 @@ new file mode 100644
 index 00000000..b7ca44b2
 --- /dev/null
 +++ b/src/unix/wasi.c
-@@ -0,0 +1,1048 @@
+@@ -0,0 +1,1017 @@
 +/* Copyright libuv project contributors. All rights reserved.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5228,30 +5292,6 @@ index 00000000..b7ca44b2
 +}
 +
 +
-+/* `path` made absolute against the module's working directory, which only
-+ * the module knows (wasi-libc keeps it). Allocated with uv__malloc. */
-+char* uv__wasi_abspath(const char* path) {
-+  char cwd[UV__PATH_MAX];
-+  size_t size;
-+  char* out;
-+  size_t n;
-+
-+  if (path[0] == '/')
-+    return uv__strdup(path);
-+  size = sizeof(cwd);
-+  if (uv_cwd(cwd, &size))
-+    return NULL;
-+  if (strcmp(path, ".") == 0)
-+    return uv__strdup(cwd);
-+  n = size + 1 + strlen(path) + 1;
-+  out = uv__malloc(n);
-+  if (out != NULL)
-+    snprintf(out, n, "%s%s%s", cwd,
-+             size > 0 && cwd[size - 1] == '/' ? "" : "/", path);
-+  return out;
-+}
-+
-+
 +size_t uv_wasi_fs_event_count;
 +
 +
@@ -5260,7 +5300,6 @@ index 00000000..b7ca44b2
 +                      const char* path,
 +                      unsigned int flags) {
 +  struct { uintptr_t path; size_t path_len; uint32_t flags; } req;
-+  char* abspath;
 +  int r;
 +
 +  if (uv__is_active(handle))
@@ -5269,20 +5308,14 @@ index 00000000..b7ca44b2
 +    return UV_ENOENT;
 +
 +  handle->path = uv__strdup(path);
-+  abspath = uv__wasi_abspath(path);
-+  if (handle->path == NULL || abspath == NULL) {
-+    uv__free(handle->path);
-+    uv__free(abspath);
-+    handle->path = NULL;
++  if (handle->path == NULL)
 +    return UV_ENOMEM;
-+  }
 +
-+  req.path = (uintptr_t) abspath;
-+  req.path_len = strlen(abspath);
++  req.path = (uintptr_t) path;
++  req.path_len = strlen(path);
 +  req.flags = (flags & UV_FS_EVENT_RECURSIVE) ? 1 : 0;
 +  r = uv__wasi_host_io(UV__WASI_OP_FS_WATCH, &req, sizeof(req), NULL, 0,
 +                       UV__WASI_TOKEN(handle));
-+  uv__free(abspath);
 +  if (r < 0) {
 +    uv__free(handle->path);
 +    handle->path = NULL;
