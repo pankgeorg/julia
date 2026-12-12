@@ -305,7 +305,7 @@ function exec_options(opts)
         let Distributed = require(PkgId(UUID((0x8ba89e20_285c_5b6f, 0x9357_94700520ee1b)), "Distributed"))
             MainInclude.Distributed = Distributed
             Core.eval(Main, :(using Base.MainInclude.Distributed))
-            invokelatest(Distributed.process_opts, opts)
+            invokelatest(o -> Distributed.process_opts(o), opts)
         end
     end
 
