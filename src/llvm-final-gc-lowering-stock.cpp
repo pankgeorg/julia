@@ -13,7 +13,6 @@ Value* FinalLowerGC::lowerGCAllocBytes(CallInst *target, Function &F)
     IRBuilder<> builder(target);
     auto ptls = target->getArgOperand(0);
     auto type = target->getArgOperand(2);
-    bool isWasm = F.getParent()->getTargetTriple().isWasm();
     uint64_t derefBytes = 0;
     if (auto CI = dyn_cast<ConstantInt>(target->getArgOperand(1))) {
         uint64_t sz = isWasm ? CI->getZExtValue() : (size_t)CI->getZExtValue();
@@ -42,8 +41,7 @@ Value* FinalLowerGC::lowerGCAllocBytes(CallInst *target, Function &F)
     }
     newI->setAttributes(newI->getCalledFunction()->getAttributes());
     if (isWasm) {
-        Align align = std::max(target->getRetAlign().valueOrOne(),
-                               F.getParent()->getDataLayout().getPointerABIAlignment(0));
+        Align align = std::max(target->getRetAlign().valueOrOne(), pointerAlign);
         newI->addRetAttr(Attribute::getWithAlignment(F.getContext(), align));
     }
     else {
@@ -74,7 +72,6 @@ void FinalLowerGC::lowerWriteBarrier(CallInst *target, Function &F) {
     IRBuilder<> builder(target);
     builder.SetCurrentDebugLocation(target->getDebugLoc());
     auto parTag = EmitLoadTag(builder, T_size, parent, tbaa_tag);
-    bool isWasm = F.getParent()->getTargetTriple().isWasm();
     unsigned oldMarked = isWasm ? layout.oldMarked : GC_OLD_MARKED;
     auto parBits = builder.CreateAnd(parTag, oldMarked, "parent_bits");
     auto parOldMarked = builder.CreateICmpEQ(parBits, ConstantInt::get(T_size, oldMarked), "parent_old_marked");

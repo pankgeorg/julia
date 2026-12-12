@@ -27,7 +27,7 @@ void FinalLowerGC::lowerNewGCFrame(CallInst *target, Function &F)
 
     // Zero out the GC frame.
     const DataLayout &DL = F.getParent()->getDataLayout();
-    uint64_t frameBytes = F.getParent()->getTargetTriple().isWasm()
+    uint64_t frameBytes = isWasm
         ? uint64_t(DL.getPointerSize(AddressSpace::Tracked)) * (nRoots + 2)
         : DL.getPointerSize() * (nRoots + 2);
     auto memset_instr = builder.CreateMemSet(gcframe, Constant::getNullValue(Type::getInt8Ty(F.getContext())), frameBytes, Align(16));
@@ -45,8 +45,6 @@ void FinalLowerGC::lowerPushGCFrame(CallInst *target, Function &F)
     unsigned nRoots = cast<ConstantInt>(target->getArgOperand(1))->getLimitedValue(INT_MAX);
 
     IRBuilder<> builder(target);
-    bool isWasm = F.getParent()->getTargetTriple().isWasm();
-    Align pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     StoreInst *inst = builder.CreateAlignedStore(
                 ConstantInt::get(T_size, isWasm ? uint64_t(nRoots) << 2 : JL_GC_ENCODE_PUSHARGS(nRoots)),
                 builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 0, "frame.nroots"),// GEP of 0 becomes a noop and eats the name
@@ -74,8 +72,6 @@ void FinalLowerGC::lowerPopGCFrame(CallInst *target, Function &F)
     auto gcframe = target->getArgOperand(0);
 
     IRBuilder<> builder(target);
-    bool isWasm = F.getParent()->getTargetTriple().isWasm();
-    Align pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     Instruction *gcpop =
         cast<Instruction>(builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 1));
     Instruction *inst = builder.CreateAlignedLoad(T_prjlvalue, gcpop, pointerAlign, "frame.prev");
@@ -120,7 +116,7 @@ void FinalLowerGC::lowerSafepoint(CallInst *target, Function &F)
     ++SafepointCount;
     assert(target->arg_size() == 1);
     IRBuilder<> builder(target);
-    if (F.getParent()->getTargetTriple().isOSWASI()) {
+    if (isWASI) {
         emit_wasi_safepoint(builder, target->getArgOperand(0));
     }
     else {
@@ -155,6 +151,7 @@ bool FinalLowerGC::shouldRunFinalGC()
 bool FinalLowerGC::runOnFunction(Function &F)
 {
     initAll(*F.getParent());
+    const Triple &TT = F.getParent()->getTargetTriple();
     pgcstack = getPGCstack(F);
 
     auto gc_alloc_bytes = getOrNull(jl_intrinsics::GCAllocBytes);
@@ -170,6 +167,9 @@ bool FinalLowerGC::runOnFunction(Function &F)
     bigAllocFunc = getOrDeclare(jl_well_known::GCBigAlloc);
     allocTypedFunc = getOrDeclare(jl_well_known::GCAllocTyped);
     T_size = F.getParent()->getDataLayout().getIntPtrType(F.getContext());
+    isWasm = TT.isWasm();
+    isWASI = TT.isOSWASI();
+    pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
 
 
     // The replacement for these may require creating new BasicBlocks

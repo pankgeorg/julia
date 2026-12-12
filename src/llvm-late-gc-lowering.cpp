@@ -1145,7 +1145,7 @@ static void lowerWasmPhiRoots(Function &F)
 
 State LateLowerGCFrame::LocalScan(Function &F) {
     State S(F);
-    if (F.getParent()->getTargetTriple().isWasm())
+    if (isWasm)
         lowerWasmPhiRoots(F);
     SmallVector<int, 8> PHINumbers;
     for (BasicBlock &BB : F) {
@@ -2016,8 +2016,6 @@ Value *LateLowerGCFrame::LowerGCAllocMemory(CallInst *CI)
     auto &ctx = CI->getContext();
     const DataLayout &DL = CI->getModule()->getDataLayout();
     auto T_size = DL.getIntPtrType(ctx);
-    bool isWasm = CI->getModule()->getTargetTriple().isWasm();
-    Align pointerAlign = isWasm ? DL.getPointerABIAlignment(0) : Align(sizeof(void*));
     auto ptrOffset = isWasm ? layout.memoryPointer : offsetof(jl_genericmemory_t, ptr);
     Type *T_int8 = Type::getInt8Ty(ctx);
     Value *nbytes = CI->getArgOperand(1);
@@ -2067,8 +2065,6 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
     auto T_int32 = Type::getInt32Ty(F.getContext());
     const DataLayout &DL = F.getParent()->getDataLayout();
     auto T_size = DL.getIntPtrType(F.getContext());
-    bool isWasm = F.getParent()->getTargetTriple().isWasm();
-    Align pointerAlign = isWasm ? DL.getPointerABIAlignment(0) : Align(sizeof(void*));
     bool ChangesMade = false;
     // We create one alloca for all the jlcall frames that haven't been processed
     // yet. LLVM would merge them anyway later, so might as well save it a bit
@@ -2577,7 +2573,7 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
         // Replace Allocas
         unsigned AllocaSlot = 2; // first two words are metadata
         Align FrameAlign(16);
-        unsigned pointerSize = F->getParent()->getTargetTriple().isWasm()
+        unsigned pointerSize = isWasm
             ? F->getParent()->getDataLayout().getPointerSize(AddressSpace::Tracked) : sizeof(void*);
         auto replace_alloca = [this, gcframe, &AllocaSlot, &FrameAlign, T_int32, pointerSize](AllocaInst *&AI) {
             // Preserve both the alloca's alignment and its offset within the frame.
@@ -2681,6 +2677,8 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
         return false;
 
     initAll(*F.getParent());
+    isWasm = F.getParent()->getTargetTriple().isWasm();
+    pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     smallAllocFunc = getOrDeclare(jl_well_known::GCSmallAlloc);
     LLVM_DEBUG(dbgs() << "GC ROOT PLACEMENT: Processing function " << F.getName() << "\n");
 
