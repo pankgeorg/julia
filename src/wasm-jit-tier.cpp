@@ -408,6 +408,24 @@ NOINLINE void guarded_specialization(jl_method_t *def, jl_value_t *f, jl_value_t
     }
 }
 
+// Observing a shared template must not intern a signature or extend the
+// method's specializations. Only an existing specialization can be observed.
+NOINLINE void guarded_lookup(jl_method_t *def, jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                             jl_method_instance_t **mi, jl_value_t **error)
+{
+    JL_TRY {
+        jl_tupletype_t *tt = jl_lookup_arg_tuple_type(f, args, nargs + 1, 1);
+        if (tt) {
+            JL_GC_PUSH1(&tt);
+            *mi = jl_specializations_get_linfo(def, (jl_value_t *)tt, nullptr);
+            JL_GC_POP();
+        }
+    }
+    JL_CATCH {
+        *error = jl_current_exception(jl_current_task);
+    }
+}
+
 // Records a request's result in the counter of `key`.
 void record(jl_value_t *key, Status status, jl_code_instance_t *code, uintptr_t room, const CompileStats &cs)
 {
@@ -815,7 +833,7 @@ extern "C" jl_value_t *jl_wasm_tier_boxed(jl_value_t *f, jl_value_t **args, uint
     JL_GC_PUSH5(&mi, &ci, &sample, &error, &code);
     if (mi == tmpl || !jl_is_dispatch_tupletype(mi->specTypes)) {
         mi = nullptr;
-        guarded_specialization(def, f, args, nargs, &mi, &error);
+        guarded_lookup(def, f, args, nargs, &mi, &error);
         if (error)
             caught(error);
     }
