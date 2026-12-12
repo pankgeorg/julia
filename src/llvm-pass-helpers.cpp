@@ -15,6 +15,7 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/MathExtras.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include "llvm-codegen-shared.h"
@@ -56,12 +57,18 @@ uint32_t layoutInt(const MDNode &node, unsigned index) {
 
 }
 
+// Standalone passes and nested pipelines may see a different module on this thread.
+static thread_local const Module *nativeModule = nullptr;
+
+void runJuliaNativePipeline(ModulePassManager &MPM, Module &M, ModuleAnalysisManager &AM)
+{
+    SaveAndRestore<const Module *> scope(nativeModule, &M);
+    MPM.run(M, AM);
+}
+
 JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
-    if (!M.getTargetTriple().isWasm()) {
-        if (!hasNativePointerSize(M))
-            report_fatal_error("Julia runtime layout record is required for a cross-target module");
+    if (&M == nativeModule || !M.getTargetTriple().isWasm())
         return nativeRuntimeLayout();
-    }
     auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
     if (!flag)
         report_fatal_error("Julia runtime layout record is required for a cross-target module");
@@ -280,8 +287,13 @@ void JuliaPassContext::initAll(Module &M)
 
     // Construct derived types.
     T_prjlvalue = JuliaType::get_prjlvalue_ty(ctx);
+    if (&M == nativeModule) {
+        layout = nativeRuntimeLayout();
+        gcLayout = runtimeGCLayout;
+        return;
+    }
     layout = getJuliaRuntimeLayout(M);
-    gcLayout = getJuliaGCLayout(M, layout);
+    gcLayout = layout.isWasm() ? getJuliaGCLayout(M, layout) : runtimeGCLayout;
 }
 
 Value *JuliaPassContext::get_current_ptls_from_task(IRBuilder<> &builder, Value *task, MDNode *tbaa) const

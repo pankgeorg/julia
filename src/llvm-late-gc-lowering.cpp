@@ -2677,7 +2677,7 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
         return false;
 
     initAll(*F.getParent());
-    isWasm = F.getParent()->getTargetTriple().isWasm();
+    isWasm = layout.isWasm();
     pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     smallAllocFunc = getOrDeclare(jl_well_known::GCSmallAlloc);
     LLVM_DEBUG(dbgs() << "GC ROOT PLACEMENT: Processing function " << F.getName() << "\n");
