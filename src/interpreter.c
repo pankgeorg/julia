@@ -239,6 +239,24 @@ static jl_value_t *foreigncall_type_in_env(jl_value_t *t, interpreter_state *s, 
     return jl_instantiate_type_in_env(t, (jl_unionall_t*)sig, jl_svec_data(s->sparam_vals));
 }
 
+// Only a one-element name tuple denotes a named llvmcall. Other target
+// expressions are pointer operands, even if they evaluate to a string.
+static jl_value_t *eval_llvmcall_name(jl_value_t *target, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (!jl_is_expr(target) || ((jl_expr_t*)target)->head != jl_tuple_sym || !jl_expr_nargs(target))
+        jl_error("llvmcall doesn't support dynamic names");
+    if (jl_expr_nargs(target) != 1)
+        jl_error("llvmcall doesn't support dynamic libraries");
+    jl_value_t *name = jl_exprarg(target, 0);
+    if (jl_is_string(name) || jl_is_quotenode(name) ||
+        (jl_is_globalref(name) && jl_is_const(jl_globalref_mod(name), jl_globalref_name(name))) ||
+        (jl_is_symbol(name) && jl_is_const(s->module, (jl_sym_t*)name)) ||
+        (jl_is_binding_partition(name) && jl_bkind_is_real_constant(jl_binding_kind((jl_binding_partition_t*)name))) ||
+        (jl_is_expr(name) && ((jl_expr_t*)name)->head == jl_static_parameter_sym))
+        return eval_value(name, s);
+    jl_error("llvmcall doesn't support dynamic names");
+}
+
 // Expr(:foreigncall, target, rt, at, nreq, cc, args..., roots...)
 static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
 {
@@ -251,7 +269,11 @@ static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter
     jl_value_t *target = NULL, *rt = NULL, *at = NULL;
     JL_GC_PUSH3(&target, &rt, &at);
     jl_value_t *tex = args[0];
-    if (jl_is_expr(tex) && ((jl_expr_t*)tex)->head == jl_tuple_sym) {
+    jl_value_t *cc_sym = jl_is_tuple(cc) ? jl_get_nth_field_noalloc(cc, 0) : cc;
+    if (cc_sym == (jl_value_t*)jl_symbol("llvmcall")) {
+        target = eval_llvmcall_name(tex, s);
+    }
+    else if (jl_is_expr(tex) && ((jl_expr_t*)tex)->head == jl_tuple_sym) {
         // (name, library), either part an expression
         size_t nparts = jl_expr_nargs(tex);
         if (nparts < 1 || nparts > 2)

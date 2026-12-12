@@ -1411,6 +1411,79 @@ static void jl_ffi_check_runtime_call(void *f, const char *name, jl_value_t *rt,
     }
 }
 
+// llvm.fmuladd permits a separate multiply and add. Only homogeneous VecElement
+// tuples have the contiguous lane layout of the corresponding LLVM vector.
+static jl_value_t *jl_interp_fmuladd(jl_value_t *target, jl_value_t *rt, jl_value_t *at, jl_value_t **args)
+{
+    if (!jl_is_string(target) && !jl_is_symbol(target))
+        return NULL;
+    if (jl_svec_len(at) != 3 || !jl_is_concrete_type(rt))
+        return NULL;
+    jl_datatype_t *dt = (jl_datatype_t*)rt;
+    int vector = jl_is_tuple_type(dt);
+    jl_value_t *scalar = jl_is_vecelement_type(rt) ? jl_tparam0(rt) : rt;
+    size_t n = 1;
+    if (vector) {
+        n = jl_datatype_nfields(dt);
+        if (!n)
+            return NULL;
+        jl_value_t *elem = jl_field_type(dt, 0);
+        if (!jl_is_vecelement_type(elem))
+            return NULL;
+        for (size_t i = 1; i < n; i++)
+            if (jl_field_type(dt, i) != elem)
+                return NULL;
+        scalar = jl_tparam0(elem);
+    }
+    const char *suffix;
+    if (scalar == (jl_value_t*)jl_float32_type)
+        suffix = "f32";
+    else if (scalar == (jl_value_t*)jl_float64_type)
+        suffix = "f64";
+    else if (scalar == (jl_value_t*)jl_float16_type)
+        suffix = "f16";
+    else if (scalar == (jl_value_t*)jl_bfloat16_type)
+        suffix = "bf16";
+    else
+        return NULL;
+    for (size_t i = 0; i < 3; i++) {
+        jl_value_t *t = jl_svecref(at, i);
+        if (!jl_typeis(args[i], t))
+            return NULL;
+        // A scalar VecElement lowers to its field type, unlike a one-lane vector.
+        if (!vector && jl_is_vecelement_type(t))
+            t = jl_tparam0(t);
+        if (t != (vector ? rt : scalar))
+            return NULL;
+    }
+    const char *name = jl_interp_ccall_name(target);
+    if (jl_is_string(target) && jl_string_len(target) != strlen(name))
+        return NULL;
+    if (strcmp(name, "llvm.fmuladd")) {
+        char expected[48];
+        if (vector)
+            snprintf(expected, sizeof(expected), "llvm.fmuladd.v%zu%s", n, suffix);
+        else
+            snprintf(expected, sizeof(expected), "llvm.fmuladd.%s", suffix);
+        if (strcmp(name, expected))
+            return NULL;
+    }
+    if (scalar == (jl_value_t*)jl_float16_type || scalar == (jl_value_t*)jl_bfloat16_type)
+        jl_error("the interpreter supports llvm.fmuladd only for Float32 and Float64 scalars and vectors");
+    jl_value_t *result = jl_new_struct_uninit(dt);
+    if (scalar == (jl_value_t*)jl_float32_type) {
+        const float *a = (float*)args[0], *b = (float*)args[1], *c = (float*)args[2];
+        for (size_t i = 0; i < n; i++)
+            ((float*)result)[i] = a[i] * b[i] + c[i];
+    }
+    else {
+        const double *a = (double*)args[0], *b = (double*)args[1], *c = (double*)args[2];
+        for (size_t i = 0; i < n; i++)
+            ((double*)result)[i] = a[i] * b[i] + c[i];
+    }
+    return result;
+}
+
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs)
 {
@@ -1424,8 +1497,14 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     // cc is a symbol or (cc, effects, gc_safe), whose last two fields are
     // stored inline
     int gc_safe = jl_is_tuple(cc) && jl_unbox_bool(jl_get_nth_field_checked(cc, 2));
-    if (cc_sym == jl_symbol("llvmcall"))
+    if (cc_sym == jl_symbol("llvmcall")) {
+        if (!gc_safe && !nreq) {
+            jl_value_t *result = jl_interp_fmuladd(target, rt, at, args);
+            if (result)
+                return result;
+        }
         jl_error("`llvmcall` requires the compiler");
+    }
     if (cc_sym != jl_symbol("ccall") && cc_sym != jl_symbol("cdecl"))
         jl_errorf("ccall in interpreted code: calling convention %s is not supported",
                   jl_is_symbol(cc_sym) ? jl_symbol_name(cc_sym) : "?");
