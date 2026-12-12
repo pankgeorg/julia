@@ -1,0 +1,124 @@
+diff --git a/src/Registry/Registry.jl b/src/Registry/Registry.jl
+index 18f18ec..4f952bd 100644
+--- a/src/Registry/Registry.jl
++++ b/src/Registry/Registry.jl
+@@ -105,7 +105,7 @@ const DEFAULT_REGISTRIES =
+     ),
+ ]
+
+-function pkg_server_registry_info()
++function fetch_registry_listing()
+     registry_info = Dict{UUID, Base.SHA1}()
+     server = pkg_server()
+     server === nothing && return nothing
+@@ -123,24 +123,33 @@ function pkg_server_registry_info()
+     download_ok || return nothing
+     open(tmp_path) do io
+         for line in eachline(io)
+-            if (m = match(r"^/registry/([^/]+)/([^/]+)$", line)) !== nothing
+-                uuid = UUID(m.captures[1]::SubString{String})
++            if (m = match(r"^/registry/([^/]+)/([0-9a-fA-F]{40})$", line)) !== nothing
++                uuid = tryparse(UUID, m.captures[1]::SubString{String})
++                uuid === nothing && continue
+                 hash = Base.SHA1(m.captures[2]::SubString{String})
+                 registry_info[uuid] = hash
+             end
+         end
+     end
++    invalid_listing = isempty(registry_info) && filesize(tmp_path) > 0
+     Base.rm(tmp_path, force = true)
+-    return server, registry_info
++    if invalid_listing
++        @warn "no valid registry entries found in $server/registries"
++    end
++    return (; server, registry_info, invalid_listing)
+ end
+
+-function pkg_server_registry_urls()
+-    server_registry_info = pkg_server_registry_info()
++function pkg_server_registry_info()
++    listing = fetch_registry_listing()
++    listing === nothing && return nothing
++    return listing.server, listing.registry_info
++end
++
++function pkg_server_registry_urls(listing = fetch_registry_listing())
+     registry_urls = Dict{UUID, String}()
+-    server_registry_info === nothing && return registry_urls
+-    server, registry_info = server_registry_info
+-    for (uuid, hash) in registry_info
+-        registry_urls[uuid] = "$server/registry/$uuid/$hash"
++    listing === nothing && return registry_urls
++    for (uuid, hash) in listing.registry_info
++        registry_urls[uuid] = "$(listing.server)/registry/$uuid/$hash"
+     end
+     return registry_urls
+ end
+@@ -274,7 +283,8 @@ function download_registries(io::IO, regs::Vector{RegistrySpec}, depots::Union{S
+         reachable_uuids = map(r -> r.uuid, reachable_registries(; depots))
+         filter!(r -> !in(r.uuid, reachable_uuids), regs)
+
+-        registry_urls = pkg_server_registry_urls()
++        listing = fetch_registry_listing()
++        registry_urls = pkg_server_registry_urls(listing)
+         for reg in regs
+             if reg.path !== nothing && reg.url !== nothing
+                 Pkg.Types.pkgerror(
+@@ -351,6 +361,9 @@ function download_registries(io::IO, regs::Vector{RegistrySpec}, depots::Union{S
+                         save_registry_update_log(registry_update_log)
+                         return
+                     elseif reg.url !== nothing # clone from url
++                        if listing !== nothing && listing.invalid_listing
++                            printpkgstyle(io, :Info, "falling back to Git")
++                        end
+                         # retry to help spurious connection issues, particularly on CI
+                         # Use shallow clone (depth=1) for registries since we only need the latest state
+                         repo = retry(GitTools.clone, delays = fill(1.0, 5), check = (s, e) -> isa(e, LibGit2.GitError))(io, reg.url, tmp; header = "registry from $(repr(reg.url))", depth = 1)
+diff --git a/test/registry.jl b/test/registry.jl
+index d101605..1045e8e 100644
+--- a/test/registry.jl
++++ b/test/registry.jl
+@@ -781,6 +781,43 @@ end
+     end
+ end
+
++@testset "Package server registry listing" begin
++    uuid = UUID("e9fceed0-5623-4384-aff0-6db4c442647a")
++    hash = Base.SHA1("0123456789abcdef0123456789abcdef01234567")
++    html = "<html>\n<body>Not a registry listing</body>\n</html>\n"
++    invalid_uuid = "/registry/g9fceed0-5623-4384-aff0-6db4c442647a/$hash\n"
++    invalid_hash = "/registry/$uuid/$("g"^40)\n"
++    short_hash = "/registry/$uuid/0123\n"
++    body = Ref(html)
++    server = http_server() do sock, _
++        response = body[]
++        write(sock, "HTTP/1.1 200 OK\r\nContent-Length: $(ncodeunits(response))\r\nConnection: close\r\n\r\n")
++        write(sock, response)
++    end
++    try
++        withenv("JULIA_PKG_SERVER" => server.url) do
++            warning = "no valid registry entries found in $(server.url)/registries"
++            for response in (html, invalid_uuid, invalid_hash, short_hash)
++                body[] = response
++                url, registries = @test_logs (:warn, warning) Pkg.Registry.pkg_server_registry_info()
++                @test url == server.url
++                @test isempty(registries)
++            end
++
++            body[] = ""
++            _, registries = @test_logs Pkg.Registry.pkg_server_registry_info()
++            @test isempty(registries)
++
++            valid = "/registry/$(uppercase(string(uuid)))/$(uppercase(string(hash)))\n"
++            body[] = html * invalid_uuid * invalid_hash * valid * short_hash
++            _, registries = @test_logs Pkg.Registry.pkg_server_registry_info()
++            @test registries == Dict(uuid => hash)
++        end
++    finally
++        server.close()
++    end
++end
++
+ @testset "Offline registry operations" begin
+     mktempdir() do dir
+         setup_test_registries(dir)
