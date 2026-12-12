@@ -1,0 +1,340 @@
+--- a/lapack-netlib/SRC/sgebrd.c
++++ b/lapack-netlib/SRC/sgebrd.c
+@@ -527 +527 @@
+-    lwkopt = (*m + *n) * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : (*m + *n) * nb;
+@@ -538,2 +538,2 @@
+-	i__1 = f2cmax(1,*m);
+-	if (*lwork < f2cmax(i__1,*n) && ! lquery) {
++	i__1 = *m == 0 || *n == 0 ? 1 : f2cmax(*m,*n);
++	if (*lwork < i__1 && ! lquery) {
+--- a/lapack-netlib/SRC/dgebrd.c
++++ b/lapack-netlib/SRC/dgebrd.c
+@@ -780 +780 @@
+-    lwkopt = (*m + *n) * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : (*m + *n) * nb;
+@@ -791,2 +791,2 @@
+-	i__1 = f2cmax(1,*m);
+-	if (*lwork < f2cmax(i__1,*n) && ! lquery) {
++	i__1 = *m == 0 || *n == 0 ? 1 : f2cmax(*m,*n);
++	if (*lwork < i__1 && ! lquery) {
+--- a/lapack-netlib/SRC/cgebrd.c
++++ b/lapack-netlib/SRC/cgebrd.c
+@@ -799 +799 @@
+-    lwkopt = (*m + *n) * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : (*m + *n) * nb;
+@@ -811,2 +811,2 @@
+-	i__1 = f2cmax(1,*m);
+-	if (*lwork < f2cmax(i__1,*n) && ! lquery) {
++	i__1 = *m == 0 || *n == 0 ? 1 : f2cmax(*m,*n);
++	if (*lwork < i__1 && ! lquery) {
+--- a/lapack-netlib/SRC/zgebrd.c
++++ b/lapack-netlib/SRC/zgebrd.c
+@@ -798 +798 @@
+-    lwkopt = (*m + *n) * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : (*m + *n) * nb;
+@@ -810,2 +810,2 @@
+-	i__1 = f2cmax(1,*m);
+-	if (*lwork < f2cmax(i__1,*n) && ! lquery) {
++	i__1 = *m == 0 || *n == 0 ? 1 : f2cmax(*m,*n);
++	if (*lwork < i__1 && ! lquery) {
+--- a/lapack-netlib/SRC/sgehrd.c
++++ b/lapack-netlib/SRC/sgehrd.c
+@@ -509 +509 @@
+-	lwkopt = *n * nb + 4160;
++	lwkopt = *n == 0 ? 1 : *n * nb + 4160;
+--- a/lapack-netlib/SRC/dgehrd.c
++++ b/lapack-netlib/SRC/dgehrd.c
+@@ -767 +767 @@
+-	lwkopt = *n * nb + 4160;
++	lwkopt = *n == 0 ? 1 : *n * nb + 4160;
+--- a/lapack-netlib/SRC/cgehrd.c
++++ b/lapack-netlib/SRC/cgehrd.c
+@@ -784 +784 @@
+-	lwkopt = *n * nb + 4160;
++	lwkopt = *n == 0 ? 1 : *n * nb + 4160;
+--- a/lapack-netlib/SRC/zgehrd.c
++++ b/lapack-netlib/SRC/zgehrd.c
+@@ -783 +783 @@
+-	lwkopt = *n * nb + 4160;
++	lwkopt = *n == 0 ? 1 : *n * nb + 4160;
+--- a/lapack-netlib/SRC/sgeqlf.c
++++ b/lapack-netlib/SRC/sgeqlf.c
+@@ -469 +469 @@
+-	if (*lwork < f2cmax(1,*n) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/dgeqlf.c
++++ b/lapack-netlib/SRC/dgeqlf.c
+@@ -723 +723 @@
+-	if (*lwork < f2cmax(1,*n) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/cgeqlf.c
++++ b/lapack-netlib/SRC/cgeqlf.c
+@@ -739 +739 @@
+-	if (*lwork < f2cmax(1,*n) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/zgeqlf.c
++++ b/lapack-netlib/SRC/zgeqlf.c
+@@ -742 +742 @@
+-	if (*lwork < f2cmax(1,*n) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/sgeqrf.c
++++ b/lapack-netlib/SRC/sgeqrf.c
+@@ -458 +458 @@
+-    lwkopt = *n * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : *n * nb;
+@@ -467 +467 @@
+-    } else if (*lwork < f2cmax(1,*n) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/dgeqrf.c
++++ b/lapack-netlib/SRC/dgeqrf.c
+@@ -712 +712 @@
+-    lwkopt = *n * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : *n * nb;
+@@ -721 +721 @@
+-    } else if (*lwork < f2cmax(1,*n) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/cgeqrf.c
++++ b/lapack-netlib/SRC/cgeqrf.c
+@@ -728 +728 @@
+-    lwkopt = *n * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : *n * nb;
+@@ -737 +737 @@
+-    } else if (*lwork < f2cmax(1,*n) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/zgeqrf.c
++++ b/lapack-netlib/SRC/zgeqrf.c
+@@ -731 +731 @@
+-    lwkopt = *n * nb;
++    lwkopt = *m == 0 || *n == 0 ? 1 : *n * nb;
+@@ -740 +740 @@
+-    } else if (*lwork < f2cmax(1,*n) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*m > 0 && *lwork < *n))) {
+--- a/lapack-netlib/SRC/sgerqf.c
++++ b/lapack-netlib/SRC/sgerqf.c
+@@ -456 +456 @@
+-    } else if (*lwork < f2cmax(1,*m) && ! lquery) {
++    } else if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+@@ -472 +472 @@
+-	if (*lwork < f2cmax(1,*m) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+--- a/lapack-netlib/SRC/dgerqf.c
++++ b/lapack-netlib/SRC/dgerqf.c
+@@ -723 +723 @@
+-	if (*lwork < f2cmax(1,*m) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+--- a/lapack-netlib/SRC/cgerqf.c
++++ b/lapack-netlib/SRC/cgerqf.c
+@@ -739 +739 @@
+-	if (*lwork < f2cmax(1,*m) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+--- a/lapack-netlib/SRC/zgerqf.c
++++ b/lapack-netlib/SRC/zgerqf.c
+@@ -742 +742 @@
+-	if (*lwork < f2cmax(1,*m) && ! lquery) {
++	if (! lquery && (*lwork < 1 || (*n > 0 && *lwork < *m))) {
+--- a/lapack-netlib/SRC/sgetri.c
++++ b/lapack-netlib/SRC/sgetri.c
+@@ -431 +431 @@
+-    lwkopt = *n * nb;
++    lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/dgetri.c
++++ b/lapack-netlib/SRC/dgetri.c
+@@ -687 +687 @@
+-    lwkopt = *n * nb;
++    lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/cgetri.c
++++ b/lapack-netlib/SRC/cgetri.c
+@@ -703 +703 @@
+-    lwkopt = *n * nb;
++    lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/zgetri.c
++++ b/lapack-netlib/SRC/zgetri.c
+@@ -702 +702 @@
+-    lwkopt = *n * nb;
++    lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/sgges3.c
++++ b/lapack-netlib/SRC/sgges3.c
+@@ -701 +701 @@
+-    } else if (*lwork < *n * 6 + 16 && ! lquery) {
++    } else if (*lwork < (*n == 0 ? 1 : *n * 6 + 16) && ! lquery) {
+@@ -707 +707,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1] = 1.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/dgges3.c
++++ b/lapack-netlib/SRC/dgges3.c
+@@ -950 +950 @@
+-    } else if (*lwork < *n * 6 + 16 && ! lquery) {
++    } else if (*lwork < (*n == 0 ? 1 : *n * 6 + 16) && ! lquery) {
+@@ -956 +956,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1] = 1.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/cgges3.c
++++ b/lapack-netlib/SRC/cgges3.c
+@@ -955 +955,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1].r = 1., work[1].i = 0.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/zgges3.c
++++ b/lapack-netlib/SRC/zgges3.c
+@@ -963 +963,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1].r = 1., work[1].i = 0.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/sggev3.c
++++ b/lapack-netlib/SRC/sggev3.c
+@@ -641 +641,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1] = 1.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/dggev3.c
++++ b/lapack-netlib/SRC/dggev3.c
+@@ -898 +898,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1] = 1.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/cggev3.c
++++ b/lapack-netlib/SRC/cggev3.c
+@@ -901 +901,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1].r = 1., work[1].i = 0.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/zggev3.c
++++ b/lapack-netlib/SRC/zggev3.c
+@@ -908 +908,3 @@
+-    if (*info == 0) {
++    if (*info == 0 && *n == 0) {
++	work[1].r = 1., work[1].i = 0.;
++    } else if (*info == 0) {
+--- a/lapack-netlib/SRC/chetrf.c
++++ b/lapack-netlib/SRC/chetrf.c
+@@ -775 +775 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/zhetrf.c
++++ b/lapack-netlib/SRC/zhetrf.c
+@@ -777 +777 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/slarrc.c
++++ b/lapack-netlib/SRC/slarrc.c
+@@ -678,0 +679,4 @@
++    *lcnt = 0;
++    *rcnt = 0;
++    *eigcnt = 0;
++
+@@ -685,3 +688,0 @@
+-    *lcnt = 0;
+-    *rcnt = 0;
+-    *eigcnt = 0;
+--- a/lapack-netlib/SRC/dlarrc.c
++++ b/lapack-netlib/SRC/dlarrc.c
+@@ -678,0 +679,4 @@
++    *lcnt = 0;
++    *rcnt = 0;
++    *eigcnt = 0;
++
+@@ -685,3 +688,0 @@
+-    *lcnt = 0;
+-    *rcnt = 0;
+-    *eigcnt = 0;
+--- a/lapack-netlib/SRC/sormlq.c
++++ b/lapack-netlib/SRC/sormlq.c
+@@ -787 +787 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/dormlq.c
++++ b/lapack-netlib/SRC/dormlq.c
+@@ -788 +788 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/sormqr.c
++++ b/lapack-netlib/SRC/sormqr.c
+@@ -785 +785 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/dormqr.c
++++ b/lapack-netlib/SRC/dormqr.c
+@@ -786 +786 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/ssytrf.c
++++ b/lapack-netlib/SRC/ssytrf.c
+@@ -762 +762 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/dsytrf.c
++++ b/lapack-netlib/SRC/dsytrf.c
+@@ -763 +763 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/csytrf.c
++++ b/lapack-netlib/SRC/csytrf.c
+@@ -780 +780 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/zsytrf.c
++++ b/lapack-netlib/SRC/zsytrf.c
+@@ -782 +782 @@
+-	lwkopt = *n * nb;
++	lwkopt = f2cmax(1,*n * nb);
+--- a/lapack-netlib/SRC/strevc3.c
++++ b/lapack-netlib/SRC/strevc3.c
+@@ -864 +864 @@
+-    maxwrk = *n + (*n << 1) * nb;
++    maxwrk = f2cmax(1,*n + (*n << 1) * nb);
+--- a/lapack-netlib/SRC/dtrevc3.c
++++ b/lapack-netlib/SRC/dtrevc3.c
+@@ -870 +870 @@
+-    maxwrk = *n + (*n << 1) * nb;
++    maxwrk = f2cmax(1,*n + (*n << 1) * nb);
+--- a/lapack-netlib/SRC/ctrevc3.c
++++ b/lapack-netlib/SRC/ctrevc3.c
+@@ -892 +892 @@
+-    maxwrk = *n + (*n << 1) * nb;
++    maxwrk = f2cmax(1,*n + (*n << 1) * nb);
+@@ -894 +894 @@
+-    rwork[1] = (real) (*n);
++    rwork[1] = (real) f2cmax(1,*n);
+--- a/lapack-netlib/SRC/ztrevc3.c
++++ b/lapack-netlib/SRC/ztrevc3.c
+@@ -896 +896 @@
+-    maxwrk = *n + (*n << 1) * nb;
++    maxwrk = f2cmax(1,*n + (*n << 1) * nb);
+@@ -898 +898 @@
+-    rwork[1] = (doublereal) (*n);
++    rwork[1] = (doublereal) f2cmax(1,*n);
+--- a/lapack-netlib/SRC/cunmlq.c
++++ b/lapack-netlib/SRC/cunmlq.c
+@@ -797 +797 @@
+-	if (*m == 0 || *n == 0 || *k == 0) {
++	if (*m != 0 && *n != 0 && *k == 0) {
+@@ -808 +808 @@
+-	    lwkopt = f2cmax(1,nw) * nb + 4160;
++	    lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+@@ -823,0 +824 @@
++	work[1].r = 1.f, work[1].i = 0.f;
+--- a/lapack-netlib/SRC/zunmlq.c
++++ b/lapack-netlib/SRC/zunmlq.c
+@@ -806 +806 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/cunmqr.c
++++ b/lapack-netlib/SRC/cunmqr.c
+@@ -803 +803 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/zunmqr.c
++++ b/lapack-netlib/SRC/zunmqr.c
+@@ -805 +805 @@
+-	lwkopt = f2cmax(1,nw) * nb + 4160;
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
