@@ -466,7 +466,10 @@ $(BUILDDIR)/%.static.o: $(SRCDIR)/%.c $(HEADERS) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCFLAGS) $(DISABLE_ASSERTIONS) -c $< -o $@)
 $(BUILDDIR)/%.static.dbg.obj: $(SRCDIR)/%.c $(HEADERS) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(DEBUGFLAGS) $(JCPPFLAGS) $(JCFLAGS) -c $< -o $@)
-$(addprefix $(BUILDDIR)/,$(CODEGEN_SRCS:=.o) $(CODEGEN_SRCS:=.dbg.obj) $(CODEGEN_SRCS:=.static.o) $(CODEGEN_SRCS:=.static.dbg.obj)): $(SRCDIR)/llvm-runtime-layout.h
+
+LAYOUT_SRCS := $(filter-out llvm-simdloop llvm-expand-atomic-modify wasm-limits wasm-frames \
+	wasm-loop-poll wasm-setjmp wasm-jit-tier wasm-jit-link,$(CODEGEN_SRCS))
+$(addprefix $(BUILDDIR)/,$(foreach f,$(LAYOUT_SRCS),$(f).o $(f).dbg.obj $(f).static.o $(f).static.dbg.obj)): $(SRCDIR)/llvm-runtime-layout.h
 
 ifeq ($(OS),WASI)
 $(BUILDDIR)/runtime-layout.static.o $(BUILDDIR)/runtime-layout.static.dbg.obj: $(SRCDIR)/runtime-layout.h
