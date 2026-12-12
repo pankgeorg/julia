@@ -574,6 +574,24 @@ static int jl_interp_ccall_isboxed(jl_value_t *t) JL_NOTSAFEPOINT
     return jl_is_structtype(dt) && dt->layout && jl_is_layout_opaque(dt->layout);
 }
 
+static int jl_ffi_julia_value(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(t))
+        return 1;
+    return jl_is_structtype(t) && !jl_is_mutable_datatype(t) && !jl_interp_ccall_isboxed(t) &&
+           ((jl_datatype_t*)t)->layout && ((jl_datatype_t*)t)->layout->npointers;
+}
+
+int jl_wasm_julia_signature(jl_value_t *rt, jl_svec_t *at) JL_NOTSAFEPOINT
+{
+    if (jl_ffi_julia_value(rt))
+        return 1;
+    for (size_t i = 0; i < jl_svec_len(at); i++)
+        if (jl_ffi_julia_value(jl_svecref(at, i)))
+            return 1;
+    return 0;
+}
+
 // How the wasm C ABI (clang's WebAssemblyABIInfo) passes a value of a Julia type.
 enum {
     JL_FFI_IGNORED, // a struct of size 0: no wasm value
@@ -686,7 +704,7 @@ static const char *jl_ffi_classify(jl_value_t *t, jl_ffi_class_t *c) JL_NOTSAFEP
         c->scalar = jl_voidpointer_type;
         return NULL;
     }
-    if (jl_is_abstract_ref_type(t) || jl_interp_ccall_isboxed(t)) {
+    if (jl_is_abstract_ref_type(t) || jl_interp_ccall_isboxed(t) || jl_ffi_julia_value(t)) {
         c->kind = JL_FFI_POINTER;
         return NULL;
     }
@@ -862,6 +880,7 @@ typedef struct {
     jl_svec_t *types;
     jl_value_t *owner;
     int used;
+    int managed;
 } jl_ffi_slot_t;
 static jl_ffi_slot_t *jl_ffi_slots;
 static uv_mutex_t jl_ffi_lock;
@@ -873,16 +892,89 @@ static size_t jl_ffi_nslots_total(void) JL_NOTSAFEPOINT
 }
 
 // The wasm type of the callback function at `f`, or NULL if `f` is none.
-static const char *jl_ffi_callback_signature(void *f) JL_NOTSAFEPOINT
+static const char *jl_ffi_callback_signature(void *f, size_t *slot) JL_NOTSAFEPOINT
 {
     const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
     for (size_t p = 0; a && p < a->npools; p++) {
         for (size_t k = 0; k < a->nslots; k++) {
-            if (a->pools[p].functions[k] == f)
+            if (a->pools[p].functions[k] == f) {
+                if (slot != NULL)
+                    *slot = p * a->nslots + k;
                 return a->pools[p].type;
+            }
         }
     }
     return NULL;
+}
+
+// A signature with no linked indirect call has no C entry point. Its
+// handles start above the largest possible wasm function table.
+static size_t jl_ffi_julia_slots;
+
+static jl_value_t *jl_ffi_invoke_julia(void *ptr, jl_value_t *rt, jl_svec_t *at, jl_value_t **args)
+{
+    if (ptr == NULL)
+        jl_throw(jl_undefref_exception);
+    size_t index = (uintptr_t)ptr - JL_WASM_MAX_TABLE_SIZE;
+    if (index < jl_ffi_julia_slots)
+        index += jl_ffi_nslots_total();
+    else if (!jl_ffi_slots || !jl_ffi_callback_signature(ptr, &index))
+        jl_error("ccall: a signature containing Julia references requires a Julia callback");
+    jl_ffi_slot_t slot = jl_ffi_slots[index];
+    if (!slot.used || !slot.managed)
+        jl_error("ccall: expected a live Julia callback");
+    size_t n = jl_svec_len(at);
+    if (n + 1 != jl_svec_len(slot.types) || !jl_egal(rt, jl_svecref(slot.types, 0)))
+        jl_error("ccall: Julia callback signature mismatch");
+    jl_task_t *ct = jl_current_task;
+    jl_check_stack_limit(ct->ptls);
+    // The caller roots the boxes and Ref owners until return. The callback
+    // frame roots the callable and unpacked arguments across allocation and GC.
+    jl_value_t **argv;
+    JL_GC_PUSHARGS(argv, n + 1);
+    argv[0] = slot.f;
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *t = jl_svecref(slot.types, i + 1);
+        jl_value_t *from = jl_svecref(at, i);
+        jl_value_t *v = args[i];
+        if (jl_is_abstract_ref_type(t)) {
+            jl_value_t *el = jl_tparam0(t);
+            if (from == (jl_value_t*)jl_any_type && el != from && !jl_ffi_is_concrete_immutable(el)) {
+                if (!jl_isa(v, el))
+                    jl_type_error("cfunction", el, v);
+            }
+            else {
+                if ((!jl_egal(t, from) && !jl_is_cpointer_type(from)) || !jl_is_cpointer(v))
+                    jl_error("ccall: Julia callback expects a reference");
+                void *p = jl_unbox_voidpointer(v);
+                if (p == NULL)
+                    jl_throw(jl_undefref_exception);
+                if (el == (jl_value_t*)jl_any_type)
+                    v = *(jl_value_t**)p;
+                else
+                    v = jl_ffi_is_concrete_immutable(el) ? jl_new_bits(el, p) : (jl_value_t*)p;
+                if (v == NULL)
+                    jl_throw(jl_undefref_exception);
+            }
+        }
+        else {
+            if (!jl_egal(t, from))
+                jl_error("ccall: Julia callback argument type mismatch");
+            if (!jl_isa(v, t))
+                jl_type_error("ccall argument", t, v);
+        }
+        argv[i + 1] = v;
+    }
+    size_t age = ct->world_age;
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    jl_value_t *result = jl_apply(argv, n + 1);
+    ct->world_age = age;
+    argv[0] = result;
+    jl_value_t *declared = jl_is_abstract_ref_type(rt) ? jl_tparam0(rt) : rt;
+    if (!jl_isa(result, declared))
+        jl_type_error("cfunction", declared, result);
+    JL_GC_POP();
+    return result;
 }
 
 // The name a foreigncall target refers to, or NULL for a pointer target.
@@ -998,7 +1090,7 @@ const char *jl_wasm_function_signature(void *f) JL_NOTSAFEPOINT
 {
     const char *sig = jl_linked_function_signature(f);
     if (sig == NULL)
-        sig = jl_ffi_callback_signature(f);
+        sig = jl_ffi_callback_signature(f, NULL);
     if (sig == NULL && jl_wasm_registered_init) {
         uv_mutex_lock(&jl_wasm_registered_lock);
         void *v = ptrhash_get(&jl_wasm_registered, f);
@@ -1151,8 +1243,6 @@ JL_DLLEXPORT jl_wasm_ccall_adapter_t jl_wasm_ccall_adapter(void *f, const char *
 // and the variable-argument buffer) is on the stack up to this many bytes, and
 // a rooted Julia object beyond.
 #define JL_FFI_STACK_SCRATCH 1024
-// A callback takes at most this many arguments, so that its frame is bounded.
-#define JL_FFI_MAX_CALLBACK_ARGS 64
 
 static size_t jl_ffi_add(size_t a, size_t b)
 {
@@ -1340,6 +1430,11 @@ jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_valu
     if (cc_sym != jl_symbol("ccall") && cc_sym != jl_symbol("cdecl"))
         jl_errorf("ccall in interpreted code: calling convention %s is not supported",
                   jl_is_symbol(cc_sym) ? jl_symbol_name(cc_sym) : "?");
+    if (jl_wasm_julia_signature(rt, (jl_svec_t*)at)) {
+        if (gc_safe || nreq || !jl_is_cpointer(target))
+            jl_error("ccall: a signature containing Julia references requires a fixed Julia callback");
+        return jl_wasm_call_julia(jl_unbox_voidpointer(target), rt, (jl_svec_t*)at, args, NULL, NULL);
+    }
     const char *name = jl_interp_ccall_name(target);
     const char *what = name ? name : "a function pointer";
     // No function type of more parameters than engines accept can exist, so the
@@ -1620,13 +1715,15 @@ static void jl_ffi_release(void *cfunction) JL_NOTSAFEPOINT
 }
 
 // A free slot of `pool`, or the permanent one that has `f` and `types`, or -1.
-static ssize_t jl_ffi_take_slot(size_t pool, jl_value_t *f, jl_svec_t *types, int permanent) JL_NOTSAFEPOINT
+static ssize_t jl_ffi_take_slot(size_t pool, jl_value_t *f, jl_svec_t *types, int permanent, int managed) JL_NOTSAFEPOINT
 {
     const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
     ssize_t free_slot = -1;
     uv_mutex_lock(&jl_ffi_lock);
-    for (size_t k = 0; k < a->nslots; k++) {
-        size_t slot = pool * a->nslots + k;
+    size_t first = pool == SIZE_MAX ? jl_ffi_nslots_total() : pool * a->nslots;
+    size_t count = pool == SIZE_MAX ? jl_ffi_julia_slots : a->nslots;
+    for (size_t k = 0; k < count; k++) {
+        size_t slot = first + k;
         jl_ffi_slot_t *s = &jl_ffi_slots[slot];
         if (!s->used) {
             if (free_slot < 0)
@@ -1637,9 +1734,25 @@ static ssize_t jl_ffi_take_slot(size_t pool, jl_value_t *f, jl_svec_t *types, in
             return slot;
         }
     }
+    if (free_slot < 0 && pool == SIZE_MAX) {
+        size_t total = first + count;
+        if (total >= SIZE_MAX / sizeof(jl_ffi_slot_t)) {
+            uv_mutex_unlock(&jl_ffi_lock);
+            return -1;
+        }
+        jl_ffi_slot_t *slots = (jl_ffi_slot_t*)realloc(jl_ffi_slots, (total + 1) * sizeof(*slots));
+        if (slots == NULL) {
+            uv_mutex_unlock(&jl_ffi_lock);
+            return -1;
+        }
+        jl_ffi_slots = slots;
+        jl_ffi_julia_slots++;
+        free_slot = total;
+    }
     if (free_slot >= 0) {
         jl_ffi_slot_t *s = &jl_ffi_slots[free_slot];
         s->used = 1;
+        s->managed = managed;
         s->f = f;
         s->types = types;
         s->owner = NULL;
@@ -1675,9 +1788,8 @@ static void jl_ffi_uncallable_callback(void) JL_NOTSAFEPOINT
 // permanent and shared by every request for the same callable and types; with
 // type Base.CFunction it belongs to the CFunction returned, unless the
 // callable is a singleton or a type, and is released when the CFunction is
-// finalized. If no C code in the module calls a function pointer of the
-// callback's wasm type, no C code can call the callback, and the pointer is
-// jl_ffi_uncallable_callback.
+// finalized. A signature no C code calls uses jl_ffi_uncallable_callback
+// unless it needs a distinct handle for Julia-to-Julia dispatch.
 jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_value_t *at, jl_value_t *cc)
 {
     JL_TYPECHK(cfunction, simplevector, at);
@@ -1725,9 +1837,10 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
         jl_errorf("@cfunction: a callback takes at most %d arguments", JL_FFI_MAX_CALLBACK_ARGS);
     }
     char wtype[2 * JL_FFI_MAX_CALLBACK_ARGS + 3];
+    int managed = jl_wasm_julia_signature(rt, (jl_svec_t*)at);
     jl_ffi_callback_type(rt, (jl_svec_t*)at, wtype);
     ssize_t pool = jl_ffi_find_pool(wtype);
-    if (pool < 0) {
+    if (!managed && pool < 0) {
         void *fptr = (void*)&jl_ffi_uncallable_callback;
         if (as_pointer)
             return jl_box_voidpointer(fptr);
@@ -1761,18 +1874,21 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     types = (jl_svec_t*)jl_as_global_root((jl_value_t*)types, 1);
     if (permanent)
         fobj = jl_as_global_root(fobj, 1);
-    ssize_t slot = jl_ffi_take_slot(pool, fobj, types, permanent);
+    ssize_t slot = jl_ffi_take_slot(pool, fobj, types, permanent, managed);
+    if (pool < 0 && slot < 0)
+        jl_throw(jl_memory_exception);
     if (slot < 0) {
         // the CFunctions that own callbacks of this type may be garbage
         jl_task_t *ct = jl_current_task;
         jl_gc_collect(JL_GC_FULL);
         jl_gc_run_pending_finalizers(ct);
-        slot = jl_ffi_take_slot(pool, fobj, types, permanent);
+        slot = jl_ffi_take_slot(pool, fobj, types, permanent, managed);
     }
     if (slot < 0)
         jl_errorf("@cfunction: all %d callbacks of wasm type %s are in use",
                   (int)a->nslots, wtype);
-    void *fptr = a->pools[pool].functions[slot % a->nslots];
+    void *fptr = pool < 0 ? (void*)(uintptr_t)(JL_WASM_MAX_TABLE_SIZE + slot - jl_ffi_nslots_total()) :
+                           a->pools[pool].functions[slot % a->nslots];
     if (as_pointer) {
         JL_GC_POP();
         return jl_box_voidpointer(fptr);
@@ -1814,11 +1930,8 @@ static jl_value_t *jl_resolve_callback_type(jl_value_t *t, jl_value_t **bindings
     return resolved;
 }
 
-jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_svec_t *at,
-                                     jl_unionall_t *env, jl_svec_t *sparams)
+static void jl_ffi_resolve_types(jl_value_t **rt, jl_svec_t **args, jl_unionall_t *env, jl_svec_t *sparams)
 {
-    jl_svec_t *args = NULL;
-    JL_GC_PUSH4(&fobj, &sparams, &rt, &args);
     size_t nbindings = jl_subtype_env_size((jl_value_t*)env);
     jl_value_t **bindings;
     JL_GC_PUSHARGS(bindings, 2 * nbindings);
@@ -1829,21 +1942,44 @@ jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_val
         // An unbound parameter maps to itself until a signature references it.
         bindings[2 * i + 1] = value ? value : var;
     }
-    rt = jl_resolve_callback_type(rt, bindings, nbindings);
-    args = jl_svec_copy(at);
-    for (size_t i = 0; i < jl_svec_len(at); i++) {
-        jl_value_t *t = jl_svecref(at, i);
-        jl_value_t *resolved = jl_resolve_callback_type(t, bindings, nbindings);
-        if (resolved != t && jl_is_abstract_ref_type(resolved)) {
-            jl_value_t *element = jl_tparam0(resolved);
-            // All direct object references can share a slot for this callable.
-            if (element != (jl_value_t*)jl_any_type && !jl_ffi_is_concrete_immutable(element))
-                resolved = (jl_value_t*)jl_any_type;
+    *rt = jl_resolve_callback_type(*rt, bindings, nbindings);
+    *args = jl_svec_copy(*args);
+    for (size_t i = 0; i < jl_svec_len(*args); i++) {
+        jl_value_t *t = jl_svecref(*args, i);
+        jl_svecset(*args, i, jl_resolve_callback_type(t, bindings, nbindings));
+    }
+    JL_GC_POP();
+}
+
+jl_value_t *jl_wasm_call_julia(void *ptr, jl_value_t *rt, jl_svec_t *at, jl_value_t **args,
+                               jl_unionall_t *env, jl_svec_t *sparams)
+{
+    JL_GC_PUSH3(&rt, &at, &sparams);
+    if (env)
+        jl_ffi_resolve_types(&rt, &at, env, sparams);
+    jl_value_t *result = jl_ffi_invoke_julia(ptr, rt, at, args);
+    JL_GC_POP();
+    return result;
+}
+
+jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_svec_t *at,
+                                     jl_unionall_t *env, jl_svec_t *sparams)
+{
+    jl_svec_t *args = at;
+    JL_GC_PUSH4(&fobj, &sparams, &rt, &args);
+    jl_ffi_resolve_types(&rt, &args, env, sparams);
+    if (!jl_wasm_julia_signature(rt, args)) {
+        for (size_t i = 0; i < jl_svec_len(at); i++) {
+            jl_value_t *resolved = jl_svecref(args, i);
+            if (resolved != jl_svecref(at, i) && jl_is_abstract_ref_type(resolved)) {
+                jl_value_t *element = jl_tparam0(resolved);
+                // Only C trampolines can erase the type of a direct object reference.
+                if (element != (jl_value_t*)jl_any_type && !jl_ffi_is_concrete_immutable(element))
+                    jl_svecset(args, i, (jl_value_t*)jl_any_type);
+            }
         }
-        jl_svecset(args, i, resolved);
     }
     jl_value_t *result = jl_interpret_cfunction(type, fobj, rt, (jl_value_t*)args, (jl_value_t*)jl_symbol("ccall"));
-    JL_GC_POP();
     JL_GC_POP();
     return result;
 }
@@ -1865,6 +2001,8 @@ uint64_t jl_ffi_callback(size_t slot, const uint64_t *args)
     if (jl_ffi_slots == NULL || slot >= jl_ffi_nslots_total() || !jl_ffi_slots[slot].used)
         jl_errorf("cfunction: callback %d was called after it was released", (int)slot);
     jl_ffi_slot_t *s = &jl_ffi_slots[slot];
+    if (s->managed)
+        jl_error("cfunction: C cannot call a Julia callback with a reference-containing signature");
     jl_svec_t *types = s->types;
     jl_value_t *rt = jl_svecref(types, 0);
     // at most JL_FFI_MAX_CALLBACK_ARGS, checked when the callback was made

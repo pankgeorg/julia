@@ -16,12 +16,23 @@
 extern "C" {
 #endif
 
+#ifdef _CPU_WASM_
+static int wasm_boxed_union(jl_value_t *t)
+{
+    return jl_is_uniontype(t) && !jl_has_free_typevars(t) && !jl_stored_inline(t);
+}
+#endif
+
 static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT
 {
     if (jl_is_svec(rt))
         jl_errorf("%s: missing return type", where);
     JL_TYPECHKS(where, type, rt);
+#ifdef _CPU_WASM_
+    if (!jl_type_mappable_to_c(rt) && !wasm_boxed_union(rt))
+#else
     if (!jl_type_mappable_to_c(rt))
+#endif
         jl_errorf("%s: return type doesn't correspond to a C type", where);
     JL_TYPECHKS(where, simplevector, at);
     int i, l = jl_svec_len(at);
@@ -30,7 +41,11 @@ static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at) JL_
         if (jl_is_vararg(ati))
             jl_errorf("%s: Vararg not allowed for argument list", where);
         JL_TYPECHKS(where, type, ati);
+#ifdef _CPU_WASM_
+        if (!jl_type_mappable_to_c(ati) && !wasm_boxed_union(ati))
+#else
         if (!jl_type_mappable_to_c(ati))
+#endif
             jl_errorf("%s: argument %d type doesn't correspond to a C type", where, i + 1);
     }
 }
