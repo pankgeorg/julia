@@ -138,7 +138,9 @@ end
 end
 
 function eager_mode()
-    Sys.KERNEL === :WASI && return is_available() ? dlopen(libwasi_fp_mode) : nothing
+    @static if Sys.KERNEL === :WASI
+        return is_available() ? dlopen(libwasi_fp_mode) : nothing
+    end
     dlopen(libatomic)
     dlopen(libgcc_s)
     dlopen(libgomp)
@@ -152,7 +154,8 @@ function eager_mode()
     dlopen(libstdcxx)
 end
 @static if Sys.KERNEL === :WASI
-    const wasi_libraries = ("libwasi-fp-mode", "libatomic", "libgcc_s", "libgfortran", "libstdc++", "libgomp")
+    const wasi_libraries = ("libwasi-fp-mode", "libatomic", "libgcc_s", "libgfortran",
+                            "libstdc++", "libgomp", "libquadmath", "libssp")
     is_available() = is_available("libwasi-fp-mode")
     is_available(product::AbstractString) = availability_reason(product) === nothing
     function availability_reason(product::AbstractString="libwasi-fp-mode")
