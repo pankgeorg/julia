@@ -1,6 +1,6 @@
 {
  "config": {
-  "module": "/w3-64/fatal-stack-task.wasm",
+  "module": "/fixtures64/fatal-stack-task.wasm",
   "args": ["fatal-stack-task"]
  },
  "steps": [
