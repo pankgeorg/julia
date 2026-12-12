@@ -21,3 +21,5 @@ define i32 @add(i32 %x) {
   %r = add i32 %x, 7
   ret i32 %r
 }
+
+; CHECK: declare noalias nonnull ptr @{{i?}}jl_gc_small_alloc(ptr, i32, i32, i32)

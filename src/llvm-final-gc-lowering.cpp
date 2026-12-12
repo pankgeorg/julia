@@ -151,7 +151,6 @@ bool FinalLowerGC::shouldRunFinalGC()
 bool FinalLowerGC::runOnFunction(Function &F)
 {
     initAll(*F.getParent());
-    const Triple &TT = F.getParent()->getTargetTriple();
     pgcstack = getPGCstack(F);
 
     auto gc_alloc_bytes = getOrNull(jl_intrinsics::GCAllocBytes);
@@ -167,8 +166,8 @@ bool FinalLowerGC::runOnFunction(Function &F)
     bigAllocFunc = getOrDeclare(jl_well_known::GCBigAlloc);
     allocTypedFunc = getOrDeclare(jl_well_known::GCAllocTyped);
     T_size = F.getParent()->getDataLayout().getIntPtrType(F.getContext());
-    isWasm = TT.isWasm();
-    isWASI = TT.isOSWASI();
+    isWasm = layout.isWasm();
+    isWASI = isWasm && F.getParent()->getTargetTriple().isOSWASI();
     pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
 
 

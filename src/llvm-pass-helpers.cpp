@@ -57,11 +57,8 @@ uint32_t layoutInt(const MDNode &node, unsigned index) {
 }
 
 JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
-    if (!M.getTargetTriple().isWasm()) {
-        if (!hasNativePointerSize(M))
-            report_fatal_error("Julia runtime layout record is required for a cross-target module");
+    if (!M.getTargetTriple().isWasm())
         return nativeRuntimeLayout();
-    }
     auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
     if (!flag)
         report_fatal_error("Julia runtime layout record is required for a cross-target module");
@@ -281,7 +278,7 @@ void JuliaPassContext::initAll(Module &M)
     // Construct derived types.
     T_prjlvalue = JuliaType::get_prjlvalue_ty(ctx);
     layout = getJuliaRuntimeLayout(M);
-    gcLayout = getJuliaGCLayout(M, layout);
+    gcLayout = layout.isWasm() ? getJuliaGCLayout(M, layout) : runtimeGCLayout;
 }
 
 Value *JuliaPassContext::get_current_ptls_from_task(IRBuilder<> &builder, Value *task, MDNode *tbaa) const
