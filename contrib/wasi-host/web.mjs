@@ -193,6 +193,7 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
 
   const sys = {
     fs: byteFileSystem(fs, stringBytes),
+    canSpawn: false,
     fetch(url, init) {
       if (Object.hasOwn(downloadProxy, url.origin)) {
         const prefix = downloadProxy[url.origin];

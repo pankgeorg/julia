@@ -9,7 +9,10 @@ A Web Lock admits one writer. Another tab can read a snapshot and export
 its current contents, including private in-memory changes.
 
 Pages with a split image and packaged guest files can use one host
-interface for both the home and the startup cache.
+interface for both the home and the startup cache. The browser host sets
+`JULIA_WASI_NO_SPAWN=1`, so Julia defaults to `--compiled-modules=existing`.
+It can use compatible `.ji` caches and load uncached packages from source.
+An explicit `--compiled-modules` option takes precedence.
 
 ```js
 import { browserStorage } from "./host/web-store.mjs";
