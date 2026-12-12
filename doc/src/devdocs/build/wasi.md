@@ -128,6 +128,7 @@ build=/path/to/build-wasm64
 prefix=/path/to/install-wasm64
 toolchain=/path/to/llvm/bin
 sysroot=/path/to/wasi-sysroot
+notices=/path/to/wasi-notices.toml
 node=/path/to/node
 python=/path/to/python3
 width=64
@@ -137,7 +138,7 @@ cat > "$build/Make.user" <<EOF_CONFIG
 XC_HOST := wasm${width}-wasip1
 WASI_TOOLCHAIN_BINDIR := $toolchain
 WASI_SYSROOT := $sysroot
-WASI_PINNED_SDK_NOTICES := 1
+WASI_NOTICE_MANIFEST := $notices
 WASI_NODE := $node
 WASI_PYTHON := $python
 JULIACODEGEN := none
@@ -199,17 +200,20 @@ can be moved as a whole.
 The WASI install writes `share/julia/THIRD-PARTY-NOTICES.txt`. It reads the
 command's link configuration, resolves the compiler driver's implicit inputs,
 and includes notices for the archives, installed standard libraries and bundled
-artifacts. Keep the dependency source directories and the build's receipts
-available until installation finishes.
+artifacts. It checks installed files against the Julia sources, generated Base
+files, standard-library receipts and source archives, and artifact tree hashes.
+Keep the dependency sources, archives and build receipts until installation
+finishes.
 
-`WASI_PINNED_SDK_NOTICES=1` declares that an external SDK uses the SDK source
-revisions and runtime composition documented above. A build with
-`USE_SYSTEM_WASI_SDK=0` selects those notices automatically. For a different SDK
-or additional archives, set `WASI_NOTICE_MANIFEST` to a TOML file with one
-`[[component]]` table per component. Each table needs `name`, `version`,
-`license`, `source`, `inputs` and `texts`. Use a source URL and arrays of input
-paths and full licence text paths. Relative paths resolve from the manifest
-directory. A shared archive can appear in more than one component table.
+The in-tree SDK and LLVM recipes record archive hashes and source revisions.
+Provide notices for an external SDK, LLVM from `WASI_LLVM_PREFIX`, compiler-rt
+builtins copied from Clang, or other inputs without a matching build receipt
+using `WASI_NOTICE_MANIFEST`. This is a TOML file with one `[[component]]` table
+per component. Each table needs `name`, `version`, `license`, `source`, and
+`texts`. Use `inputs` for linked object and archive paths and `bundled` for
+individual installed paths relative to `share/julia`. Input and full licence
+text paths resolve relative to the manifest. An input may appear in multiple
+component tables.
 When supplying a custom image, add an entry for its object to record any
 additional components baked into it. A manifest-linked image's relocated
 input is `cli/wasm-release/image.o` in the build directory (use `wasm-debug`

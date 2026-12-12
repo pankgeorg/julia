@@ -19,6 +19,7 @@ WASI_SDK_LOCALE_PATCH := $(SRCDIR)/patches/wasi-libcxx-locale.patch
 WASI_SDK_STAGE := $(WASI_SDK_BUILDDIR)/stage
 WASI_SDK_STAGE_RESOURCE := $(WASI_SDK_STAGE)/lib/clang-resource
 WASI_SDK_STAGE_BUILTINS := $(WASI_SDK_STAGE_RESOURCE)/lib/$(ARCH)-unknown-wasip1/libclang_rt.builtins.a
+WASI_SDK_NOTICE_TOOL := $(JULIAHOME)/contrib/wasi-notices/receipt.py
 WASI_SDK_JOBS ?= 4
 WASI_SDK_PATCH := patch -p1 -f --fuzz=0 --no-backup-if-mismatch
 
@@ -82,6 +83,7 @@ WASI_SDK_CXX_FLAGS := $(WASI_SDK_RUNTIME_FLAGS) $(WASI_EH_FLAGS) -fwasm-exceptio
 $(WASI_SDK_BUILDDIR)/build-compiled: $(WASI_LIBC_SOURCE)/source-patched $(WASI_SDK_RUNTIMES)/source-patched \
 		$(SRCDIR)/wasi-sdk.mk $(WASI_SDK_TOOLCHAIN) $(WASI_SDK_BUILTINS_MK) $(WASI_SDK_RUNTIMES_CACHE) \
 		$(SRCDIR)/tools/Platform/WASI.cmake $(JULIAHOME)/Make.inc \
+		$(WASI_SDK_NOTICE_TOOL) \
 		$(wildcard $(JULIAHOME)/$(MAKE_USER_FNAME) $(BUILDROOT)/$(MAKE_USER_FNAME))
 	rm -rf "$(WASI_SDK_STAGE)" "$(WASI_SDK_LIBC_BUILD)" "$(WASI_SDK_CXX_BUILD)" "$(WASI_SDK_CXX_INSTALL)"
 	mkdir -p "$(WASI_SDK_LIBC_BUILD)"
@@ -102,6 +104,9 @@ else
 		OBJDIR="$(WASI_SDK_LIBC_BUILD)" no-check-symbols
 endif
 	mkdir -p "$(dir $(WASI_SDK_STAGE_BUILTINS))"
+	$(WASI_PYTHON) "$(WASI_SDK_NOTICE_TOOL)" "$(WASI_SDK_STAGE)/.wasi-libc-notices.json" \
+		"$(WASI_LIBC$(patsubst wasm%-wasip1,%,$(XC_HOST))_REV)" "$(WASI_SDK_STAGE)" \
+		"$(WASI_SDK_STAGE)/lib/$(XC_HOST)/"*.a "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/"crt*.o
 	ln -s "$(WASI_SDK_CLANG_RESOURCE_DIR)/include" "$(WASI_SDK_STAGE_RESOURCE)/include"
 	builtins="$$($(WASI_CC) --target=$(XC_HOST) --sysroot="$(WASI_SDK_STAGE)" -print-libgcc-file-name)"; \
 		if test -r "$$builtins"; then \
@@ -111,7 +116,9 @@ endif
 				target="$(XC_HOST)" sysroot="$(WASI_SDK_STAGE)" resource="$(WASI_SDK_STAGE_RESOURCE)" \
 				prefix_map="$(WASI_SDK_PREFIX_MAP)" \
 				source="$(WASI_SDK_LLVM)/compiler-rt/lib/builtins" \
-				build="$(WASI_SDK_LIBC_BUILD)/builtins" archive="$(WASI_SDK_STAGE_BUILTINS)"; \
+				build="$(WASI_SDK_LIBC_BUILD)/builtins" archive="$(WASI_SDK_STAGE_BUILTINS)" && \
+			$(WASI_PYTHON) "$(WASI_SDK_NOTICE_TOOL)" "$(WASI_SDK_STAGE)/.compiler-rt-notices.json" \
+				"$(LLVM_WASI_VC_REVISION)" "$(WASI_SDK_STAGE)" "$(WASI_SDK_STAGE_BUILTINS)"; \
 		fi
 	$(CMAKE) -S "$(WASI_SDK_RUNTIMES)/runtimes" -B "$(WASI_SDK_CXX_BUILD)" -G Ninja \
 		-C "$(WASI_SDK_RUNTIMES_CACHE)" -DCMAKE_TOOLCHAIN_FILE="$(WASI_SDK_TOOLCHAIN)" \
@@ -133,6 +140,9 @@ endif
 	cp -R "$(WASI_SDK_CXX_INSTALL)/include/$(XC_HOST)/c++" "$(WASI_SDK_STAGE)/include/$(XC_HOST)/"
 	cp "$(WASI_SDK_CXX_INSTALL)/lib/$(XC_HOST)/"*.a "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/"
 	$(AR) qcsL "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++abi.a" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libunwind.a"
+	$(WASI_PYTHON) "$(WASI_SDK_NOTICE_TOOL)" "$(WASI_SDK_STAGE)/.cxx-notices.json" \
+		"$(LLVM_WASI_VC_REVISION)" "$(WASI_SDK_STAGE)" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++.a" \
+		"$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++abi.a" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libunwind.a"
 	echo 1 > "$@"
 
 $(WASI_SDK_STAMP): $(WASI_SDK_BUILDDIR)/build-compiled
