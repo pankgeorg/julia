@@ -190,8 +190,11 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
     fs: byteFileSystem(fs, stringBytes),
     fetch(url, init) {
       if (Object.hasOwn(downloadProxy, url.origin)) {
-        const proxy = new URL(downloadProxy[url.origin], globalThis.location.href);
-        if (proxy.origin !== globalThis.location.origin) throw new TypeError('download proxy must be same-origin');
+        const prefix = downloadProxy[url.origin];
+        const { protocol, origin, href } = globalThis.location;
+        const base = protocol === 'blob:' && origin !== 'null' && String(prefix).startsWith('/') ? origin : href;
+        const proxy = new URL(prefix, base);
+        if (proxy.origin !== origin) throw new TypeError('download proxy must be same-origin');
         if (/%(?:0[0-9a-f]|1[0-9a-f]|20|23|25|2e|2f|3b|3f|5c|7f)|[;]|\/\//i.test(url.pathname))
           throw new TypeError('ambiguous download proxy path');
         proxy.pathname = proxy.pathname.replace(/\/$/, '') + url.pathname;
