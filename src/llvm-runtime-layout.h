@@ -35,6 +35,7 @@ struct JuliaRuntimeLayout {
     uint32_t probeSize;
     const llvm::MDNode *pools = nullptr;
 
+    bool isWasm() const { return pools != nullptr; }
     int classifyPool(uint64_t payload, int &objectSize) const;
 };
 

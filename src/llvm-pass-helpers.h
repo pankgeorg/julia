@@ -137,7 +137,7 @@ struct JuliaPassContext {
 
     // If `call` is a `julia.gc_alloc_memory` of a constant size whose data will be inline,
     // returns the size of the whole object.
-    std::optional<uint64_t> getInlineMemorySize(const llvm::CallInst *call) const;
+    std::optional<size_t> getInlineMemorySize(const llvm::CallInst *call) const;
 
 private:
     llvm::Module *module;
