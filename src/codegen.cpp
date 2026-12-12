@@ -147,7 +147,9 @@ typedef Instruction TerminatorInst;
 #endif
 
 #include "jitlayers.h"
+#ifdef _OS_WASI_
 #include "aotcompile.h"
+#endif
 #include "processor.h"
 #include "julia_assert.h"
 #if defined(_CPU_WASM_)
@@ -1469,6 +1471,7 @@ static const auto jlfieldisdefinedchecked_func = new JuliaFunction<TypeFnContext
             Attributes(C, {}),
             {}); },
 };
+#ifdef _CPU_WASM_
 static const auto jlinterpretcfunction_func = new JuliaFunction<>{
     XSTR(jl_interpret_cfunction),
     [](LLVMContext &C) {
@@ -1488,7 +1491,6 @@ static const auto jlinterpretcfunction_func = new JuliaFunction<>{
             Attributes(C, {Attribute::NonNull}),
             {}); },
 };
-#ifdef _CPU_WASM_
 static const auto jlcfunctionwithsparams_func = new JuliaFunction<>{
     XSTR(jl_cfunction_with_sparams),
     [](LLVMContext &C) {
@@ -2285,9 +2287,11 @@ public:
 
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;
+#ifdef _CPU_WASM_
     // wasm: this function's record in the task's frame chain (emit_wasm_frame_record)
     AllocaInst *wasm_frame = NULL;
     LoadInst *wasm_frame_prev = NULL;
+#endif
     Value *world_age_at_entry = NULL;
 
     // `AllocaInst *` used as stack temporaries. This opts in to optimization via LLVM's StackColoring pass.
@@ -3300,8 +3304,10 @@ std::unique_ptr<Module> jl_create_llvm_module(StringRef name, LLVMContext &conte
         }
     }
 
+#ifdef _CPU_WASM_
     if (triple.isWasm() && !m->getModuleFlag("julia.runtime.layout"))
         addJuliaRuntimeLayout(*m);
+#endif
 
     // Set default Julia flags
     if (m->getDwarfVersion() == 0) {
@@ -7739,6 +7745,7 @@ static Value *get_current_task(jl_codectx_t &ctx)
     return get_current_task_from_pgcstack(ctx.builder, ctx.pgcstack);
 }
 
+#ifdef _CPU_WASM_
 // On wasm the engine's stack can be neither walked nor guarded. Each function
 // compiled from a CodeInstance links a record into the task's chain of GC
 // frames for as long as it runs: a frame of kind JL_GCFRAME_INTERP holding the
@@ -7814,6 +7821,7 @@ static void finish_wasm_frame_record(jl_codectx_t &ctx)
     FunctionCallee check = M->getOrInsertFunction("jl_wasm_stack_check", FunctionType::get(b.getVoidTy(), false));
     b.CreateCall(check);
 }
+#endif
 
 // Get PTLS through current task.
 static Value *get_current_ptls(jl_codectx_t &ctx)
@@ -7908,7 +7916,11 @@ static std::string get_function_name(bool specsig, bool needsparams, const char 
 }
 
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
+#ifdef _CPU_WASM_
         Module *M, jl_codegen_output_t &out, bool callptr_sig = false) JL_CANSAFEPOINT;
+#else
+        Module *M, jl_codegen_output_t &out) JL_CANSAFEPOINT;
+#endif
 
 Function *get_or_emit_fptr1(StringRef preal_decl, Module *M)
 {
@@ -8808,8 +8820,8 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         sparam_vals = ctx.linfo->sparam_vals;
 
     jl_value_t *rt = declrt;
-    jl_value_t *written_rt = declrt;
 #ifdef _CPU_WASM_
+    jl_value_t *written_rt = declrt;
     if (unionall_env && sparam_vals && jl_has_typevar_from_unionall(declrt, unionall_env)) {
         declrt = jl_instantiate_type_in_env(declrt, unionall_env, jl_svec_data(sparam_vals));
         JL_GC_PUSH1(&declrt);
@@ -8990,6 +9002,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 #endif
 
     bool nest = (!fexpr_val.constant || unionall_env);
+#ifdef _CPU_WASM_
     if (nest && ctx.emission_context.TargetTriple.isWasm()) {
         // Without writable code, a closure takes a callback from the runtime's
         // pool of linked functions of its wasm type.
@@ -9010,6 +9023,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         JL_GC_POP();
         return mark_julia_type(ctx, F, true, output_type);
     }
+#endif
     if (ctx.emission_context.TargetTriple.isAArch64() || ctx.emission_context.TargetTriple.isARM() || ctx.emission_context.TargetTriple.isPPC64()) {
         if (nest) {
             emit_error(ctx, "cfunction: closures are not supported on this platform");
@@ -9142,14 +9156,24 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 
 // generate a julia-callable function that calls f (AKA lam)
 // if is_opaque_closure, then generate the OC invoke, rather than a real invoke
+#ifdef _CPU_WASM_
 // callptr_sig: the wrapper has the type of jl_callptr_t (with the CodeInstance, unused)
 // rather than that of jl_fptr_args_t.
+#endif
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
+#ifdef _CPU_WASM_
         Module *M, jl_codegen_output_t &out, bool callptr_sig)
+#else
+        Module *M, jl_codegen_output_t &out)
+#endif
 {
     ++GeneratedInvokeWrappers;
+#ifdef _CPU_WASM_
     Function *w = Function::Create(callptr_sig ? get_func2_sig(M->getContext()) : get_func_sig(M->getContext()),
                                    GlobalVariable::ExternalLinkage, funcName, M);
+#else
+    Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, funcName, M);
+#endif
     jl_init_function(w, out);
     jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
@@ -9159,8 +9183,12 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
     Value *funcArg = &*AI++;
     Value *argArray = &*AI++;
     Value *argCount = &*AI++; (void)argCount; // unused
+#ifdef _CPU_WASM_
     if (callptr_sig)
         ++AI; // the CodeInstance, unused
+#else
+    //Value *mfunc = &*AI++; (void)mfunc; // unused
+#endif
     assert(AI == w->arg_end());
 
     jl_codectx_t ctx(out);
@@ -9786,11 +9814,18 @@ static jl_llvm_functions_t
 
         declarations.invoke_api = JL_INVOKE_SPECSIG;
         auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name);
+#ifdef _CPU_WASM_
         // The runtime calls `invoke` as jl_callptr_t; a WebAssembly indirect call must
         // have the callee's exact type.
+#endif
         gen_invoke_wrapper(lam, abi, jlrettype, jlrettype, returninfo, retarg,
+#ifdef _CPU_WASM_
                            ctx.is_opaque_closure, invoke_name, M,
                            ctx.emission_context, ctx.emission_context.TargetTriple.isWasm());
+#else
+                           ctx.is_opaque_closure, invoke_name, M,
+                           ctx.emission_context);
+#endif
         declarations.invoke = M->getFunction(invoke_name);
         // TODO: add attributes: maybe_mark_argument_dereferenceable(Arg, argType)
         // TODO: add attributes: dereferenceable<sizeof(void*) * nreq>
@@ -10010,8 +10045,10 @@ static jl_llvm_functions_t
 
     // step 6b. Setup the GC frame and entry safepoint before any loads
     allocate_gc_frame(ctx, b0);
+#ifdef _CPU_WASM_
     if (ctx.emission_context.TargetTriple.isWasm() && codeinst != nullptr)
         emit_wasm_frame_record(ctx, codeinst);
+#endif
     if (out.safepoint_on_entry && JL_FEAT_TEST(ctx, safepoint_on_entry))
         emit_gc_safepoint(ctx.builder, ctx.types().T_size, get_current_ptls(ctx), ctx.tbaa().tbaa_const);
 
@@ -10682,7 +10719,9 @@ static jl_llvm_functions_t
                 ctx.builder.SetCurrentDebugLocation(new_lineinfo.back().loc);
             coverageVisitStmt();
         }
+#ifdef _CPU_WASM_
         emit_wasm_frame_pc(ctx, cursor + 1);
+#endif
         ctx.noalias().aliasscope.current = aliasscopes[cursor];
         jl_value_t *stmt = jl_array_ptr_ref(stmts, cursor);
         if (jl_is_returnnode(stmt)) {
@@ -11156,8 +11195,10 @@ static jl_llvm_functions_t
         PN->eraseFromParent();
     }
 
+#ifdef _CPU_WASM_
     finish_wasm_frame_record(ctx);
 
+#endif
     // step 12. Perform any delayed instantiations
 
     // Lifetime markers must be emitted late so that SSA promotion has happened
@@ -11701,11 +11742,17 @@ void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
     // Initialize passes
     PassRegistry &Registry = *PassRegistry::getPassRegistry();
     initializeCore(Registry);
+#ifndef _OS_WASI_
+    initializeScalarOpts(Registry);
+    initializeVectorization(Registry);
+#endif
     initializeAnalysis(Registry);
     initializeTransformUtils(Registry);
 #ifndef JL_NO_JIT
+#ifdef _OS_WASI_
     initializeScalarOpts(Registry);
     initializeVectorization(Registry);
+#endif
     initializeInstCombine(Registry);
     // TODO: initializeAggressiveInstCombine(Registry);
     // TODO: initializeInstrumentation(Registry);
