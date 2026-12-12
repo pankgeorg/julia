@@ -152,16 +152,18 @@ RELDATADIR := $(call rel_path,$(JULIAHOME)/base,$(build_datarootdir))/ # <-- mak
 # Cached images encode CPU feature bits using these tables.
 CPUFEATURES_TABLES := $(wildcard $(build_includedir)/cpufeatures/target_tables_*.h)
 
+ifeq ($(OS),WASI)
 # COMPILER_PREINFER=yes|no: infer the compiler's entry points while building basecompiler
 # (Compiler.bootstrap!). A target without a JIT would do it in the interpreter, so it is
 # skipped there by default; empty keeps Base_compiler.jl's default, yes.
-COMPILER_PREINFER ?= $(if $(filter WASI,$(OS)),no)
-compiler_preinfer_arg := $(if $(COMPILER_PREINFER),--compiler-preinfer $(COMPILER_PREINFER))
+COMPILER_PREINFER ?= no
+compiler_preinfer_arg := $(if $(COMPILER_PREINFER), --compiler-preinfer $(COMPILER_PREINFER))
+endif
 
 $(build_private_libdir)/basecompiler.ji: $(COMPILER_SRCS) $(CPUFEATURES_TABLES)
 	@$(call PRINT_JULIA, cd $(JULIAHOME)/base && \
 	JULIA_NUM_THREADS=1 $(call spawn,$(JULIA_EXECUTABLE)) $(HEAPLIM) --output-ji $(call cygpath_w,$@).tmp $(JULIA_COVERAGE_IMAGE_FLAGS) \
-		--startup-file=no --warn-overwrite=yes --depwarn=error -g$(BOOTSTRAP_DEBUG_LEVEL) -O1 Base_compiler.jl --buildroot $(RELBUILDROOT) --dataroot $(RELDATADIR) $(compiler_preinfer_arg))
+		--startup-file=no --warn-overwrite=yes --depwarn=error -g$(BOOTSTRAP_DEBUG_LEVEL) -O1 Base_compiler.jl --buildroot $(RELBUILDROOT) --dataroot $(RELDATADIR)$(if $(filter WASI,$(OS)),$(compiler_preinfer_arg)))
 	@mv $@.tmp $@
 
 define base_builder
@@ -170,7 +172,7 @@ $$(build_private_libdir)/basecompiler$1-o.a $$(build_private_libdir)/basecompile
 	WINEPATH="$$(call cygpath_w,$$(build_bindir));$$$$WINEPATH" \
 	JULIA_NUM_THREADS=1 \
 		$$(call spawn, $3) $2 -C "$$(JULIA_CPU_TARGET)" $$(HEAPLIM) --output-$$* $$(call cygpath_w,$$@).tmp $$(JULIA_COVERAGE_IMAGE_FLAGS) \
-		--startup-file=no --warn-overwrite=yes --depwarn=error -g$$(BOOTSTRAP_DEBUG_LEVEL) Base_compiler.jl --buildroot $$(RELBUILDROOT) --dataroot $$(RELDATADIR) $$(compiler_preinfer_arg))
+		--startup-file=no --warn-overwrite=yes --depwarn=error -g$$(BOOTSTRAP_DEBUG_LEVEL) Base_compiler.jl --buildroot $$(RELBUILDROOT) --dataroot $$(RELDATADIR)$$(if $$(filter WASI,$$(OS)),$$(compiler_preinfer_arg)))
 	@mv $$@.tmp $$@
 $$(build_private_libdir)/sysbase$1.ji: $$(build_private_libdir)/basecompiler$1.$$(SHLIB_EXT) $$(JULIAHOME)/VERSION $$(BASE_SRCS) $$(STDLIB_SRCS)
 	@$$(call PRINT_JULIA, cd $$(JULIAHOME)/base && \
