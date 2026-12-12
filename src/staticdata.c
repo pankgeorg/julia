@@ -4428,12 +4428,23 @@ static void jl_verify_linked_heap(uint32_t expected)
         jl_linked_heap_invalid("the linked data is not aligned for restore");
     ios_t f;
     ios_static_buffer(&f, (char*)data, size);
-    uint32_t flags = 0, checksum = 0;
-    int64_t dataendpos = 0, datastartpos = 0;
-    if (jl_read_verify_header(&f, &flags, &checksum, &dataendpos, &datastartpos) != 0)
+    // Before Base exists, even a malformed header must not look up GIT_VERSION_INFO.
+    uint16_t bom;
+    if (!(readstr_verify(&f, JI_MAGIC, 0) &&
+          read_uint16(&f) == JI_FORMAT_VERSION &&
+          ios_read(&f, (char*)&bom, 2) == 2 && bom == JI_BOM &&
+          read_uint8(&f) == sizeof(void*) &&
+          readstr_verify(&f, JL_BUILD_UNAME, 1) &&
+          readstr_verify(&f, JL_BUILD_ARCH, 1) &&
+          readstr_verify(&f, JULIA_VERSION_STRING, 1) &&
+          readstr_verify(&f, jl_gc_image_abi(), 1)))
         jl_linked_heap_invalid("its header was not written by this runtime");
+    uint32_t flags = read_uint32(&f);
     if (flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE))
         jl_linked_heap_invalid("it is not a system image heap");
+    uint32_t checksum = read_uint32(&f);
+    int64_t datastartpos = (int64_t)read_uint64(&f);
+    int64_t dataendpos = (int64_t)read_uint64(&f);
     if (split != !!(flags & JI_FLAG_SPLIT))
         jl_linked_heap_invalid(split ? "its code unpacks a heap written separately, but the heap was embedded" :
                                        "its code unpacks an embedded heap, but the heap was written separately");
