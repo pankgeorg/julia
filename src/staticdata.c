@@ -108,6 +108,9 @@ Glossary
 
 #include "julia.h"
 #include "julia_internal.h"
+#ifdef _OS_WASI_
+#include "wasm-pkgimage.h"
+#endif
 #include "julia_gcext.h"
 #include "builtin_proto.h"
 #include "processor.h"
@@ -4428,12 +4431,23 @@ static void jl_verify_linked_heap(uint32_t expected)
         jl_linked_heap_invalid("the linked data is not aligned for restore");
     ios_t f;
     ios_static_buffer(&f, (char*)data, size);
-    uint32_t flags = 0, checksum = 0;
-    int64_t dataendpos = 0, datastartpos = 0;
-    if (jl_read_verify_header(&f, &flags, &checksum, &dataendpos, &datastartpos) != 0)
+    // Before Base exists, even a malformed header must not look up GIT_VERSION_INFO.
+    uint16_t bom;
+    if (!(readstr_verify(&f, JI_MAGIC, 0) &&
+          read_uint16(&f) == JI_FORMAT_VERSION &&
+          ios_read(&f, (char*)&bom, 2) == 2 && bom == JI_BOM &&
+          read_uint8(&f) == sizeof(void*) &&
+          readstr_verify(&f, JL_BUILD_UNAME, 1) &&
+          readstr_verify(&f, JL_BUILD_ARCH, 1) &&
+          readstr_verify(&f, JULIA_VERSION_STRING, 1) &&
+          readstr_verify(&f, jl_gc_image_abi(), 1)))
         jl_linked_heap_invalid("its header was not written by this runtime");
+    uint32_t flags = read_uint32(&f);
     if (flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE))
         jl_linked_heap_invalid("it is not a system image heap");
+    uint32_t checksum = read_uint32(&f);
+    int64_t datastartpos = (int64_t)read_uint64(&f);
+    int64_t dataendpos = (int64_t)read_uint64(&f);
     if (split != !!(flags & JI_FLAG_SPLIT))
         jl_linked_heap_invalid(split ? "its code unpacks a heap written separately, but the heap was embedded" :
                                        "its code unpacks an embedded heap, but the heap was written separately");
@@ -5383,6 +5397,37 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
             "Cache file \"%s\" not found.\n", fname);
     }
     jl_image_t pkgimage = {};
+#ifdef _OS_WASI_
+    if (jl_wasm_pkg_hook && !completeinfo && !jl_generating_output() &&
+        jl_options.use_compiled_modules != JL_OPTIONS_USE_COMPILED_MODULES_NO &&
+        jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_EXISTING) {
+        uint8_t digest[32];
+        jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
+        if (jl_wasm_pkg_snapshot(&f, &buf, digest)) {
+            jl_value_t *result;
+            JL_TRY {
+                result = jl_restore_incremental_from_buf(buf, &pkgimage, depmods, 0, pkgname, 1);
+            }
+            JL_CATCH {
+                ios_close(&f);
+                jl_rethrow();
+            }
+            ios_close(&f);
+            if (jl_is_svec(result)) {
+                JL_GC_PUSH1(&result);
+                JL_TRY {
+                    jl_wasm_pkg_capture((jl_svec_t*)result, digest);
+                }
+                JL_CATCH {
+                    if (jl_current_exception(jl_current_task) != jl_memory_exception)
+                        jl_rethrow();
+                }
+                JL_GC_POP();
+            }
+            return result;
+        }
+    }
+#endif
     jl_value_t *ret = jl_restore_package_image_from_stream(&f, &pkgimage, depmods, completeinfo, pkgname, 1);
     ios_close(&f);
     return ret;

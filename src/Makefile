@@ -74,7 +74,7 @@ SRCS := \
 	$(GC_SRCS)
 
 ifeq ($(OS),WASI)
-SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode
+SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode wasm-pkgimage
 endif
 
 RT_LLVMLINK :=
