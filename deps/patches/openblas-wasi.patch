@@ -9,7 +9,7 @@ openblas-default-allocator.patch.
 @@ -182,6 +182,10 @@
  OS_WINDOWS
  #endif
- 
+
 +#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
 +ARCH_WASM
 +#endif
@@ -27,17 +27,15 @@ openblas-default-allocator.patch.
  #include <sys/ipc.h>
  #endif
 +#endif
- 
+
  #include <sys/types.h>
- 
-@@ -1661,9 +1661,9 @@
- #include <sys/mman.h>
+
+@@ -1662,7 +1662,7 @@
  #ifndef NO_SYSV_IPC
  #include <sys/shm.h>
 -#endif
  #include <sys/ipc.h>
  #endif
 +#endif
- 
+
  #include <sys/types.h>
- 
