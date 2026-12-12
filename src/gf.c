@@ -4738,6 +4738,16 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         int interpretable = !jl_code_requires_compiler(src, 0);
         JL_GC_POP();
         if (interpretable) {
+            if (jl_is_method(def) && def->is_for_opaque_closure && !def->source) {
+                jl_value_t *inferred = jl_rettype_inferred_native(mi, world, world);
+                if (inferred != jl_nothing) {
+                    // This cache entry owns the closure's IR and reflection metadata.
+                    codeinst = (jl_code_instance_t*)inferred;
+                    jl_callptr_t old_invoke = NULL;
+                    jl_atomic_cmpswap_acqrel(&codeinst->invoke, &old_invoke, jl_fptr_interpret_call);
+                    return codeinst;
+                }
+            }
             jl_debuginfo_t *di = NULL;
             jl_svec_t *edges = jl_emptysvec;
             jl_code_instance_t *codeinst = jl_new_codeinst(mi, jl_nothing,
