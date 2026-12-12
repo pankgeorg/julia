@@ -20,9 +20,10 @@ function workerDigest() {
   });
   return (data) => new Promise((resolve, reject) => {
     const id = ++next;
-    const bytes = data.slice();
+    const bytes = data instanceof ArrayBuffer ? data.slice(0)
+      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer;
+    postMessage({ type: 'digest', id, bytes }, [bytes]);
     waiting.set(id, { resolve, reject });
-    postMessage({ type: 'digest', id, bytes }, [bytes.buffer]);
   });
 }
 
