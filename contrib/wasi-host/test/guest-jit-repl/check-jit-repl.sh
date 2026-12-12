@@ -11,6 +11,7 @@
 #   eval       define, call, redefine and call with -e; the compiler's code ran
 #   script     script.jl under --compile=no, min, yes and all on the compiler command, and under
 #              the default options on the lean one
+#   boxed      template specialization, explicit entries, recursion and bounded observation
 #   package    a pure-Julia package loaded from source from a depot (package.jl), on both
 #   repl       the REPL on a pseudo-terminal (repl-pty.py), on both
 #   latency    time to first prompt and output, first and warm calls, on both
@@ -35,7 +36,7 @@ fi
 width=$1
 shift
 cases=("$@")
-[[ ${#cases[@]} == 0 ]] && cases=(commands eval script package repl)
+[[ ${#cases[@]} == 0 ]] && cases=(commands eval script boxed package repl)
 here=$(cd "$(dirname "$0")" && pwd)
 host=$(cd "$here/../.." && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"
@@ -135,6 +136,20 @@ for case in "${cases[@]}"; do
                 grep -E '^(FAIL|STATS|TIMING)' "$log" || true
                 expect "$profile script ($policy)" '^script: pass$' "$log"
             done
+        done
+        ;;
+    boxed)
+        for fixture in boxed-tier boxed-recursion boxed-cold; do
+            log=$out/compiler-$width-$fixture.log
+            (
+                args=()
+                [[ $fixture == boxed-tier ]] && args=(qualify)
+                if [[ $fixture == boxed-cold ]]; then
+                    export JULIA_WASM_TIER_MAX_COUNTERS=2 JULIA_WASM_TIER_BUDGET_MS=0 JULIA_WASM_TIER_BUDGET_SHARE=0
+                fi
+                timed "$log" julia compiler "$here/$fixture.jl" "${args[@]}"
+            ) || fail=1
+            expect "$fixture" "^$fixture: pass$" "$log"
         done
         ;;
     package)
