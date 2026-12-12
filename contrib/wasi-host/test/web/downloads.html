@@ -3,6 +3,10 @@
 <title>browser Downloads fixture</title>
 <script type="module">
   const fetch = globalThis.fetch.bind(globalThis);
+  // Prime the browser's HTTP cache before starting the guest.
+  const cached = await fetch('/fixture/cache-listing', { credentials: 'omit', referrerPolicy: 'no-referrer' });
+  if (await cached.text() !== '<!doctype html><title>Fallback</title>') throw new Error('expected the fallback page');
+
   globalThis.fetch = (url, init) => {
     if (url instanceof URL && url.origin === location.origin && init?.body instanceof ReadableStream) {
       // These states are independent of the browser's streaming upload support.

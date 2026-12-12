@@ -205,6 +205,11 @@ function check_large()
 end
 
 check_options()
+let urls = (endpoint * "/cache-listing", "https://example.invalid/cache-listing")
+    listings = map(url -> read(Downloads.download(url), String), urls)
+    @assert all(listing -> startswith(listing, "/registry/"), listings) repr(listings)
+    println("direct and mapped downloads bypassed the cached fallback page")
+end
 check_downloads()
 check_guest_interrupt()
 check_proxy()

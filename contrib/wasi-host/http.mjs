@@ -64,7 +64,7 @@ class HTTPRequest extends Desc {
     this.idle = null;
     this.timer = null;
 
-    const init = { method, headers, credentials: 'omit', referrerPolicy: 'no-referrer',
+    const init = { method, headers, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
       signal: this.controller.signal };
     if (upload) {
       init.duplex = 'half';
