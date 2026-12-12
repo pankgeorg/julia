@@ -36,7 +36,7 @@ JL_DLLEXPORT jl_wasm_tier_config_t jl_wasm_tier_config = {
     32 * 1024,  // min_stack
     16384,      // max_counters
     0,          // trace
-    0,          // image_methods
+    1,          // image_methods
 };
 JL_DLLEXPORT jl_wasm_tier_stats_t jl_wasm_tier_stats;
 }
@@ -570,8 +570,6 @@ Counter *first_entry(jl_code_instance_t *ci, jl_task_t *ct)
     }
     else if (policy == Policy::Automatic && !init.required && !config.image_methods &&
              in_system_image(def)) {
-        // Inferring a method of the image can mean inferring much of the image's code, which
-        // the image may hold uninferred: it keeps the code the image gave it.
         init.state = JL_WASM_TIER_UNCOUNTED;
         init.image = true;
     }
