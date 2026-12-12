@@ -82,6 +82,109 @@ static void setup(void) {
   CHECK_EQ(FS(uv_fs_symlink(NULL, &req_, "loop1", "loop2", 0, NULL)), 0);
 }
 
+static void test_removed_cwd(void) {
+  const char cwd_path[] = "/box/removed-cwd";
+  char cwd[256];
+  size_t len = sizeof(cwd);
+  struct stat st, dot;
+  DIR* dir;
+  struct dirent* entry;
+  uv_fs_event_t watch;
+  uv_pipe_t socket;
+  unsigned mode;
+  int fd;
+
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, "/box/search-only", 0111, NULL)), 0);
+  CHECK_EQ(chdir("search-only"), 0);
+  CHECK_EQ(FS(uv_fs_rmdir(NULL, &req_, "/box/search-only", NULL)), 0);
+  CHECK_EQ(uv_cwd(cwd, &len), UV_ENOENT);
+  CHECK_EQ(uv_chdir("/box"), 0);
+
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, cwd_path, 0755, NULL)), 0);
+  CHECK_EQ(chdir("removed-cwd"), 0);
+  CHECK_EQ(stat(".", &st), 0);
+  CHECK_EQ(uv_chdir("/box/missing"), UV_ENOENT);
+  CHECK_EQ(FS(uv_fs_rmdir(NULL, &req_, cwd_path, NULL)), 0);
+  CHECK_EQ(uv_cwd(cwd, &len), UV_ENOENT);
+  CHECK(getcwd(cwd, sizeof(cwd)) == NULL && errno == ENOENT);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, cwd_path, 0, NULL)), UV_ENOENT);
+
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, cwd_path, 0755, NULL)), 0);
+  fd = open("/box/removed-cwd/file", O_CREAT | O_WRONLY, 0644);
+  CHECK(fd >= 0);
+  CHECK_EQ(close(fd), 0);
+  CHECK_EQ(open_read("file"), UV_ENOENT);
+  CHECK_EQ(open_read("./file"), UV_ENOENT);
+  CHECK(open("file", O_RDONLY) == -1 && errno == ENOENT);
+  CHECK_EQ(stat_mode("file", 1, &mode), UV_ENOENT);
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, "new", 0700, NULL)), UV_ENOENT);
+  CHECK_EQ(FS(uv_fs_unlink(NULL, &req_, "file", NULL)), UV_ENOENT);
+  CHECK_EQ(uv_fs_event_init(loop, &watch), 0);
+  CHECK_EQ(uv_fs_event_start(&watch, NULL, "file", 0), UV_ENOENT);
+  uv_close((uv_handle_t*) &watch, NULL);
+  CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
+
+  CHECK_EQ(stat("./", &dot), 0);
+  CHECK_EQ(st.st_ino, dot.st_ino);
+  CHECK_EQ(dot.st_nlink, 0);
+  CHECK_EQ(uv_chdir("./"), 0);
+  CHECK_EQ(uv_cwd(cwd, &len), UV_ENOENT);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, ".", 0, NULL)), 0);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, "./", 0, NULL)), 0);
+  dir = opendir("./");
+  CHECK(dir != NULL);
+  while ((entry = readdir(dir)) != NULL)
+    CHECK(strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0);
+  CHECK_EQ(closedir(dir), 0);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, cwd_path, 0, NULL)), 1);
+  CHECK_EQ(uv_pipe_init(loop, &socket, 0), 0);
+  CHECK_EQ(uv_pipe_bind(&socket, "../parent.sock"), 0);
+  CHECK_EQ(stat_mode("/box/parent.sock", 0, &mode), 0);
+  CHECK(S_ISSOCK(mode));
+  uv_close((uv_handle_t*) &socket, NULL);
+  CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
+
+  CHECK_EQ(chdir(".."), 0);
+  CHECK_EQ(uv_cwd(cwd, &len), 0);
+  CHECK(strcmp(cwd, "/box") == 0);
+  CHECK_EQ(chdir(cwd_path), 0);
+  CHECK_EQ(open_read("file"), 0);
+  CHECK_EQ(uv_chdir("/box"), 0);
+  CHECK_EQ(FS(uv_fs_unlink(NULL, &req_, "/box/removed-cwd/file", NULL)), 0);
+  CHECK_EQ(FS(uv_fs_rmdir(NULL, &req_, cwd_path, NULL)), 0);
+  OK("an unlinked cwd stays empty even if its pathname is reused");
+}
+
+static void test_renamed_cwd(void) {
+  char cwd[256];
+  char* allocated;
+  size_t len = sizeof(cwd);
+  int fd;
+
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, "before", 0755, NULL)), 0);
+  CHECK_EQ(uv_chdir("before"), 0);
+  fd = open("kept", O_CREAT | O_WRONLY, 0600);
+  CHECK(fd >= 0);
+  CHECK_EQ(close(fd), 0);
+  CHECK_EQ(FS(uv_fs_rename(NULL, &req_, "/box/before", "/box/after", NULL)), 0);
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, "/box/before", 0755, NULL)), 0);
+  CHECK_EQ(uv_cwd(cwd, &len), 0);
+  CHECK(strcmp(cwd, "/box/after") == 0);
+  CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, "/box/after") == 0);
+  allocated = getcwd(NULL, 0);
+  CHECK(allocated != NULL && strcmp(allocated, "/box/after") == 0);
+  free(allocated);
+  CHECK_EQ(open_read("kept"), 0);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, "./", 0, NULL)), 1);
+  CHECK_EQ(open_read("../../outside/secret"), UV_EPERM);
+  CHECK_EQ(chdir("."), 0);
+  CHECK_EQ(FS(uv_fs_unlink(NULL, &req_, "./kept", NULL)), 0);
+  CHECK_EQ(uv_chdir("/box"), 0);
+  CHECK_EQ(FS(uv_fs_rmdir(NULL, &req_, "after", NULL)), 0);
+  CHECK_EQ(FS(uv_fs_rmdir(NULL, &req_, "before", NULL)), 0);
+  OK("rename preserves cwd identity and confinement");
+}
+
 static void test_escapes(void) {
   unsigned mode;
 
@@ -408,6 +511,41 @@ static void test_spawn_defaults(void) {
   OK("a child without working directory or environment gets the module's");
 }
 
+static void test_spawn_removed_cwd(char* self) {
+  uv_process_options_t o = {0};
+  uv_process_t proc;
+  char* args[] = { "/bin/sh", "-c",
+                  "test \"$(/usr/bin/stat -c %h .)\" = 0 && test ! -e replacement", NULL };
+  char* own_args[] = { self, NULL };
+  const char* dirs[] = { NULL, "./" };
+  int fd;
+
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, "gone", 0755, NULL)), 0);
+  CHECK_EQ(uv_chdir("gone"), 0);
+  CHECK_EQ(FS(uv_fs_rmdir(NULL, &req_, "/box/gone", NULL)), 0);
+  CHECK_EQ(FS(uv_fs_mkdir(NULL, &req_, "/box/gone", 0755, NULL)), 0);
+  fd = open("/box/gone/replacement", O_CREAT | O_WRONLY, 0600);
+  CHECK(fd >= 0);
+  CHECK_EQ(close(fd), 0);
+
+  o.file = args[0];
+  o.args = args;
+  o.exit_cb = exit_cb;
+  for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
+    o.cwd = dirs[i];
+    exit_status = -1;
+    CHECK_EQ(uv_spawn(loop, &proc, &o), 0);
+    CHECK_EQ(uv_run(loop, UV_RUN_DEFAULT), 0);
+    CHECK_EQ(exit_status, 0);
+  }
+  o.file = self;
+  o.args = own_args;
+  o.cwd = NULL;
+  CHECK_EQ(uv_spawn(loop, &proc, &o), UV_ENOENT);
+  CHECK_EQ(uv_chdir(".."), 0);
+  OK("default and relative spawn inherit a detached cwd");
+}
+
 /* Confined without --allow-processes and --host-env. */
 static void test_processes_refused(void) {
   uv_process_t proc;
@@ -426,7 +564,8 @@ static void test_processes_refused(void) {
   OK("processes and the host's environment are refused");
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  CHECK(argc > 0);
   test_init();
   loop = uv_default_loop();
   box = getenv("TEST_BOX");
@@ -436,9 +575,12 @@ int main(void) {
     FS(uv_fs_mkdir(NULL, &req_, "a", 0755, NULL));
     test_spawn_cwd();
     test_spawn_defaults();
+    test_spawn_removed_cwd(argv[0]);
     return 0;
   }
   setup();
+  test_removed_cwd();
+  test_renamed_cwd();
   test_escapes();
   test_rename_link_targets();
   test_inside();

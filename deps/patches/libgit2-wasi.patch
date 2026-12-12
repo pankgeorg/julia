@@ -152,3 +152,16 @@ index 2b137a5..dce6cef 100644
 +#  ifndef __wasi__
 @@ -118,0 +120 @@ GIT_INLINE(int) getseed(uint64_t *seed)
 +#  endif
+diff --git a/src/util/integer.h b/src/util/integer.h
+--- a/src/util/integer.h
++++ b/src/util/integer.h
+@@ -56,7 +56,7 @@
+ # if (SIZE_MAX == UINT_MAX)
+ #  define git__add_sizet_overflow(out, one, two) \
+-     __builtin_uadd_overflow(one, two, out)
++     __builtin_add_overflow((size_t)(one), (size_t)(two), out)
+ #  define git__multiply_sizet_overflow(out, one, two) \
+-     __builtin_umul_overflow(one, two, out)
++     __builtin_mul_overflow((size_t)(one), (size_t)(two), out)
+ # elif (SIZE_MAX == ULONG_MAX)
+ #  define git__add_sizet_overflow(out, one, two) \

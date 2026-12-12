@@ -1291,6 +1291,19 @@ jl_value_t *NOINLINE jl_interpret_toplevel_expr_in(jl_module_t *m, jl_value_t *e
     return v;
 }
 
+#ifdef _OS_WASI_
+// Only symbol names and literals survive in the profile. The interpreter's
+// CodeInfo and MethodInstance may be collected before the profile is read.
+void jl_wasm_profile_interp(void *stateend, const char **name, const char **file, int *line) JL_NOTSAFEPOINT
+{
+    interpreter_state *s = &((interpreter_state*)stateend)[-1];
+    *name = s->mi ? jl_debuginfo_name((jl_value_t*)s->mi) : "top-level scope";
+    jl_debuginfo_t *di = s->src ? s->src->debuginfo : NULL;
+    *file = di ? jl_cdi_file(di) : NULL;
+    *line = di ? jl_cdi_firstxy(di, s->ip + 1).first : -1;
+}
+
+#endif
 JL_DLLEXPORT size_t jl_capture_interp_frame(jl_bt_element_t *bt_entry,
         void *stateend, size_t space_remaining)
 {
