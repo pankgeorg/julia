@@ -35,6 +35,8 @@ LIBRARIES = {
     "z": ("zlib", "zlib", "Zlib", "https://github.com/madler/zlib", "LICENSE"),
     "zstd": ("zstd", "Zstandard", "BSD-3-Clause OR GPL-2.0-only", "https://github.com/facebook/zstd", "LICENSE COPYING"),
     "picosat": ("libpicosat", "PicoSAT", "MIT", "https://github.com/JuliaLang/PicoSAT", "LICENSE"),
+    "target_parsing": ("cpufeatures", "cpufeatures", "MIT and Apache-2.0 WITH LLVM-exception",
+                       "https://github.com/JuliaLang/cpufeatures", "LICENSE NOTICE"),
     "git2": ("libgit2", "libgit2", "GPL-2.0-only WITH Libgit2-exception and bundled notices",
              "https://github.com/libgit2/libgit2", "AUTHORS COPYING deps/llhttp/LICENSE-MIT"),
     "blastrampoline": ("blastrampoline", "libblastrampoline static adapters", "MIT",
@@ -215,7 +217,7 @@ def linked_notices(notices, args, extra):
     paths = driver_inputs(args.work)
     matched = set()
     julia_inputs = set()
-    runtime = r"libjulia-(?:internal|codegen)(?:-debug)?\.a|libtarget_parsing\.a"
+    runtime = r"libjulia-(?:internal|codegen)(?:-debug)?\.a"
     llvm_archives = {f"lib{name}.a" for name in args.llvm_libraries.split()}
     by_libdir = args.build_libdir.resolve()
     # The driver identifies the SDK through the command startup object.
@@ -243,6 +245,8 @@ def linked_notices(notices, args, extra):
                 version, texts = read_source_notices(args, receipt, files.split())
                 if stem == "git2":
                     texts += text_files(HERE / "licenses", ["sha1dc.txt"])
+                if stem == "target_parsing":
+                    texts += text_files(HERE / "licenses", ["llvm.txt"])
                 if stem == "openblas":
                     _, lapack = read_source_notices(args, receipt,
                                                    ["lapack-netlib/LICENSE", "lapack-netlib/CMakeLists.txt"])
