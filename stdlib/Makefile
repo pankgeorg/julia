@@ -54,6 +54,9 @@ ifeq ($(OS),WASI)
 wasi_stdlib_patch_Downloads := downloads-curl-ssh.patch downloads-wasi-http.patch
 wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch linearalgebra-syr-length.patch
 wasi_stdlib_patch_Pkg := pkg-wasi.patch
+
+.PHONY: install-wasi-patched-stdlibs
+install-wasi-patched-stdlibs: $(foreach module,$(STDLIBS_EXT),$(if $(wasi_stdlib_patch_$(module)),install-$(module)))
 endif
 
 $(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(and $(filter WASI,$(OS)),$(wasi_stdlib_patch_$(module))),$(addprefix $(SRCDIR)/patches/,$(wasi_stdlib_patch_$(module)))))))

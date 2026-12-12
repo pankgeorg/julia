@@ -79,22 +79,27 @@ endif
 wasi_stage_5_args += "$(wasi_stdlib_extra_guest_source)" "$(wasi_stdlib_extra_guest_roots)" "$(wasi_stdlib_guest_precompile)"
 $(eval $(call wasi_image_stage,5,$(wasi_full_dir),$(call wasi_stage_module,4),$(wasi_base_dir)/stage.ji))
 
-.PHONY: wasm-image-preflight-graph wasm-image-emit-graph wasm-image-publish-graph \
+.PHONY: wasm-image-stage5-stdlib-links
+wasm-image-stage5-stdlib-links:
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/stdlib install-wasi-patched-stdlibs
+
+.PHONY: wasm-image-preflight-graph wasm-image-emit-graph wasm-image-emit-staged-graph wasm-image-publish-graph \
 	wasm-image-graph wasm-image-manifest-graph check-wasm-image-graph
 # The imageless command and the Base producer use the same default root inventory.
-wasm-image-preflight-graph: $(wasi_work)/roots.rsp $(wasi_work)/dSFMT.functions
+wasm-image-preflight-graph: $(wasi_work)/roots.rsp $(wasi_work)/dSFMT.functions | wasm-image-stage5-stdlib-links
 	$(WASI_PYTHON) "$(wasi_collect_dir)/stdlib-preflight.py" "$(wasi_stdlib_list)" "$(wasi_stdlib_root)" $^
 
-wasm-image-emit-graph: $(wasi_full_manifest) $(wasi_full_dir)/emitted/members.list $(wasi_full_dir)/link.sources
+# The emission submake enumerates the guest and link sources when it reads these rules.
+wasm-image-emit-graph: wasm-image-stage5-stdlib-links
+	+$(MAKE) $(QUIET_MAKE) wasm-image-emit-staged-graph
+wasm-image-emit-staged-graph: $(wasi_full_manifest) $(wasi_full_dir)/emitted/members.list $(wasi_full_dir)/link.sources
 
 wasm-image-graph check-wasm-image-graph: wasm-image-publish-graph
 # The verified manifest, its members and link source list, without the producer's own command.
 wasm-image-manifest-graph:
 	+$(MAKE) $(QUIET_MAKE) wasm-image-preflight-graph WASI_FFI_SOURCE_LIST=
-	+$(MAKE) $(QUIET_MAKE) wasm-image-emit-graph
-wasm-image-publish-graph:
-	+$(MAKE) $(QUIET_MAKE) wasm-image-preflight-graph WASI_FFI_SOURCE_LIST=
-	+$(MAKE) $(QUIET_MAKE) wasm-image-emit-graph
+	+$(MAKE) $(QUIET_MAKE) wasm-image-emit-staged-graph
+wasm-image-publish-graph: wasm-image-manifest-graph
 	+$(if $(wasi_stage_dry_run),,$(wasi_stage_run) link "$(wasi_full_dir)" "$(wasi_full_logs)/link.log") \
 		$(MAKE) $(QUIET_MAKE) $(if $(wasi_stage_dry_run),-o "$(wasi_full_manifest)" -o "$(dir $(wasi_full_manifest))") \
 		wasm-command JULIACODEGEN=none WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(dir $(wasi_full_command))" \

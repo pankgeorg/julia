@@ -290,7 +290,7 @@ wasm-base-graph: $(call wasi_stage_module,4)
 wasm-image-fixture-graph: $(wasi_fixture_dir)/julia.wasm
 
 ifneq (,$(filter wasm-image wasm-image-manifest check-wasm-image wasm-image-graph wasm-image-manifest-graph \
-		check-wasm-image-graph wasm-image-preflight-graph wasm-image-emit-graph,$(MAKECMDGOALS)))
+		check-wasm-image-graph wasm-image-preflight-graph wasm-image-emit-graph wasm-image-emit-staged-graph,$(MAKECMDGOALS)))
 include $(SRCDIR)/wasm-image-stdlib.mk
 endif
 
