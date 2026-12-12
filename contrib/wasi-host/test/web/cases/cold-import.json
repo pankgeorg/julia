@@ -1,0 +1,32 @@
+{
+  "config": {
+    "module": "/bin-cached/julia.wasm",
+    "args": ["/julia/bin/julia", "--startup-file=no", "/test/cold-import.jl"],
+    "env": {
+      "HOME": "/home/web",
+      "TMPDIR": "/tmp",
+      "JULIA_DEPOT_PATH": "/home/web/depot",
+      "http_proxy": "http://127.0.0.1:9",
+      "https_proxy": "http://127.0.0.1:9",
+      "all_proxy": "http://127.0.0.1:9",
+      "HTTP_PROXY": "http://127.0.0.1:9",
+      "HTTPS_PROXY": "http://127.0.0.1:9",
+      "ALL_PROXY": "http://127.0.0.1:9",
+      "no_proxy": "127.0.0.1,localhost",
+      "NO_PROXY": "127.0.0.1,localhost",
+      "JULIA_PKG_OFFLINE": "true",
+      "JULIA_PKG_SERVER": "http://127.0.0.1:9"
+    },
+    "bundles": [{ "url": "/b/julia-share.tar", "at": "/julia" }],
+    "dirs": ["/home/web/depot", "/tmp"],
+    "files": [
+      { "path": "/test/cold-import.jl", "url": "/h/test/web/cold-import.jl" },
+      { "path": "/julia/bin/julia", "text": "#!/bin/sh\n" }
+    ],
+    "readOnly": ["/julia"]
+  },
+  "steps": [
+    { "expect": "COLD IMPORT OK", "timeout": 180 },
+    { "exit": 0 }
+  ]
+}

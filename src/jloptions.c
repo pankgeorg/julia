@@ -172,6 +172,11 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
     };
+#ifdef _OS_WASI_
+    const char *no_spawn = getenv("JULIA_WASI_NO_SPAWN");
+    if (no_spawn && strcmp(no_spawn, "1") == 0)
+        jl_options.use_compiled_modules = JL_OPTIONS_USE_COMPILED_MODULES_EXISTING;
+#endif
     jl_options_initialized = 1;
 }
 
@@ -207,6 +212,7 @@ static const char opts[]  =
     "                                               The `strict` option is similar, but will error if no\n"
     "                                               precompile file is found.\n"
 #ifdef _OS_WASI_
+    "                                               Defaults to `existing` when the host cannot spawn processes.\n"
     " --pkgimages={no*|existing}                    Enable or disable usage of native code caching in the\n"
 #else
     " --pkgimages={yes*|no|existing}                Enable or disable usage of native code caching in the\n"

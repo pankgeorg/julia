@@ -287,6 +287,7 @@ for where in $(wheres); do
   serve e1-$where e-1plus1 $where || fail "e1-$where: status $?"
   [ "$(od -An -c "$WORK/e1-$where.out" | tr -s ' ')" = " 2 \n" ] || fail "e1-$where: output is not exactly 2"
 done
+serve cold-import cold-import worker || fail "cold-import: status $?"
 serve stdin stdin worker || fail "stdin: status $?"
 [ "$(cat "$WORK/stdin.out")" = 2 ] || fail "stdin: output"
 if [ $quick = 0 ]; then
