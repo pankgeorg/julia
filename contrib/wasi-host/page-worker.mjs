@@ -126,16 +126,20 @@ function packagedBoot(packaging, pkg, cacheName, reportMemory, total) {
 self.onmessage = async ({ data }) => {
   if (data.type !== 'load-package') return;
   const { packaging, cacheName, reportMemory } = data;
-  self.onmessage = null;
+  const pending = [];
+  self.onmessage = (event) => pending.push(event);
   try {
     const pkg = await fetchPackaging(packaging);
     const total = Object.values(pkg.carriers).reduce((bytes, c) => bytes + c.size, 0);
     const handle = workerHandler(packagedBoot(packaging, pkg, cacheName, reportMemory, total));
-    self.onmessage = (event) => {
+    const receive = (event) => {
       if (event.data.type !== 'digest-result' && event.data.type !== 'sample-guest-memory') handle(event);
     };
+    self.onmessage = receive;
     postMessage({ type: 'loader-ready', total });
+    for (const event of pending) receive(event);
   } catch (error) {
+    self.onmessage = null;
     postMessage({ type: 'error', message: errorText(error) });
   }
 };

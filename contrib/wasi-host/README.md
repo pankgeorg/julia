@@ -41,7 +41,8 @@ and `fs.files`). A piece, chunk or part gives a carrier `file`,
 offset and length. The `carriers` map records each file's decoded size
 and SHA-256. URLs resolve relative to the packaging file. The worker
 requests streams from the startup cache or loads the carriers over HTTP.
-It checks cached lengths and hashes before reuse. `cacheName` selects
+It checks cached lengths and hashes before reuse. Cache reads and writes
+are best effort. `cacheName` selects
 a Cache API namespace, or can be left out for uncached loads. Use a
 distinct namespace per package on one origin. For a sandboxed page
 that needs a blob-backed classic worker, call `store.openWorker({ blobWorker: true })`.
@@ -52,6 +53,13 @@ For memory sampling, pass `reportMemory: true` to `openWorker`. The
 worker sends a `guest-memory` message with `sample: 'startup'` and
 `bytes` at instantiation. Send `{ type: 'sample-guest-memory' }` for a
 current size with `sample: 'after'`.
+
+Home operations can be requested as soon as `openWorker()` returns. The
+worker handles them after boot mounts the home and sends `started`.
+Startup failure or `stop()` rejects pending requests. Automatic
+visibility and page-hide checkpoints follow the same queue and are best
+effort if the page closes. Cache controls and `estimate()` can be called
+without an active worker.
 
 - `await store.stats()` returns one entry per mount, with its logical
   byte count, space budget, and whether it is the persistent writer.
