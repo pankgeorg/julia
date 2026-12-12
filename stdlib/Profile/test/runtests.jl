@@ -423,8 +423,16 @@ end
     @test occursin("@Base" * slash, str)
     @test occursin("@InteractiveUtils" * slash, str)
     @test occursin("@LinearAlgebra" * slash, str)
-    @test occursin("@juliasrc" * slash, str)
-    @test occursin("@julialib" * slash, str)
+    if Sys.KERNEL === :WASI
+        # WASI samples logical Julia stacks, so C=true should show the same frames.
+        Profile.print(ioc, C=false)
+        @test String(take!(io)) == str
+        @test_skip occursin("@juliasrc" * slash, str)
+        @test_skip occursin("@julialib" * slash, str)
+    else
+        @test occursin("@juliasrc" * slash, str)
+        @test occursin("@julialib" * slash, str)
+    end
 end
 
 function run_with_watchdog(cmd, timeout=600)
