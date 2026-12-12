@@ -96,7 +96,7 @@ function compile_all_tvar_union(methsig)
 
         # Try to instantiate and compile
         sig = try
-                ccall(:jl_instantiate_type_with, Any, (Any, Ptr{Any}, Cint),
+                ccall(:jl_instantiate_type_with, Any, (Any, Ptr{Any}, Csize_t),
                         sigbody, env, tvarslen)
             catch
                 nothing
