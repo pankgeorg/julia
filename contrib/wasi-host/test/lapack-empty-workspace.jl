@@ -115,6 +115,165 @@ end
     end
 end
 
+@testset "Single-precision LAPACK workspace rounding" begin
+    for (T, prefix, reflector, trd) in ((Float32, :s, :sorm, :ssytrd_),
+                                        (ComplexF32, :c, :cunm, :chetrd_))
+        for (family, m, n) in ((:gelqf, 16_777_217, 1), (:geqlf, 1, 16_777_217),
+                               (:geqrf, 1, 16_777_217), (:gerqf, 16_777_217, 1))
+            symbol = Symbol(prefix, family, :_)
+            @eval @testset $(string(symbol)) begin
+                A, tau, work = zeros($T, 1), zeros($T, 1), zeros($T, 1)
+                info = Ref{BlasInt}()
+                ccall((@blasfunc($symbol), libblastrampoline), Cvoid,
+                      (Ref{BlasInt}, Ref{BlasInt}, Ptr{$T}, Ref{BlasInt}, Ptr{$T},
+                       Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}),
+                      $m, $n, A, $m, tau, work, -1, info)
+                @test info[] == 0
+                @test work[1] == 536_870_976
+            end
+        end
+
+        for (suffix, m) in ((:lq_, 0), (:qr_, 0), (:ql_, 1), (:rq_, 1))
+            symbol = Symbol(reflector, suffix)
+            @eval @testset $(string(symbol)) begin
+                A, tau, C, work = ntuple(_ -> zeros($T, 1), 4)
+                info = Ref{BlasInt}()
+                ccall((@blasfunc($symbol), libblastrampoline), Cvoid,
+                      (Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ref{BlasInt}, Ref{BlasInt},
+                       Ptr{$T}, Ref{BlasInt}, Ptr{$T}, Ptr{$T}, Ref{BlasInt},
+                       Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong, Clong),
+                      'L', 'N', $m, 16_777_152, 0, A, 1, tau, C, 1, work, -1, info, 1, 1)
+                @test info[] == 0
+                @test work[1] == 536_870_976
+            end
+        end
+
+        gebrd, gehrd, getri = (Symbol(prefix, name, :_) for name in (:gebrd, :gehrd, :getri))
+        @eval @testset $(string(T)) begin
+            A, tau, taup, work = ntuple(_ -> zeros($T, 1), 4)
+            d, e = zeros(Float32, 1), zeros(Float32, 1)
+            ipiv = zeros(BlasInt, 1)
+            info = Ref{BlasInt}()
+            ccall((@blasfunc($gebrd), libblastrampoline), Cvoid,
+                  (Ref{BlasInt}, Ref{BlasInt}, Ptr{$T}, Ref{BlasInt},
+                   Ptr{Float32}, Ptr{Float32}, Ptr{$T}, Ptr{$T},
+                   Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}),
+                  1, 16_777_216, A, 1, d, e, tau, taup, work, -1, info)
+            @test info[] == 0
+            @test work[1] == 536_870_976
+
+            work[1] = NaN
+            n = 16_777_215
+            ccall((@blasfunc($gehrd), libblastrampoline), Cvoid,
+                  (Ref{BlasInt}, Ref{BlasInt}, Ref{BlasInt}, Ptr{$T}, Ref{BlasInt},
+                   Ptr{$T}, Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}),
+                  n, 1, n, A, n, tau, work, -1, info)
+            @test info[] == 0
+            @test work[1] == 536_875_072
+
+            work[1] = NaN
+            n = 16_777_217
+            ccall((@blasfunc($getri), libblastrampoline), Cvoid,
+                  (Ref{BlasInt}, Ptr{$T}, Ref{BlasInt}, Ptr{BlasInt},
+                   Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}),
+                  n, A, n, ipiv, work, -1, info)
+            @test info[] == 0
+            @test work[1] == 1_073_741_952
+
+            work[1] = NaN
+            ccall((@blasfunc($trd), libblastrampoline), Cvoid,
+                  (Ref{UInt8}, Ref{BlasInt}, Ptr{$T}, Ref{BlasInt}, Ptr{Float32},
+                   Ptr{Float32}, Ptr{$T}, Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong),
+                  'U', n, A, n, d, e, tau, work, -1, info, 1)
+            @test info[] == 0
+            @test work[1] == 536_870_976
+        end
+
+        for family in (T <: Real ? (:sytrf,) : (:sytrf, :hetrf))
+            symbol = Symbol(prefix, family, :_)
+            @eval @testset $(string(symbol)) begin
+                A, work = zeros($T, 1), zeros($T, 1)
+                ipiv = zeros(BlasInt, 1)
+                info = Ref{BlasInt}()
+                n = 16_777_217
+                ccall((@blasfunc($symbol), libblastrampoline), Cvoid,
+                      (Ref{UInt8}, Ref{BlasInt}, Ptr{$T}, Ref{BlasInt}, Ptr{BlasInt},
+                       Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong),
+                      'U', n, A, n, ipiv, work, -1, info, 1)
+                @test info[] == 0
+                @test work[1] == 1_073_741_952
+            end
+        end
+    end
+
+    @testset "ctrevc3_" begin
+        A, VL, VR, work = ntuple(_ -> zeros(ComplexF32, 1), 4)
+        select = zeros(BlasInt, 1)
+        rwork = zeros(Float32, 1)
+        m, info = Ref{BlasInt}(), Ref{BlasInt}()
+        n = 1_000_001
+        ccall((@blasfunc(ctrevc3_), libblastrampoline), Cvoid,
+              (Ref{UInt8}, Ref{UInt8}, Ptr{BlasInt}, Ref{BlasInt}, Ptr{ComplexF32},
+               Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt},
+               Ref{BlasInt}, Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt}, Ptr{Float32},
+               Ref{BlasInt}, Ref{BlasInt}, Clong, Clong),
+              'L', 'A', select, n, A, n, VL, n, VR, 1, n, m, work, -1, rwork, -1, info, 1, 1)
+        @test info[] == 0
+        @test work[1] == 129_000_144
+    end
+
+    # The C drivers query HGEQZ. Fortran LAQZ also passes submatrices to nested queries.
+    if Sys.KERNEL === :WASI
+        n = 1_000_001
+        A, B, ar, ai, beta, VL, VR, work = ntuple(_ -> zeros(Float32, 1), 8)
+        CA, CB, alpha, cbeta, CVL, CVR, cwork = ntuple(_ -> zeros(ComplexF32, 1), 7)
+        rwork = zeros(Float32, 1)
+        bwork = zeros(BlasInt, 1)
+        sdim, info = Ref{BlasInt}(), Ref{BlasInt}()
+        ccall((@blasfunc(sgges3_), libblastrampoline), Cvoid,
+              (Ref{UInt8}, Ref{UInt8}, Ref{UInt8}, Ptr{Cvoid}, Ref{BlasInt}, Ptr{Float32},
+               Ref{BlasInt}, Ptr{Float32}, Ref{BlasInt}, Ref{BlasInt}, Ptr{Float32},
+               Ptr{Float32}, Ptr{Float32}, Ptr{Float32}, Ref{BlasInt}, Ptr{Float32},
+               Ref{BlasInt}, Ptr{Float32}, Ref{BlasInt}, Ptr{BlasInt}, Ref{BlasInt},
+               Clong, Clong, Clong),
+              'N', 'N', 'N', C_NULL, n, A, n, B, n, sdim, ar, ai, beta, VL, 1, VR, 1,
+              work, -1, bwork, info, 1, 1, 1)
+        @test info[] == 0
+        @test work[1] == 195_000_208
+
+        work[1] = NaN
+        ccall((@blasfunc(sggev3_), libblastrampoline), Cvoid,
+              (Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ptr{Float32}, Ref{BlasInt},
+               Ptr{Float32}, Ref{BlasInt}, Ptr{Float32}, Ptr{Float32}, Ptr{Float32},
+               Ptr{Float32}, Ref{BlasInt}, Ptr{Float32}, Ref{BlasInt}, Ptr{Float32},
+               Ref{BlasInt}, Ref{BlasInt}, Clong, Clong),
+              'N', 'N', n, A, n, B, n, ar, ai, beta, VL, 1, VR, 1, work, -1, info, 1, 1)
+        @test info[] == 0
+        @test work[1] == 195_000_208
+
+        ccall((@blasfunc(cgges3_), libblastrampoline), Cvoid,
+              (Ref{UInt8}, Ref{UInt8}, Ref{UInt8}, Ptr{Cvoid}, Ref{BlasInt}, Ptr{ComplexF32},
+               Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt}, Ref{BlasInt}, Ptr{ComplexF32},
+               Ptr{ComplexF32}, Ptr{ComplexF32}, Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt},
+               Ptr{ComplexF32}, Ref{BlasInt}, Ptr{Float32}, Ptr{BlasInt}, Ref{BlasInt},
+               Clong, Clong, Clong),
+              'N', 'N', 'N', C_NULL, n, CA, n, CB, n, sdim, alpha, cbeta, CVL, 1, CVR, 1,
+              cwork, -1, rwork, bwork, info, 1, 1, 1)
+        @test info[] == 0
+        @test cwork[1] == 193_000_208
+
+        cwork[1] = NaN
+        ccall((@blasfunc(cggev3_), libblastrampoline), Cvoid,
+              (Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt},
+               Ptr{ComplexF32}, Ref{BlasInt}, Ptr{ComplexF32}, Ptr{ComplexF32}, Ptr{ComplexF32},
+               Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt}, Ptr{ComplexF32}, Ref{BlasInt},
+               Ptr{Float32}, Ref{BlasInt}, Clong, Clong),
+              'N', 'N', n, CA, n, CB, n, alpha, cbeta, CVL, 1, CVR, 1, cwork, -1, rwork, info, 1, 1)
+        @test info[] == 0
+        @test cwork[1] == 193_000_208
+    end
+end
+
 @testset "Empty LAPACK workspace" begin
     for (T, trd, gelqf) in ((Float32, :ssytrd_, :sgelqf_), (Float64, :dsytrd_, :dgelqf_),
                             (ComplexF32, :chetrd_, :cgelqf_), (ComplexF64, :zhetrd_, :zgelqf_))

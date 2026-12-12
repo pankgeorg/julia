@@ -30,7 +30,12 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-siblings-patched: $(BUILDDIR)/$(OPE
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/openblas-wasi-lapack-empty-siblings.patch
 	echo 1 > $@
 
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-siblings-patched \
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-workspace-roundup-patched: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-siblings-patched | \
+		$(SRCDIR)/patches/openblas-wasi-lapack-workspace-roundup.patch
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/openblas-wasi-lapack-workspace-roundup.patch
+	echo 1 > $@
+
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-workspace-roundup-patched \
 		$(SRCDIR)/tools/openblas-c-lapack-prototypes.py
 	$(PYTHON) -I $(SRCDIR)/tools/openblas-c-lapack-prototypes.py $(dir $@)
 	echo 1 > $@
