@@ -26,11 +26,18 @@ OPENBLAS_BUILD_OPTS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)" HOSTCC="$(HOSTCC
 # LP64's unsuffixed public names belong to the trampoline. Rename the backend
 # definitions and their internal callers together when compiling the archive.
 OPENBLAS_WASI_BACKEND_PREFIX := $(if $(BLASTRAMPOLINE_WASI_SUFFIX),,openblas_wasi_)
+OPENBLAS_WASI_CONFIG := $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/wasi-config
+
+.PHONY: openblas-wasi-config-force
+$(OPENBLAS_WASI_CONFIG): openblas-wasi-config-force | $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted
+	@printf '%s\n' $(call shell_escape,$(XC_HOST) $(ARCH) $(BINARY) $(BLASTRAMPOLINE_WASI_SUFFIX) $(OPENBLAS_WASI_BACKEND_PREFIX)) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
 ifneq ($(OPENBLAS_WASI_BACKEND_PREFIX),)
 OPENBLAS_WASI_RENAMES := $(abspath $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/wasi-symbols.h)
 OPENBLAS_WASI_CFLAGS += -include $(OPENBLAS_WASI_RENAMES)
 
-$(OPENBLAS_WASI_RENAMES): $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/source-extracted $(BLASTRAMPOLINE_WASI)/adapters.py \
+$(OPENBLAS_WASI_RENAMES): $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/source-extracted $(BLASTRAMPOLINE_WASI)/adapters.py $(OPENBLAS_WASI_CONFIG) \
 		| $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured
 	find $(dir $@) \( -name '*.o' -o -name '*.a' \) -delete
 	$(PYTHON) -I $(BLASTRAMPOLINE_WASI)/adapters.py --backend-header $(BLASTRAMPOLINE_WASI_EXPORTS) $(OPENBLAS_WASI_BACKEND_PREFIX) > $@.tmp
@@ -58,7 +65,9 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-workspace-roundup-patched: $(BUILDDIR)/$(
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-workspace-roundup-patched \
-		$(SRCDIR)/tools/openblas-c-lapack-prototypes.py
+		$(SRCDIR)/tools/openblas-c-lapack-prototypes.py $(OPENBLAS_WASI_CONFIG)
+	find $(dir $@) \( -name '*.o' -o -name '*.a' \) -delete
+	rm -f $(addprefix $(dir $@),Makefile.conf config.h)
 	$(PYTHON) -I $(SRCDIR)/tools/openblas-c-lapack-prototypes.py $(dir $@)
 	echo 1 > $@
 
@@ -95,7 +104,8 @@ BLASTRAMPOLINE_CFLAGS := -O2 -I$(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/src -I$(bui
 	-DLBT_WASI_BACKEND='"libopenblas"'
 
 $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/build-configured: $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/source-extracted \
-		$(build_prefix)/manifest/openblas $(BLASTRAMPOLINE_WASI)/adapters.py $(JULIAHOME)/contrib/wasm-archive-functions.mjs
+		$(build_prefix)/manifest/openblas $(BLASTRAMPOLINE_WASI)/adapters.py $(JULIAHOME)/contrib/wasm-archive-functions.mjs \
+		$(OPENBLAS_WASI_CONFIG)
 	mkdir -p $(BLASTRAMPOLINE_BUILD_ROOT)
 	$(WASI_NODE) $(JULIAHOME)/contrib/wasm-archive-functions.mjs $(build_libdir)/libopenblas.a > $(BLASTRAMPOLINE_BUILD_ROOT)/openblas.functions
 	$(PYTHON) -I $(BLASTRAMPOLINE_WASI)/adapters.py $(BLASTRAMPOLINE_BUILD_ROOT)/openblas.functions \
