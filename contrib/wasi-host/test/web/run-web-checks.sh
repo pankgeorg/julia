@@ -94,13 +94,19 @@ if [[ -n ${FIXTURES64:-} ]]; then inputs+=(--map=fixtures64="$(realpath "$FIXTUR
 failures=()
 fail() { failures+=("$1"); echo "FAIL: $1"; }
 
-# Processes left in the browser groups recorded under $1 (default $WORK).
+live_in_group() {
+  local pids
+  pids=$(pgrep -d , -g "$1") || return 0
+  ps -o stat= -p "$pids" | awk 'NF && $1 !~ /^Z/'
+}
+
+# Live processes left in the browser groups recorded under $1 (default $WORK).
 left_in() {
   local f g n=0
   for f in "${1:-$WORK}"/pids/*; do
     [ -f "$f" ] || continue
     g=$(cat "$f")
-    n=$((n + $(pgrep -g "$g" | wc -l)))
+    n=$((n + $(live_in_group "$g" | wc -l)))
   done
   echo $n
 }
@@ -159,7 +165,7 @@ server() {
   local rc=$?
   current=
   if [[ -z ${shared_profile:-} ]]; then rm -rf "$profile"; fi
-  if [ -f "$WORK/pids/$n" ] && pgrep -g "$(cat "$WORK/pids/$n")" > /dev/null; then
+  if [ -f "$WORK/pids/$n" ] && [ -n "$(live_in_group "$(cat "$WORK/pids/$n")")" ]; then
     fail "$n: browser processes outlived the server"
     kill -KILL -- "-$(cat "$WORK/pids/$n")" 2> /dev/null
     return 126
