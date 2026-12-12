@@ -1883,6 +1883,17 @@ JL_WASM_HOST_EXPORT("engine_stack") void jl_wasm_set_engine_stack(size_t bytes)
     }
 }
 
+#ifdef _OS_WASI_
+int jl_wasm_engine_step_fits(size_t step, size_t step_out) JL_NOTSAFEPOINT
+{
+    size_t budget = jl_wasm_engine_stack / 2;
+    step = step > jl_wasm_engine_step ? step : jl_wasm_engine_step;
+    step_out = step_out > jl_wasm_engine_step_out ? step_out : jl_wasm_engine_step_out;
+    return budget >= JL_WASM_ENGINE_RESERVE && step <= budget - JL_WASM_ENGINE_RESERVE &&
+           step_out <= budget - JL_WASM_ENGINE_RESERVE - step;
+}
+#endif
+
 // `step`: the most engine stack the frames an object's functions enter
 // between two checks take; `step_out`: the most its functions without a check
 // take before the runtime's dispatch leaves the object (wasm-frames.cpp).
