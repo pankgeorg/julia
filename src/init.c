@@ -752,7 +752,7 @@ void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT
         return;
     entered = 1;
     const char *pwd = getenv("PWD");
-    if (pwd != NULL && (pwd[0] != '/' || chdir(pwd) != 0))
+    if (pwd != NULL && (pwd[0] != '/' || uv_chdir(pwd) != 0))
         unsetenv("PWD");
 }
 #endif

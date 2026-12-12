@@ -82,6 +82,35 @@ static void setup(void) {
   CHECK_EQ(FS(uv_fs_symlink(NULL, &req_, "loop1", "loop2", 0, NULL)), 0);
 }
 
+static void test_removed_cwd(void) {
+  const char cwd_path[] = "/box/removed-cwd";
+  char cwd[256];
+  size_t len = sizeof(cwd);
+  int fd;
+
+  FS(uv_fs_mkdir(NULL, &req_, cwd_path, 0755, NULL));
+  CHECK_EQ(uv_chdir(cwd_path), 0);
+  CHECK_EQ(uv_chdir("/box/missing"), UV_ENOENT);
+  FS(uv_fs_rmdir(NULL, &req_, cwd_path, NULL));
+  CHECK_EQ(uv_cwd(cwd, &len), UV_ENOENT);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, ".", 0, NULL)), 0);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, cwd_path, 0, NULL)), UV_ENOENT);
+
+  FS(uv_fs_mkdir(NULL, &req_, cwd_path, 0755, NULL));
+  fd = FS(uv_fs_open(NULL, &req_, "/box/removed-cwd/file", O_CREAT | O_WRONLY, 0644, NULL));
+  CHECK(fd >= 0);
+  FS(uv_fs_close(NULL, &req_, fd, NULL));
+  CHECK_EQ(uv_cwd(cwd, &len), UV_ENOENT);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, ".", 0, NULL)), 0);
+  CHECK_EQ(FS(uv_fs_scandir(NULL, &req_, cwd_path, 0, NULL)), 1);
+  CHECK_EQ(uv_chdir("/box"), 0);
+  CHECK_EQ(uv_cwd(cwd, &len), 0);
+  CHECK(strcmp(cwd, "/box") == 0);
+  FS(uv_fs_unlink(NULL, &req_, "/box/removed-cwd/file", NULL));
+  FS(uv_fs_rmdir(NULL, &req_, cwd_path, NULL));
+  OK("an unlinked cwd stays empty even if its pathname is reused");
+}
+
 static void test_escapes(void) {
   unsigned mode;
 
@@ -439,6 +468,7 @@ int main(void) {
     return 0;
   }
   setup();
+  test_removed_cwd();
   test_escapes();
   test_rename_link_targets();
   test_inside();

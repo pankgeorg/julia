@@ -441,7 +441,6 @@ index 489b6aa1..a293ca15 100644
 
  static void uv__cpu_relax(void) {
 diff --git a/src/unix/core.c b/src/unix/core.c
-index cfd4c7a2..655dfb4d 100644
 --- a/src/unix/core.c
 +++ b/src/unix/core.c
 @@ -40,8 +40,12 @@
@@ -468,7 +467,64 @@ index cfd4c7a2..655dfb4d 100644
      uv__io_poll(loop, timeout);
 
      /* Process immediate callbacks (e.g. write_cb) a small fixed number of
-@@ -983,7 +991,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
+@@ -720,11 +728,30 @@
+ }
+
+
++#if defined(__wasi__)
++/* The libc cwd is a pathname. Keep the directory's identity across unlink. */
++static int uv__wasi_cwd_fd = -1;
++
++int uv__wasi_cwd_is_removed(void) {
++  struct stat st;
++
++  return uv__wasi_cwd_fd >= 0 &&
++         fstat(uv__wasi_cwd_fd, &st) == 0 &&
++         st.st_nlink == 0;
++}
++#endif
++
++
+ int uv_cwd(char* buffer, size_t* size) {
+   char scratch[1 + UV__PATH_MAX];
+
+   if (buffer == NULL || size == NULL)
+     return UV_EINVAL;
++
++#if defined(__wasi__)
++  if (uv__wasi_cwd_is_removed())
++    return UV_ENOENT;
++#endif
+
+   /* Try to read directly into the user's buffer first... */
+   if (getcwd(buffer, *size) != NULL)
+@@ -760,8 +787,25 @@
+
+
+ int uv_chdir(const char* dir) {
++#if defined(__wasi__)
++  int fd;
++  int err;
++
++  fd = open(dir, O_SEARCH | O_DIRECTORY);
++  if (chdir(dir)) {
++    err = UV__ERR(errno);
++    if (fd >= 0)
++      uv__close_nocheckstdio(fd);
++    return err;
++  }
++
++  if (uv__wasi_cwd_fd >= 0)
++    uv__close_nocheckstdio(uv__wasi_cwd_fd);
++  uv__wasi_cwd_fd = fd;
++#else
+   if (chdir(dir))
+     return UV__ERR(errno);
++#endif
+
+   return 0;
+ }
+@@ -983,7 +1027,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
    rusage->ru_stime.tv_sec = usage.ru_stime.tv_sec;
    rusage->ru_stime.tv_usec = usage.ru_stime.tv_usec;
 
@@ -477,7 +533,7 @@ index cfd4c7a2..655dfb4d 100644
    rusage->ru_maxrss = usage.ru_maxrss;
    rusage->ru_ixrss = usage.ru_ixrss;
    rusage->ru_idrss = usage.ru_idrss;
-@@ -1157,6 +1165,18 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
+@@ -1157,6 +1201,18 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
    /* No temp environment variables defined */
    #if defined(__ANDROID__)
      buf = "/data/local/tmp";
@@ -496,7 +552,7 @@ index cfd4c7a2..655dfb4d 100644
    #else
      buf = "/tmp";
    #endif
-@@ -1182,6 +1202,40 @@ return_buffer:
+@@ -1182,6 +1238,40 @@ return_buffer:
  }
 
 
@@ -537,7 +593,7 @@ index cfd4c7a2..655dfb4d 100644
  static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
    struct passwd pw;
    struct passwd* result;
-@@ -1277,10 +1331,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
+@@ -1277,10 +1367,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
 
    return 0;
  }
@@ -568,7 +624,7 @@ index cfd4c7a2..655dfb4d 100644
    /* This function getgrgid_r() was added in Android N (level 24) */
    return UV_ENOSYS;
  #else
-@@ -1531,6 +1604,36 @@ int uv_cpumask_size(void) {
+@@ -1531,6 +1640,36 @@ int uv_cpumask_size(void) {
  #endif
  }
 
@@ -605,7 +661,7 @@ index cfd4c7a2..655dfb4d 100644
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
 
-@@ -1682,6 +1785,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
+@@ -1682,6 +1821,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
 
    return 0;
  }
@@ -640,7 +696,6 @@ index 80b3333a..d83b2d01 100644
  int uv_dlopen(const char* filename, uv_lib_t* lib) {
    dlerror(); /* Reset error status. */
 diff --git a/src/unix/fs.c b/src/unix/fs.c
-index 60a7f0b0..a05490b7 100644
 --- a/src/unix/fs.c
 +++ b/src/unix/fs.c
 @@ -140,7 +140,8 @@ static void uv__prepare_setattrlist_args(uv_fs_t* req,
@@ -672,7 +727,21 @@ index 60a7f0b0..a05490b7 100644
    uv__mkostemp = (int (*)(char*, int)) dlsym(RTLD_DEFAULT, "mkostemp");
 
    /* We don't care about errors, but we do want to clean them up.
-@@ -642,7 +644,8 @@ static int uv__fs_statfs(uv_fs_t* req) {
+@@ -535,7 +537,12 @@
+   int n;
+
+   dents = NULL;
+-  n = scandir(req->path, &dents, uv__fs_scandir_filter, uv__fs_scandir_sort);
++#if defined(__wasi__)
++  if (strcmp(req->path, ".") == 0 && uv__wasi_cwd_is_removed())
++    n = 0;
++  else
++#endif
++    n = scandir(req->path, &dents, uv__fs_scandir_filter, uv__fs_scandir_sort);
+
+   /* NOTE: We will use nbufs as an index field */
+   req->nbufs = 0;
+@@ -642,7 +649,8 @@ static int uv__fs_statfs(uv_fs_t* req) {
      defined(__MVS__)    || \
      defined(__NetBSD__) || \
      defined(__HAIKU__)  || \
@@ -682,7 +751,7 @@ index 60a7f0b0..a05490b7 100644
    struct statvfs buf;
 
    if (0 != statvfs(req->path, &buf))
-@@ -1089,7 +1092,8 @@ static ssize_t uv__fs_utime(uv_fs_t* req) {
+@@ -1089,7 +1097,8 @@ static ssize_t uv__fs_utime(uv_fs_t* req) {
  #if defined(__linux__)                                                         \
      || defined(_AIX71)                                                         \
      || defined(__sun)                                                          \
@@ -692,7 +761,7 @@ index 60a7f0b0..a05490b7 100644
    struct timespec ts[2];
    ts[0] = uv__fs_to_timespec(req->atime);
    ts[1] = uv__fs_to_timespec(req->mtime);
-@@ -1137,7 +1141,8 @@ static ssize_t uv__fs_lutime(uv_fs_t* req) {
+@@ -1137,7 +1146,8 @@ static ssize_t uv__fs_lutime(uv_fs_t* req) {
      defined(__sun)                ||                                           \
      defined(__HAIKU__)            ||                                           \
      defined(__GNU__)              ||                                           \
@@ -702,7 +771,7 @@ index 60a7f0b0..a05490b7 100644
    struct timespec ts[2];
    ts[0] = uv__fs_to_timespec(req->atime);
    ts[1] = uv__fs_to_timespec(req->mtime);
-@@ -1657,7 +1662,12 @@ static void uv__fs_work(struct uv__work* w) {
+@@ -1657,7 +1667,12 @@ static void uv__fs_work(struct uv__work* w) {
      X(CLOSEDIR, uv__fs_closedir(req));
      X(READLINK, uv__fs_readlink(req));
      X(REALPATH, uv__fs_realpath(req));
@@ -716,7 +785,6 @@ index 60a7f0b0..a05490b7 100644
      X(SENDFILE, uv__fs_sendfile(req));
      X(STAT, uv__fs_stat(req->path, &req->statbuf));
 diff --git a/src/unix/internal.h b/src/unix/internal.h
-index 7768c2d0..aec1be39 100644
 --- a/src/unix/internal.h
 +++ b/src/unix/internal.h
 @@ -54,6 +54,10 @@
@@ -730,7 +798,7 @@ index 7768c2d0..aec1be39 100644
  #if defined(__sun)
  # include <sys/port.h>
  # include <port.h>
-@@ -226,10 +230,12 @@ struct uv__statx {
+@@ -226,12 +230,17 @@ struct uv__statx {
   * Libuv uses uv__nonblock_fcntl() directly sometimes so ensure that it
   * commutes with uv__nonblock().
   */
@@ -743,7 +811,12 @@ index 7768c2d0..aec1be39 100644
 +#endif
 
  /* core */
++#if defined(__wasi__)
++int uv__wasi_cwd_is_removed(void);
++#endif
  int uv__cloexec(int fd, int set);
+ int uv__nonblock_ioctl(int fd, int set);
+ int uv__nonblock_fcntl(int fd, int set);
 diff --git a/src/unix/random-getentropy.c b/src/unix/random-getentropy.c
 index c45d9fd4..1d3882c5 100644
 --- a/src/unix/random-getentropy.c
