@@ -105,7 +105,7 @@ function abort(rb::GitRebase)
 end
 
 """
-    finish(rb::GitRebase, sig::GitSignature)::Csize_t
+    finish(rb::GitRebase, sig::GitSignature)::Cint
 
 Complete the rebase described by `rb`. `sig` is a [`GitSignature`](@ref)
 to specify the identity of the user finishing the rebase. Return `0` if the
@@ -113,7 +113,7 @@ rebase finishes successfully, `-1` if there is an error.
 """
 function finish(rb::GitRebase, sig::GitSignature)
     ensure_initialized()
-    return ccall((:git_rebase_finish, libgit2), Csize_t,
+    return ccall((:git_rebase_finish, libgit2), Cint,
                   (Ptr{Cvoid}, Ptr{SignatureStruct}),
                    rb, sig)
 end
