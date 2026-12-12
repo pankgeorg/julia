@@ -4,7 +4,8 @@
  * stat/fstat/lstat, chmod/fchmod, the chown family, access, statfs, the
  * modes mkdir, open, mkdtemp, mkstemp and copyfile give, utime precision,
  * and the status of a pipe. The host's uid and umask come from the
- * environment: TEST_UID, TEST_UMASK (octal). */
+ * environment: TEST_UID, TEST_UMASK (octal). TEST_ROOT_CHOWN_ERROR is
+ * EINVAL when either target ID is unmapped, and defaults to EPERM. */
 
 #include "check.h"
 #include <fcntl.h>
@@ -138,8 +139,12 @@ static void test_chown(void) {
   CHECK(fd >= 0);
   CHECK_EQ(FS(uv_fs_fchown(NULL, &req_, fd, -1, UV_WASI_SYNTHETIC_ID, NULL), NOST), 0);
   CHECK_EQ(FS(uv_fs_close(NULL, &req_, fd, NULL), NOST), 0);
-  if (host_uid != 0)
-    CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("f"), 0, 0, NULL), NOST), UV_EPERM);
+  if (host_uid != 0) {
+    const char* error = getenv("TEST_ROOT_CHOWN_ERROR");
+    CHECK(error == NULL || strcmp(error, "EPERM") == 0 || strcmp(error, "EINVAL") == 0);
+    int expected = error != NULL && strcmp(error, "EINVAL") == 0 ? UV_EINVAL : UV_EPERM;
+    CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("f"), 0, 0, NULL), NOST), expected);
+  }
   CHECK_EQ(FS(uv_fs_chown(NULL, &req_, in_dir("missing"), UV_WASI_SYNTHETIC_ID, UV_WASI_SYNTHETIC_ID, NULL), NOST), UV_ENOENT);
   CHECK_EQ(stat_of(in_dir("f")).st_uid, UV_WASI_SYNTHETIC_ID);
   OK("chown, lchown and fchown");
