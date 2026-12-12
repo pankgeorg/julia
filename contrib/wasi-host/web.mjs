@@ -199,8 +199,11 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
         const { protocol, origin, href } = globalThis.location;
         const base = protocol === 'blob:' && origin !== 'null' && String(prefix).startsWith('/') ? origin : href;
         const proxy = new URL(prefix, base);
-        if (proxy.origin !== origin) throw new TypeError('download proxy must be same-origin');
-        if (/%(?:0[0-9a-f]|1[0-9a-f]|20|23|25|2e|2f|3b|3f|5c|7f)|[;]|\/\//i.test(url.pathname))
+        if (origin === 'null' || proxy.origin !== origin || (proxy.protocol !== 'http:' && proxy.protocol !== 'https:'))
+          throw new TypeError('download proxy must be same-origin and use HTTP(S)');
+        const ambiguousPath = /%(?:0[0-9a-f]|1[0-9a-f]|20|23|25|2e|2f|3b|3f|5c|7f)|[;]|\/\//i;
+        if (ambiguousPath.test(proxy.pathname)) throw new TypeError('ambiguous download proxy prefix');
+        if (ambiguousPath.test(url.pathname))
           throw new TypeError('ambiguous download proxy path');
         proxy.pathname = proxy.pathname.replace(/\/$/, '') + url.pathname;
         proxy.search = url.search;

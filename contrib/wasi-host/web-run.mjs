@@ -195,7 +195,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // must have no symbolic links in any component. Links within the subtree
 // are protected, and their targets keep their own protections), terminal
 // ({cols, rows} or null), pid, engineStack (bytes; measured if absent), installCode (default true),
-// downloadProxy (optional map of upstream origins to same-origin prefixes),
+// downloadProxy (optional map of upstream origins to same-origin HTTP(S) prefixes),
 // downloadOrigin (optional HTTP(S) origin for guest downloads, without redirects),
 // verifyImage (default true), persist: [{path, name, ...}] (directories kept
 // in IndexedDB stores: idbfs.mjs mountPersistent's options, mounted before
