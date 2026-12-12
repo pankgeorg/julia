@@ -1430,7 +1430,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
             push_frame(user, offset);
         }
         else if (auto gep = dyn_cast<GetElementPtrInst>(user)) {
-            APInt apoffset(sizeof(void*) * 8, offset, true);
+            APInt apoffset(pass.DL->getIndexTypeSizeInBits(gep->getType()), offset, true);
             gep->accumulateConstantOffset(*pass.DL, apoffset);
             push_frame(gep, apoffset.getLimitedValue());
         }
