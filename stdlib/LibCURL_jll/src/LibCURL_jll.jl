@@ -59,7 +59,12 @@ function eager_mode()
     end
     dlopen(libcurl)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libcurl"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libcurl is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libcurl_path() = libcurl_path

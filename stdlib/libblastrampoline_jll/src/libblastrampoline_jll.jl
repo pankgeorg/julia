@@ -55,7 +55,12 @@ function eager_mode()
     end
     dlopen(libblastrampoline)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libblastrampoline"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libblastrampoline is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libblastrampoline_path() = libblastrampoline_path

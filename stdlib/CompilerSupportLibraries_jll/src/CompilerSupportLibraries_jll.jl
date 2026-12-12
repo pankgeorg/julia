@@ -133,7 +133,14 @@ let
 end
 
 # Conform to LazyJLLWrappers API
+@static if Sys.KERNEL === :WASI
+    const libwasi_fp_mode = LazyLibrary("libwasi-fp-mode")
+end
+
 function eager_mode()
+    @static if Sys.KERNEL === :WASI
+        return is_available() ? dlopen(libwasi_fp_mode) : nothing
+    end
     dlopen(libatomic)
     dlopen(libgcc_s)
     dlopen(libgomp)
@@ -146,7 +153,18 @@ function eager_mode()
     dlopen(libgfortran)
     dlopen(libstdcxx)
 end
-is_available() = Sys.KERNEL !== :WASI
+@static if Sys.KERNEL === :WASI
+    const wasi_libraries = ("libwasi-fp-mode", "libatomic", "libgcc_s", "libgfortran",
+                            "libstdc++", "libgomp", "libquadmath", "libssp")
+    is_available() = is_available("libwasi-fp-mode")
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason(product::AbstractString="libwasi-fp-mode")
+        product in wasi_libraries || throw(ArgumentError("Unknown compiler support product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessors
 get_libgfortran_path() = libgfortran_path

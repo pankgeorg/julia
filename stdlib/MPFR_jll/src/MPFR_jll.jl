@@ -29,7 +29,9 @@ const libmpfr = LazyLibrary(
     else
         error("MPFR_jll: Library 'libmpfr' is not available for $(Sys.KERNEL)")
     end,
-    dependencies = if Sys.iswindows()
+    dependencies = @static if Sys.KERNEL === :WASI
+        LazyLibrary[]
+    elseif Sys.iswindows()
         LazyLibrary[libgmp, libgcc_s]
     else
         LazyLibrary[libgmp]
@@ -43,7 +45,12 @@ function eager_mode()
     end
     dlopen(libmpfr)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libmpfr"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libmpfr is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libmpfr_path() = libmpfr_path
