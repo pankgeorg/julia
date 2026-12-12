@@ -7,6 +7,7 @@
 #include "llvm-runtime-layout.h"
 #include "passes.h"
 #include "wasm-jit.h"
+#include "wasm-pkgimage-emit.h"
 #include "wasm-jit-tier.h"
 #include "wasm-limits.h"
 #include "llvm/IR/InstIterator.h"
@@ -112,6 +113,7 @@ struct Job {
     // entry is published: a direct call has no world check when it is made.
     SmallVector<jl_code_instance_t *, 4> bound;
     bool invoke = false;
+    Capture *capture = nullptr;
 };
 
 Installed *installed;
@@ -343,6 +345,41 @@ void collect_cells(Job &job)
     }
 }
 
+// Reject absolute pointers before optimization can fold them into integers.
+// The package source subset cannot synthesize pointer literals or inline IR.
+bool relocatable(Module &module)
+{
+    if (!module.getModuleInlineAsm().empty() || !module.alias_empty() || !module.ifunc_empty())
+        return false;
+    auto allowed = [](Constant *value, auto &self) -> bool {
+        if (isa<GlobalValue>(value))
+            return true;
+        if (isa<BlockAddress>(value) || isa<ConstantExpr>(value))
+            return false;
+        for (auto &operand : value->operands())
+            if (!self(cast<Constant>(operand.get()), self))
+                return false;
+        return true;
+    };
+    for (GlobalVariable &g : module.globals())
+        if (g.isThreadLocal() || (g.hasInitializer() && !allowed(g.getInitializer(), allowed)))
+            return false;
+    for (Function &f : module) {
+        for (Instruction &inst : instructions(f)) {
+            if (isa<IntToPtrInst>(inst) || isa<PtrToIntInst>(inst))
+                return false;
+            for (auto &operand : inst.operands()) {
+                if (isa<InlineAsm>(operand))
+                    return false;
+                if (auto *c = dyn_cast<Constant>(operand))
+                    if (!allowed(c, allowed))
+                        return false;
+            }
+        }
+    }
+    return true;
+}
+
 Status generate_ir(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t world, CompileStats &stats)
 {
     auto &out = *job.output;
@@ -354,11 +391,30 @@ Status generate_ir(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t
     auto funcs = jl_emit_codeinst(out, ci, src);
     if (!funcs || !funcs->specptr || !out.external_fns.empty() || !out.coverage_counters.empty())
         return Status::Unsupported;
-    emit_always_inline(out, jl_get_method_ir);
-    emit_llvmcall_modules(out);
-    out.llvmcall_modules.clear();
-    bind_cfunctions(out);
-    bind_builtins(job);
+    if (job.capture) {
+        if (!out.call_targets.empty()) {
+            job.capture->reason = "EDGE";
+            return Status::Unsupported;
+        }
+        if (!out.cfuncs.empty() || !out.llvmcall_modules.empty() || !out.libMapGV.empty() ||
+            !out.symMapDefault.empty() || !out.allPltMap.empty() || !out.image_coverage_counters.empty())
+            return Status::Unsupported;
+        if (!funcs->invoke || funcs->invoke_api != JL_INVOKE_SPECSIG)
+            return Status::Signature;
+        if (out.global_targets.size() != 1 || out.global_targets.begin()->first != ci ||
+            !relocatable(*job.module)) {
+            job.capture->reason = "ROOT";
+            return Status::Unsupported;
+        }
+        job.capture->recipe.frame = out.global_targets.begin()->second->getName().str();
+    }
+    else {
+        emit_always_inline(out, jl_get_method_ir);
+        emit_llvmcall_modules(out);
+        out.llvmcall_modules.clear();
+        bind_cfunctions(out);
+        bind_builtins(job);
+    }
 
     funcs->specptr->setName(SpecName);
     if (funcs->invoke) {
@@ -367,8 +423,10 @@ Status generate_ir(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t
     }
     job.installed.entry.api = funcs->invoke_api;
     jl_array_ptr_1d_push(out.temporary_roots, reinterpret_cast<jl_value_t *>(ci));
-    link_call_targets(job, world, stats);
-    collect_cells(job);
+    if (!job.capture) {
+        link_call_targets(job, world, stats);
+        collect_cells(job);
+    }
     out.params = &jl_default_cgparams;
     return Status::Ok;
 }
@@ -465,6 +523,10 @@ Status emit(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t world,
     applyJuliaWasmTargetProfile(module, profile); // and on the functions the pipeline added
     if (verifyModule(module, &errs()))
         return Status::BadObject;
+    if (job.capture && !relocatable(module)) {
+        job.capture->reason = "ROOT";
+        return Status::Unsupported;
+    }
     const uint64_t passes_done = jl_hrtime();
     stats.passes_ns = passes_done - ir_done;
 
@@ -649,6 +711,62 @@ void generate(void *arg)
                         return valid_world(ci, world) && jl_atomic_load_acquire(&ci->specptr.fptr) == nullptr;
                     });
 }
+
+void generate_template(void *arg)
+{
+    auto &g = *static_cast<Generation *>(arg);
+    auto &job = g.job;
+    FatalAllocation fatal("WASI package code generation");
+    g.status = emit(job, job.installed.entry.ci, g.src, g.world, g.stats);
+    if (g.status != Status::Ok)
+        return;
+    const StringRef names[] = {SpecName, InvokeName};
+    auto &capture = *job.capture;
+    capture.step = job.steps.step;
+    capture.step_out = job.steps.step_out;
+    g.status = make_template(job.object, names, capture.recipe);
+}
+
+}
+
+Status emit_package(Capture &capture, jl_code_instance_t *ci, size_t world)
+{
+    if (compiling)
+        return Status::Busy;
+    if (!compiler_stack_contained() || !memory_available())
+        return Status::Stack;
+    auto job = std::make_unique<Job>();
+    job->capture = &capture;
+    job->installed.entry.ci = ci;
+    CompileStats stats;
+    Generation g{*job, nullptr, world, stats, Status::Unsupported};
+    auto *ct = jl_current_task;
+    JL_GC_PUSH2(&job->installed.roots, &g.src);
+    JL_TRY {
+        Active active;
+        g.src = compile_source(ci);
+        if (!g.src)
+            g.status = Status::NoIR;
+        else if (auto reason = check_source(g.src, world))
+            capture.reason = reason;
+        else
+            jl_wasm_on_compiler_stack(generate_template, &g);
+    }
+    JL_CATCH {
+        compiling = false;
+        jl_wasm_allocation_failure_fatal = nullptr;
+        jl_set_stack_limit(ct->ptls, ct);
+        (void)job->context.release();
+        (void)job->module.release();
+        (void)job->output.release();
+        (void)job->target.release();
+        jl_rethrow();
+    }
+    JL_GC_POP();
+    return g.status;
+}
+
+namespace {
 
 // Compiles and publishes. An error raised after publication is returned in `error`, to be
 // raised once the compiler and this request's state are released.
