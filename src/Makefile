@@ -74,7 +74,7 @@ SRCS := \
 	$(GC_SRCS)
 
 ifeq ($(OS),WASI)
-SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode wasm-pkgimage
+SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode wasm-pkgimage wasm-code-install wasm-code-publish
 endif
 
 RT_LLVMLINK :=
@@ -665,10 +665,10 @@ $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BU
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
 ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
 $(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-loop-poll.h $(SRCDIR)/wasm-setjmp.h
-$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h jitlayers.h aotcompile.h wasm-limits.h)
+$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h wasm-code-install.h wasm-code-publish.h jitlayers.h aotcompile.h wasm-limits.h)
 $(BUILDDIR)/wasm-jit-tier.static.o $(BUILDDIR)/wasm-jit-tier.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h)
 $(BUILDDIR)/wasm-frames.static.o $(BUILDDIR)/wasm-frames.static.dbg.obj: $(SRCDIR)/aotcompile.h
-$(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-host.h)
+$(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-code-install.h)
 endif
 $(BUILDDIR)/llvm_api.o $(BUILDDIR)/llvm_api.dbg.obj: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc jitlayers.h llvm-codegen-shared.h objcache.h)
 $(BUILDDIR)/objcache.o $(BUILDDIR)/objcache.dbg.obj: $(SRCDIR)/objcache.h $(SRCDIR)/jitlayers.h $(BUILDDIR)/jl_codegen_hash.inc
