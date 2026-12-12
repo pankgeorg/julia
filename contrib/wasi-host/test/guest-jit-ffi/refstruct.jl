@@ -99,6 +99,37 @@ if wasm
     @assert invoke_ptr(Interpreted.make(), value) === value
     @assert Interpreted.invoke_ptr(make(), value) === value
 
+    shift(k) = x -> Mixed(x.offset + k, x.cell)
+    function live_callbacks(x)
+        callbacks = Base.CFunction[]
+        for k in 1:17
+            f = shift(k)
+            push!(callbacks, @cfunction($f, Mixed, (Mixed,)))
+        end
+        GC.gc()
+        GC.@preserve callbacks begin
+            for k in eachindex(callbacks)
+                p = Base.unsafe_convert(Ptr{Cvoid}, callbacks[k])
+                @assert invoke_ptr(p, x) === Mixed(x.offset + k, x.cell)
+            end
+            @cfunction(identity, Mixed, (Mixed,))
+        end
+    end
+    saved = live_callbacks(value)
+    GC.gc()
+    @assert saved == @cfunction(identity, Mixed, (Mixed,))
+    @assert invoke_ptr(saved, value) === value
+
+    permanent = Ptr{Cvoid}[]
+    for k in 1:17
+        f = shift(k)
+        push!(permanent, @eval @cfunction($f, Mixed, (Mixed,)))
+    end
+    GC.gc()
+    for k in eachindex(permanent)
+        @assert invoke_ptr(permanent[k], value) === Mixed(value.offset + k, value.cell)
+    end
+
     compare(x, y) = Cint(0)
     function from_c()
         p = @cfunction(compare, Cint, (Mixed, Mixed))
