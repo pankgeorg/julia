@@ -5,7 +5,7 @@ import { IMAGE_MANIFEST_SUFFIX, IMAGE_PREFIX_SIZE, SplitImageSections, hasImageP
   hex } from './image-data.mjs';
 
 const PREFETCH = 4;
-const sha256 = async (bytes) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+const browserDigest = (bytes) => crypto.subtle.digest('SHA-256', bytes);
 
 async function checkedResponse(response, url) {
   const result = await response;
@@ -13,10 +13,10 @@ async function checkedResponse(response, url) {
   return result;
 }
 
-export async function fetchImageManifest(url, signal) {
+export async function fetchImageManifest(url, signal, fetchAsset = globalThis.fetch) {
   const path = new URL(url);
   path.pathname += IMAGE_MANIFEST_SUFFIX;
-  const response = await fetch(path, { signal });
+  const response = await fetchAsset(path, { signal });
   if (response.status === 404) return null;
   await checkedResponse(response, path);
   return imageManifest(await response.text(), path);
@@ -40,7 +40,9 @@ async function readMarker(response) {
   return at === prefix.length && hasImagePrefix(prefix) ? hex(prefix.subarray(IMAGE_PREFIX_SIZE)) : null;
 }
 
-export async function compileImage(request, url, manifestRequest, verify, signal) {
+export async function compileImage(request, url, manifestRequest, verify, signal,
+  fetchAsset = globalThis.fetch, digest = browserDigest) {
+  const sha256 = async (bytes) => hex(new Uint8Array(await digest(bytes)));
   const response = await checkedResponse(request, url);
   const marker = await readMarker(response);
   if (marker === null) {
@@ -52,7 +54,7 @@ export async function compileImage(request, url, manifestRequest, verify, signal
   const manifestReady = manifestRequest.then(async (manifest) => {
     if (!manifest) throw new Error(`split image requires its ${IMAGE_MANIFEST_SUFFIX} manifest`);
     checkImageIdentity(marker, await sha256(manifestIdentityBytes(manifest)));
-    if (!signal.aborted) preloaded = webImageData(manifest, url, verify, signal);
+    if (!signal.aborted) preloaded = webImageData(manifest, url, verify, fetchAsset, sha256, signal);
     return manifest;
   });
   const sections = new SplitImageSections();
@@ -65,21 +67,21 @@ export async function compileImage(request, url, manifestRequest, verify, signal
     },
   })), { headers: response.headers });
   const hash = verify ? code.clone().arrayBuffer().then(sha256) : null;
-  const [module, manifest, digest] = await Promise.all([WebAssembly.compileStreaming(code), manifestReady, hash]);
+  const [module, manifest, codeDigest] = await Promise.all([WebAssembly.compileStreaming(code), manifestReady, hash]);
   checkImageIdentity(imageMarker(module), marker);
   checkImageSize(url, received, manifest.code.size);
-  if (verify) checkImageHash(url, digest, manifest.code.sha256);
+  if (verify) checkImageHash(url, codeDigest, manifest.code.sha256);
   return { module, imageData: {
     count: manifest.chunks.length,
     forInstance() {
-      const data = preloaded ?? webImageData(manifest, url, verify);
+      const data = preloaded ?? webImageData(manifest, url, verify, fetchAsset, sha256);
       preloaded = null;
       return data;
     },
   } };
 }
 
-function webImageData(manifest, moduleURL, verify, signal) {
+function webImageData(manifest, moduleURL, verify, fetchAsset, sha256, signal) {
   const abort = new AbortController();
   signal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
   const pending = [];
@@ -88,7 +90,7 @@ function webImageData(manifest, moduleURL, verify, signal) {
     while (pending.length < PREFETCH && next < manifest.chunks.length) {
       const { name } = manifest.chunks[next++];
       const url = new URL(encodeURIComponent(name), moduleURL);
-      const request = fetch(url, { signal }).catch((error) => {
+      const request = fetchAsset(url, { signal }).catch((error) => {
         throw new Error(`${name}: could not fetch image data (${error.message})`, { cause: error });
       });
       const response = checkedResponse(request, url);
