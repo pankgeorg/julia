@@ -11,9 +11,5 @@ let project = "/depot/environments/image"
             error("failed to load ", id)
         Core.println("image: loaded ", name)
     end
-    for (mod, path, size, _, mtime) in Base._require_dependencies
-        (size == 0 || mtime == 0.0) || push!(Base._included_files, (mod, path))
-    end
-    empty!(Base._require_dependencies)
-    Base._track_dependencies[] = false
+    WasmImageCollect.record_image_dependencies!()
 end

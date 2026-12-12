@@ -297,22 +297,33 @@ diff --git a/src/Pkg.jl b/src/Pkg.jl
 diff --git a/src/API.jl b/src/API.jl
 --- a/src/API.jl
 +++ b/src/API.jl
-@@ -1459,6 +1459,18 @@
+@@ -1459,6 +1459,20 @@
      end
      pkgids = Base.PkgId[Base.PkgId(pkg.uuid, pkg.name) for pkg in pkgs]
 
 +    # A WASI command without a code generator cannot write package images, which hold
 +    # native code; the child process for each package would fail. Configurations that
 +    # ask for `.ji` caches only are still written.
-+    if Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
++    precompile_configs = if Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
 +        writable = filter(config -> !last(config).use_pkgimages, configs isa Vector ? configs : [configs])
 +        if isempty(writable)
 +            printpkgstyle(ctx.io, :Precompiling, "skipped: this Julia has no code generator to write package images (`--pkgimages=no` writes `.ji` caches)", color = Base.info_color())
 +            return
 +        end
-+        configs = writable
++        writable
++    else
++        configs
 +    end
 +
      return activate(dirname(ctx.env.project_file)) do
          # Since JuliaLang/julia#62970 the driver in Base is compiled for a single
          # `IOContext{IO}` and takes `ctx.io` as is. Before that it specialized on the
+@@ -1475,7 +1489,7 @@
+         # since JuliaLang/julia#59765 the driver returns the cache files it found or
+         # made, for code loading; that is not part of `Pkg.precompile`'s API
+         Base.Precompilation.precompilepkgs(
+-            pkgids; internal_call, strict, warn_loaded, timing, _from_loading, configs, manifest = workspace, io, detachable,
++            pkgids; internal_call, strict, warn_loaded, timing, _from_loading, configs = precompile_configs, manifest = workspace, io, detachable,
+             skip_dependents, force
+         )
+         return nothing

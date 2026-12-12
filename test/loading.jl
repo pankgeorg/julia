@@ -3004,45 +3004,86 @@ end
 @testset "dependency loaded with require_stdlib is checked against the environment" begin
     # A manifest from before JuliaSyntaxHighlighting changed its UUID (#59365).
     depot_path = mkdepottempdir()
-    dir = mktempdir()
-    write(joinpath(dir, "Project.toml"), """
-        [deps]
-        InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
-        """)
-    write(joinpath(dir, "Manifest.toml"), """
-        manifest_format = "2.0"
-
-        [[deps.InteractiveUtils]]
-        deps = ["Markdown"]
-        uuid = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
-
-        [[deps.Markdown]]
-        deps = ["JuliaSyntaxHighlighting", "StyledStrings"]
-        uuid = "d6f4376e-aef5-505a-96c1-9c027394607a"
-
-        [[deps.JuliaSyntaxHighlighting]]
-        deps = ["StyledStrings"]
-        uuid = "dc6e5ff7-fb65-4e79-a425-ec3bc9c03011"
-
-        [[deps.StyledStrings]]
-        uuid = "f489334b-da3d-4c2e-b8f0-e476e12c162b"
-        """)
-    # Test itself depends on Markdown, so it cannot be loaded in this environment.
-    script = """
-    Markdown_key = Base.PkgId(Base.UUID("d6f4376e-aef5-505a-96c1-9c027394607a"), "Markdown")
-    Base.require_stdlib(Markdown_key)
-    loaded = try
-        @eval using InteractiveUtils
-        true
-    catch
-        false
-    end
-    exit(loaded || haskey(Base.loaded_modules, Markdown_key))
-    """
+    interactive_uuid = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+    markdown_uuid = "d6f4376e-aef5-505a-96c1-9c027394607a"
+    highlighting_uuid = "ac6e5ff7-fb65-4e79-a425-ec3bc9c03011"
+    old_uuid = "dc6e5ff7-fb65-4e79-a425-ec3bc9c03011"
     sep = Sys.iswindows() ? ';' : ':'
-    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no --project=$dir -e $script`,
-                 "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => "@$(sep)@stdlib")
-    @test success(pipeline(cmd; stdout, stderr=devnull))
+    for (scenario, uuid) in (("matching", highlighting_uuid), ("missing", old_uuid), ("installed", old_uuid))
+        dir = mktempdir()
+        write(joinpath(dir, "Project.toml"), "[deps]\nInteractiveUtils = \"$interactive_uuid\"\n")
+        path_entry = ""
+        if scenario == "installed"
+            source = joinpath(Sys.STDLIB, "JuliaSyntaxHighlighting")
+            target = joinpath(dir, "JuliaSyntaxHighlighting")
+            mkpath(target)
+            cp(joinpath(source, "src"), joinpath(target, "src"); follow_symlinks=true)
+            project = read(joinpath(source, "Project.toml"), String)
+            write(joinpath(target, "Project.toml"), replace(project, highlighting_uuid => uuid))
+            path_entry = "path = \"JuliaSyntaxHighlighting\""
+        end
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.InteractiveUtils]]
+            deps = ["Markdown"]
+            uuid = "$interactive_uuid"
+
+            [[deps.Markdown]]
+            deps = ["JuliaSyntaxHighlighting", "StyledStrings"]
+            uuid = "$markdown_uuid"
+
+            [[deps.JuliaSyntaxHighlighting]]
+            deps = ["StyledStrings"]
+            uuid = "$uuid"
+            $path_entry
+
+            [[deps.StyledStrings]]
+            uuid = "f489334b-da3d-4c2e-b8f0-e476e12c162b"
+            """)
+        script = """
+        let
+            interactive_key = Base.PkgId(Base.UUID("$interactive_uuid"), "InteractiveUtils")
+            markdown_key = Base.PkgId(Base.UUID("$markdown_uuid"), "Markdown")
+            highlighting_key = Base.PkgId(Base.UUID("$uuid"), "JuliaSyntaxHighlighting")
+            original_interactive = Base.maybe_root_module(interactive_key)
+            original_markdown = Base.maybe_root_module(markdown_key)
+            Base.require_stdlib(markdown_key)
+            if "$scenario" == "missing"
+                failure = try
+                    @eval using InteractiveUtils
+                    nothing
+                catch err
+                    err
+                end
+                while failure isa LoadError
+                    failure = failure.error
+                end
+                @assert failure isa ArgumentError
+                message = sprint(showerror, failure)
+                @assert occursin("JuliaSyntaxHighlighting", message) && occursin("$uuid", message)
+                @assert occursin("does not seem to be installed", message)
+                @assert Base.maybe_root_module(interactive_key) === original_interactive
+                @assert Base.maybe_root_module(markdown_key) === original_markdown
+                @assert Base.maybe_root_module(highlighting_key) === nothing
+            else
+                @eval using InteractiveUtils
+                markdown = InteractiveUtils.Markdown
+                highlighting = Base.root_module(highlighting_key)
+                @assert parentmodule(markdown.highlight!) === highlighting
+                if original_interactive !== nothing && original_markdown !== nothing
+                    @assert (InteractiveUtils === original_interactive) == ("$scenario" == "matching")
+                    @assert (markdown === original_markdown) == ("$scenario" == "matching")
+                end
+            end
+        end
+        """
+        cache_flags = scenario == "missing" ? `--compiled-modules=existing` : ``
+        cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no $cache_flags --project=$dir -e $script`,
+                     "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => "@$(sep)@stdlib")
+        imported = success(pipeline(cmd; stdout, stderr))
+        @test imported
+    end
 end
 
 # Test `import Package as M`
