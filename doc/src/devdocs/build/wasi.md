@@ -733,10 +733,16 @@ also asks for a specialization on the third interpreter entry for a method
 outside the system image. A force-compile marker or a loop outside the
 system image triggers a request on the first entry.
 
-An explicit `invoke` keeps the supplied CodeInstance's callable entry. Under `yes`,
-method dispatch counts calls to compiled boxed templates separately for each
-concrete signature. Once eleven calls have each taken at least one millisecond
-excluding nested compilation, the next call requests specialized code.
+An explicit `invoke` keeps the supplied CodeInstance's callable entry.
+Under `yes`, dispatch counts boxed template calls separately for each
+existing concrete specialization. Observation never creates a specialization.
+The next call after eleven samples of at least one millisecond each
+(excluding nested compilation) requests specialized code. To limit clock
+reads on cheap calls, dispatch samples every call for the first twelve
+visits, every twelfth up to visit 144, then every 144th. An expensive
+sample restarts this schedule. The intervals use the boxed threshold
+and its square.
+
 Interpreted methods from the system image normally request code on entry 24.
 This gives a hot boxed caller time to specialize and inline its callees.
 The three thresholds scale together as one, four and eight times

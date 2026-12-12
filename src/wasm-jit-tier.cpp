@@ -64,6 +64,7 @@ struct Counter {
     uint32_t retry_at = 0;                  // entries before which no request is made again
     uintptr_t room = 0;                     // stack left above the limit when a request last ran out
     uint32_t statements = 0;
+    uint32_t visits = 0;                   // boxed calls since the last expensive sample
     uint8_t state = JL_WASM_TIER_COUNTING;
     uint8_t failures = 0;
     uint8_t last_status = 0;
@@ -712,6 +713,7 @@ jl_code_instance_t *counted_entry(Counter *c, jl_method_instance_t *mi, jl_task_
         c->state = JL_WASM_TIER_COUNTING;
         c->compiled = nullptr;
         c->entries = 0;
+        c->visits = 0;
         c->failures = 0;
         c->retry_at = 0;
         c->room = 0;
@@ -737,6 +739,14 @@ jl_code_instance_t *counted_entry(Counter *c, jl_method_instance_t *mi, jl_task_
         uint32_t factor = c->shape == Boxed ? BoxedThresholdFactor : c->image ? ImageThresholdFactor : 1;
         due = saturating_add(0, uint64_t(threshold()) * factor);
         if (c->shape == Boxed && c->entries < due - 1) {
+            // Back off the clock reads after each threshold of cheap samples.
+            // An expensive sample restores observation on every entry.
+            uint32_t visits = ++c->visits;
+            if (visits > due) {
+                uint64_t window = uint64_t(due) * due;
+                if (visits % (visits > window ? window : due) != 0)
+                    return nullptr;
+            }
             *sample = key;
             return nullptr;
         }
@@ -856,8 +866,10 @@ extern "C" jl_value_t *jl_wasm_tier_boxed(jl_value_t *f, jl_value_t **args, uint
             result = jl_atomic_load_relaxed(&ci->specptr.fptr1)(f, args, nargs);
         if (jl_hrtime() - start >= BoxedSampleNs + (spent_ns - spent)) {
             Counter *c = find(sample);
-            if (c && c->state == JL_WASM_TIER_COUNTING)
+            if (c && c->state == JL_WASM_TIER_COUNTING) {
+                c->visits = 0;
                 count(*c);
+            }
         }
     }
     JL_GC_POP();

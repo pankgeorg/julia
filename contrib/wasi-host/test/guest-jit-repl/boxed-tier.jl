@@ -71,7 +71,7 @@ struct Match{T} <: Function
     value::T
 end
 function (p::Match)(x)
-    ensure_sample && x == 1 && sample_work()
+    ensure_sample && x == 1 && p.value != 1 && sample_work()
     return x == p.value
 end
 search = Base.method_instance(findnext, (Match{Int}, typeof(input), Int))
@@ -80,7 +80,11 @@ world = Base.get_world_counter()
 shared = dispatched_entry(search.def.unspecialized, world)
 @assert ccall(:jl_invoke_api, Cint, (Any,), shared) == 1
 @assert search.def === other.def
-for i in 1:16
+# A signature can become expensive after sampling has backed off twice.
+for i in 1:160
+    @assert findnext(Match(1), input, 1) == 1
+end
+for i in 1:160
     @assert findnext(Match(4096), input, 1) == 4096
 end
 @assert specialized(search, world, shared)
