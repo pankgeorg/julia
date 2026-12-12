@@ -23,6 +23,8 @@ void applyJuliaWasmTargetProfile(Module &M, const JuliaWasmTargetProfile &profil
 std::unique_ptr<TargetMachine> createJuliaWasmTargetMachine(
     const Module &M, const JuliaWasmTargetProfile &profile, unsigned optlevel);
 
+void runJuliaNativePipeline(ModulePassManager &MPM, Module &M, ModuleAnalysisManager &AM);
+
 // Function Passes
 struct DemoteFloat16Pass : RequiredPassInfoMixin<DemoteFloat16Pass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;

@@ -178,6 +178,22 @@ static bool lowerCPUFeatures(Module &M, const TargetMachine *TM) JL_NOTSAFEPOINT
     return true;
 }
 
+std::unique_ptr<TargetMachine> createJuliaWasmTargetMachine(
+    const Module &M, const JuliaWasmTargetProfile &profile, unsigned optlevel)
+{
+    const Triple &triple = M.getTargetTriple();
+    std::string error;
+    const Target *target = TargetRegistry::lookupTarget(triple, error);
+    if (!target)
+        report_fatal_error(Twine(error));
+    auto machine = std::unique_ptr<TargetMachine>(target->createTargetMachine(
+        triple, profile.cpu, profile.features, TargetOptions(), std::nullopt,
+        std::nullopt, CodeGenOpt::getLevel(optlevel).value()));
+    if (!machine)
+        report_fatal_error("cannot construct the Julia WebAssembly target machine");
+    return machine;
+}
+
 PreservedAnalyses CPUFeaturesPass::run(Module &M, ModuleAnalysisManager &AM)
 {
     if (!TM && M.getTargetTriple().isWasm()) {

@@ -81,12 +81,14 @@ DEFINE_SIMPLE_CONVERSION_FUNCTIONS(orc::ThreadSafeModule, LLVMOrcThreadSafeModul
 void addTargetPasses(legacy::PassManagerBase *PM, const Triple &triple, TargetIRAnalysis analysis) JL_NOTSAFEPOINT;
 GlobalVariable *jl_emit_RTLD_DEFAULT_var(Module *M) JL_NOTSAFEPOINT;
 DataLayout jl_create_datalayout(TargetMachine &TM) JL_NOTSAFEPOINT;
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 // Julia's layout for a target whose backend layout is `base`.
 DataLayout jl_create_datalayout(const Triple &TT, const DataLayout &base) JL_NOTSAFEPOINT;
-// The target this process generates code for: the JIT's, or without a JIT (JL_NO_JIT)
-// the process's own, described without a backend.
+#endif
+#ifdef JL_NO_JIT
 const Triple &jl_codegen_target_triple() JL_NOTSAFEPOINT;
 const DataLayout &jl_codegen_target_datalayout() JL_NOTSAFEPOINT;
+#endif
 
 struct OptimizationOptions {
     bool lower_intrinsics;
@@ -599,8 +601,9 @@ using SharedBytesT = StringSet<MaxAlignedAllocImpl<sizeof(StringSet<>::MapEntryT
 using CISymbolPtr = jl_codeinst_funcs_t<orc::SymbolStringPtr>;
 using CISymbolMap = DenseMap<jl_code_instance_t *, CISymbolPtr>;
 
+#ifdef JL_NO_JIT
 class JuliaOJIT;
-#ifndef JL_NO_JIT
+#else
 class JLMaterializationUnit;
 class JLTrampolineMaterializationUnit;
 
@@ -953,7 +956,11 @@ private:
 // Null when the code generator is built without a JIT (JL_NO_JIT).
 extern JuliaOJIT *jl_ExecutionEngine;
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
 void fixupTM(TargetMachine &TM, int optlevel = jl_options.opt_level) JL_NOTSAFEPOINT;
+#else
+void fixupTM(TargetMachine &TM) JL_NOTSAFEPOINT;
+#endif
 
 void optimizeDLSyms(Module &M) JL_CANSAFEPOINT_ENTER_LEAVE;
 
