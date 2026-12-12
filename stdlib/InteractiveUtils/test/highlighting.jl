@@ -45,21 +45,25 @@ end
 
 @testset "no colors" begin
     io = IOBuffer()
-    code_llvm(io, sqrt, (Float32,))
-    @test !occursin("\e", String(take!(io)))
+    if Sys.KERNEL !== :WASI
+        code_llvm(io, sqrt, (Float32,))
+        @test !occursin("\e", String(take!(io)))
+    end
 
     InteractiveUtils.print_llvm(io, "; comment")
     @test String(take!(io)) == "; comment\n"
 
-    InteractiveUtils.highlighting[:llvm] = false
-    code_llvm(IOContext(io, :color => true), abs, (Float64,))
-    @test !occursin("\e", String(take!(io)))
-    InteractiveUtils.highlighting[:llvm] = true
-    code_llvm(IOContext(io, :color => true), abs, (Float64,))
-    @test occursin("\e", String(take!(io)))
+    if Sys.KERNEL !== :WASI
+        InteractiveUtils.highlighting[:llvm] = false
+        code_llvm(IOContext(io, :color => true), abs, (Float64,))
+        @test !occursin("\e", String(take!(io)))
+        InteractiveUtils.highlighting[:llvm] = true
+        code_llvm(IOContext(io, :color => true), abs, (Float64,))
+        @test occursin("\e", String(take!(io)))
 
-    code_native(io, sqrt, (Float32,))
-    @test !occursin("\e", String(take!(io)))
+        code_native(io, sqrt, (Float32,))
+        @test !occursin("\e", String(take!(io)))
+    end
 
     InteractiveUtils.print_native(io, "; comment", :x86)
     @test String(take!(io)) == "; comment\n"
@@ -67,12 +71,16 @@ end
     InteractiveUtils.print_native(io, "; comment", :unknown)
     @test String(take!(io)) == "; comment\n"
 
-    InteractiveUtils.highlighting[:native] = false
-    code_native(IOContext(io, :color => true), abs, (Float64,))
-    @test !occursin("\e", String(take!(io)))
-    InteractiveUtils.highlighting[:native] = true
-    code_native(IOContext(io, :color => true), abs, (Float64,))
-    @test occursin("\e", String(take!(io)))
+    if Sys.KERNEL === :WASI
+        @test_skip "LLVM IR and native assembly dumps are unavailable on WASI"
+    else
+        InteractiveUtils.highlighting[:native] = false
+        code_native(IOContext(io, :color => true), abs, (Float64,))
+        @test !occursin("\e", String(take!(io)))
+        InteractiveUtils.highlighting[:native] = true
+        code_native(IOContext(io, :color => true), abs, (Float64,))
+        @test occursin("\e", String(take!(io)))
+    end
 end
 
 function highlight_llvm(s)

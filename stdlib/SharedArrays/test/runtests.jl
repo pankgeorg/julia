@@ -5,6 +5,13 @@ include(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test", "testenv.jl"))
 
 @test isempty(Test.detect_closure_boxes(SharedArrays))
 
+@static if Sys.KERNEL === :WASI
+    @testset "Named shared memory" begin
+        @test_throws Base.IOError("named shared memory is unavailable on WASI", Base.UV_ENOSYS) SharedArray{Int}(3)
+        @test_skip "The multi-process shared-memory fixtures require named mappings"
+    end
+else
+
 # These processes explicitly want to share memory, we can't have
 # them in separate rr sessions
 addprocs_with_testenv(4; rr_allowed=false)
@@ -121,12 +128,6 @@ read!(fn, filedata)
 @test filedata == sdata(S)
 close(S)
 
-# Error for write-only files
-@test_throws ArgumentError SharedArray{Int,2}(fn, sz, mode="w")
-
-# Error for file doesn't exist, but not allowed to create
-@test_throws ArgumentError SharedArray{Int,2}(joinpath(tempdir(),randstring()), sz, mode="r")
-
 # Creating a new file
 fn2 = tempname()
 S = SharedArray{Int,2}(fn2, sz, init=D->(for i in localindices(D); D[i] = myid(); end))
@@ -200,6 +201,7 @@ ds = deepcopy(d)
 @test ds == d
 pids_d = procs(d)
 @everywhere bcast_setindex!(S, v, I) = (for i in I; S[i] = v; end; S)
+Core.@latestworld
 remotecall_fetch(bcast_setindex!, pids_d[findfirst(id->(id != myid()), pids_d)::Int], d, 1.0, 1:10)
 @test ds != d
 @test s != d
@@ -242,12 +244,20 @@ map!(x->1, d, d)
 @test 2.0 == remotecall_fetch(D->D[2], id_other, SharedArrays.shmem_fill(2.0, 2; pids=[id_me, id_other]))
 @test 3.0 == remotecall_fetch(D->D[1], id_other, SharedArrays.shmem_fill(3.0, 1; pids=[id_me, id_other]))
 
+end
+
 # Shared arrays of singleton immutables
 @everywhere struct ShmemFoo end
 for T in [Nothing, ShmemFoo]
     local s = @inferred(SharedArray{T}(10))
-    @test T() === remotecall_fetch(x->x[3], workers()[1], s)
+    if Sys.KERNEL === :WASI
+        @test T() === s[3]
+    else
+        @test T() === remotecall_fetch(x->x[3], workers()[1], s)
+    end
 end
+
+@static if Sys.KERNEL !== :WASI
 
 # Issue #14664
 d = SharedArray{Int}(10)
@@ -313,14 +323,11 @@ let S = SharedArray([1,2,3])
     @test sprint(show, S) == "[1, 2, 3]"
 end
 
-let S = SharedArray(Int64[]) # Issue #26582
-    @test sprint(show, S) == "Int64[]"
-    @test sprint(show, "text/plain", S, context = :module=>@__MODULE__) == "0-element SharedVector{Int64}:\n"
-end
-
 #28133
 @test SharedVector([1; 2; 3]) == [1; 2; 3]
 @test SharedMatrix([0.1 0.2; 0.3 0.4]) == [0.1 0.2; 0.3 0.4]
+end
+
 @test_throws MethodError SharedVector(rand(4,4))
 @test_throws MethodError SharedMatrix(rand(4))
 
@@ -363,6 +370,8 @@ elseif Sys.iswindows()
 end
 
 end
+
+@static if Sys.KERNEL !== :WASI
 
 @testset "Resource cleanup" begin
     @testset "Backing file descriptors/handles closed after construction" begin
@@ -594,10 +603,6 @@ end
         close(S2)
         @test copyto!(S, S2) === S
 
-        E1 = SharedArray{Int64}(0)
-        E2 = SharedArray{Int64}(0)
-        @test copyto!(E1, E2) === E1
-
         A = SharedArray{Int64}(3)
         fill!(A, 7)
         unshare!(A)
@@ -696,7 +701,20 @@ end
     @test reduce(vcat, S) == reduce(vcat, v)
     @test reduce(hcat, S) == reduce(hcat, v)
     @test reduce(max, S) == maximum(v)
+end
+
+end
+
+@testset "Zero-storage SharedArrays" begin
+    E1 = SharedArray{Int64}(0)
+    E2 = SharedArray{Int64}(0)
+    @test copyto!(E1, E2) === E1
     @test reduce(+, SharedArray{Int}(0)) == 0
+
+    let S = SharedArray(Int64[]) # Issue #26582
+        @test sprint(show, S) == "Int64[]"
+        @test sprint(show, "text/plain", S, context = :module=>@__MODULE__) == "0-element SharedVector{Int64}:\n"
+    end
 end
 
 @testset "argument errors" begin
@@ -704,18 +722,24 @@ end
     @test_throws ArgumentError SharedArray{Int,1}("relative_path", (2,))
     @test_throws ArgumentError SharedArray{Vector{Int},1}(file, (2,))
     write(file, zeros(Int, 2))
+    @test_throws ArgumentError SharedArray{Int,1}(file, (2,); mode="w")
+    @test_throws ArgumentError SharedArray{Int,1}(tempname(), (2,); mode="r")
     S = SharedArray{Int,1}(file, (2,); mode="r")
     @test S == [0, 0]
     @test_throws ArgumentError SharedArray{Int,1}(file, (2,); mode="r", init=_ -> nothing)
     close(S)
     rm(file)
 
-    S1, S2 = SharedArray{Int}(3; pids=id_others[1:1]), SharedArray{Int}(3; pids=id_others[2:2])
-    @test_throws ArgumentError map!(identity, S1, S2)
+    if Sys.KERNEL !== :WASI
+        S1, S2 = SharedArray{Int}(3; pids=id_others[1:1]), SharedArray{Int}(3; pids=id_others[2:2])
+        @test_throws ArgumentError map!(identity, S1, S2)
+    end
 end
 
 @testset "Docstrings" begin
     @test isempty(Docs.undocumented_names(SharedArrays))
 end
 
-rmprocs(id_others)
+if Sys.KERNEL !== :WASI
+    rmprocs(id_others)
+end

@@ -64,6 +64,10 @@ end # module ReflectionTest
 
 # code_llvm llvm_options parameter tests
 @testset "code_llvm llvm_options" begin
+    if Sys.KERNEL === :WASI
+        @test_skip "LLVM code dumps are unavailable on WASI"
+        return
+    end
     using InteractiveUtils: code_llvm
 
     # Test that llvm_options parameter works without crashing
@@ -1278,6 +1282,10 @@ _test_at_locals2(1,1,"")
 _test_at_locals2(1,1,0.5f0)
 
 @testset "issue #31687" begin
+    if Sys.KERNEL === :WASI
+        @test_skip "LLVM code dumps are unavailable on WASI"
+        return
+    end
     import InteractiveUtils._dump_function
     import InteractiveUtils.ArgInfo
 
