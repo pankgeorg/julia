@@ -1285,10 +1285,6 @@ static void registerCallbacks(PassBuilder &PB) JL_NOTSAFEPOINT {
 #define MODULE_PASS(NAME, CREATE_PASS) if (Name == NAME) { PM.addPass(CREATE_PASS); return true; }
 #include "llvm-julia-passes.inc"
 #undef MODULE_PASS
-            if (Name == "CheckJuliaRuntimeLayout") {
-                PM.addPass(CheckJuliaRuntimeLayoutPass());
-                return true;
-            }
             if (Name.consume_front("LowerPTLSPass")) {
                 if (Name.consume_front("<") && Name.consume_back(">")) {
                     bool imaging_mode = true;

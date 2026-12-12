@@ -2,6 +2,11 @@
 
 ; REQUIRES: webassembly, runtime-layout-tools
 
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes=CheckJuliaRuntimeLayout -print-pipeline-passes -disable-output %s | FileCheck %s --check-prefix=PIPELINE
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes=CheckJuliaRuntimeLayout -print-before=CheckJuliaRuntimeLayout -disable-output %s 2>&1 | FileCheck %s --check-prefix=DUMP
+; PIPELINE: CheckJuliaRuntimeLayout{{(,|$)}}
+; DUMP: IR Dump Before CheckJuliaRuntimeLayout
+
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='JuliaMultiVersioning,CPUFeatures,CheckJuliaRuntimeLayout,function(AllocOpt),RemoveNI,function(LateLowerGCFrame,FinalLowerGC),LowerPTLSPass<imaging>,RemoveJuliaAddrspaces,function(DemoteFloat16)' -S %s -o %t.ll
 ; RUN: FileCheck %s < %t.ll
 ; RUN: llc -filetype=obj -wasm-enable-sjlj -wasm-use-legacy-eh=false %t.ll -o %t.o
