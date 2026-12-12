@@ -47,7 +47,7 @@ ffi=$wasi_share/ffi
     "$wasi_share/runtime-layout.txt" "$manifest" "$work/image.o"
 
 inputs=("${objects[@]}" "$work/image.o" -Wl,--whole-archive "${wasi_runtime[@]}" -Wl,--no-whole-archive
-        "${wasi_archives[@]}" "${wasi_libs[@]}")
+        "${wasi_archives[@]}" "${wasi_llvm[@]}" "${wasi_libs[@]}")
 link=("${wasi_cxx[@]}" "${wasi_ldflags[@]}" "${flags[@]}" "-Wl,@$ffi/roots.rsp" "${inputs[@]}" "$work/adapters.o")
 
 "$wasi_node" "$wasi_share/wasm-ffi-adapters.mjs" "${objects[@]}" "$work/image.o" \

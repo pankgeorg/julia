@@ -84,6 +84,7 @@ def has_path(word):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--work', required=True, type=Path, help='the command link directory, cli/wasm-<mode>')
+    p.add_argument('--compiler-work', type=Path, help='optional runtime-codegen command link directory')
     p.add_argument('--producer', required=True, type=Path, help='the producer stage directory')
     p.add_argument('--emitter', required=True, type=Path, help='the host julia-image')
     p.add_argument('--headers', required=True, type=Path, help='the built include/julia directory')
@@ -101,11 +102,29 @@ def main():
     p.add_argument('--includedir', required=True, help='relative to the prefix')
     p.add_argument('--datarootdir', required=True, help='relative to the prefix')
     a = p.parse_args()
+    if a.compiler_work:
+        for work in (a.work, a.compiler_work):
+            if not (work / 'runtime-layout.txt').is_file():
+                fail(f'missing runtime layout in {work}, build the command first')
+        if lines(a.work / 'runtime-layout.txt') != lines(a.compiler_work / 'runtime-layout.txt'):
+            fail('the two commands have different runtime layouts')
+        install(a, True, check_only=True)
+    install(a, False)
+    if a.compiler_work:
+        install(a, True)
+    else:
+        (Path(a.destdir + a.prefix) / a.libexecdir / 'julia' / 'wasi-link-compiler').unlink(missing_ok=True)
 
+
+def install(a, compiler, check_only=False):
+    work = a.compiler_work if compiler else a.work
     root = Path(a.destdir + a.prefix)
     tools_lib = Path(a.libdir) / 'julia' / 'wasi'
     tools_share = Path(a.datarootdir) / 'julia' / 'wasi'
     tools_exec = Path(a.libexecdir) / 'julia'
+    if compiler:
+        tools_lib /= 'compiler'
+        tools_share /= 'compiler'
     triple_lib = Path('lib') / a.triple
     if any(c.isspace() for c in str(root)):
         fail(f'the prefix {root} contains whitespace, which an installation does not support')
@@ -123,9 +142,9 @@ def main():
             fail(f'{what} {path} has {len(text)} lines, expected at least {count}')
         return text
 
-    config = need_lines(a.work / 'config', 3, 'the command link configuration (build the command first)')
-    ffi = need_lines(a.work / 'ffi-config', 8, 'the foreign-call configuration')
-    image_config = need_lines(a.work / 'image-config', 2, 'the image link configuration')
+    config = need_lines(work / 'config', 3, 'the command link configuration (build the command first)')
+    ffi = need_lines(work / 'ffi-config', 8, 'the foreign-call configuration')
+    image_config = need_lines(work / 'image-config', 2, 'the image link configuration')
     cxx, ldflags, inputs = (words(line) for line in config[:3])
     cc = words(ffi[0])
     nm, node, python = ffi[2], ffi[4], ffi[5]
@@ -134,14 +153,19 @@ def main():
     ld = image_config[1]
 
     if '-Wl,--whole-archive' not in inputs or '-Wl,--no-whole-archive' not in inputs:
-        fail(f'the link inputs in {a.work / "config"} have no runtime group')
+        fail(f'the link inputs in {work / "config"} have no runtime group')
     start, end = inputs.index('-Wl,--whole-archive'), inputs.index('-Wl,--no-whole-archive')
     if inputs[start + 1:end] != runtime:
-        fail(f'the runtime in {a.work / "ffi-config"} differs from the link inputs')
+        fail(f'the runtime in {work / "ffi-config"} differs from the link inputs')
+    if compiler != ('--undefined=jl_wasm_compile_method' in ','.join(ldflags)):
+        fail(f'unexpected runtime-codegen setting in {work}')
+    command = need(work.parent / inputs[0], 'the Julia command entry object')
     archives = [w for w in inputs[end + 1:] if w.endswith('.a')]
+    llvm = [w for w in archives if Path(w).name.startswith('libLLVM')]
+    archives = [w for w in archives if w not in llvm]
     libraries = [w for w in inputs[end + 1:] if w.startswith('-l')]
-    if len(archives) + len(libraries) != len(inputs) - end - 1:
-        fail(f'unexpected link input in {a.work / "config"}')
+    if len(archives) + len(llvm) + len(libraries) != len(inputs) - end - 1:
+        fail(f'unexpected link input in {work / "config"}')
 
     for tool, what in ((cc[0], 'C compiler'), (cxx[0], 'C++ compiler'), (nm, 'llvm-nm'),
                        (node, 'Node'), (python, 'Python'), (ld, 'wasm-ld'), (a.readobj, 'llvm-readobj')):
@@ -150,14 +174,20 @@ def main():
     producer = need(a.producer / 'julia.wasm',
                     'the producer module (made by the image stages of a compiler-free wasm64 build)')
     need(a.headers / 'julia.h', 'the built headers')
+    project_tools = ('wasm-split-data.py', 'wasm-image-stage.py', 'wasi-host/launcher.sh')
+    project_sources = ('base.jl', 'collector.jl', 'stdlib.jl', 'stdlib-full.txt', 'stdlib-precompile.jl',
+                       f'frontend-roots-{a.arch}.txt', 'precompile-roots.jl', 'project.jl', 'prepare-project.jl')
+    for name in project_sources:
+        need(a.contrib / 'wasm-image' / name, 'an image source')
+    need(a.contrib.parent / 'VERSION', 'the Julia version')
     for name in ('wasi-link-flags.rsp', 'link-wasm-image.sh', 'wasm-ffi-adapters.mjs',
                  'wasm-ffi-libraries.py', 'check-wasm-locals.py', 'wasi-app-tools/wasi-link.sh',
-                 'wasi-app-tools/julia-wasi-config.sh'):
+                 'wasi-app-tools/julia-wasi-config.sh', 'wasm-image/project.sh', *project_tools):
         need(a.contrib / name, 'a script of the source tree')
     entry_source = need(a.contrib.parent / 'cli' / 'wasm-image-main.c', 'the command entry source')
-    need(a.work / 'runtime-layout.txt', 'the runtime layout')
-    need(a.work / 'roots.rsp', 'the foreign-call link roots')
-    for f in runtime + archives + c_sdk_archives:
+    need(work / 'runtime-layout.txt', 'the runtime layout')
+    need(work / 'roots.rsp', 'the foreign-call link roots')
+    for f in runtime + archives + llvm + c_sdk_archives:
         need(f, 'a link input')
 
     def ask(option):
@@ -189,7 +219,7 @@ def main():
         need(f, 'a file of the C sysroot')
     c_packages = [Path(f).name[3:-2] for f in archives
                   if Path(f).parent != sysroot_lib and Path(f).name != 'libtarget_parsing.a']
-    for f in (a.work / f'{lib}.{kind}' for lib in ['julia', 'libc'] + c_packages
+    for f in (work / f'{lib}.{kind}' for lib in ['julia', 'libc'] + c_packages
               for kind in ('functions', 'data', 'decl')):
         need(f, 'a foreign-call table')
     need(builtins, 'the compiler runtime builtins')
@@ -233,6 +263,8 @@ def main():
             fail(f'the generator flags name a path of the build, which an installation cannot keep: {w}')
     recipe_cc, recipe_cxx = driver(cc, 'C compiler'), driver(cxx, 'C++ compiler')
     recipe_ldflags = [f for f in map(link_flag, ldflags) if f is not None]
+    if check_only:
+        return
 
     # The target C runtime and headers, at the layout the compiler driver searches.
     for f in sorted(target_c):
@@ -243,33 +275,42 @@ def main():
     shutil.copytree(resource_dir / 'include', root / tools_lib / 'clang' / 'include', dirs_exist_ok=True)
 
     # The runtime and its libraries.
-    julia_archives = [Path(f) for f in runtime + archives if Path(f).parent != sysroot_lib]
+    julia_archives = [Path(f) for f in runtime + archives + llvm if Path(f).parent != sysroot_lib]
     for f in julia_archives:
         copy(f, root / tools_lib / f.name)
 
+    copy(command, root / tools_lib / 'loader_exe.o')
+
     # Foreign-call tables and the link's scripts.
-    for f in sorted(a.work.iterdir()):
+    for f in sorted(work.iterdir()):
         if f.suffix in ('.functions', '.data', '.decl') or f.name == 'roots.rsp':
             copy(f, root / tools_share / 'ffi' / f.name)
-    copy(a.work / 'runtime-layout.txt', root / tools_share / 'runtime-layout.txt')
+    copy(work / 'runtime-layout.txt', root / tools_share / 'runtime-layout.txt')
     for name in ('wasi-link-flags.rsp', 'link-wasm-image.sh', 'wasm-ffi-adapters.mjs',
                  'wasm-ffi-libraries.py', 'check-wasm-locals.py'):
         copy(a.contrib / name, root / tools_share / name)
 
-    # The producer and the emitter.
-    copy(producer, root / tools_exec / 'julia-producer.wasm')
-    host = root / tools_exec / 'host'
-    copy(emitter, host / 'bin' / emitter.name)
-    for name, path in host_libraries(a.readobj, emitter, emitter.parent.parent / 'lib').items():
-        copy(path, host / 'lib' / name)
-
-    # Headers.
-    shutil.copytree(a.headers, root / a.includedir / 'julia', dirs_exist_ok=True)
-
-    # The command entry for an image that defines julia_app_main.
     entry = root / tools_lib / 'wasm-image-main.o'
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([*cc, *generator_flags, '-c', str(entry_source), '-o', str(entry)], check=True)
+    if not compiler:
+        # The producer and the emitter.
+        copy(producer, root / tools_exec / 'julia-producer.wasm')
+        host = root / tools_exec / 'host'
+        copy(emitter, host / 'bin' / emitter.name)
+        for name, path in host_libraries(a.readobj, emitter, emitter.parent.parent / 'lib').items():
+            copy(path, host / 'lib' / name)
+
+        # Headers.
+        shutil.copytree(a.headers, root / a.includedir / 'julia', dirs_exist_ok=True)
+
+        # The command entry for an image that defines julia_app_main.
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([*cc, *generator_flags, '-c', str(entry_source), '-o', str(entry)], check=True)
+
+        copy(a.contrib.parent / 'VERSION', root / tools_share.parent / 'VERSION')
+        for name in project_tools:
+            copy(a.contrib / name, root / tools_share / Path(name).name)
+        for name in project_sources:
+            copy(a.contrib / 'wasm-image' / name, root / tools_share / 'wasm-image' / name)
 
     def installed(f):
         return '"$prefix/' + str(tools_lib / Path(f).name) + '"'
@@ -289,6 +330,7 @@ def main():
         'wasi_ldflags=(' + ' '.join(recipe_ldflags) + ')',
         'wasi_runtime=(' + ' '.join(map(installed, runtime)) + ')',
         'wasi_archives=(' + ' '.join(installed(f) for f in archives if Path(f).parent != sysroot_lib) + ')',
+        'wasi_llvm=(' + ' '.join(map(installed, llvm)) + ')',
         'wasi_libs=(' + ' '.join([*map(shlex.quote, libraries)] +
                                  [installed_c(f) for f in archives if Path(f).parent == sysroot_lib]) + ')',
         'wasi_c_sdk_archives=(' + ' '.join(map(installed_c, c_sdk_archives)) + ')',
@@ -308,9 +350,12 @@ def main():
     ]
     (root / tools_share / 'app-tools.sh').write_text('\n'.join(recipe) + '\n')
 
-    for script, dest in (('wasi-link.sh', tools_exec / 'wasi-link'),
-                         ('julia-wasi-config.sh', Path(a.bindir) / 'julia-wasi-config')):
-        text = (a.contrib / 'wasi-app-tools' / script).read_text()
+    scripts = [('wasi-app-tools/wasi-link.sh', tools_exec / ('wasi-link-compiler' if compiler else 'wasi-link'))]
+    if not compiler:
+        scripts += [('wasi-app-tools/julia-wasi-config.sh', Path(a.bindir) / 'julia-wasi-config'),
+                    ('wasm-image/project.sh', Path(a.bindir) / 'julia-wasm-image')]
+    for script, dest in scripts:
+        text = (a.contrib / script).read_text()
         depth = '/'.join('..' for _ in dest.parent.parts)
         text = text.replace('@PREFIX_FROM_SCRIPT@', depth).replace('@RECIPE@', str(tools_share / 'app-tools.sh'))\
             .replace('@LIBEXEC_JULIA@', str(tools_exec))
