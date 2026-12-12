@@ -246,6 +246,8 @@ export function webSystem({ fs, terminal = null, stdout = () => {}, stderr = () 
       return d;
     },
     drainOutput: () => Promise.resolve(),
+    directoryPath: fs.directoryPathSync,
+    openDirectoryFd: fs.openDirectorySync,
     preopen(kernel, path) {
       const nfd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
       const root = byteText(path);
