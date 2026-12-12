@@ -169,8 +169,8 @@ test2_12992()
 #######################################################################
 # This section tests file watchers.                                   #
 #######################################################################
-F_GETPATH = Sys.islinux() || Sys.iswindows() || Sys.isapple() # platforms where F_GETPATH is available
-F_PATH = F_GETPATH ? "afile.txt" : ""
+WATCH_REPORTS_NAME = Sys.islinux() || Sys.iswindows() || Sys.isapple() || Sys.KERNEL === :WASI
+F_PATH = WATCH_REPORTS_NAME ? "afile.txt" : ""
 dir = mktempdir()
 file = joinpath(dir, "afile.txt")
 
@@ -198,7 +198,7 @@ function test_init_afile()
         let c
             c = watch_folder(dir, 0)
 
-            if F_GETPATH
+            if WATCH_REPORTS_NAME
                 @test c.first == F_PATH
                 @test c.second.changed ⊻ c.second.renamed
                 @test !c.second.timedout
@@ -302,7 +302,7 @@ function test_dirmonitor_wait2(tval)
                 close(f)
             end
         end
-        if F_GETPATH
+        if WATCH_REPORTS_NAME
             let (fname, events) = wait(fm)::Pair
                 for i = 1:3
                     @test fname == "$F_PATH$i"
@@ -331,7 +331,7 @@ function test_dirmonitor_wait2(tval)
                 rm("$file$i")
             end
         end
-        if F_GETPATH
+        if WATCH_REPORTS_NAME
             let (fname, events) = wait(fm)::Pair
                 if fname == "$(F_PATH)3" # actually one more event from above
                     @test events.changed && !events.timedout && !events.renamed
@@ -399,13 +399,13 @@ if !Sys.isapple()
                 (c.second::FileWatching.FileEvent).timedout && break
             end
         end
-        if F_GETPATH
+        if WATCH_REPORTS_NAME
             @test 12 < length(changes) < 48
         else
             @test 5 < length(changes) < 16
         end
         @test pop!(changes) == ("" => FileWatching.FileEvent())
-        if F_GETPATH
+        if WATCH_REPORTS_NAME
             Sys.iswindows() && @test pop!(changes) == (F_PATH => FileWatching.FileEvent(FileWatching.UV_CHANGE))
             p = pop!(changes)
             if !Sys.isapple()

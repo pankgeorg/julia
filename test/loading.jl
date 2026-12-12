@@ -1746,7 +1746,9 @@ end
         # and the extensions they make loadable (including via already loaded triggers)
         # are precompiled in one session, rather than one per package and extension.
         # The REPL only runs on a tty, so drive a child on a fake pty.
-        if !Sys.iswindows()
+        if Sys.KERNEL === :WASI
+            @test_skip "The REPL look-ahead fixture requires a POSIX PTY"
+        elseif !Sys.iswindows()
             isdefined(Main, :FakePTYs) || @eval Main include(joinpath(@__DIR__, "testhelpers", "FakePTYs.jl"))
             proj = joinpath(@__DIR__, "project", "Extensions", "HasDepWithExtensions.jl")
             # run `lines` in a REPL child with an empty depot and return the transcript
@@ -2040,6 +2042,10 @@ end
     end
 end
 
+# WASI can write serialized module caches without emitting a package image.
+const PACKAGE_IMAGE_GENERATION = Sys.KERNEL !== :WASI
+const SERIALIZED_CACHE_FLAGS = PACKAGE_IMAGE_GENERATION ? `` : `--compiled-modules=yes --pkgimages=no`
+
 pkgimage(val) = val == 1 ? `--pkgimages=yes` : `--pkgimages=no`
 opt_level(val) = `-O$val`
 debug_level(val) = `-g$val`
@@ -2204,7 +2210,7 @@ end
 
         # In our depot, `precompile` this `Foo` package.
         @test loading_test_success(addenv(
-            `$(Base.julia_cmd()) --project=$foo_path --startup-file=no -e 'Base.Precompilation.precompilepkgs(["Foo51989"]); exit(0)'`,
+            `$(Base.julia_cmd()) --project=$foo_path $SERIALIZED_CACHE_FLAGS --startup-file=no -e 'Base.Precompilation.precompilepkgs(["Foo51989"]); exit(0)'`,
             "JULIA_DEPOT_PATH" => depot,
         ))
 
@@ -2225,14 +2231,19 @@ end
 
         # Try to load `Foo`; this should trigger recompilation, not an error!
         @test loading_test_success(addenv(
-            `$(Base.julia_cmd()) --project=$foo_path --startup-file=no -e 'using Foo51989; exit(0)'`,
+            `$(Base.julia_cmd()) --project=$foo_path $SERIALIZED_CACHE_FLAGS --startup-file=no -e 'using Foo51989; exit(0)'`,
             "JULIA_DEPOT_PATH" => depot,
         ))
 
-        # Ensure that the new build took the old one's place: there is still only one `.ji`
-        # file, and its size changed.
-        new_cache_path = joinpath(foo_compiled_path, only(filter(endswith(".ji"), readdir(foo_compiled_path))))
-        @test !isfile(cache_path)
+        cachefiles = filter(endswith(".ji"), readdir(foo_compiled_path))
+        if Sys.KERNEL === :WASI
+            # The cache keeps old builds when it cannot acquire an advisory lock.
+            @test isfile(cache_path)
+            filter!(!=(basename(cache_path)), cachefiles)
+        else
+            @test !isfile(cache_path)
+        end
+        new_cache_path = joinpath(foo_compiled_path, only(cachefiles))
         @test filesize(new_cache_path) != cache_size
     end
 end
@@ -2302,7 +2313,7 @@ end
             "JULIA_DEPOT_PATH" => depot * s,
         ))
         @test success(addenv(
-            `$(Base.julia_cmd()) --project=$badmanifest_test_dir4 --startup-file=no -e 'Base.Precompilation.precompilepkgs(; io=devnull)'`,
+            `$(Base.julia_cmd()) --project=$badmanifest_test_dir4 $SERIALIZED_CACHE_FLAGS --startup-file=no -e 'Base.Precompilation.precompilepkgs(; io=devnull)'`,
             "JULIA_DEPOT_PATH" => depot,
         ))
         ext_cache_dir = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "SparseArraysExt")
@@ -2311,6 +2322,10 @@ end
 end
 
 @testset "code coverage disabled during precompilation" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     mkdepottempdir() do depot
         cov_test_dir = joinpath(depot, "CovTest.jl")
         cp(joinpath(@__DIR__, "project", "deps", "CovTest.jl"), cov_test_dir)
@@ -2373,6 +2388,10 @@ end
 end
 
 @testset "coverage of an inlined function with a compiled copy in a package image" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     mkdepottempdir() do depot
         mktempdir() do dir
             dir = realpath(dir) # the tracked path is resolved but the source paths are not
@@ -2509,6 +2528,10 @@ end
 
 # with an instrumented system image, path coverage cannot use plain caches
 @testset "path coverage uses plain caches without code from the tracked path" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     Base.match_cache_coverage(Base.CacheFlags(coverage=0), Base.CacheFlags(coverage=1)) && return
     mkdepottempdir() do depot
         # tracked paths are compared as resolved, and macOS temp dirs sit behind a symlink
@@ -2688,12 +2711,18 @@ end
         @test !occursin(r"Loading cache file .+ for Parent", log)
 
         # the default is `--compiled-modules=yes`, which should now precompile Parent
-        log = load_package("Parent", `--pkgimages=no`)
+        cache_flags = PACKAGE_IMAGE_GENERATION ? `--pkgimages=no` : SERIALIZED_CACHE_FLAGS
+        log = load_package("Parent", cache_flags)
         @test !occursin(r"Generating cache file for Child", log)
         @test occursin(r"Loading cache file .+ for Child", log)
         @test occursin(r"Generating cache file for Parent", log)
         @test occursin(r"Loading cache file .+ for Parent", log)
 
+
+        if !PACKAGE_IMAGE_GENERATION
+            @test_skip "Object cache generation requires package image support"
+            return
+        end
 
         ## tests for `--pkgimages`, which generates object cache files
 
@@ -2883,6 +2912,10 @@ end
 end
 
 @testset "require_stdlib loading duplication" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     # Run with default bounds checking so that the bundled stdlib pkgimages are usable;
     # the ones for `--check-bounds=yes` are not bundled by default.
     depot_path = mkdepottempdir()
@@ -2937,13 +2970,15 @@ end
     pushfirst!(LOAD_PATH, $(repr(dir)))
     Printf_key = Base.PkgId(Base.UUID($(repr(printf_uuid))), "Printf")
     Printf = Base.require_stdlib(Printf_key)
-    @test !haskey(Base.loaded_modules, Printf_key)
+    if Sys.KERNEL !== :WASI || !Base.in_sysimage(Printf_key)
+        @test !haskey(Base.loaded_modules, Printf_key)
+    end
     using B, A
     @test get(Base.loaded_modules, Printf_key, nothing) === Printf
     @test Base.get_extension(B, :BPrintfExt) isa Module
     """
     sep = Sys.iswindows() ? ';' : ':'
-    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $script`,
+    cmd = addenv(`$(Base.julia_cmd()) $SERIALIZED_CACHE_FLAGS --check-bounds=auto --startup-file=no -e $script`,
                  "JULIA_DEPOT_PATH" => depot_path * sep)
     # The first run loads A right after compiling it, and the second run loads it from the cache.
     for _ in 1:2
@@ -3104,7 +3139,7 @@ end
         run(pipeline(cmd, stdout=out, stderr=out))
         output = read(out, String)
         # Should not precompile since it loads from bundled depot
-        @test contains(output, "Loading object cache file")
+        @test contains(output, "Loading object cache file") skip=!PACKAGE_IMAGE_GENERATION
         @test !contains(output, "Precompiling")
         @test contains(output, "SUCCESS")
     finally
@@ -3131,7 +3166,7 @@ end
         listsep = Sys.iswindows() ? ";" : ":"
         childenv = ["JULIA_DEPOT_PATH" => depot * listsep,
                     "JULIA_LOAD_PATH" => pkgdir * listsep * "@stdlib"]
-        runchild(script) = run(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, childenv...))
+        runchild(script) = run(addenv(`$(Base.julia_cmd()) $SERIALIZED_CACHE_FLAGS --startup-file=no -e $script`, childenv...))
 
         # generate a genuine cachefile, then stash it away (leaving the depot
         # cold). The stash/delete happens in *this* process: the child that
