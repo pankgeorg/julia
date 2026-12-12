@@ -3207,7 +3207,7 @@ activate(m::ModalInterface, s::MIState, termbuf::AbstractTerminal, term::TextTer
 
 commit_changes(t::UnixTerminal, termbuf::TerminalBuffer) = (write(t, take!(termbuf.out_stream)); nothing)
 
-function transition(f::Function, s::MIState, newmode::Union{TextInterface,Symbol})
+function transition(f::Function, s::MIState, newmode::Union{TextInterface,Symbol}; redraw::Bool=true)
     cancel_beep(s)
     if newmode === :abort
         s.aborted = true
@@ -3225,7 +3225,7 @@ function transition(f::Function, s::MIState, newmode::Union{TextInterface,Symbol
     s.mode_state[mode(s)] = deactivate(mode(s), state(s), termbuf, t)
     s.current_mode = newmode
     f()
-    activate(newmode, state(s, newmode), termbuf, t)
+    redraw && activate(newmode, state(s, newmode), termbuf, t)
     commit_changes(t, termbuf)
     nothing
 end
