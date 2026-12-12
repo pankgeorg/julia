@@ -11,8 +11,9 @@
 // (device and inode). Before a path is resolved relative to it, that name
 // is checked again: every component below the root must still be a
 // directory, not a link, and the last must still be the descriptor's own
-// directory; otherwise the call fails with ESTALE (the directory was moved,
-// and the host cannot follow it). A path is then resolved component by
+// directory. For the working directory we recover the new name from the
+// retained directory when possible. Other moved descriptors fail with
+// ESTALE. A path is then resolved component by
 // component without leaving the root: `..` stops at it and symbolic links
 // are followed only to targets inside it (resolveIn). A root of "/" contains
 // everything: its paths go to the host as they are, after the identity
@@ -232,13 +233,72 @@ export function checkBase(fs, d) {
   }
 }
 
-// The host path of `rel` relative to directory descriptor `d`, or -errno.
-export function resolveAt(sys, d, rel, follow) {
+// The working directory keeps its original preopen when it moves. Refresh
+// the pathname only after checking that it still names the retained inode.
+function cwdHostPath(sys, d) {
+  try {
+    const path = sys.directoryPath?.(d.nfd, false, d.path) ?? d.path;
+    const valid = checkBase(sys.fs, { ...d, path });
+    if (valid < 0) return valid === -E.STALE ? -E.NOENT : valid;
+    d.path = path;
+    return path;
+  } catch (e) { return -errnoOf(e); }
+}
+
+export function cwdGuestPath(sys, d) {
+  try { if (d.stat().nlink === 0n) return -E.NOENT; } catch (e) { return -errnoOf(e); }
+  const base = cwdHostPath(sys, d);
+  if (typeof base === 'number') return base;
+  return pathInMount(d, base);
+}
+
+export const pathInMount = (d, path) => joinRoot(d.mount.guest, parts(path.slice(d.root.length)));
+
+const isDot = (rel) => rel.length > 0 && !rel.startsWith('/') && parts(rel).length === 0;
+
+export function detachedDot(d, rel) {
+  return d instanceof FileDesc && d.cwd && isDot(rel) && d.stat().nlink === 0n;
+}
+
+export function resolvePathAt(sys, d, rel, follow) {
   if (!(d instanceof FileDesc)) return -E.BADF;
   if (d.filetype !== FT.DIR) return -E.NOTDIR;
-  const base = checkBase(sys.fs, d);
-  if (base < 0) return base;
-  return resolveIn(sys.fs, d.root, d.path, rel, follow);
+  let base = d.path;
+  if (d.cwd) {
+    if (rel.startsWith('/')) return -E.PERM;
+    try {
+      if (d.stat().nlink === 0n) {
+        const components = parts(rel);
+        if (components.shift() !== '..') return -E.NOENT;
+        if (d.path === d.root && d.root !== '/') return -E.PERM;
+        base = sys.directoryPath?.(d.nfd, true);
+        if (base == null) return -E.NOENT;
+        if (!inside(d.root, base)) return -E.PERM;
+        const root = checkBase(sys.fs, d.mount.desc);
+        if (root < 0) return root;
+        rel = components.join('/') + (rel.endsWith('/') ? '/' : '');
+        if (components.length === 0) rel = '.';
+      } else {
+        base = cwdHostPath(sys, d);
+        if (typeof base === 'number') return base;
+        const guest = pathInMount(d, base);
+        const nested = guestPreopen(d.cwd, joinRoot(guest, [rel]));
+        if (nested !== null && nested.desc !== d.mount.desc && inside(d.mount.guest, nested.desc.mount.guest))
+          return resolvePathAt(sys, nested.desc, nested.rel, follow);
+      }
+    } catch (e) { return -errnoOf(e); }
+  } else {
+    const valid = checkBase(sys.fs, d);
+    if (valid < 0) return valid;
+  }
+  const path = resolveIn(sys.fs, d.root, base, rel, follow);
+  return typeof path === 'number' ? path : { desc: d, path };
+}
+
+// The host path of `rel` relative to directory descriptor `d`, or -errno.
+export function resolveAt(sys, d, rel, follow) {
+  const result = resolvePathAt(sys, d, rel, follow);
+  return typeof result === 'number' ? result : result.path;
 }
 
 // The preopen holding the absolute path `guest` of the module's file name
@@ -266,8 +326,11 @@ export function resolveGuest(kernel, sys, guest, follow) {
 export function openAt(sys, d, rel, o, mode) {
   // An exclusive create never follows a link in the last component.
   const follow = o.follow && !(o.creat && o.excl);
-  const path = resolveAt(sys, d, rel, follow);
-  if (typeof path === 'number') return path;
+  let detached;
+  try { detached = detachedDot(d, rel); } catch (e) { return -errnoOf(e); }
+  const target = detached ? { desc: d, path: d.path } : resolvePathAt(sys, d, rel, follow);
+  if (typeof target === 'number') return target;
+  const { desc, path } = target;
   const C = sys.fs.constants;
   let flags = o.write ? (o.read ? C.O_RDWR : C.O_WRONLY) : C.O_RDONLY;
   if (o.creat) flags |= C.O_CREAT;
@@ -279,14 +342,24 @@ export function openAt(sys, d, rel, o, mode) {
   if (o.dsync) flags |= C.O_DSYNC;
   if (!follow) flags |= C.O_NOFOLLOW;
   let nfd;
-  try { nfd = sys.fs.openSync(path, flags, mode); } catch (e) { return -errnoOf(e); }
+  try {
+    if (detached) {
+      if (o.creat && o.excl) return -E.EXIST;
+      if (o.creat || o.write) return -E.ISDIR;
+      if (!sys.openDirectoryFd) return d;
+      nfd = sys.openDirectoryFd(d.nfd, flags);
+    } else {
+      nfd = o.search && sys.openSearchDirectory ? sys.openSearchDirectory(path) : sys.fs.openSync(path, flags, mode);
+    }
+  } catch (e) { return -errnoOf(e); }
   let st;
   try { st = sys.fs.fstatSync(nfd, { bigint: true }); } catch (e) {
     try { sys.fs.closeSync(nfd); } catch {}
     return -errnoOf(e);
   }
   const f = new FileDesc(sys, nfd, path.endsWith('/') && path !== '/' ? path.slice(0, -1) : path, filetypeOf(st),
-    d.root, fileId(st), d.rootId);
+    desc.root, fileId(st), desc.rootId);
+  f.mount = desc.mount;
   f.canRead = o.read || !o.write;
   f.canWrite = o.write;
   f.append = o.append;
@@ -592,6 +665,10 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       if (d === null) return E.BADF;
       if (d.filetype !== FT.DIR) return E.NOTDIR;
       return guard(() => {
+        if (d.stat().nlink === 0n) {
+          mem.setSize(out, 0);
+          return E.SUCCESS;
+        }
         const base = checkBase(sys.fs, d);
         if (base < 0) return -base;
         if (cookie === 0n || d.entries === null) {
@@ -657,6 +734,13 @@ export function wasi({ mem, kernel, sys, args, env, stackPointer = () => null, p
       return onPath(fd, p, len, false, (path) => (sys.fs.mkdirSync(path), 0));
     },
     path_filestat_get(fd, flags, p, len, out) {
+      const d = fileDesc(fd);
+      const detached = guard(() => {
+        if (!detachedDot(d, mem.path(p, len))) return false;
+        writeFilestat(out, d.stat());
+        return E.SUCCESS;
+      });
+      if (detached !== false) return detached;
       return onPath(fd, p, len, (flags & 1) !== 0, (path) => {
         const st = (flags & 1) ? sys.fs.statSync(path, { bigint: true }) : sys.fs.lstatSync(path, { bigint: true });
         writeFilestat(out, st);

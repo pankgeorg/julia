@@ -278,7 +278,9 @@ export class Kernel {
   preopen(guest, desc, from = 3) {
     const fd = this.alloc(desc, from);
     this.prestat[fd] = guest;
-    this.preopens.push({ guest: byteText(guest), desc, fd });
+    const mount = { guest: byteText(guest), desc, fd };
+    desc.mount = mount;
+    this.preopens.push(mount);
     this.preopens.sort((a, b) => b.guest.length - a.guest.length);
     return fd;
   }

@@ -359,12 +359,33 @@ export class MemFS {
         this.changed(node);
       }
     }
+    return this.openNode(node, flags);
+  }
+  openNode(node, flags) {
     const fd = this.nextFd++;
     node.opens++;
     const replacing = node.dev !== this.dev && (flags & C.O_TRUNC) && (flags & 3) !== C.O_RDONLY;
     if (replacing) this.mounts.get(node.dev).replacing(1);
     this.files.set(fd, { node, flags, replacing, pos: 0 });
     return fd;
+  }
+  openDirectorySync(fd, flags) {
+    const { node } = this.file(fd, 'open');
+    if (node.type !== S_IFDIR) throw fail('ENOTDIR', 'open');
+    return this.openNode(node, flags);
+  }
+  directoryPathSync(fd, parent) {
+    let { node } = this.file(fd, 'cwd');
+    if (parent) node = node.parent;
+    const names = [];
+    while (node !== this.root) {
+      const dir = node.parent;
+      const entry = [...dir.entries].find(([, child]) => child === node);
+      if (entry === undefined) throw fail('ENOENT', 'cwd');
+      names.push(entry[0]);
+      node = dir;
+    }
+    return '/' + names.reverse().join('/');
   }
   closeSync(fd) {
     const { node, flags, replacing } = this.file(fd, 'close');

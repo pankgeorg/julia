@@ -162,13 +162,13 @@ path_checks() {
     "cd '$WORK/conf$W/box' && TEST_BOX='$WORK/conf$W/box' TEST_OUTSIDE='$WORK/conf$W/outside' \
      '$NODE' '$HOST' --dir='$WORK/conf$W/box::/box' --env=TEST_BOX --env=TEST_OUTSIDE \
        '$modules/t10-paths.wasm' > ../out.txt 2>&1; s=\$?; cat ../out.txt;
-     [ \$s = 0 ] && [ \$(grep -c '^ok ' ../out.txt) = 9 ] && grep -qx secret ../outside/secret &&
+     [ \$s = 0 ] && [ \$(grep -c '^ok ' ../out.txt) = 11 ] && grep -qx secret ../outside/secret &&
      grep -qx keep ../outside/sock && [ \$(ls ../outside | wc -l) = 2 ]"
   check "wasm$W t10-paths, confined, with --allow-processes" bash -c \
     "cd '$WORK/conf$W/pbox' && TEST_BOX='$WORK/conf$W/pbox' TEST_OUTSIDE='$WORK/conf$W/outside' HOME=/nowhere \
      '$NODE' '$HOST' --dir='$WORK/conf$W/pbox::/box' --allow-processes --env=TEST_BOX --env=TEST_OUTSIDE \
        --env=TEST_PROCESSES=1 '$modules/t10-paths.wasm' > ../pout.txt 2>&1; s=\$?; cat ../pout.txt;
-     [ \$s = 0 ] && [ \$(grep -c '^ok ' ../pout.txt) = 2 ]"
+     [ \$s = 0 ] && [ \$(grep -c '^ok ' ../pout.txt) = 3 ]"
 }
 
 signal_checks() {
