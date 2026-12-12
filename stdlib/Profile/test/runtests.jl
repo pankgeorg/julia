@@ -143,11 +143,15 @@ end
             @ccall jl_gc_safe_leave(gc_state::Int8)::Cvoid
             err == 0 || Base.uv_error("uv_thread_join", err)
         end
-        run_foreign_thread()
+        Sys.KERNEL === :WASI || run_foreign_thread()
         @assert current_task() in @ccall jl_live_tasks()::Vector{Any}
         @profile_walltime sum(sin, 1:10^7)
         print("done")
         """
+    if Sys.KERNEL === :WASI
+        # WASI preview 1 cannot create a foreign thread to adopt.
+        @test_skip run_foreign_thread()
+    end
     @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "done"
 end
 
@@ -397,6 +401,8 @@ end
 
 import InteractiveUtils
 
+const wasi_without_codegen = Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
+
 @generated function compile_takes_1_second(x)
     t = time_ns()
     while time_ns() < t + 1e9
@@ -415,12 +421,26 @@ end
     Profile.print(ioc, C=true)
     str = String(take!(io))
     slash = Sys.iswindows() ? "\\" : "/"
-    @test occursin("@Compiler" * slash, str)
+    if wasi_without_codegen
+        # Without a runtime code generator, dispatch can run this generator without inference.
+        @test occursin("compile_takes_1_second", str)
+        @test_skip occursin("@Compiler" * slash, str)
+    else
+        @test occursin("@Compiler" * slash, str)
+    end
     @test occursin("@Base" * slash, str)
     @test occursin("@InteractiveUtils" * slash, str)
     @test occursin("@LinearAlgebra" * slash, str)
-    @test occursin("@juliasrc" * slash, str)
-    @test occursin("@julialib" * slash, str)
+    if Sys.KERNEL === :WASI
+        # WASI samples logical Julia stacks, so C=true should show the same frames.
+        Profile.print(ioc, C=false)
+        @test String(take!(io)) == str
+        @test_skip occursin("@juliasrc" * slash, str)
+        @test_skip occursin("@julialib" * slash, str)
+    else
+        @test occursin("@juliasrc" * slash, str)
+        @test occursin("@julialib" * slash, str)
+    end
 end
 
 function run_with_watchdog(cmd, timeout=600)
@@ -580,11 +600,13 @@ end
 # FIXME: Issue #57103: heap snapshots are currently not supported in MMTk
 @static if Base.USING_STOCK_GC
 @testset "HeapSnapshot" begin
+    # Without runtime code generation, use the captured parts to test the live heap.
     mktempdir() do tmpdir
         # ensure that we can prevent redacting data
-        fname = cd(tmpdir) do
-            read(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; const x = \"redact_this\"; print(Profile.take_heap_snapshot(; redact_data=false))"`, String)
+        prefix = cd(tmpdir) do
+            read(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; const x = \"redact_this\"; print(Profile.take_heap_snapshot(; redact_data=false, streaming=$wasi_without_codegen))"`, String)
         end
+        fname = wasi_without_codegen ? prefix * ".strings" : prefix
 
         @test isfile(fname)
 
@@ -595,9 +617,10 @@ end
         rm(fname)
 
         # ensure that string data is redacted by default
-        fname = cd(tmpdir) do
-            read(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; const x = \"redact_this\"; print(Profile.take_heap_snapshot())"`, String)
+        prefix = cd(tmpdir) do
+            read(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; const x = \"redact_this\"; print(Profile.take_heap_snapshot(; streaming=$wasi_without_codegen))"`, String)
         end
+        fname = wasi_without_codegen ? prefix * ".strings" : prefix
 
         @test isfile(fname)
 
@@ -614,10 +637,10 @@ end
         if ccall(:geteuid, Cuint, ()) != 0
             @testset "default save when current directory is readonly" begin
                 mktempdir() do tmpdir
-                    fname = cd(tmpdir) do
+                    prefix = cd(tmpdir) do
                         chmod(tmpdir, 0o555)
                         try
-                            cmd = `$(Base.julia_cmd()) --startup-file=no -e "using Profile; print(Profile.take_heap_snapshot())"`
+                            cmd = `$(Base.julia_cmd()) --startup-file=no -e "using Profile; print(Profile.take_heap_snapshot(; streaming=$wasi_without_codegen))"`
                             with_output_on_failure() do child_stderr
                                 read(pipeline(cmd; stderr=child_stderr), String)
                             end
@@ -625,12 +648,17 @@ end
                             chmod(tmpdir, 0o777)
                         end
                     end
+                    fname = wasi_without_codegen ? prefix * ".metadata.json" : prefix
                     @test !occursin(tmpdir, fname) # should not be in the readonly dir
                     @test isfile(fname)
                     open(fname) do fs
                         @test readline(fs) != ""
                     end
-                    rm(fname)
+                    if wasi_without_codegen
+                        Profile.HeapSnapshot.cleanup_streamed_files(prefix)
+                    else
+                        rm(fname)
+                    end
                 end
             end
         end
@@ -638,7 +666,8 @@ end
 
     @testset "save with custom dir" begin
         mktempdir() do tmpdir
-            fname = read(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; print(Profile.take_heap_snapshot(dir=ARGS[1]))" $tmpdir`, String)
+            prefix = read(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; print(Profile.take_heap_snapshot(dir=ARGS[1], streaming=$wasi_without_codegen))" $tmpdir`, String)
+            fname = wasi_without_codegen ? prefix * ".metadata.json" : prefix
             @test occursin(tmpdir, fname)
             @test isfile(fname)
             open(fname) do fs
@@ -657,8 +686,14 @@ end
         @test all(isfile, part_files)
 
         out_file = string(prefix, ".heapsnapshot")
-        Profile.HeapSnapshot.assemble_snapshot(prefix, out_file)
-        sshot = read(out_file, String)
+        if wasi_without_codegen
+            # Interpreting assembly of the entire live heap is too slow. The synthetic parts still test assembly.
+            @test_skip Profile.HeapSnapshot.assemble_snapshot(prefix, out_file)
+            sshot = read(part_files[1], String)
+        else
+            Profile.HeapSnapshot.assemble_snapshot(prefix, out_file)
+            sshot = read(out_file, String)
+        end
         @test sshot != ""
 
         # structural check: the node/edge arrays must have the expected number of fields
@@ -666,8 +701,14 @@ end
         edge_count = parse(Int, match(r"\"edge_count\":(\d+)", sshot).captures[1])
         @test node_count > 0
         @test edge_count > 0
-        @test length(snapshot_array(sshot, "nodes")) == 7 * node_count
-        @test length(snapshot_array(sshot, "edges")) == 3 * edge_count
+        if wasi_without_codegen
+            node_record_bytes = sizeof(UInt32) + 4 * sizeof(UInt) + sizeof(Int8)
+            @test filesize(part_files[2]) == node_count * node_record_bytes
+            @test filesize(part_files[3]) == edge_count * Profile.HeapSnapshot.k_edge_record_bytes
+        else
+            @test length(snapshot_array(sshot, "nodes")) == 7 * node_count
+            @test length(snapshot_array(sshot, "edges")) == 3 * edge_count
+        end
 
         Profile.HeapSnapshot.cleanup_streamed_files(prefix)
         @test !any(isfile, part_files)
@@ -677,8 +718,13 @@ end
 @testset "take_heap_snapshot to an IO stream" begin
     mktempdir() do tmpdir
         out_file = joinpath(tmpdir, "io_method.heapsnapshot")
-        run(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; open(io -> Profile.take_heap_snapshot(io, true), ARGS[1], \"w\")" $out_file`)
-        @test filesize(out_file) > 0
+        if wasi_without_codegen
+            # The IO overload always assembles the entire live heap.
+            @test_skip filesize(out_file) > 0
+        else
+            run(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; open(io -> Profile.take_heap_snapshot(io, true), ARGS[1], \"w\")" $out_file`)
+            @test filesize(out_file) > 0
+        end
     end
 end
 end
