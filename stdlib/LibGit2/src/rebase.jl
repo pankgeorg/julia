@@ -90,7 +90,7 @@ function commit(rb::GitRebase, sig::GitSignature)
 end
 
 """
-    abort(rb::GitRebase)::Csize_t
+    abort(rb::GitRebase)::Cint
 
 Cancel the in-progress rebase, undoing all changes made so far and returning
 the parent repository of `rb` and its working directory to their state before
@@ -100,7 +100,7 @@ rebase had completed), and `-1` for other errors.
 """
 function abort(rb::GitRebase)
     ensure_initialized()
-    return ccall((:git_rebase_abort, libgit2), Csize_t,
+    return ccall((:git_rebase_abort, libgit2), Cint,
                       (Ptr{Cvoid},), rb)
 end
 
