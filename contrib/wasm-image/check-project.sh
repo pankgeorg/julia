@@ -6,21 +6,12 @@ set -euo pipefail
 builder=$1/bin/julia-wasm-image
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export JULIA_DEPOT_PATH=$work/depot
+export JULIA_DEPOT_PATH=$work/depot:
 version=$(cat "$(dirname "$0")/../../VERSION")
 uuid=10669e6f-a128-4c79-8d70-760d97edc041
-tree=bd77924452e7c671c0692c950094c539aa716fe8
-slug=$("${JULIA:-julia}" --startup-file=no -e 'print(Base.version_slug(Base.UUID(ARGS[1]), Base.SHA1(ARGS[2])))' "$uuid" "$tree")
-pkg=$JULIA_DEPOT_PATH/packages/LocalExample/$slug
+pkg=$work/source
 mkdir -p "$pkg/src" "$pkg/deps"
 printf '[deps]\nLocalExample = "%s"\n' "$uuid" >"$work/Project.toml"
-cat >"$work/Manifest.toml" <<EOF
-julia_version = "$version"
-manifest_format = "2.0"
-[[deps.LocalExample]]
-uuid = "$uuid"
-git-tree-sha1 = "$tree"
-EOF
 echo 'error("do not run build scripts")' >"$pkg/deps/build.jl"
 cat >"$pkg/src/LocalExample.jl" <<'EOF'
 module LocalExample
@@ -30,6 +21,20 @@ h() = ccall((:malloc, "libc"), Ptr{Cvoid}, (Csize_t,), 8)
 end
 EOF
 echo '[[native_binary]]' >"$pkg/Artifacts.toml"
+read -r tree slug < <("${JULIA:-julia}" --startup-file=no --project=@stdlib -e '
+    using Pkg
+    tree = Base.SHA1(Pkg.GitTools.tree_hash(ARGS[1]))
+    println(tree, " ", Base.version_slug(Base.UUID(ARGS[2]), tree))' "$pkg" "$uuid")
+mkdir -p "$work/depot/packages/LocalExample"
+mv "$pkg" "$work/depot/packages/LocalExample/$slug"
+pkg=$work/depot/packages/LocalExample/$slug
+cat >"$work/Manifest.toml" <<EOF
+julia_version = "$version"
+manifest_format = "2.0"
+[[deps.LocalExample]]
+uuid = "$uuid"
+git-tree-sha1 = "$tree"
+EOF
 check() { "$builder" "$work" "$work/output" --check >"$work/log" 2>&1; }
 check
 for finding in deps/build.jl native_binary libmissing libother; do
@@ -37,6 +42,22 @@ for finding in deps/build.jl native_binary libmissing libother; do
 done
 if grep -F libc "$work/log"; then exit 1; fi
 [[ ! -e $work/output ]]
+cp "$work/Manifest.toml" "$work/saved"
+echo 'deps = ["Absent"]' >>"$work/Manifest.toml"
+if check; then exit 1; fi
+grep -F Absent "$work/log"
+cp "$work/saved" "$work/Manifest.toml"
+cat >>"$work/Manifest.toml" <<'EOF'
+[[deps.Downloads]]
+uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
+version = "1.6.0"
+EOF
+if check; then exit 1; fi
+grep -F 'Downloads: manifest pins 1.6.0' "$work/log"
+mv "$work/saved" "$work/Manifest.toml"
+touch "$pkg/changed"
+if check; then exit 1; fi
+grep -F 'tree hash mismatch' "$work/log"
 mv "$pkg" "$work/absent"
 if check; then exit 1; fi
 grep -F 'missing packages/LocalExample' "$work/log"
