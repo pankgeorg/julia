@@ -43,6 +43,7 @@ $(error LLVM in $(build_prefix) was installed for $(LLVM_WASI_INSTALLED_TARGET).
 endif
 LLVM_WASI_SOURCE := $(LLVM_BUILDDIR)/wasi-source
 LLVM_WASI_TOOLCHAIN := $(SRCDIR)/tools/wasi-toolchain.cmake
+LLVM_WASI_NOTICE_TOOL := $(JULIAHOME)/contrib/wasi-notices/receipt.py
 LLVM_WASI_PATCHES := $(addprefix $(SRCDIR)/patches/llvm-wasi-, \
 	endian.patch signals.patch program.patch unix-support.patch jobserver-locks.patch bitstream-positions.patch)
 LLVM_WASI_CPPFLAGS = $(CPPFLAGS) $(filter -D_WASI_EMULATED_%,$(JCPPFLAGS_COMMON))
@@ -111,10 +112,17 @@ LLVM_WASI_INSTALL = \
 	mkdir -p "$2$$(build_libdir)" && \
 	install -m 644 $(addprefix $1/lib/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))) "$2$$(build_libdir)" && \
 	sh "$(LLVM_WASI_CHECK)" "$2$$(build_includedir)" "$2$$(build_libdir)" \
-		$(LLVM_VER) $(ARCH)-unknown-wasip1 $(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS)
+		$(LLVM_VER) $(ARCH)-unknown-wasip1 $(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS) && \
+	{ revision="$(LLVM_WASI_VC_REVISION)"; \
+	  if test -e "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/.git"; then \
+	    revision=$$$$(git -C "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)" rev-parse HEAD); \
+	  fi; \
+	  $$(WASI_PYTHON) "$(LLVM_WASI_NOTICE_TOOL)" "$2$$(build_libdir)/.wasi-llvm-notices.json" \
+		"$(LLVM_SHA1) $$$$revision" "$2$$(build_libdir)" \
+		$(addprefix "$2$$(build_libdir)/lib",$(addsuffix .a,$(LLVM_WASI_LIBS))); }
 
 $(eval $(call staged-install,llvm,$(LLVM_WASI_BUILD),LLVM_WASI_INSTALL,,,))
-$(build_staging)/$(LLVM_WASI_BUILD).tar: $(LLVM_WASI_CHECK)
+$(build_staging)/$(LLVM_WASI_BUILD).tar: $(LLVM_WASI_CHECK) $(LLVM_WASI_NOTICE_TOOL) $(SRCDIR)/llvm.mk
 
 clean-llvm:
 	rm -rf $(BUILDDIR)/$(LLVM_WASI_BUILD) $(build_staging)/$(LLVM_WASI_BUILD).tar

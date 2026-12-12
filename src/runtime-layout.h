@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 
+#ifdef _CPU_WASM_
 // GC frames and the tag word use the same word geometry as the default pointer.
 static_assert(offsetof(jl_gcframe_t, nroots) == 0 &&
               offsetof(jl_gcframe_t, prev) == sizeof(void*) &&
@@ -12,6 +13,7 @@ static_assert(offsetof(jl_gcframe_t, nroots) == 0 &&
 static_assert(JL_GC_ENCODE_PUSHARGS(0) == 0 && JL_GC_ENCODE_PUSHARGS(1) == 4);
 static_assert(offsetof(jl_taggedvalue_t, header) == 0 && sizeof(jl_taggedvalue_t) == sizeof(void*));
 static_assert(GC_PERM_BITS == 15);
+#endif
 
 // The layout rules for Julia objects are probed with a struct of an 8-byte and a
 // 16-byte primitive: the offset of its second field and its size.

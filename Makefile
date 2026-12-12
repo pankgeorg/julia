@@ -394,6 +394,7 @@ else
 install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
+	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt
 ifneq ($(strip $(WASI_IMAGE_DATA_SPLIT)),)
 	umask 022; $(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-split-data.py --chunk-size $(call shell_escape,$(WASI_IMAGE_DATA_SPLIT)) \
 		$(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
@@ -407,8 +408,18 @@ endif
 	chmod 755 $(DESTDIR)$(bindir)/julia
 	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
 	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
-	cp -pR -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
-	rm -f $(addprefix $(DESTDIR)$(datarootdir)/julia/base/,Makefile *.jl.d)
+	$(WASI_PYTHON) -c 'from shutil import copytree, ignore_patterns; import sys; copytree(*sys.argv[1:], dirs_exist_ok=True, ignore=ignore_patterns(".git"))' \
+		$(build_datarootdir)/julia $(DESTDIR)$(datarootdir)/julia
+	rm -f $(addprefix $(DESTDIR)$(datarootdir)/julia/base/,Makefile *.jl.d version_git_dirty)
+	$(WASI_PYTHON) -B $(JULIAHOME)/contrib/wasi-notices/generate.py \
+		--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) --revision $(JULIA_COMMIT) \
+		--julia-dir $(DESTDIR)$(datarootdir)/julia --host-dir $(DESTDIR)$(datarootdir)/wasi-host \
+		--cache $(or $(SRCCACHE),$(JULIAHOME)/deps/srccache) \
+		--build-libdir $(build_libdir) --build-prefix $(build_prefix) \
+		$(if $(WASI_LLVM_PREFIX),,--built-llvm) \
+		$(if $(filter 0,$(USE_SYSTEM_WASI_SDK)),--sdk-root $(call shell_escape,$(WASI_SYSROOT))) \
+		$(if $(WASI_NOTICE_MANIFEST),--extra $(call shell_escape,$(abspath $(WASI_NOTICE_MANIFEST)))) \
+		$(if $(WASI_IMAGE_OBJECTS),--image $(call shell_escape,$(abspath $(WASI_IMAGE_OBJECTS))))
 endif
 # What compiling and linking a program for this target needs without the build directory: the
 # producer module of the stage before the standard libraries (the code generating runtime with that
