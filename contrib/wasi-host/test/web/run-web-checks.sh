@@ -13,6 +13,7 @@
 #   run-web-checks.sh --case e-1plus1 worker 10
 #
 #   --case persist worker   reload, crash and offline Pkg in a kept profile
+#   --case persist-reload worker   write and verify after reopening, in a kept profile
 #   --case persist-store worker   filesystem only, no Julia installation
 #
 # Environment:
@@ -216,12 +217,17 @@ persistent_cases() {
       --query="where=$where&step=verify&expected=/snap" /h/test/web/idbfs-check.html &&
     server store-client --map=h=../.. "${common[@]}" --query="where=page&step=client" /h/test/web/idbfs-check.html || rc=$?
   else
-    local c
-    for c in write verify crash-write crash-verify pkg-add pkg-use pkg-quota pkg-retry; do
+    local c cases=(write verify)
+    if [[ $one != persist-reload ]]; then
+      cases+=(crash-write crash-verify pkg-add pkg-use pkg-quota pkg-retry)
+    fi
+    for c in "${cases[@]}"; do
       serve "persist-$c" "persist-$c" "$where" "${common[@]}" --file=/expected.txt="$WORK/persist-write.out" ||
         { rc=$?; break; }
     done
-    if [[ $rc == 0 ]]; then grep -q 'WebPackage v0.1.0' "$WORK/persist-pkg-use.out" || rc=1; fi
+    if [[ $rc == 0 && $one != persist-reload ]]; then
+      grep -q 'WebPackage v0.1.0' "$WORK/persist-pkg-use.out" || rc=1
+    fi
   fi
   rm -rf "$shared_profile"
   return "$rc"
@@ -230,7 +236,7 @@ persistent_cases() {
 if [ -n "$one" ]; then
   passed=0
   for i in $(seq "$one_n"); do
-    if [[ $one == persist || $one == persist-store ]]; then
+    if [[ $one == persist || $one == persist-reload || $one == persist-store ]]; then
       persistent_cases "$one_where" "$@"
     else
       serve "case-$one-$one_where-$i" "$one" "$one_where" "$@"

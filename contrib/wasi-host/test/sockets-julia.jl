@@ -59,6 +59,9 @@ end
 
 if !isempty(ARGS) && first(ARGS) == "child"
     echo(connect(parse(IPAddr, ARGS[2]), parse(UInt16, ARGS[3])))
+elseif ARGS == ["loopback"]
+    check_echo(check_same_instance, ip"127.0.0.1")
+    println("TCP task echo passed on 127.0.0.1")
 else
     for host in (ip"127.0.0.1", ip"::1")
         check_echo(check_same_instance, host)

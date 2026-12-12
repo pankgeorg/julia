@@ -1039,6 +1039,22 @@ NODE="$node" INSTALL="$prefix" \
     bash "$src/contrib/wasi-host/test/run-checks.sh" --julia "$work/installed"
 ```
 
+To smoke-test installed release images without a build directory, run the
+following command with the prefixes and browser executable paths for the release.
+Omit any optional prefix or browser that you do not have.
+
+```sh
+"$src/contrib/wasi-host/test/smoke.sh" --node "$node" --prefix "$prefix" \
+    --jit-prefix "$jit_prefix" --split-prefix "$split_prefix" \
+    --browser "chromium=$chromium,firefox=$firefox" --out "$work/smoke"
+```
+
+The smoke check writes `results.tsv`, `summary.md` and a log per executed case.
+It measures time to first guest output and records the module and split data
+sizes in bytes. Use `--revision` to record the release commit when the linked
+image retains a different baked commit. Browser checks use the split prefix
+when supplied and run in a loopback-only Bubblewrap network namespace.
+
 The runner uses `make -C "$build/cli" wasm-fixture-<name>` to build
 each module from the configured SDK, staged headers, and target archives.
 The standalone fixtures exercise libc and libuv directly. The Core
