@@ -82,8 +82,8 @@ if [[ -n ${JIT_INSTALL:-} && ( -z $one || $one == jit-install* ) ]]; then
   inputs+=(--map=jit-cached="$(realpath "$JIT_INSTALL/bin")" --file=/b/jit-share.tar="$(realpath "$JIT_BUNDLE")")
 fi
 if [[ -n ${LOOP64:-} ]]; then inputs+=(--map=loop64="$(realpath "$LOOP64")"); fi
-if [[ -n ${FIXTURES32:-} ]]; then inputs+=(--map=w3-32="$(realpath "$FIXTURES32")"); fi
-if [[ -n ${FIXTURES64:-} ]]; then inputs+=(--map=w3-64="$(realpath "$FIXTURES64")"); fi
+if [[ -n ${FIXTURES32:-} ]]; then inputs+=(--map=fixtures32="$(realpath "$FIXTURES32")"); fi
+if [[ -n ${FIXTURES64:-} ]]; then inputs+=(--map=fixtures64="$(realpath "$FIXTURES64")"); fi
 
 failures=()
 fail() { failures+=("$1"); echo "FAIL: $1"; }
