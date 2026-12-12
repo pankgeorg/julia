@@ -1,22 +1,29 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using TOML, Pkg
+using TOML, Pkg, Artifacts
 using Base: UUID, SHA1
 
-function inspect_package(name, source, libraries, trees)
+function inspect_package(name, source, libraries, trees, platform, problems)
     isfile(joinpath(source, "deps", "build.jl")) && println(stderr, name, ": deps/build.jl cannot run on WASI")
-    for file in ("Artifacts.toml", "JuliaArtifacts.toml")
+    for file in ("JuliaArtifacts.toml", "Artifacts.toml")
         path = joinpath(source, file)
         isfile(path) || continue
-        for (key, spec) in TOML.parsefile(path)
-            if spec isa Vector || haskey(spec, "os") || haskey(spec, "arch")
-                println(stderr, name, ": platform artifact ", key, " requires WASI support")
-            else
-                println(stderr, name, ": portable artifact ", key)
-                hash = string(SHA1(spec["git-tree-sha1"]))
-                trees[hash] = get(trees, hash, true) && get(spec, "lazy", false)
+        bindings = TOML.parsefile(path)
+        for (key, spec) in bindings
+            if spec isa Dict && (haskey(spec, "os") || haskey(spec, "arch"))
+                bindings[key] = [spec]
             end
+            meta = artifact_meta(key, bindings, path; platform)
+            if isnothing(meta)
+                push!(problems, "$name: unsupported artifact $key, no binding for $(Base.BinaryPlatforms.arch(platform))-wasi")
+                continue
+            end
+            kind = bindings[key] isa Vector ? "target" : "portable"
+            println(stderr, name, ": ", kind, " artifact ", key)
+            hash = string(SHA1(meta["git-tree-sha1"]))
+            trees[hash] = get(trees, hash, true) && get(meta, "lazy", false)
         end
+        break
     end
     seen = Set{String}()
     for dir in ("src", "ext")
@@ -37,7 +44,8 @@ function inspect_package(name, source, libraries, trees)
     end
 end
 
-function prepare(project, data, destination, libs...)
+function prepare(project, data, destination, arch, adapted, libs...)
+    platform = Base.BinaryPlatforms.Platform(arch, "wasi")
     manifest = Pkg.Types.read_manifest(joinpath(project, "Manifest.toml"))
     deps = Pkg.Types.read_project(joinpath(project, "Project.toml")).deps
     isempty(deps) && error("expected project dependencies in [deps]")
@@ -84,9 +92,15 @@ function prepare(project, data, destination, libs...)
         actual == entry.tree_hash ||
             push!(problems, "$name: tree hash mismatch, manifest $(entry.tree_hash), depot $actual")
         copies[relative] = source
-        inspect_package(name, source, libraries, trees)
+        inspect_package(name, source, libraries, trees, platform, problems)
     end
-    isempty(problems) || error(join(problems, "\n"))
+    if !isempty(problems)
+        for problem in problems
+            println(stderr, problem)
+        end
+        adapted == "yes" || error("restore pinned sources and supply WASI artifacts, or use --allow-adapted for a deliberately adapted project")
+        println(stderr, "image: adapted project, UNVERIFIED against the manifest and target artifact requirements")
+    end
     for (hash, lazy) in trees
         relative = joinpath("artifacts", hash)
         paths = filter(isdir, joinpath.(DEPOT_PATH, relative))

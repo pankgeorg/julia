@@ -3,15 +3,16 @@
 set -euo pipefail
 
 fail() { echo "julia-wasm-image: $*" >&2; exit 1; }
-usage="usage: julia-wasm-image PROJECT OUTPUT [--compiler=no|yes|both] [--precompile FILE] [--browser] [--check]"
+usage="usage: julia-wasm-image PROJECT OUTPUT [--compiler=no|yes|both] [--precompile FILE] [--browser] [--allow-adapted] [--check]"
 [[ ${1:-} != --help ]] || { echo "$usage"; exit 0; }
 [[ $# -ge 2 ]] || fail "$usage"
-project=$1 out=$2 compiler=no hints= check=0 browser=0
+project=$1 out=$2 compiler=no hints= check=0 browser=0 adapted=no
 shift 2
 while (($#)); do
     case $1 in
         --compiler=no|--compiler=yes|--compiler=both) compiler=${1#*=} ;;
         --precompile) [[ $# -ge 2 && -f $2 ]] || fail "expected a precompile file"; hints=$2; shift ;;
+        --allow-adapted) adapted=yes ;;
         --check) check=1 ;;
         --browser) browser=1 ;;
         *) fail "$usage" ;;
@@ -24,19 +25,60 @@ prefix=$(cd -- "$(dirname -- "$0")/@PREFIX_FROM_SCRIPT@" && pwd)
 execdir=$prefix/@LIBEXEC_JULIA@
 data=$(dirname "$wasi_share")
 tools=$wasi_share/wasm-image
-[[ $compiler == no || -x $execdir/wasi-link-compiler ]] ||
-    fail "install application tools with WASI_IMAGE_COMPILER_BUILD for --compiler=$compiler"
 [[ -s $project/Project.toml && -s $project/Manifest.toml ]] || fail "need Project.toml and Manifest.toml"
 [[ ! -e $out && ! -L $out ]] || fail "output already exists: $out"
-[[ $out != *[[:space:]]* && $out != *::* && $out != -* ]] || fail "use a prefix without whitespace, :: or a leading dash"
-echo "Stage 5 can take an hour or more and 10+ GiB scratch. Allow 12–23+ GiB of guest memory."
-echo "Stock Node limits wasm64 to 16 GiB. Only use trusted packages and precompile files."
+[[ $out != -* && -n $out ]] || fail "expected an output path without a leading dash"
+out=$(realpath -m -- "$out")
+[[ $out != *[[:space:]]* && $out != *::* ]] || fail "use a prefix without whitespace or ::"
+[[ $prefix != *::* && $hints != *::* && ${TMPDIR:-} != *::* ]] || fail "paths cannot contain ::"
+parent=$(dirname "$out")
+while [[ ! -e $parent ]]; do parent=$(dirname "$parent"); done
+[[ -d $parent && -w $parent ]] || fail "output parent is not writable: $parent"
+node=${NODE:-$wasi_node}
+require_tool() {
+    local tool
+    for tool; do
+        [[ -x $(type -P -- "$tool") ]] || fail "missing executable: $tool"
+    done
+}
+require_file() {
+    local file
+    for file; do
+        [[ -f $file && -r $file ]] || fail "missing installed file: $file"
+    done
+}
+check_link() (
+    if [[ $1 == yes ]]; then
+        [[ -x $execdir/wasi-link-compiler ]] ||
+            fail "install application tools with WASI_IMAGE_COMPILER_BUILD for --compiler=$compiler"
+        . "$wasi_share/compiler/app-tools.sh"
+    else
+        require_tool "$execdir/wasi-link"
+    fi
+    require_tool "$wasi_ld" "$wasi_nm" "$wasi_node" "$wasi_python" "${wasi_cc[0]}" "${wasi_cxx[0]}" \
+        "$wasi_share/link-wasm-image.sh"
+    require_file "$wasi_lib/loader_exe.o" "${wasi_runtime[@]}" "${wasi_archives[@]}" "${wasi_llvm[@]}" \
+        "${wasi_c_sdk_archives[@]}" "$wasi_share"/{runtime-layout.txt,ffi/roots.rsp,wasi-link-flags.rsp} \
+        "$wasi_share"/{wasm-ffi-adapters.mjs,wasm-ffi-libraries.py,check-wasm-locals.py}
+    for lib in julia libc "${wasi_c_packages[@]}"; do
+        require_file "$wasi_share/ffi/$lib".{functions,decl,data}
+    done
+)
+require_tool "${JULIA:-julia}" "$node" "$wasi_python" "$wasi_emitter" "$wasi_share/launcher.sh"
+require_file "$wasi_producer" "$wasi_host" "$wasi_share"/{runtime-layout.txt,wasm-image-stage.py,wasm-split-data.py}
+if [[ $compiler != yes ]]; then check_link no; fi
+if [[ $compiler != no ]]; then check_link yes; fi
+if (( browser )); then require_tool tar; fi
+if (( ! check )); then
+    echo "Stage 5 can take an hour or more and 10+ GiB scratch. Allow 12–23+ GiB of guest memory."
+    echo "Stock Node limits wasm64 to 16 GiB. Only use trusted packages and precompile files."
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 depot=$work/depot
 (( ! check )) || depot=
 "${JULIA:-julia}" --startup-file=no --project=@stdlib "$tools/prepare-project.jl" "$project" \
-    "$data" "$depot" "${wasi_c_packages[@]}"
+    "$data" "$depot" "$wasi_arch" "$adapted" "${wasi_c_packages[@]}"
 (( ! check )) || exit 0
 
 stage=$work/stage5
@@ -49,7 +91,6 @@ if [[ -n $hints ]]; then
     extra+=("--copy=$hints::precompile.jl")
     user_roots=/julia/precompile.jl
 fi
-node=${NODE:-$wasi_node}
 run_stage() {
     local log=$stage/$1.log
     echo "Stage 5 $1, log $log"

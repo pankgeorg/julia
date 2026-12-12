@@ -20,7 +20,12 @@ g() = @ccall libother.g()::Cint
 h() = ccall((:malloc, "libc"), Ptr{Cvoid}, (Csize_t,), 8)
 end
 EOF
-echo '[[native_binary]]' >"$pkg/Artifacts.toml"
+cat >"$pkg/Artifacts.toml" <<'EOF'
+[[native_binary]]
+arch = "aarch64"
+os = "linux"
+git-tree-sha1 = "bd77924452e7c671c0692c950094c539aa716fe8"
+EOF
 read -r tree slug < <("${JULIA:-julia}" --startup-file=no --project=@stdlib -e '
     using Pkg
     tree = Base.SHA1(Pkg.GitTools.tree_hash(ARGS[1]))
@@ -35,8 +40,11 @@ manifest_format = "2.0"
 uuid = "$uuid"
 git-tree-sha1 = "$tree"
 EOF
-check() { "$builder" "$work" "$work/output" --check >"$work/log" 2>&1; }
-check
+check() { "$builder" "$work" "$work/output" --check "$@" >"$work/log" 2>&1; }
+if check; then exit 1; fi
+grep -F 'unsupported artifact native_binary' "$work/log"
+check --allow-adapted
+grep -F 'UNVERIFIED' "$work/log"
 for finding in deps/build.jl native_binary libmissing libother; do
     grep -F "$finding" "$work/log"
 done
