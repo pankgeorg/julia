@@ -839,8 +839,11 @@ JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
     int hasinvoke = hasinferred && jl_atomic_load_relaxed(&ci->invoke) != NULL;
     size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
 #ifdef _OS_WASI_
-    // An open-ended interpreter fallback sorts behind even bounded compiled code.
-    if (jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call_addr) {
+    // copy_to_mi_cache installs its edge before its invoke pointer. Neither
+    // fallback may displace a specialization valid for a bounded world range.
+    jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+    if (jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call_addr ||
+        (!hasinferred && edges && jl_svec_len(edges) == 2 && jl_is_code_instance(jl_svecref(edges, 1)))) {
         hasinvoke = 0;
         max_world = 0;
     }
