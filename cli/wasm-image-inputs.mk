@@ -211,7 +211,7 @@ endef
 
 wasi_check_image = printf '%b\n' $(call shell_escape,$(subst $(newline),\n,$(subst \,\\,$(wasi_check_shared_image)))) | \
 	$(WASI_PYTHON) - $(call shell_escape,$(wasi_full_stage)) $(ARCH) $(call shell_escape,$(wasi_managed_emitter))
-wasm-image-full:
+wasm-image-full: julia-stdlib
 	@cd "$(BUILDROOT)/cli" && $(wasi_check_image)
 	@$(call wasi_resolve_link_sources,$(wasi_full_stage)/link.sources) > /dev/null
 endif
@@ -221,7 +221,7 @@ wasi_full_stage := $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage5
 .PHONY: wasm-image-command
 wasm-image-command: wasm-image-full
 ifneq ($(wasi_shared_producer),)
-	+$(MAKE) $(QUIET_MAKE) julia-src-$(JULIA_BUILD_MODE) julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS)
+	+$(MAKE) $(QUIET_MAKE) julia-src-$(JULIA_BUILD_MODE) julia-base $(TOP_LEVEL_PKG_LINK_TARGETS)
 	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-runtime-layout WASI_MODE=$(JULIA_BUILD_MODE) \
 		WASI_IMAGE_OBJECTS= WASI_IMAGE_PRODUCER= WASI_IMAGE_STAGE_DIR= WASI_IMAGE_MANIFEST="$(wasi_full_stage)/emitted/manifest.json" \
 		WASI_JULIA_IMAGE=$(call shell_escape,$(wasi_managed_emitter))

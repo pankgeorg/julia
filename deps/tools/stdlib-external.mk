@@ -18,6 +18,12 @@ $$(eval $$(call git-external,$1,$2,,,$$(BUILDDIR)))
 ifneq ($3,)
 $2_INSTALL_DIR := $$($2_SRC_DIR)-patched
 $2_PATCH_LIST := $$(BUILDDIR)/$$($2_INSTALL_DIR).patches
+ifeq ($(OS),WASI)
+ifneq ($$(shell readlink "$$(build_datarootdir)/julia/stdlib/$$(VERSDIR)/$1"),$$(abspath $$(BUILDDIR)/$$($2_INSTALL_DIR)))
+$$(build_prefix)/manifest/$$(VERSDIR)/$1: stdlib-external-link-force
+endif
+.PHONY: stdlib-external-link-force
+endif
 # The list file changes exactly when the list of patches does, so that adding,
 # removing or reordering a patch rebuilds the patched tree.
 $$($2_PATCH_LIST): stdlib-external-patch-list
