@@ -48,6 +48,7 @@ void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT
 {
     jl_wasm_sigint_open = 0;
     jl_wasi_signal_exiting = 1;
+    jl_profile_stop_timer();
 }
 
 static void (*jl_wasi_saved_handlers[NSIG])(int);
@@ -118,8 +119,78 @@ static void jl_wasm_take_interrupt(jl_ptls_t ptls, int compiled)
     }
 }
 
+static uint64_t jl_wasi_profile_last;
+static size_t jl_wasi_profile_next;
+static uv_timer_t *jl_wasi_profile_timer;
+
+// One live task per tick, including the root task which has no pool entry.
+// The single mutator cannot sweep stacks or switch tasks during the walk.
+static jl_task_t *jl_wasi_profile_task(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    small_arraylist_t *tasks = &ptls->gc_tls_common.heap.live_tasks;
+    size_t count = mtarraylist_length(tasks);
+    // A copy-stack task joins the list on its first suspension.
+    jl_task_t *ct = jl_current_task;
+    int extra = ct != ptls->root_task && !ct->ctx.stkbuf;
+    for (size_t i = 0; i <= count + extra; i++) {
+        if (jl_wasi_profile_next > count + extra)
+            jl_wasi_profile_next = 0;
+        size_t index = jl_wasi_profile_next++;
+        if (index > count)
+            return ct;
+        jl_task_t *t = index ? (jl_task_t*)mtarraylist_get(tasks, index - 1) : ptls->root_task;
+        if (t && t->ctx.stkbuf && t->gcstack && jl_atomic_load_relaxed(&t->_state) == JL_TASK_STATE_RUNNABLE)
+            return t;
+    }
+    return jl_current_task;
+}
+
+static void jl_wasi_profile_poll(jl_ptls_t ptls, uint64_t now) JL_NOTSAFEPOINT
+{
+    uint64_t elapsed = now - jl_wasi_profile_last;
+    uint64_t period = nsecprof;
+    if (elapsed < period || ptls->previous_task ||
+        jl_atomic_load_relaxed(&ptls->gc_state) != JL_GC_STATE_UNSAFE)
+        return;
+
+    // Missed ticks share a single observation. Preserve the phase of the clock.
+    jl_wasi_profile_last = period ? now - elapsed % period : now;
+    if (jl_profile_is_buffer_full() || !profile_bt_data_prof) {
+        jl_profile_stop_timer();
+        return;
+    }
+    int saved_errno = errno;
+    jl_task_t *t = profile_all_tasks ? jl_wasi_profile_task(ptls) : jl_current_task;
+    size_t offset = profile_bt_size_cur;
+    jl_bt_element_t *data = (jl_bt_element_t*)profile_bt_data_prof + offset;
+    size_t n = jl_wasm_profile_backtrace(t, data, profile_bt_size_max - offset - 6);
+    if (n) {
+        int16_t tid = jl_atomic_load_relaxed(&t->tid);
+        data[n++].uintptr = tid == -1 ? (uintptr_t)-1 : (uintptr_t)tid + 1;
+        data[n++].uintptr = (uintptr_t)t;
+        data[n++].uintptr = (uintptr_t)now ? (uintptr_t)now : 1;
+        int sleeping = jl_atomic_load_relaxed(&ptls->sleep_check_state);
+        data[n++].uintptr = profile_all_tasks ? PROFILE_STATE_WALL_TIME_PROFILING :
+            (sleeping ? PROFILE_STATE_THREAD_SLEEPING : PROFILE_STATE_THREAD_NOT_SLEEPING);
+        data[n++].uintptr = 0;
+        data[n++].uintptr = 0;
+        profile_bt_size_cur = offset + n;
+        if (jl_profile_is_buffer_full())
+            jl_profile_stop_timer();
+    }
+    errno = saved_errno;
+}
+
+static void jl_wasi_profile_tick(uv_timer_t *timer)
+{
+    (void)timer;
+    jl_wasi_profile_poll(jl_current_task->ptls, uv_hrtime());
+}
+
 JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls)
 {
+    if (profile_running)
+        jl_wasi_profile_poll(ptls, uv_hrtime());
     jl_wasm_take_interrupt(ptls, 0);
 }
 
@@ -170,10 +241,10 @@ void jl_wasm_io_yield_point(jl_ptls_t ptls)
 // the backward edges of its loops (wasm-loop-poll.cpp), and calls
 // jl_wasm_loop_poll when it goes below zero. The budget adapts so that polls
 // come about every JL_WASM_LOOP_POLL_NS of compiled code, which bounds how
-// long it holds up an interrupt and the host. The returning and throwing paths
-// do not allocate or collect. Fatal shutdown discards the current GC frames
-// and can allocate in exit hooks. The host can record signal requests while
-// the execution waits (wasm-host.h).
+// long it holds up an interrupt and the host. Neither returning nor throwing
+// can trigger a Julia allocation or collection. Fatal shutdown discards the
+// current GC frames and can allocate in exit hooks. The host can record
+// signal requests while the execution waits (wasm-host.h).
 #define JL_WASM_LOOP_POLL_NS 1000000
 #define JL_WASM_LOOP_BUDGET_MIN (1 << 6)
 #define JL_WASM_LOOP_BUDGET_MAX (1 << 24)
@@ -192,6 +263,8 @@ JL_DLLEXPORT void jl_wasm_loop_poll(void)
         jl_wasm_loop_quota /= 2;
     jl_wasm_loop_budget = jl_wasm_loop_quota;
     jl_ptls_t ptls = jl_current_task->ptls;
+    if (profile_running)
+        jl_wasi_profile_poll(ptls, now);
     if (now - jl_wasm_last_yield >= JL_WASM_HOST_YIELD_NS && jl_wasm_may_suspend(ptls)) {
         jl_wasm_last_yield = now;
         jl_wasm_yield_to_host();
@@ -374,12 +447,38 @@ void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
 
 JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks) JL_NOTSAFEPOINT
 {
-    (void)all_tasks;
-    return -2;
+    if (jl_wasi_signal_exiting || !jl_io_loop)
+        return -2;
+    // The timer wakes a waiting scheduler. Busy Julia code observes the
+    // same deadline at polls without waiting for a host event loop turn.
+    if (!jl_wasi_profile_timer) {
+        uv_timer_t *timer = (uv_timer_t*)calloc(1, sizeof(uv_timer_t));
+        if (!timer || uv_timer_init(jl_io_loop, timer)) {
+            free(timer);
+            return -2;
+        }
+        uv_unref((uv_handle_t*)timer);
+        jl_wasi_profile_timer = timer;
+    }
+    uint64_t ms = nsecprof / 1000000;
+    if (ms == 0)
+        ms = 1;
+    uv_update_time(jl_io_loop);
+    if (uv_timer_start(jl_wasi_profile_timer, jl_wasi_profile_tick, ms, ms))
+        return -3;
+    jl_wasi_profile_last = uv_hrtime();
+    jl_wasi_profile_next = 0;
+    profile_all_tasks = all_tasks;
+    profile_running = 1;
+    return 0;
 }
 
 JL_DLLEXPORT void jl_profile_stop_timer(void) JL_NOTSAFEPOINT
 {
+    if (profile_running)
+        uv_timer_stop(jl_wasi_profile_timer);
+    profile_running = 0;
+    profile_all_tasks = 0;
 }
 
 void jl_install_thread_signal_handler(jl_ptls_t ptls)

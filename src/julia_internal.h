@@ -2075,6 +2075,10 @@ STATIC_INLINE char *jl_copy_str(char **to, const char *from) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT size_t jl_capture_interp_frame(jl_bt_element_t *bt_data,
         void *frameend, size_t space_remaining) JL_NOTSAFEPOINT;
+#ifdef _OS_WASI_
+void jl_wasm_profile_interp(void *stateend, const char **name, const char **file, int *line) JL_NOTSAFEPOINT;
+size_t jl_wasm_profile_backtrace(jl_task_t *t, jl_bt_element_t *data, size_t capacity) JL_NOTSAFEPOINT;
+#endif
 
 //--------------------------------------------------
 // Exception stack access and manipulation
