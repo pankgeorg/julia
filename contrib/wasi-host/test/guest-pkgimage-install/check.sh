@@ -40,6 +40,6 @@ ulimit -S -s 24576
 set -- depot/compiled/*/PIProbe/*.ji
 [[ $# == 1 ]]
 "$NODE" "$here/vectors.mjs" "$exe" "$layout" "$1"
-for mode in ${PI_MODES:-load shift rollback compete exhaust}; do
+for mode in ${PI_MODES:-load shift rollback compete redefine exhaust}; do
     "$NODE" --stack-size=20480 --wasm-stack-switching-stack-size=20480 "$here/host.mjs" "$exe" "$mode" "$1"
 done

@@ -20,7 +20,7 @@ function load(file, ref) {
 const code = load(exe + '.wasm', receipt.code);
 load(cache, receipt.ji);
 const julia = juliaHost({ fail(error) { throw error; } });
-const retry = mode === 'rollback', failed = retry || mode === 'compete';
+const retry = mode === 'rollback', failed = retry || mode === 'compete' || mode === 'redefine';
 const session = instantiate(code, {
   args: [exe, '--startup-file=no', '--pkgimages=existing', '--compiled-modules=strict',
     retry || mode === 'shift' ? '--compile=yes' : '--compile=no', fileURLToPath(new URL('./probe.jl', import.meta.url)), mode],

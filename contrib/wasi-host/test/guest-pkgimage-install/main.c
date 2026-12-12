@@ -35,6 +35,7 @@ JL_WASM_HOST_EXPORT("pi_input") void *input(unsigned i, unsigned length)
 }
 
 static unsigned reentries, competing;
+static size_t redefined;
 
 static void unchanged(void)
 {
@@ -58,6 +59,20 @@ JL_WASM_HOST_EXPORT("pi_reenter") int reenter(void)
     if (++reentries == 2 && !strcmp(getenv("PI_MODE"), "compete")) {
         jl_wasm_publish(targets[1], 0, 0, JL_INVOKE_INTERPRETED);
         competing = 1;
+    }
+    // A real method replacement advances the world while the second chunk is being instantiated.
+    if (reentries == 2 && !strcmp(getenv("PI_MODE"), "redefine")) {
+        size_t world = jl_get_world_counter();
+        JL_TRY {
+            jl_value_t *ex = jl_eval_string(":(@noinline f(x::Int) = x + 1)");
+            CHECK(ex);
+            jl_toplevel_eval_in(jl_wasm_pkg_module(active), ex);
+        }
+        JL_CATCH {
+            CHECK(0);
+        }
+        redefined = jl_get_world_counter();
+        CHECK(redefined > world);
     }
     return 1;
 }
@@ -164,13 +179,17 @@ static void inspect(jl_wasm_pkg_t *pkg)
     }
     size_t old_span = jl_wasm_stack_span;
     int rollback = !strcmp(mode, "rollback"), compete = !strcmp(mode, "compete");
+    int redefine = !strcmp(mode, "redefine");
     jl_pi_reason_t status = jl_wasm_pkg_install(pkg, &receipt);
     active = NULL;
     CHECK(!jl_wasm_install_busy() && jl_wasm_pkg_stats.reasons[JL_PI_BUSY] == 2);
     CHECK(charged() == before + 4 && jl_wasm_jit_table_size() == first + 4);
     jl_gc_collect(JL_GC_FULL);
-    if (rollback || compete) {
+    if (rollback || compete || redefine) {
+        if (status != (rollback ? JL_PI_INSTANTIATE : JL_PI_WORLD))
+            fprintf(stderr, "got %d\n", status);
         CHECK(status == (rollback ? JL_PI_INSTANTIATE : JL_PI_WORLD) && competing == compete);
+        CHECK(!!redefined == redefine && (!redefine || jl_get_world_counter() == redefined));
         CHECK(retired() == 4 && jl_wasm_pkg_stats.retired == 4 && jl_wasm_pkg_stats.reasons[status] == 1);
         CHECK(!jl_wasm_pkg_stats.published && !jl_wasm_pkg_stats.slots && jl_wasm_stack_span == old_span);
         unchanged();

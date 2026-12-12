@@ -172,6 +172,14 @@ static jl_pi_reason_t resolve(group_t *g, jl_wasm_pkg_t *pkg, const jl_pi_receip
     return JL_PI_OK;
 }
 
+// A lookup that fails after the world advanced may have selected a replacement
+// method, so the advance is the reason.
+static jl_pi_reason_t resolve_in(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_receipt_t *receipt) JL_CANSAFEPOINT
+{
+    jl_pi_reason_t status = resolve(t->group, pkg, receipt);
+    return status && t->world != jl_get_world_counter() ? JL_PI_WORLD : status;
+}
+
 // Every lookup selected the method in the same world. No safepoint separates
 // this last pass over the whole group from ownership transfer and publication.
 static jl_pi_reason_t publishable(transaction_t *t, jl_wasm_pkg_t *pkg) JL_NOTSAFEPOINT
@@ -217,13 +225,13 @@ static jl_pi_reason_t install(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_
         return status;
     group_t *g = t->group;
     jl_gc_set_cb_root_scanner(scan_code, 1);
-    status = resolve(g, pkg, receipt);
+    status = resolve_in(t, pkg, receipt);
     if (!status)
         status = publishable(t, pkg);
     for (uint32_t i = 0; !status && i < g->count; i++)
         status = jl_pi_stage(g->chunks + i);
     if (!status)
-        status = resolve(g, pkg, receipt);
+        status = resolve_in(t, pkg, receipt);
     if (!status)
         status = publishable(t, pkg);
     if (status)
