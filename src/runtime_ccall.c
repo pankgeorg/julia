@@ -1415,8 +1415,6 @@ static void jl_ffi_check_runtime_call(void *f, const char *name, jl_value_t *rt,
 // tuples have the contiguous lane layout of the corresponding LLVM vector.
 static jl_value_t *jl_interp_fmuladd(jl_value_t *target, jl_value_t *rt, jl_value_t *at, jl_value_t **args)
 {
-    if (jl_is_tuple(target) && jl_nfields(target) == 1 && jl_field_isptr((jl_datatype_t*)jl_typeof(target), 0))
-        target = jl_fieldref_noalloc(target, 0);
     if (!jl_is_string(target) && !jl_is_symbol(target))
         return NULL;
     if (jl_svec_len(at) != 3 || !jl_is_concrete_type(rt))
@@ -1442,14 +1440,18 @@ static jl_value_t *jl_interp_fmuladd(jl_value_t *target, jl_value_t *rt, jl_valu
     if (scalar != (jl_value_t*)jl_float32_type && scalar != (jl_value_t*)jl_float64_type)
         return NULL;
     int single = scalar == (jl_value_t*)jl_float32_type;
-    char expected[48];
-    if (scalar == rt)
-        snprintf(expected, sizeof(expected), "llvm.fmuladd.f%d", single ? 32 : 64);
-    else
-        snprintf(expected, sizeof(expected), "llvm.fmuladd.v%zuf%d", n, single ? 32 : 64);
-    if ((jl_is_string(target) && jl_string_len(target) != strlen(expected)) ||
-        strcmp(jl_interp_ccall_name(target), expected))
+    const char *name = jl_interp_ccall_name(target);
+    if (jl_is_string(target) && jl_string_len(target) != strlen(name))
         return NULL;
+    if (strcmp(name, "llvm.fmuladd")) {
+        char expected[48];
+        if (scalar == rt)
+            snprintf(expected, sizeof(expected), "llvm.fmuladd.f%d", single ? 32 : 64);
+        else
+            snprintf(expected, sizeof(expected), "llvm.fmuladd.v%zuf%d", n, single ? 32 : 64);
+        if (strcmp(name, expected))
+            return NULL;
+    }
     jl_value_t *result = jl_new_struct_uninit(dt);
     if (single) {
         const float *a = (float*)args[0], *b = (float*)args[1], *c = (float*)args[2];
