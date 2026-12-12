@@ -4,7 +4,7 @@ Core.include(Main, joinpath(@__DIR__, "collector.jl"))
 Core.include(WasmImageCollect, joinpath(@__DIR__, "base.jl"))
 # The build sets WASI_IMAGE_HELD=1 in the guest exactly when it stages held.jl.
 get(ENV, "WASI_IMAGE_HELD", "") == "1" && Core.include(WasmImageCollect, joinpath(@__DIR__, "held.jl"))
-if any(!isempty, ARGS[6:end])
+if length(ARGS) > 5 && !isempty(ARGS[6])
     Core.include(WasmImageCollect, joinpath(@__DIR__, "precompile-roots.jl"))
 end
 
@@ -66,9 +66,6 @@ let roots = WasmImageCollect.resolve_roots(ARGS[2])
     end
     if length(ARGS) > 5 && !isempty(ARGS[6])
         append!(roots, WasmImageCollect.resolve_precompile_roots(ARGS[6]))
-    end
-    if length(ARGS) > 6 && !isempty(ARGS[7])
-        append!(roots, WasmImageCollect.project_precompile_roots(ARGS[7]))
     end
     WasmImageCollect.install_collector(WasmImageCollect.Collector(:base, roots, batch), true)
 end

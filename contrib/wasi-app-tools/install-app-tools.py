@@ -116,6 +116,20 @@ def main():
         (Path(a.destdir + a.prefix) / a.libexecdir / 'julia' / 'wasi-link-compiler').unlink(missing_ok=True)
 
 
+def project_program(path):
+    # Only the installed project producer takes a seventh argument for optional roots.
+    program = path.read_text()
+    condition = '\nif length(ARGS) > 5 && !isempty(ARGS[6])\n'
+    strict = '        append!(roots, WasmImageCollect.resolve_precompile_roots(ARGS[6]))\n    end\n'
+    if program.count(condition) != 1 or program.count(strict) != 1:
+        fail(f'cannot locate the standard precompile input in {path}')
+    program = program.replace(condition, '\nif any(!isempty, ARGS[6:end])\n')
+    return program.replace(strict, strict + """    if length(ARGS) > 6 && !isempty(ARGS[7])
+        append!(roots, WasmImageCollect.project_precompile_roots(ARGS[7]))
+    end
+""")
+
+
 def install(a, compiler, check_only=False):
     work = a.compiler_work if compiler else a.work
     root = Path(a.destdir + a.prefix)
@@ -178,8 +192,10 @@ def install(a, compiler, check_only=False):
                      'wasm-image/verify-project.jl')
     project_sources = ('base.jl', 'collector.jl', 'stdlib.jl', 'stdlib-full.txt', 'stdlib-precompile.jl',
                        f'frontend-roots-{a.arch}.txt', 'precompile-roots.jl', 'project.jl', 'prepare-project.jl')
+    hints = need(a.contrib / 'wasm-image' / 'project-precompile.jl', 'the project precompile resolver')
     for name in project_sources:
         need(a.contrib / 'wasm-image' / name, 'an image source')
+    program = project_program(a.contrib / 'wasm-image' / 'stdlib.jl')
     need(a.contrib.parent / 'VERSION', 'the Julia version')
     for name in ('wasi-link-flags.rsp', 'link-wasm-image.sh', 'wasm-ffi-adapters.mjs',
                  'wasm-ffi-libraries.py', 'check-wasm-locals.py', 'wasi-app-tools/wasi-link.sh',
@@ -310,8 +326,12 @@ def install(a, compiler, check_only=False):
         copy(a.contrib.parent / 'VERSION', root / tools_share.parent / 'VERSION')
         for name in project_tools:
             copy(a.contrib / name, root / tools_share / Path(name).name)
+        image = root / tools_share / 'wasm-image'
         for name in project_sources:
-            copy(a.contrib / 'wasm-image' / name, root / tools_share / 'wasm-image' / name)
+            copy(a.contrib / 'wasm-image' / name, image / name)
+        (image / 'stdlib.jl').write_text(program)
+        with (image / 'precompile-roots.jl').open('a') as f:
+            f.write('\n' + hints.read_text())
 
     def installed(f):
         return '"$prefix/' + str(tools_lib / Path(f).name) + '"'
