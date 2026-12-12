@@ -5404,7 +5404,14 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
         uint8_t digest[32];
         jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
         if (jl_wasm_pkg_snapshot(&f, &buf, digest)) {
-            jl_value_t *result = jl_restore_incremental_from_buf(buf, &pkgimage, depmods, 0, pkgname, 1);
+            jl_value_t *result;
+            JL_TRY {
+                result = jl_restore_incremental_from_buf(buf, &pkgimage, depmods, 0, pkgname, 1);
+            }
+            JL_CATCH {
+                ios_close(&f);
+                jl_rethrow();
+            }
             ios_close(&f);
             if (jl_is_svec(result)) {
                 JL_GC_PUSH1(&result);
