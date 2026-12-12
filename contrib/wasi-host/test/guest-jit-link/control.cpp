@@ -68,8 +68,15 @@ static void rejected(ArrayRef<char> object, const Symbols &symbols, Status expec
     LinkStats stats;
     auto before = jl_wasm_jit_table_size();
     auto status = link(object, symbols, {"fixture_entry"}, code, stats);
-    printf("rejection %d expected=%d %s (%s)\n", int(status), int(expected), status_message(status), stats.symbol);
+    printf("rejection %d expected=%d %s (%s) object=%zu module=%zu\n", int(status), int(expected),
+           status_message(status), stats.symbol, stats.object_bytes, stats.module_bytes);
     require(status == expected && code.entries.empty() && code.data == nullptr, "expected unpublished failure");
+    if (expected == Status::Unresolved) {
+        require(strcmp(stats.symbol, "fixture_data") == 0, "unexpected unresolved symbol");
+        require(stats.module_bytes == 0, "failed relocation counted module bytes");
+    }
+    if (expected == Status::Instantiate)
+        require(stats.module_bytes > 0, "host rejection lost module bytes");
     require(stats.retired_slots == (expected == Status::Instantiate ? 2 : 0), "unexpected retired slots");
     require(jl_wasm_jit_table_size() == before + stats.retired_slots, "unexpected table growth");
     if (rewritten) {

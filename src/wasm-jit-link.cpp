@@ -768,6 +768,7 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
                                  reservation.first, globals);
     if (status != Status::Ok)
         return status;
+    stats.module_bytes = module.size();
     if (module.size() > ChunkBudget)
         return Status::ChunkLimit;
     for (auto [i, offset] : enumerate(offsets)) {
@@ -854,7 +855,6 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
     LinkedCode prepared;
     status = prepare(object, symbols, entries, reservation, prepared, module, bindings, stats);
     stats.prepare_ns = jl_hrtime() - start;
-    stats.module_bytes = module.size();
     if (status != Status::Ok)
         return status;
 
