@@ -20,7 +20,12 @@ const llvmlibunwind = Sys.KERNEL === :WASI ? LazyLibrary("libunwind") : LazyLibr
 function eager_mode()
     dlopen(llvmlibunwind)
 end
-is_available() = @static Sys.isapple() ? true : false
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libunwind"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libunwind is not linked into this WASI image"
+else
+    is_available() = @static Sys.isapple() ? true : false
+end
 
 # JLLWrappers path compatibility accessor
 get_llvmlibunwind_path() = llvmlibunwind_path

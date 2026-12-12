@@ -31,7 +31,12 @@ const libz = LazyLibrary(
 function eager_mode()
     dlopen(libz)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libz"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libz is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libz_path() = libz_path

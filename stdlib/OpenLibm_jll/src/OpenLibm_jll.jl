@@ -38,7 +38,12 @@ function eager_mode()
         CompilerSupportLibraries_jll.eager_mode()
     end
 end
-is_available() = Sys.KERNEL !== :WASI
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libopenlibm"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libopenlibm is not linked into this WASI image"
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessor
 get_libopenlibm_path() = libopenlibm_path

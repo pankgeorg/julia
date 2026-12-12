@@ -31,7 +31,12 @@ const libpcre2_8 = LazyLibrary(
 function eager_mode()
     dlopen(libpcre2_8)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libpcre2-8"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libpcre2-8 is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libpcre2_8_path() = libpcre2_8_path
