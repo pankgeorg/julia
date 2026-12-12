@@ -30,8 +30,8 @@ static bool removeNI(Module &M) JL_NOTSAFEPOINT
             break;
         }
     }
-    std::string remaining;
     if (M.getTargetTriple().isWasm()) {
+        std::string remaining;
         SmallVector<StringRef, 8> spaces;
         StringRef(dlstr).slice(nistart + 4, niend).split(spaces, ':');
         for (StringRef space : spaces) {
@@ -42,8 +42,11 @@ static bool removeNI(Module &M) JL_NOTSAFEPOINT
             remaining += remaining.empty() ? "-ni:" : ":";
             remaining += space;
         }
+        dlstr.replace(nistart, niend - nistart, remaining);
     }
-    dlstr.replace(nistart, niend - nistart, remaining);
+    else {
+        dlstr.erase(nistart, niend - nistart);
+    }
     M.setDataLayout(dlstr);
     return true;
 }
