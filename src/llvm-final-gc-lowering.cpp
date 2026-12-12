@@ -26,8 +26,11 @@ void FinalLowerGC::lowerNewGCFrame(CallInst *target, Function &F)
     gcframe->takeName(target);
 
     // Zero out the GC frame.
-    auto ptrsize = F.getParent()->getDataLayout().getPointerSize(AddressSpace::Tracked);
-    auto memset_instr = builder.CreateMemSet(gcframe, Constant::getNullValue(Type::getInt8Ty(F.getContext())), uint64_t(ptrsize) * (nRoots + 2), Align(16));
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    uint64_t frameBytes = F.getParent()->getTargetTriple().isWasm()
+        ? uint64_t(DL.getPointerSize(AddressSpace::Tracked)) * (nRoots + 2)
+        : DL.getPointerSize() * (nRoots + 2);
+    auto memset_instr = builder.CreateMemSet(gcframe, Constant::getNullValue(Type::getInt8Ty(F.getContext())), frameBytes, Align(16));
     memset_instr->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
 
     target->replaceAllUsesWith(gcframe);
@@ -42,9 +45,10 @@ void FinalLowerGC::lowerPushGCFrame(CallInst *target, Function &F)
     unsigned nRoots = cast<ConstantInt>(target->getArgOperand(1))->getLimitedValue(INT_MAX);
 
     IRBuilder<> builder(target);
-    Align pointerAlign = F.getParent()->getDataLayout().getPointerABIAlignment(0);
+    bool isWasm = F.getParent()->getTargetTriple().isWasm();
+    Align pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     StoreInst *inst = builder.CreateAlignedStore(
-                ConstantInt::get(T_size, uint64_t(nRoots) << 2),
+                ConstantInt::get(T_size, isWasm ? uint64_t(nRoots) << 2 : JL_GC_ENCODE_PUSHARGS(nRoots)),
                 builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 0, "frame.nroots"),// GEP of 0 becomes a noop and eats the name
                 pointerAlign);
     inst->setMetadata(LLVMContext::MD_tbaa, tbaa_gcframe);
@@ -70,7 +74,8 @@ void FinalLowerGC::lowerPopGCFrame(CallInst *target, Function &F)
     auto gcframe = target->getArgOperand(0);
 
     IRBuilder<> builder(target);
-    Align pointerAlign = F.getParent()->getDataLayout().getPointerABIAlignment(0);
+    bool isWasm = F.getParent()->getTargetTriple().isWasm();
+    Align pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     Instruction *gcpop =
         cast<Instruction>(builder.CreateConstInBoundsGEP1_32(T_prjlvalue, gcframe, 1));
     Instruction *inst = builder.CreateAlignedLoad(T_prjlvalue, gcpop, pointerAlign, "frame.prev");
@@ -115,11 +120,13 @@ void FinalLowerGC::lowerSafepoint(CallInst *target, Function &F)
     ++SafepointCount;
     assert(target->arg_size() == 1);
     IRBuilder<> builder(target);
-    Value *safepointArg = target->getArgOperand(0);
-    if (F.getParent()->getTargetTriple().isOSWASI())
-        emit_wasi_safepoint(builder, safepointArg);
-    else
-        builder.CreateLoad(T_size, safepointArg, true);
+    if (F.getParent()->getTargetTriple().isOSWASI()) {
+        emit_wasi_safepoint(builder, target->getArgOperand(0));
+    }
+    else {
+        Value* signal_page = target->getOperand(0);
+        builder.CreateLoad(T_size, signal_page, true);
+    }
     target->eraseFromParent();
 }
 
