@@ -5143,20 +5143,8 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
     return m->rettype_const;
 }
 
-#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
-extern jl_value_t *jl_wasm_tier_boxed(jl_value_t *, jl_value_t **, uint32_t,
-                                      jl_code_instance_t *, int) __attribute__((weak));
-#endif
-
 jl_value_t *jl_fptr_args(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
-#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
-    if (jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&m->inferred)) {
-        jl_value_t *result = jl_wasm_tier_boxed(f, args, nargs, m, 0);
-        if (result)
-            return result;
-    }
-#endif
     jl_fptr_args_t invoke = jl_atomic_load_relaxed(&m->specptr.fptr1);
     assert(invoke && "Forgot to set specptr for jl_fptr_args!");
     return invoke(f, args, nargs);
@@ -5173,13 +5161,6 @@ JL_DLLEXPORT jl_value_t *jl_sparam_slot_value(jl_value_t *sp JL_PROPAGATES_ROOT)
 
 jl_value_t *jl_fptr_sparam(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
-#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
-    if (jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&m->inferred)) {
-        jl_value_t *result = jl_wasm_tier_boxed(f, args, nargs, m, 1);
-        if (result)
-            return result;
-    }
-#endif
     jl_svec_t *sparams = jl_get_ci_mi(m)->sparam_vals;
     assert(sparams != jl_emptysvec);
     jl_fptr_sparam_t invoke = jl_atomic_load_relaxed(&m->specptr.fptr3);
@@ -5564,6 +5545,28 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
     return v;
 }
 
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+extern jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *, jl_value_t **, uint32_t,
+                                               jl_code_instance_t *) __attribute__((weak));
+extern jl_value_t *jl_wasm_tier_boxed(jl_value_t *, jl_value_t **, uint32_t,
+                                      jl_code_instance_t *, int) __attribute__((weak));
+
+// Only dispatch on a MethodInstance may substitute another entry. A call to a
+// CodeInstance's invoke pointer must run that entry even after promotion.
+STATIC_INLINE jl_value_t *jl_wasm_try_tier(jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                                            jl_code_instance_t *ci, jl_callptr_t invoke)
+{
+    if (invoke == jl_fptr_interpret_call && jl_wasm_tier_entry) {
+        jl_code_instance_t *compiled = jl_wasm_tier_entry(f, args, nargs, ci);
+        if (compiled)
+            return jl_atomic_load_acquire(&compiled->invoke)(f, args, nargs, compiled);
+    }
+    else if ((invoke == jl_fptr_args || invoke == jl_fptr_sparam) &&
+             jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&ci->inferred))
+        return jl_wasm_tier_boxed(f, args, nargs, ci, invoke == jl_fptr_sparam);
+    return NULL;
+}
+#endif
 // Kept out of line so that the frame of every dynamic call (`jl_apply_generic`) stays small
 static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
    enum internal_compilation_triggers cause) JL_CANSAFEPOINT
@@ -5581,6 +5584,11 @@ static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args,
     if (jl_options.malloc_log)
         jl_gc_sync_total_bytes(last_alloc); // discard allocation count from compilation
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+    jl_value_t *result = jl_wasm_try_tier(F, args, nargs, codeinst, invoke);
+    if (result)
+        return verify_type(result);
+#endif
     jl_value_t *res = invoke(F, args, nargs, codeinst);
     return verify_type(res);
 }
@@ -5591,6 +5599,11 @@ STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t 
     jl_code_instance_t *codeinst = NULL;
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &codeinst);
     if (invoke) {
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+        jl_value_t *result = jl_wasm_try_tier(F, args, nargs, codeinst, invoke);
+        if (result)
+            return verify_type(result);
+#endif
         jl_value_t *res = invoke(F, args, nargs, codeinst);
         return verify_type(res);
     }

@@ -733,7 +733,8 @@ also asks for a specialization on the third interpreter entry for a method
 outside the system image. A force-compile marker or a loop outside the
 system image triggers a request on the first entry.
 
-Under `yes`, a compiled boxed template counts calls separately for each
+An explicit `invoke` keeps the supplied CodeInstance's callable entry. Under `yes`,
+method dispatch counts calls to compiled boxed templates separately for each
 concrete signature. Once eleven calls have each taken at least one millisecond
 excluding nested compilation, the next call requests specialized code.
 Interpreted methods from the system image normally request code on entry 24.

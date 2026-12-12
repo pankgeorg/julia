@@ -2,11 +2,21 @@
 
 include(joinpath(@__DIR__, "..", "image-dispatch.jl"))
 
+const ensure_sample = ARGS == ["qualify"]
+function sample_work()
+    start = time_ns()
+    while time_ns() - start < 2_000_000
+    end
+end
+
 struct Shift
     offset::Int
 end
 shift(x, offset) = x + offset
-(s::Shift)(x) = shift(x, s.offset)
+function (s::Shift)(x)
+    ensure_sample && x == 1 && sample_work()
+    return shift(x, s.offset)
+end
 
 # Keep the call to the image's loop indirect even after the caller tiers up.
 struct Mapper
@@ -60,7 +70,10 @@ current = dispatched_entry(mi, latest)
 struct Match{T} <: Function
     value::T
 end
-(p::Match)(x) = x == p.value
+function (p::Match)(x)
+    ensure_sample && x == 1 && sample_work()
+    return x == p.value
+end
 search = Base.method_instance(findnext, (Match{Int}, typeof(input), Int))
 other = Base.method_instance(findnext, (Match{Float64}, typeof(input), Int))
 world = Base.get_world_counter()
@@ -68,9 +81,30 @@ shared = dispatched_entry(search.def.unspecialized, world)
 @assert ccall(:jl_invoke_api, Cint, (Any,), shared) == 1
 @assert search.def === other.def
 for i in 1:16
-    @assert invoke(findnext, shared, Match(4096), input, 1) == 4096
+    @assert findnext(Match(4096), input, 1) == 4096
 end
 @assert specialized(search, world, shared)
-@assert invoke(findnext, shared, Match(1.0), input, 1) == 1
+@assert findnext(Match(1.0), input, 1) == 1
 @assert !specialized(other, world, shared)
 @assert findnext(Match(4096), input, 1) == 4096
+
+identity_probe(x::Int) = x
+@assert identity_probe(1) == 1
+mi = Base.method_instance(identity_probe, (Int,))
+held = dispatched_entry(mi, Base.get_world_counter())
+@assert ccall(:jl_invoke_api, Cint, (Any,), held) == 4
+for i in 1:8
+    @assert invoke(identity_probe, held, i) == i
+end
+@assert dispatched_entry(mi, Base.get_world_counter()) === held
+for i in 1:8
+    @assert identity_probe(i) == i
+end
+@assert dispatched_entry(mi, Base.get_world_counter()) !== held
+let stats = cglobal(:jl_wasm_tier_stats, UInt64)
+    before = unsafe_load(stats, 52)
+    value = invoke(identity_probe, held, 1)
+    after = unsafe_load(stats, 52)
+    @assert value == 1 && after == before
+end
+println("boxed-tier: pass")

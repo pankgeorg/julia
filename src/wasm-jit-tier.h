@@ -97,11 +97,11 @@ extern JL_DLLEXPORT jl_wasm_tier_config_t jl_wasm_tier_config;
 extern JL_DLLEXPORT jl_wasm_tier_stats_t jl_wasm_tier_stats;
 JL_DLLEXPORT jl_wasm_tier_counter_t jl_wasm_tier_counter(jl_value_t *code) JL_NOTSAFEPOINT;
 
-// The boxed wrappers (gf.c) receive the call result, or NULL to run the template themselves.
+// Method dispatch (gf.c) receives the call result, or NULL to run the template.
 jl_value_t *jl_wasm_tier_boxed(jl_value_t *f, jl_value_t **args, uint32_t nargs,
                                 jl_code_instance_t *ci, int sparam) JL_CANSAFEPOINT;
 
-// The interpreter's entry (interpreter.c): the code to run for this call instead of
+// Method dispatch (gf.c): the code to run for this call instead of
 // interpreting `ci`, or NULL. Raises nothing, and keeps errno.
 JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl_value_t **args, uint32_t nargs,
                                                     jl_code_instance_t *ci) JL_CANSAFEPOINT;
