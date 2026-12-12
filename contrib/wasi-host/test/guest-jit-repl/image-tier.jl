@@ -83,3 +83,27 @@ compiled = dispatched_entry(mi, world)
 @assert dispatched_entry(mi, latest) === fallback
 @assert dispatched_entry(mi, world) === compiled
 @assert Base.invoke_in_world(world, caller, 1) == 2
+
+const_callee(x::Int) = 12
+const_caller(x::Int) = const_callee(x)
+mi = Base.method_instance(const_caller, (Int,))
+world = Base.get_world_counter()
+cached = Base.invoke_in_typeinf_world(Base.Compiler.typeinf_ext_toplevel, mi, world,
+                                     Base.Compiler.SOURCE_MODE_GET_SOURCE, Base.Compiler.TRIM_NO)
+const_callee(x::Int) = 13
+latest = Base.get_world_counter()
+@assert const_caller(1) == 13
+fallback = dispatched_entry(mi, latest)
+if Sys.KERNEL === :WASI
+    @assert entry(const_caller, (Int,), latest) == 4
+    @assert dispatched_entry(mi, world) === cached
+end
+@assert cached.max_world < latest
+@assert ccall(:jl_invoke_api, Cint, (Any,), cached) == 2
+@assert precompile(mi, world)
+@assert dispatched_entry(mi, world) === cached
+@assert dispatched_entry(mi, latest) === fallback
+@assert Base.invoke_in_world(world, const_caller, 1) == 12
+@assert const_caller(1) == 13
+@assert dispatched_entry(mi, world) === cached
+@assert Base.invoke_in_world(world, const_caller, 1) == 12

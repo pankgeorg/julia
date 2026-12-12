@@ -838,6 +838,13 @@ JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
     int hasinferred = jl_atomic_load_relaxed(&ci->inferred) != NULL;
     int hasinvoke = hasinferred && jl_atomic_load_relaxed(&ci->invoke) != NULL;
     size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
+#ifdef _OS_WASI_
+    // An open-ended interpreter fallback sorts behind even bounded compiled code.
+    if (jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call_addr) {
+        hasinvoke = 0;
+        max_world = 0;
+    }
+#endif
     jl_code_instance_t *next = jl_atomic_load_relaxed(&ci->next);
     while (oldci) {
         if (oldci == ci)
@@ -4505,6 +4512,12 @@ jl_code_instance_t *jl_method_compiled(jl_method_instance_t *mi, size_t world) J
 }
 
 #ifdef _OS_WASI_
+static int jl_wasi_has_compiled_code(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    jl_callptr_t invoke = jl_atomic_load_acquire(&ci->invoke);
+    return invoke != NULL && invoke != jl_fptr_interpret_call_addr && invoke != jl_fptr_wait_for_compiled_addr;
+}
+
 // the entry of `mi` valid in `world` that runs code compiled for it: not one run by the
 // interpreter or waiting for its code
 static jl_code_instance_t *jl_method_compiled_code(jl_method_instance_t *mi, size_t world) JL_NOTSAFEPOINT
@@ -4514,8 +4527,7 @@ static jl_code_instance_t *jl_method_compiled_code(jl_method_instance_t *mi, siz
         if (codeinst->owner != jl_nothing)
             continue;
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
-            jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
-            if (invoke != NULL && invoke != jl_fptr_interpret_call_addr && invoke != jl_fptr_wait_for_compiled_addr)
+            if (jl_wasi_has_compiled_code(codeinst))
                 return codeinst;
         }
     }
@@ -5408,10 +5420,15 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
             int mod_setting = jl_get_module_compile(mi->def.method->module);
             if (mod_setting != JL_OPTIONS_COMPILE_OFF && mod_setting != JL_OPTIONS_COMPILE_MIN) {
 #ifndef JL_NO_CODEGEN
-                if (jl_wasm_tier_interprets_first && !mi->def.method->is_for_opaque_closure &&
+                if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(jl_options.compile_enabled) &&
+                    !mi->def.method->is_for_opaque_closure &&
                     mi != jl_atomic_load_relaxed(&mi->def.method->unspecialized)) {
                     jl_code_instance_t *ci = jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
-                    if (ci && !jl_is_compiled_codeinst(ci)) {
+                    if (ci && jl_wasi_has_compiled_code(ci)) {
+                        if (jl_method_compiled(mi, world) != ci && jl_mi_cache_has_ci(mi, ci))
+                            jl_mi_cache_insert(mi, ci);
+                    }
+                    else if (ci) {
                         JL_GC_PUSH1(&ci);
                         jl_compile_codeinst(ci);
                         JL_GC_POP();
