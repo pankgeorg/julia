@@ -1,6 +1,5 @@
 //Module passes
 #ifdef MODULE_PASS
-MODULE_PASS("CheckJuliaRuntimeLayout", CheckJuliaRuntimeLayoutPass())
 MODULE_PASS("CPUFeatures", CPUFeaturesPass())
 MODULE_PASS("RemoveNI", RemoveNIPass())
 MODULE_PASS("JuliaMultiVersioning", MultiVersioningPass())
