@@ -1,15 +1,19 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import csv
+import ctypes
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
+from selectors import DefaultSelector, EVENT_READ
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -19,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 JULIA_FLAGS = ("--startup-file=no", "--history-file=no", "--compiled-modules=existing")
 PROXY = "http://127.0.0.1:9"
 BROWSERS = ("chromium", "firefox")
+PR_SET_CHILD_SUBREAPER = 36
 
 
 @dataclass
@@ -81,6 +86,33 @@ def guest_environment(work, node):
     return settings
 
 
+def reap_command(proc):
+    deadline = time.monotonic() + 5
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+
+    # Commands run serially. Any children left here were adopted from this command.
+    children = Path(f"/proc/self/task/{os.getpid()}/children")
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid:
+            continue
+        for child in children.read_text().split():
+            with suppress(ProcessLookupError):
+                os.kill(int(child), signal.SIGKILL)
+        if time.monotonic() >= deadline:
+            raise RuntimeError("could not reap command descendants within 5 seconds")
+        time.sleep(0.02)
+
+
 class Case:
     def __init__(self, work, settings, log):
         self.work = work
@@ -89,24 +121,66 @@ class Case:
         self.startup_ms = ""
 
     def run(self, command, *, seconds=45, capture=False, measure=False):
-        command = ["timeout", "--kill-after=5s", str(seconds), *command]
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno))
+
         start = time.monotonic()
-        stdout = self.log
-        if capture:
-            stdout = subprocess.PIPE
-        with subprocess.Popen(command, cwd=self.work, env=self.settings,
-                              stdout=stdout, stderr=self.log, stdin=subprocess.DEVNULL) as proc:
-            output = b""
-            if capture:
-                first = proc.stdout.read1(1)
-                if measure and first:
-                    self.startup_ms = f"{(time.monotonic() - start) * 1000:.1f}"
-                tail, _ = proc.communicate()
-                output = first + tail
-                self.log.write(b"\n--- stdout ---\n" + output)
-            if proc.wait():
-                raise RuntimeError(f"exit status {proc.returncode}")
-        return output
+        deadline = start + seconds
+        interrupted = None
+
+        def remember_signal(number, _frame):
+            nonlocal interrupted
+            if interrupted is None:
+                interrupted = number
+
+        output = bytearray()
+        timed_out = False
+        handlers = {sig: signal.signal(sig, remember_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            proc = subprocess.Popen(command, cwd=self.work, env=self.settings,
+                                    stdout=subprocess.PIPE if capture else self.log, stderr=self.log,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            try:
+                with DefaultSelector() as selector:
+                    if capture:
+                        selector.register(proc.stdout, EVENT_READ)
+                    while interrupted is None:
+                        if proc.poll() is not None and not selector.get_map():
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        for key, _ in selector.select(min(remaining, 0.1)):
+                            chunk = os.read(key.fd, 65536)
+                            if chunk:
+                                if measure and not output:
+                                    self.startup_ms = f"{(time.monotonic() - start) * 1000:.1f}"
+                                output.extend(chunk)
+                            else:
+                                selector.unregister(key.fileobj)
+            finally:
+                try:
+                    reap_command(proc)
+                finally:
+                    if capture:
+                        proc.stdout.close()
+                        self.log.write(b"\n--- stdout ---\n" + output)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        if interrupted is not None:
+            message = f"smoke: interrupted by {signal.Signals(interrupted).name}"
+            self.log.write(f"\n{message}\n".encode())
+            print(message, file=sys.stderr)
+            raise SystemExit(128 + interrupted)
+        if timed_out:
+            raise RuntimeError(f"timed out after {seconds:g} seconds")
+        if proc.returncode:
+            raise RuntimeError(f"exit status {proc.returncode}")
+        return bytes(output)
 
     def expect(self, command, *lines, seconds=45):
         output = self.run(command, capture=True, seconds=seconds)
@@ -155,8 +229,16 @@ def downloads(case, image):
         case.expect(image.julia(HERE / "smoke.jl", "downloads", url), b"loopback HTTP download passed")
 
 
+def compiled_loop(case, image):
+    output = case.run(image.julia("--compile=yes", HERE / "smoke.jl", "compiled-loop"),
+                      capture=True, seconds=90)
+    if not re.search(rb"^compiled loop passed \([1-9][0-9]* promoted calls\)$", output, re.MULTILINE):
+        raise RuntimeError("missing compiled loop success output")
+
+
 def web(case, image, engine, browser, where, bundle):
-    case.settings.update(BROWSER=browser, WORK=str(case.work), BUNDLE=str(bundle), RUN="")
+    case.settings.update(BROWSER=browser, WORK=str(case.work), BUNDLE=str(bundle), RUN="",
+                         INSTALL=str(image.prefix), INSTALLED_WEB_HOST="1")
     fixture = "e-1plus1" if where == "page" else "persist-reload"
     options = ["--timeout=90"]
     if engine == "chromium":
@@ -304,8 +386,7 @@ def matrix(args, root):
     check(lean, "offline-pkg", offline_pkg)
     check(lean, "downloads", downloads)
     if jit:
-        check(jit, "compiled-loop", lambda c, i: c.run(
-            i.julia("--compile=yes", HERE / "smoke.jl", "compiled-loop"), seconds=90))
+        check(jit, "compiled-loop", compiled_loop)
     else:
         skip("compiled-loop", "--jit-prefix")
     bundle = root / "julia-share.tar"
@@ -321,7 +402,7 @@ def matrix(args, root):
 
 def main():
     parser = argparse.ArgumentParser(description="Smoke-test an installed WASI release over loopback.",
-        epilog="Requires Bash, Python 3, GNU timeout, Git and Node with JSPI. Browser checks also require "
+        epilog="Requires Linux, Bash, Python 3, Git and Node with JSPI. Browser checks also require "
                "GNU tar, pgrep and Bubblewrap with permission to create a loopback-only network namespace. "
                "Use a separate output directory per image revision. Scratch uses TMPDIR and is removed on exit.")
     parser.add_argument("--prefix", type=Path, required=True, help="lean installation to test on Node")

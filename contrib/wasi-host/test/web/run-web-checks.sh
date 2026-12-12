@@ -22,6 +22,7 @@
 #   RUN        prefix for every server run (for example a resource limiter)
 #   WORK       scratch directory (profiles, outputs)
 #   INSTALL    an installed wasm64 Julia: bin/julia.wasm and share/julia
+#   INSTALLED_WEB_HOST   set to 1 to serve the host modules from INSTALL/share/wasi-host
 #   BUNDLE     optional reusable tar of INSTALL's share/julia (made if missing)
 #   JIT_INSTALL  optional compiler command and standard libraries, in the same layout
 #   JIT_BUNDLE   optional reusable tar for JIT_INSTALL
@@ -65,6 +66,11 @@ RUN=${RUN:-}
 mkdir -p "$WORK/profiles" "$WORK/pids"
 WORK=$(realpath "$WORK") || exit 2
 inputs=()
+host_maps=(--map=h=../..)
+if [[ ${INSTALLED_WEB_HOST:-0} == 1 ]]; then
+  host=$(realpath "${INSTALL:?}/share/wasi-host") || exit 2
+  host_maps=(--map=h/test/web=. --map=h="$host")
+fi
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
 if [[ -n ${INSTALL:-} && $one != persist-store && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
       $one != fatal-stack-task && $one != jit-install* ]]; then
@@ -169,7 +175,7 @@ serve() {
     server "$n" --map=h=../.. --timeout=900 "$@" /h/test/web/hang.html
     rc=$?
   else
-    server "$n" --map=h=../.. "${inputs[@]}" --out="$WORK/$n.out" \
+    server "$n" "${host_maps[@]}" "${inputs[@]}" --out="$WORK/$n.out" \
       --file=/base/boot.jl=../../../../base/boot.jl \
       --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
       --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
