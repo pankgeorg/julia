@@ -4,6 +4,7 @@
 #ifndef JL_WASM_JIT_LINK_H
 #define JL_WASM_JIT_LINK_H
 
+#include "wasm-code-install.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringMap.h"
@@ -14,16 +15,18 @@
 
 namespace jl_wasm_jit {
 
-inline constexpr unsigned InstallVersion = 1;
+inline constexpr unsigned InstallVersion = JL_WASM_INSTALL_VERSION;
 inline constexpr unsigned SymbolMapVersion = 1;
-inline constexpr size_t ChunkBudget = 1024 * 1024;
-inline constexpr uint32_t SlotBudget = 65536;
+inline constexpr size_t ChunkBudget = JL_WASM_CHUNK_LIMIT;
+inline constexpr uint32_t SlotBudget = JL_WASM_SLOT_LIMIT;
 
 enum class Status : int32_t {
     Ok, Unavailable, BadObject, WrongWidth, ChunkLimit, Relocation,
     Unresolved, Signature, TableFull, Compile, Instantiate, Protocol,
     OutOfMemory, NoIR, Unsupported, World, Busy, Stack
 };
+
+static_assert(int(Status::OutOfMemory) == JL_WASM_INSTALL_OOM);
 
 struct Symbol {
     uintptr_t address;

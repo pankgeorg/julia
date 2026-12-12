@@ -5,13 +5,11 @@
 #include "julia_internal.h"
 #include "julia_gcext.h"
 #include "wasm-pkgimage.h"
+#include "wasm-pkgimage-private.h"
 #include <openssl/sha.h>
 
 void (*jl_wasm_pkg_hook)(jl_wasm_pkg_t *pkg);
 static jl_wasm_pkg_t *pending;
-
-enum { MODULE, DIGEST, METHODS, VERIFY, RECORDS };
-enum { OBJECT, INFERRED, EDGES, STRIDE };
 
 static void mark_pending(int full) JL_NOTSAFEPOINT
 {
