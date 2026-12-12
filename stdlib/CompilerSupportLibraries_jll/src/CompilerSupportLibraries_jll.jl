@@ -133,7 +133,12 @@ let
 end
 
 # Conform to LazyJLLWrappers API
+@static if Sys.KERNEL === :WASI
+    const libwasi_fp_mode = LazyLibrary("libwasi-fp-mode")
+end
+
 function eager_mode()
+    Sys.KERNEL === :WASI && return is_available() ? dlopen(libwasi_fp_mode) : nothing
     dlopen(libatomic)
     dlopen(libgcc_s)
     dlopen(libgomp)
@@ -147,13 +152,10 @@ function eager_mode()
     dlopen(libstdcxx)
 end
 @static if Sys.KERNEL === :WASI
-    const wasi_libraries = ("libatomic", "libgcc_s", "libgfortran", "libstdc++", "libgomp")
-    is_available() = availability_reason() === nothing
+    const wasi_libraries = ("libwasi-fp-mode", "libatomic", "libgcc_s", "libgfortran", "libstdc++", "libgomp")
+    is_available() = is_available("libwasi-fp-mode")
     is_available(product::AbstractString) = availability_reason(product) === nothing
-    function availability_reason()
-        return all(is_available, wasi_libraries) ? nothing : "The compiler support libraries are not all linked into this WASI image"
-    end
-    function availability_reason(product::AbstractString)
+    function availability_reason(product::AbstractString="libwasi-fp-mode")
         product in wasi_libraries || throw(ArgumentError("Unknown compiler support product: $product"))
         return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
     end
