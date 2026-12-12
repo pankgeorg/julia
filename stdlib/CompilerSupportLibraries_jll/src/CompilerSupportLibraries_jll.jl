@@ -146,7 +146,20 @@ function eager_mode()
     dlopen(libgfortran)
     dlopen(libstdcxx)
 end
-is_available() = Sys.KERNEL !== :WASI
+@static if Sys.KERNEL === :WASI
+    const wasi_libraries = ("libatomic", "libgcc_s", "libgfortran", "libstdc++", "libgomp")
+    is_available() = availability_reason() === nothing
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason()
+        return all(is_available, wasi_libraries) ? nothing : "The compiler support libraries are not all linked into this WASI image"
+    end
+    function availability_reason(product::AbstractString)
+        product in wasi_libraries || throw(ArgumentError("Unknown compiler support product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessors
 get_libgfortran_path() = libgfortran_path

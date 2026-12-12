@@ -33,7 +33,12 @@ const libpicosat = Sys.KERNEL === :WASI ? LazyLibrary("libpicosat") : LazyLibrar
 function eager_mode()
     dlopen(libpicosat)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libpicosat"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libpicosat is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libpicosat_path() = libpicosat_path

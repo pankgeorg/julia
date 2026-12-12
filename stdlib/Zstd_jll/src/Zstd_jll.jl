@@ -101,7 +101,17 @@ function eager_mode()
     dlopen(libzstd)
 end
 
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = is_available("libzstd")
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason(product::AbstractString="libzstd")
+        product in ("zstd", "zstdmt") && return "$product has no WASI command in this image"
+        product == "libzstd" || throw(ArgumentError("Unknown Zstd product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = true
+end
 
 function __init__()
     global libzstd_path = string(libzstd.path)

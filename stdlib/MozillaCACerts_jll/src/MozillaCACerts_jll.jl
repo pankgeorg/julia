@@ -22,7 +22,12 @@ end
 # JLLWrappers API compatibility shims.  Note that not all of these will really make sense.
 # For instance, `find_artifact_dir()` won't actually be the artifact directory, because
 # there isn't one.  It instead returns the overall Julia prefix.
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = isfile(cacert)
+    availability_reason() = is_available() ? nothing : "The CA certificate bundle is missing from this WASI image"
+else
+    is_available() = true
+end
 find_artifact_dir() = artifact_dir
 dev_jll() = error("stdlib JLLs cannot be dev'ed")
 best_wrapper = nothing
