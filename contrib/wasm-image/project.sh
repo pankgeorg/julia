@@ -77,15 +77,45 @@ if (( ! check )); then
     echo "Stock Node limits wasm64 to 16 GiB. Only use trusted packages and precompile files."
 fi
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+pending= active=
+cleanup() {
+    rm -rf -- "$work"
+    if [[ -n $pending ]]; then rm -rf -- "$pending"; fi
+}
+interrupt() {
+    trap '' HUP INT TERM
+    if [[ -n $active ]]; then
+        kill -s "$1" -- "-$active" 2>/dev/null || true
+        wait "$active" 2>/dev/null || true
+    fi
+    echo "julia-wasm-image: interrupted by $1" >&2
+    exit "$2"
+}
+trap cleanup EXIT
+trap 'interrupt HUP 129' HUP
+trap 'interrupt INT 130' INT
+trap 'interrupt TERM 143' TERM
+run() {
+    local status=0
+    # Each build step and its descendants share a private process group.
+    set -m
+    "$@" &
+    active=$!
+    wait "$active" || status=$?
+    active=
+    set +m
+    return "$status"
+}
 depot=$work/depot
 (( ! check )) || depot=
 lookup=${JULIA_DEPOT_PATH-:}
 JULIA_DEPOT_PATH=$work/host: JULIA_LOAD_PATH=@stdlib \
-    "${JULIA:-julia}" --startup-file=no --compiled-modules=existing --project=@stdlib \
+    run "${JULIA:-julia}" --startup-file=no --compiled-modules=existing --project=@stdlib \
     "$tools/prepare-project.jl" "$project" "$data" "$depot" "$lookup" "$wasi_arch" "$adapted" "${wasi_c_packages[@]}"
 (( ! check )) || exit 0
 
+mkdir -p -- "$(dirname "$out")"
+pending=$(mktemp -d -- "$out.tmp.XXXXXXXX")
 stage=$work/stage5
 mkdir -p "$stage" "$work/root"
 guest=/julia/share/julia
@@ -99,7 +129,11 @@ fi
 run_stage() {
     local log=$stage/$1.log
     echo "Stage 5 $1, log $log"
-    if ! "$wasi_python" "$wasi_share/wasm-image-stage.py" "$1" "$stage" "$log" "${@:2}"; then
+    if ! run "$wasi_python" "$wasi_share/wasm-image-stage.py" "$1" "$stage" "$log" "${@:2}"; then
+        local saved
+        saved=$(mktemp --suffix=."$1".log)
+        cp "$log" "$saved"
+        echo "Stage 5 $1 failed, log saved at $saved" >&2
         tail -40 "$log" >&2
         if grep -Eiq 'out of memory|OutOfMemory|memory access out of bounds|memory.grow|SIGKILL|WebAssembly.Exception' "$log"; then
             echo "Possible memory exhaustion. Check host RAM, the producer's WASI_MAX_MEMORY and Node's 16 GiB memory64 cap. For larger images use a higher-limit Node via NODE and rebuild the producer with WASI_MAX_MEMORY=0." >&2
@@ -135,22 +169,22 @@ install_image() {
         entry+=/compiler
     fi
     echo "Linking $dest"
-    "$link" --no-entry -o "$work/module.wasm" "$stage/emitted/manifest.json" "$entry/loader_exe.o"
+    run "$link" --no-entry -o "$work/module.wasm" "$stage/emitted/manifest.json" "$entry/loader_exe.o"
     mkdir -p "$dest/bin" "$dest/share/julia"
-    "$wasi_python" "$wasi_share/wasm-split-data.py" --chunk-size single "$work/module.wasm" "$dest/bin/julia.wasm"
-    cp -R "$prefix/etc" "$dest/"
-    cp -R "$(dirname "$wasi_host")" "$dest/share/"
+    run "$wasi_python" "$wasi_share/wasm-split-data.py" --chunk-size single "$work/module.wasm" "$dest/bin/julia.wasm"
+    run cp -R "$prefix/etc" "$dest/"
+    run cp -R "$(dirname "$wasi_host")" "$dest/share/"
     for path in "$data"/*; do
-        [[ $path == "$wasi_share" ]] || cp -R "$path" "$dest/share/julia/"
+        [[ $path == "$wasi_share" ]] || run cp -R "$path" "$dest/share/julia/"
     done
-    cp -R "$depot/." "$dest/share/julia/"
+    run cp -R "$depot/." "$dest/share/julia/"
     sed '/^self=/a\
 : "${JULIA_PROJECT:=$dir/../share/julia/environments/image}"\
 : "${WASM_HOST_OPTIONS:=--dir=/ --dir=$dir/../share/julia::/depot --host-env --allow-processes}"\
 export JULIA_PROJECT' "$wasi_share/launcher.sh" >"$dest/bin/julia"
     chmod +x "$dest/bin/julia"
     mkdir "$work/verify-$2" "$work/root-$2"
-    "${isolate[@]}" "$wasi_share/launcher.sh" --node "$node" "$dest/share/wasi-host/run.mjs" \
+    run "${isolate[@]}" "$wasi_share/launcher.sh" --node "$node" "$dest/share/wasi-host/run.mjs" \
         "--dir=$work/root-$2::/" "--dir=$dest::/julia" "--dir=$dest/share/julia::/depot" \
         "--dir=$work/verify-$2::/tmp" --argv0=/julia/bin/julia --env=HOME=/tmp \
         --env=JULIA_DEPOT_PATH=/tmp:/depot --env=JULIA_LOAD_PATH=@:@stdlib \
@@ -160,12 +194,16 @@ export JULIA_PROJECT' "$wasi_share/launcher.sh" >"$dest/bin/julia"
         mkdir "$dest/browser"
         ln "$dest"/bin/julia.wasm* "$dest/browser/"
         cp "$dest"/share/wasi-host/*.mjs "$dest/browser/"
-        tar --format=gnu --owner=0 --group=0 -cf "$dest/browser/julia-share.tar" -C "$dest" share/julia
+        run tar --format=gnu --owner=0 --group=0 -cf "$dest/browser/julia-share.tar" -C "$dest" share/julia
     fi
 }
 if [[ $compiler == both ]]; then
-    install_image "$out/lean" no
-    install_image "$out/compiler" yes
+    install_image "$pending/lean" no
+    install_image "$pending/compiler" yes
 else
-    install_image "$out" "$compiler"
+    install_image "$pending" "$compiler"
 fi
+mv -Tn -- "$pending" "$out"
+[[ ! -e $pending ]] || fail "output already exists: $out"
+pending=
+echo "Installed $out"
