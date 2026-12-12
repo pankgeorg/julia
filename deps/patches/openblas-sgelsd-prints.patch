@@ -17,5 +17,5 @@ to standard output on every call.
      iwork[1] = liwork;
 -fprintf(stdout, "end of SGELSD\n");
      return;
- 
+
  /*     End of SGELSD */

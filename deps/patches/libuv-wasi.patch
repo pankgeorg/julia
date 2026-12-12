@@ -48,7 +48,7 @@ index 6a85ee30..4992f5b6 100644
 --- a/include/uv.h
 +++ b/include/uv.h
 @@ -857,6 +857,9 @@ typedef enum {
- 
+
  UV_EXTERN int uv_tty_init(uv_loop_t*, uv_tty_t*, uv_os_fd_t fd, int readable);
  UV_EXTERN int uv_tty_set_mode(uv_tty_t*, uv_tty_mode_t mode);
 +#if defined(__wasi__)
@@ -69,11 +69,11 @@ index bc19426e..85d48401 100644
 +# include "uv/wasi.h"
 +#else
  #include <netdb.h>  /* MAXHOSTNAMELEN on Solaris */
- 
+
  #include <termios.h>
  #include <pwd.h>
 +#endif
- 
+
  #if !defined(__MVS__)
  #include <semaphore.h>
  #include <sys/param.h> /* MAXHOSTNAMELEN on Linux and the BSDs */
@@ -82,13 +82,13 @@ index bc19426e..85d48401 100644
 +#if !defined(__wasi__) || defined(_WASI_EMULATED_SIGNAL)
  #include <signal.h>
 +#endif
- 
+
  #include "uv/threadpool.h"
- 
+
 @@ -375,9 +381,14 @@ struct uv__req_write_extra_s {
  #define UV_WORK_PRIVATE_FIELDS                                                \
    struct uv__work work_req;
- 
+
 +#if defined(__wasi__)
 +#define UV_TTY_PRIVATE_FIELDS                                                 \
 +  int mode;
@@ -97,7 +97,7 @@ index bc19426e..85d48401 100644
    struct termios orig_termios;                                                \
    int mode;
 +#endif
- 
+
  #define UV_SIGNAL_PRIVATE_FIELDS                                              \
    /* RB_ENTRY(uv_signal_s) tree_entry; */                                     \
 diff --git a/include/uv/wasi.h b/include/uv/wasi.h
@@ -235,18 +235,18 @@ index b46910ef..ac77399d 100644
 @@ -42,15 +44,18 @@ static struct uv__queue wq;
  static struct uv__queue run_slow_work_message;
  static struct uv__queue slow_io_pending_wq;
- 
+
 +#if !defined(__wasi__)
  static unsigned int slow_work_thread_threshold(void) {
    return (nthreads + 1) / 2;
  }
 +#endif
- 
+
  static void uv__cancelled(struct uv__work* w) {
    abort();
  }
- 
- 
+
+
 +#if !defined(__wasi__)
  /* To avoid deadlock with uv_cancel() it's crucial that the worker
   * never holds the global mutex and the loop-local mutex at the same time.
@@ -256,13 +256,13 @@ index b46910ef..ac77399d 100644
    }
  }
 +#endif
- 
- 
+
+
  static void post(struct uv__queue* q, enum uv__work_kind kind) {
 @@ -190,6 +196,53 @@ void uv__threadpool_cleanup(void) {
  }
- 
- 
+
+
 +#if defined(__wasi__)
 +/* No threads: work runs on the loop's thread, from uv__io_poll(), in the
 + * order it was submitted. uv_cancel() can cancel work until then. */
@@ -314,12 +314,12 @@ index b46910ef..ac77399d 100644
    uv_thread_options_t config;
    unsigned int i;
 @@ -239,6 +292,7 @@ static void init_once(void) {
- 
+
    uv_sem_destroy(&sem);
  }
 +#endif
- 
- 
+
+
  void uv__work_submit(uv_loop_t* loop,
 @@ -370,10 +424,16 @@ int uv_cancel(uv_req_t* req) {
    switch (req->type) {
@@ -355,12 +355,12 @@ index 489b6aa1..a293ca15 100644
  #include <unistd.h>
  #include <sched.h>  /* sched_yield() */
 +#include <limits.h>
- 
+
  #ifdef __linux__
  #include <sys/eventfd.h>
 @@ -130,8 +131,10 @@ void uv__async_close(uv_async_t* handle) {
- 
- 
+
+
  static void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
 +#if !defined(__wasi__)
    char buf[1024];
@@ -370,26 +370,26 @@ index 489b6aa1..a293ca15 100644
    struct uv__queue* q;
    uv_async_t* h;
 @@ -139,6 +142,8 @@ static void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
- 
+
    assert(w == &loop->async_io_watcher);
- 
+
 +  /* On WASI the wake-up is the host's wake flag: nothing to drain. */
 +#if !defined(__wasi__)
    for (;;) {
      r = read(w->fd, buf, sizeof(buf));
- 
+
 @@ -156,6 +161,7 @@ static void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
- 
+
      abort();
    }
 +#endif
- 
+
    uv__queue_move(&loop->async_handles, &queue);
    while (!uv__queue_empty(&queue)) {
 @@ -178,6 +184,45 @@ static void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
  }
- 
- 
+
+
 +#if defined(__wasi__)
 +static void uv__async_send(uv_loop_t* loop) {
 +  uv__wasi_host_wake();
@@ -437,8 +437,8 @@ index 489b6aa1..a293ca15 100644
    loop->async_io_watcher.fd = -1;
  }
 +#endif
- 
- 
+
+
  static void uv__cpu_relax(void) {
 diff --git a/src/unix/core.c b/src/unix/core.c
 index cfd4c7a2..655dfb4d 100644
@@ -458,20 +458,20 @@ index cfd4c7a2..655dfb4d 100644
  #include <sys/time.h>
  #include <time.h> /* clock_gettime */
 @@ -427,6 +431,10 @@ int uv_run(uv_loop_t* loop, uv_run_mode mode) {
- 
+
      uv__metrics_inc_loop_count(loop);
- 
+
 +#if defined(__wasi__)
 +    /* In these modes the caller may block, so the poller may suspend it. */
 +    uv__wasi_may_suspend = mode != UV_RUN_NOWAIT;
 +#endif
      uv__io_poll(loop, timeout);
- 
+
      /* Process immediate callbacks (e.g. write_cb) a small fixed number of
 @@ -983,7 +991,7 @@ int uv_getrusage(uv_rusage_t* rusage) {
    rusage->ru_stime.tv_sec = usage.ru_stime.tv_sec;
    rusage->ru_stime.tv_usec = usage.ru_stime.tv_usec;
- 
+
 -#if !defined(__MVS__) && !defined(__HAIKU__)
 +#if !defined(__MVS__) && !defined(__HAIKU__) && !defined(__wasi__)
    rusage->ru_maxrss = usage.ru_maxrss;
@@ -498,8 +498,8 @@ index cfd4c7a2..655dfb4d 100644
    #endif
 @@ -1182,6 +1202,40 @@ return_buffer:
  }
- 
- 
+
+
 +#if defined(__wasi__)
 +static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
 +  const char username[] = "wasi";
@@ -538,12 +538,12 @@ index cfd4c7a2..655dfb4d 100644
    struct passwd pw;
    struct passwd* result;
 @@ -1277,10 +1331,29 @@ static int uv__getpwuid_r(uv_passwd_t *pwd, uid_t uid) {
- 
+
    return 0;
  }
 +#endif
- 
- 
+
+
  int uv_os_get_group(uv_group_t* grp, uv_uid_t gid) {
 -#if defined(__ANDROID__) && __ANDROID_API__ < 24
 +#if defined(__wasi__)
@@ -571,7 +571,7 @@ index cfd4c7a2..655dfb4d 100644
 @@ -1531,6 +1604,36 @@ int uv_cpumask_size(void) {
  #endif
  }
- 
+
 +#if defined(__wasi__)
 +/* WASI has no process or thread scheduling priorities. */
 +int uv_os_getpriority(uv_pid_t pid, int* priority) {
@@ -604,13 +604,13 @@ index cfd4c7a2..655dfb4d 100644
 +#else
  int uv_os_getpriority(uv_pid_t pid, int* priority) {
    int r;
- 
+
 @@ -1682,6 +1785,7 @@ int uv_thread_setpriority(uv_thread_t tid, int priority) {
- 
+
    return 0;
  }
 +#endif
- 
+
  int uv_os_uname(uv_utsname_t* buffer) {
    struct utsname buf;
 diff --git a/src/unix/dl.c b/src/unix/dl.c
@@ -618,9 +618,9 @@ index 80b3333a..d83b2d01 100644
 --- a/src/unix/dl.c
 +++ b/src/unix/dl.c
 @@ -29,6 +29,21 @@
- 
+
  static int uv__dlerror(uv_lib_t* lib);
- 
+
 +#if defined(__wasi__)
 +/* A WASI preview1 program is one statically linked module: there is nothing
 + * to load. The message is the one musl's static C library gives. */
@@ -636,7 +636,7 @@ index 80b3333a..d83b2d01 100644
 +# define dlerror uv__wasi_dlerror
 +#endif
 +
- 
+
  int uv_dlopen(const char* filename, uv_lib_t* lib) {
    dlerror(); /* Reset error status. */
 diff --git a/src/unix/fs.c b/src/unix/fs.c
@@ -670,7 +670,7 @@ index 60a7f0b0..a05490b7 100644
 -#ifdef RTLD_DEFAULT
 +#if defined(RTLD_DEFAULT) && !defined(__wasi__)
    uv__mkostemp = (int (*)(char*, int)) dlsym(RTLD_DEFAULT, "mkostemp");
- 
+
    /* We don't care about errors, but we do want to clean them up.
 @@ -642,7 +644,8 @@ static int uv__fs_statfs(uv_fs_t* req) {
      defined(__MVS__)    || \
@@ -680,7 +680,7 @@ index 60a7f0b0..a05490b7 100644
 +    defined(__QNX__)    || \
 +    defined(__wasi__)
    struct statvfs buf;
- 
+
    if (0 != statvfs(req->path, &buf))
 @@ -1089,7 +1092,8 @@ static ssize_t uv__fs_utime(uv_fs_t* req) {
  #if defined(__linux__)                                                         \
@@ -722,7 +722,7 @@ index 7768c2d0..aec1be39 100644
 @@ -54,6 +54,10 @@
  # include "os390-syscalls.h"
  #endif /* __MVS__ */
- 
+
 +#if defined(__wasi__)
 +# include "wasi-syscalls.h"
 +#endif /* __wasi__ */
@@ -741,7 +741,7 @@ index 7768c2d0..aec1be39 100644
  #define uv__nonblock uv__nonblock_fcntl
  #endif
 +#endif
- 
+
  /* core */
  int uv__cloexec(int fd, int set);
 diff --git a/src/unix/random-getentropy.c b/src/unix/random-getentropy.c
@@ -749,18 +749,18 @@ index c45d9fd4..1d3882c5 100644
 --- a/src/unix/random-getentropy.c
 +++ b/src/unix/random-getentropy.c
 @@ -24,6 +24,9 @@
- 
+
  #include <stddef.h>
  #include <dlfcn.h>
 +#if defined(__wasi__)
 +#include <unistd.h>
 +#endif
- 
+
  typedef int (*uv__getentropy_cb)(void *, size_t);
- 
+
 @@ -32,7 +35,11 @@ static uv_once_t once = UV_ONCE_INIT;
- 
- 
+
+
  static void uv__random_getentropy_init(void) {
 +#if defined(__wasi__)
 +  uv__getentropy = getentropy;
@@ -768,8 +768,8 @@ index c45d9fd4..1d3882c5 100644
    uv__getentropy = (uv__getentropy_cb) dlsym(RTLD_DEFAULT, "getentropy");
 +#endif
  }
- 
- 
+
+
 diff --git a/src/unix/tcp.c b/src/unix/tcp.c
 index 799fca77..9aeb819f 100644
 --- a/src/unix/tcp.c
@@ -777,17 +777,17 @@ index 799fca77..9aeb819f 100644
 @@ -30,8 +30,8 @@
  #include <sys/types.h>
  #include <sys/socket.h>
- 
+
 -/* ifaddrs is not implemented on AIX and IBM i PASE */
 -#if !defined(_AIX)
 +/* ifaddrs is not implemented on AIX, IBM i PASE and WASI */
 +#if !defined(_AIX) && !defined(__wasi__)
  #include <ifaddrs.h>
  #endif
- 
+
 @@ -220,14 +220,13 @@ static int uv__is_ipv6_link_local(const struct sockaddr* addr) {
- 
- 
+
+
  static int uv__ipv6_link_local_scope_id(void) {
 -  struct sockaddr_in6* a6;
    int rv;
@@ -799,17 +799,17 @@ index 799fca77..9aeb819f 100644
    uv_interface_address_t* ifa;
 -  int count, i;
 +  int count;
- 
+
    if (uv_interface_addresses(&interfaces, &count))
      return 0;
 @@ -244,6 +243,7 @@ static int uv__ipv6_link_local_scope_id(void) {
    uv_free_interface_addresses(interfaces, count);
- 
+
  #else
 +  struct sockaddr_in6* a6;
    struct ifaddrs* ifa;
    struct ifaddrs* p;
- 
+
 diff --git a/src/unix/thread.c b/src/unix/thread.c
 index 578a7edc..ed2b9cc6 100644
 --- a/src/unix/thread.c
@@ -821,19 +821,19 @@ index 578a7edc..ed2b9cc6 100644
 +#if !defined(__wasi__)
  static size_t uv__min_stack_size(void) {
    static const size_t min = 8192;
- 
+
 @@ -76,6 +77,7 @@ static size_t uv__min_stack_size(void) {
- 
+
    return min;
  }
 +#endif
- 
- 
+
+
  /* On Linux, threads created by musl have a much smaller stack than threads
 @@ -126,6 +128,15 @@ int uv_thread_create(uv_thread_t *tid, void (*entry)(void *arg), void *arg) {
    return uv_thread_create_ex(tid, &params, entry, arg);
  }
- 
+
 +#if defined(__wasi__)
 +/* One thread: WASI preview1 has no way to start another. */
 +int uv_thread_create_ex(uv_thread_t* tid,
@@ -847,16 +847,16 @@ index 578a7edc..ed2b9cc6 100644
                          const uv_thread_options_t* params,
                          void (*entry)(void *arg),
 @@ -176,6 +187,7 @@ int uv_thread_create_ex(uv_thread_t* tid,
- 
+
    return UV__ERR(err);
  }
 +#endif
- 
+
  #if UV__CPU_AFFINITY_SUPPORTED
- 
+
 @@ -281,7 +293,11 @@ int uv_thread_getcpu(void) {
- 
- 
+
+
  int uv_thread_detach(uv_thread_t* tid) {
 +#if defined(__wasi__)
 +  return UV_ENOSYS;
@@ -864,11 +864,11 @@ index 578a7edc..ed2b9cc6 100644
    return UV__ERR(pthread_detach(*tid));
 +#endif
  }
- 
- 
+
+
 @@ -291,7 +307,11 @@ uv_thread_t uv_thread_self(void) {
- 
- 
+
+
  int uv_thread_join(uv_thread_t *tid) {
 +#if defined(__wasi__)
 +  return UV_ENOSYS;
@@ -876,21 +876,21 @@ index 578a7edc..ed2b9cc6 100644
    return UV__ERR(pthread_join(*tid, NULL));
 +#endif
  }
- 
- 
+
+
 @@ -523,7 +543,7 @@ static void glibc_version_check(void) {
        atoi(version + 2) < 21;
  }
- 
+
 -#elif defined(__MVS__)
 +#elif defined(__MVS__) || defined(__wasi__)
- 
+
  #define platform_needs_custom_semaphore 1
- 
+
 @@ -621,6 +641,14 @@ static int uv__custom_sem_trywait(uv_sem_t* sem_) {
    return 0;
  }
- 
+
 +#if defined(__wasi__)
 +/* Not all WASI libcs have POSIX semaphores; the custom ones are used. */
 +#define uv__sem_init(sem, value) UV_ENOSYS
@@ -903,11 +903,11 @@ index 578a7edc..ed2b9cc6 100644
    if (sem_init(sem, 0, value))
      return UV__ERR(errno);
 @@ -667,6 +695,7 @@ static int uv__sem_trywait(uv_sem_t* sem) {
- 
+
    return 0;
  }
 +#endif
- 
+
  int uv_sem_init(uv_sem_t* sem, unsigned int value) {
  #if defined(__GLIBC__) && !defined(__UCLIBC__)
 diff --git a/src/unix/udp.c b/src/unix/udp.c
@@ -5352,7 +5352,7 @@ index 2b8dd607..aefea414 100644
 --- a/src/uv-common.c
 +++ b/src/uv-common.c
 @@ -32,6 +32,9 @@
- 
+
  #if defined(_WIN32)
  # include <malloc.h> /* malloc */
 +#elif defined(__wasi__)
