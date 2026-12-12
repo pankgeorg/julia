@@ -243,7 +243,7 @@ conversion. All offsets are zero-based. Missing binary indices are exactly
 | 4 FIXUPS | Count times 24 bytes, as specified below. |
 | 5 ROOTS | Count times 8 bytes. Each is `u32 kind, u32 ordinal`. Sort by CI ordinal. Each root is used by at least one fixup. Empty list is allowed. |
 | 6 ENTRIES | Count times 48 bytes. Each is `u32 ordinal, u8 returnAbi, u8 invokeApi, u16 flags=0, u32 spec, u32 invoke, 32 bytes witness`. Strictly increasing CI ordinals, at least one entry. |
-| 7 STEPS | Count 1, `u32 step, u32 stepOut` in bytes. Zero means no contribution. These are the maximum engine frame growth between linear stack checks and maximum unmetered growth before leaving the object, as produced by frame sizing. Register maxima and refresh the live task stack bound before publication. |
+| 7 STEPS | Count 1, `u32 step, u32 stepOut` in bytes. Zero means no contribution. Copy both maxima from frame sizing. `step` bounds growth between checks ending in this object. `stepOut` bounds growth on outgoing dispatch paths from unrecorded frames, including the runtime dispatch allowance. Register maxima and refresh the live task stack bound before publication. |
 
 The template is a Wasm binary v1 with type, import, function, optional global,
 element and code sections in that order. No other sections are allowed. The
@@ -307,7 +307,7 @@ after the DATA section's 8-byte prefix, respectively.
 | ---: | --- | --- |
 | 1 FIXED | 4 or 8 | Data only, little-endian unsigned word. |
 | 2 SLEB | 5 or 10 | Wasm only, full-width padded signed LEB of the word's bit pattern. |
-| 3 ULEB | 5 or 10 | Wasm only, full-width padded unsigned LEB. |
+| 3 ULEB | 5 or 10 | Wasm only, full-width padded unsigned LEB. Use this for the unsigned offset operand of a memory instruction's memarg, with width from its memory (32 or 64). Place the fixup at the first byte of that offset, after alignment and any memory index. Map `R_WASM_MEMORY_ADDR_LEB` and `R_WASM_MEMORY_ADDR_LEB64` to this encoding. Signed `i32.const` and `i64.const` address operands use SLEB. |
 | 4 PCREL | 4 or 8 | Data addresses in private data only. Subtract the live address of the fixup from the live target address after adding the addend. Require a signed result of target width and store its little-endian two's complement. |
 
 | Target | Index meaning | Address or slot before addend |
@@ -407,7 +407,8 @@ operation and Web Crypto for SHA-256.
 `test/pkgimage-format/vectors/wasm32` and `wasm64` each hold a `golden.hex`
 file and a `vectors.json` receipt. Each hex line contains a filename, one
 space and the exact bytes in lowercase hex. The group has two register
-SPECSIG entries with invoke wrappers. The separate `chunk-args.bin` vector
+SPECSIG entries with invoke wrappers. The entries load their frame-cell value
+through a ULEB memarg fixup. The separate `chunk-args.bin` vector
 exercises a wire-level ARGS entry with an absent invoke index. The
 `package-ji.bin` and `dependency-ji.bin` files carry synthetic header and
 payload bytes solely for pairing tests. They cannot be deserialized as Julia

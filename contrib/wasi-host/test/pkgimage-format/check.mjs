@@ -122,11 +122,12 @@ function template(bits, builtin) {
   const initial = cat(raw([op]), paddedZero(bits));
   const globals = part(6, [cat(raw([word, 0]), initial, raw([0x0b]))]);
   const elems = part(9, [cat(raw([0]), initial, raw([0x0b, builtin ? 1 : 2, 1, ...(builtin ? [] : [2])]))]);
-  const spec = wasmBody(cat(initial, raw([0x10, 0])));
+  const load = cat(raw([op, 0, bits === 64 ? 0x29 : 0x28, bits === 64 ? 3 : 2]), paddedZero(bits));
+  const spec = wasmBody(cat(load, raw([0x10, 0])));
   const code = part(10, [spec, ...(builtin ? [] : [wasmBody(raw([0x20, 0, 0x20, 1, 0x20, 3, 0x10, 1]))])]);
   const dataOffset = wasm.length + types.length + imports.length + defs.length + globals.indexOf(initial) + 1;
   const elementOffset = wasm.length + types.length + imports.length + defs.length + globals.length + elems.indexOf(initial) + 1;
-  const rootOffset = wasm.length + types.length + imports.length + defs.length + globals.length + elems.length + code.indexOf(initial) + 1;
+  const rootOffset = wasm.length + types.length + imports.length + defs.length + globals.length + elems.length + code.indexOf(load) + 4;
   return { bytes: cat(wasm, types, imports, defs, globals, elems, code), dataOffset, elementOffset, rootOffset };
 }
 
@@ -147,7 +148,7 @@ async function chunkFor(bits, ordinal, runtime, request, ji, builtin = false) {
     fixups: [
       fixup(section.WASM, encoding.SLEB, dataOffset, reference.DATA_ADDRESS, word, -1n),
       fixup(section.WASM, encoding.SLEB, elementOffset, reference.ELEMENT_BASE),
-      fixup(section.WASM, encoding.SLEB, rootOffset, reference.ROOT_CELL),
+      fixup(section.WASM, encoding.ULEB, rootOffset, reference.ROOT_CELL),
       fixup(section.DATA, encoding.FIXED, 0, reference.ROOT_CELL),
       fixup(section.DATA, encoding.FIXED, word, reference.DATA_ADDRESS, word, 1n),
       fixup(section.DATA, encoding.FIXED, 2 * word, reference.CHUNK_SLOT, builtin ? 0 : 1),
@@ -212,7 +213,9 @@ function engineInstall(bits, runtimeCode, chunks, groups) {
     bindings.forEach(({ kind, slot }, j) => { set(48 + 16 * j, kind); wide(56 + 16 * j, slot); });
     new Uint8Array(memory.buffer, 1024, module.length).set(module);
     assert.equal(install(word(0), 48 + 16 * bindings.length, word(256), 16, 0n), 0);
-    const val = word(placement.root);
+    const val = word(placement.root + 1n);
+    if (bits === 64) wide(Number(placement.root), val);
+    else set(Number(placement.root), val);
     assert.equal(table.get(word(placement.first))(word(0), word(0), word(0)), val);
     assert.equal(table.get(word(placement.first + 1n))(word(0), word(0), 0, word(0)), val);
   }
