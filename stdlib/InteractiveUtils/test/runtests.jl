@@ -1181,6 +1181,25 @@ end
                     end
                     """)
 
+                import_report = r"┌ [\d.]+ ms Foo3242\.__init__\(\)[^\n]*\n\s+[\d.]+ ms  Foo3242"
+                if Sys.KERNEL === :WASI
+                    cacheflags = Base.CacheFlags(; use_pkgimages=false)
+                    Base.compilecache(Base.PkgId("Foo3242"); flags=`--pkgimages=no`, cacheflags)
+                    script = """
+                        using InteractiveUtils
+                        @time_imports using Foo3242
+                        @trace_dispatch @assert Foo3242.bar() == 1
+                        """
+                    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=existing --pkgimages=no -e $script`,
+                                 "JULIA_LOAD_PATH" => "$dir:@stdlib")
+                    out, err = PipeBuffer(), PipeBuffer()
+                    run(pipeline(cmd; stdout=out, stderr=err))
+                    @test occursin(import_report, read(out, String))
+                    @test occursin("precompile(", read(err, String))
+                    @test_skip "Compilation tracing requires code generation"
+                    return
+                end
+
                 Base.compilecache(Base.PkgId("Foo3242"))
 
                 fname = tempname()
@@ -1192,7 +1211,7 @@ end
                 buf = read(fname)
                 rm(fname)
 
-                @test occursin(r"┌ [\d.]+ ms Foo3242\.__init__\(\)[^\n]*\n\s+[\d.]+ ms  Foo3242", String(buf))
+                @test occursin(import_report, String(buf))
 
                 fname = tempname()
                 f = open(fname, "w")
