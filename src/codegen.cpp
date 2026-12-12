@@ -11721,8 +11721,8 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
     abort();
 }
 
-void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
-                                 ArrayRef<const char *> args, const char *env)
+extern void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
+                                        ArrayRef<const char *> args, const char *env)
 {
     // Initialize passes
     PassRegistry &Registry = *PassRegistry::getPassRegistry();
