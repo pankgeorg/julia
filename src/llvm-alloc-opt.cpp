@@ -108,6 +108,18 @@ static void removeGCPreserve(CallInst *call, Instruction *val)
 struct AllocOpt : public JuliaPassContext {
 
     const DataLayout *DL;
+    unsigned trackedSize;
+    Align pointerAlign;
+    Align trackedAlign;
+    Align minAlign;
+
+    Align stackAlignment(CallInst *alloc) const
+    {
+        Align align = alloc->getRetAlign().valueOrOne();
+        if (layout.isWasm())
+            return std::max(align, minAlign);
+        return Align(std::max((unsigned)align.value(), (unsigned)minAlign.value()));
+    }
 
     Function *lifetime_start;
     Function *lifetime_end;
@@ -281,8 +293,7 @@ void Optimizer::optimizeAll()
                 has_ref = true;
                 // This can be relaxed a little based on hasload
                 // TODO: add support for hasaggr load/store
-                auto ptr_size = pass.layout.isWasm() ? pass.DL->getPointerSize(AddressSpace::Tracked) : sizeof(void*);
-                if (field.hasaggr || field.multiloc || field.size != ptr_size) {
+                if (field.hasaggr || field.multiloc || field.size != pass.trackedSize) {
                     has_refaggr = true;
                     break;
                 }
@@ -701,8 +712,8 @@ void Optimizer::initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, 
 bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
 {
     const DataLayout &DL = *pass.DL;
-    const uint64_t ptr_offset = pass.layout.isWasm() ? pass.layout.memoryPointer : offsetof(jl_genericmemory_t, ptr);
-    const uint64_t data_offset = pass.layout.isWasm() ? pass.layout.memoryInlineOffset : JL_GENERICMEMORY_INLINE_DATA_OFFSET;
+    const uint64_t ptr_offset = pass.layout.memoryPointer;
+    const uint64_t data_offset = pass.layout.memoryInlineOffset;
     const uint64_t ptr_size = DL.getPointerSize();
     const uint64_t unknown = UINT64_MAX;
     auto overlaps = [&] (uint64_t offset, uint64_t size) {
@@ -817,9 +828,7 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
     // SSA from it are live when we run the allocation again.
     // It is now safe to promote the allocation to an entry block alloca.
     // Inherit alignment from the original allocation, with GC alignment as minimum.
-    Align align = pass.layout.isWasm() ?
-        std::max(orig_inst->getRetAlign().valueOrOne(), Align(pass.layout.heapAlignment)) :
-        Align(std::max((unsigned)orig_inst->getRetAlign().valueOrOne().value(), (unsigned)JL_SMALL_BYTE_ALIGNMENT));
+    Align align = pass.stackAlignment(orig_inst);
     // No debug info for prolog instructions
     IRBuilder<> prolog_builder(&F.getEntryBlock().front());
     AllocaInst *buff;
@@ -862,17 +871,15 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
         assert(!has_ref && (allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown);
         IRBuilder<> builder(orig_inst);
         auto T_int8 = builder.getInt8Ty();
-        const bool wasm = pass.layout.isWasm();
-        Align ptr_align = wasm ? pass.DL->getPointerABIAlignment(0) : Align(sizeof(void*));
         auto length_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff,
-            wasm ? pass.layout.memoryLength : offsetof(jl_genericmemory_t, length));
-        builder.CreateAlignedStore(orig_inst->getArgOperand(3), length_field, ptr_align);
+            pass.layout.memoryLength);
+        builder.CreateAlignedStore(orig_inst->getArgOperand(3), length_field, pass.pointerAlign);
         auto data = builder.CreateConstInBoundsGEP1_64(T_int8, buff,
-            wasm ? pass.layout.memoryInlineOffset : JL_GENERICMEMORY_INLINE_DATA_OFFSET);
+            pass.layout.memoryInlineOffset);
         if (forwardMemoryData(orig_inst, data)) {
             auto ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff,
-                wasm ? pass.layout.memoryPointer : offsetof(jl_genericmemory_t, ptr));
-            builder.CreateAlignedStore(data, ptr_field, ptr_align);
+                pass.layout.memoryPointer);
+            builder.CreateAlignedStore(data, ptr_field, pass.pointerAlign);
         }
     }
     Instruction *new_inst = cast<Instruction>(ptr);
@@ -1132,11 +1139,8 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
         uint32_t size;
     };
     SmallVector<SplitSlot,8> slots;
-    Align ref_align = pass.layout.isWasm() ? pass.DL->getPointerABIAlignment(AddressSpace::Tracked) : Align(sizeof(void*));
     // Inherit alignment from the original allocation, with GC alignment as minimum.
-    Align align = pass.layout.isWasm() ?
-        std::max(orig_inst->getRetAlign().valueOrOne(), Align(pass.layout.heapAlignment)) :
-        Align(std::max((unsigned)orig_inst->getRetAlign().valueOrOne().value(), (unsigned)JL_SMALL_BYTE_ALIGNMENT));
+    Align align = pass.stackAlignment(orig_inst);
     for (auto memop: use_info.memops) {
         auto offset = memop.first;
         auto &field = memop.second;
@@ -1353,7 +1357,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                                     val = ConstantExpr::getIntToPtr(val, JuliaType::get_pjlvalue_ty(builder.getContext()));
                                     ptr = ConstantExpr::getAddrSpaceCast(val, pass.T_prjlvalue);
                                 }
-                                StoreInst *store = builder.CreateAlignedStore(ptr, slot.slot, ref_align);
+                                StoreInst *store = builder.CreateAlignedStore(ptr, slot.slot, pass.trackedAlign);
                                 store->setOrdering(AtomicOrdering::NotAtomic);
                                 continue;
                             }
@@ -1394,7 +1398,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                 for (auto &slot: slots) {
                     if (!slot.isref)
                         continue;
-                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, ref_align);
+                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, pass.trackedAlign);
                     // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
                     ref->setOrdering(AtomicOrdering::NotAtomic);
                     operands.push_back(ref);
@@ -1424,7 +1428,7 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                 for (auto &slot: slots) {
                     if (!slot.isref)
                         continue;
-                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, ref_align);
+                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, pass.trackedAlign);
                     // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
                     ref->setOrdering(AtomicOrdering::NotAtomic);
                     operands.push_back(ref);
@@ -1493,6 +1497,11 @@ bool AllocOpt::runOnFunction(Function &F, function_ref<DominatorTree&()> GetDT)
     if ((!alloc_obj_func || alloc_obj_func->use_empty()) && (!alloc_memory_func || alloc_memory_func->use_empty()))
         return false;
     layout = getJuliaRuntimeLayout(*F.getParent());
+    const bool wasm = layout.isWasm();
+    trackedSize = wasm ? DL->getPointerSize(AddressSpace::Tracked) : sizeof(void*);
+    pointerAlign = wasm ? DL->getPointerABIAlignment(0) : Align(sizeof(void*));
+    trackedAlign = wasm ? DL->getPointerABIAlignment(AddressSpace::Tracked) : Align(sizeof(void*));
+    minAlign = Align(wasm ? layout.heapAlignment : JL_SMALL_BYTE_ALIGNMENT);
     Optimizer optimizer(F, *this, std::move(GetDT));
     optimizer.initialize();
     optimizer.optimizeAll();

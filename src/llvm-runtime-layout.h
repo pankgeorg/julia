@@ -4,6 +4,7 @@
 #define JL_LLVM_RUNTIME_LAYOUT_H
 
 #include <cstdint>
+#include <llvm/Support/Alignment.h>
 
 namespace llvm {
 class MDNode;
@@ -37,6 +38,18 @@ struct JuliaRuntimeLayout {
 
     bool isWasm() const { return pools != nullptr; }
     int classifyPool(uint64_t payload, int &objectSize) const;
+};
+
+struct JuliaGCLayout {
+    uint32_t taskGCStack;
+    uint32_t taskPTLS;
+    uint32_t tlsSafepoint;
+    uint32_t tlsGCState;
+    uint32_t gcStateSafe;
+    uint32_t gcStateUnsafe;
+    llvm::Align pointerAlign;
+    llvm::Align stateAlign;
+    bool isWASI;
 };
 
 JuliaRuntimeLayout getJuliaRuntimeLayout(const llvm::Module &M);

@@ -281,6 +281,17 @@ void JuliaPassContext::initAll(Module &M)
     // Construct derived types.
     T_prjlvalue = JuliaType::get_prjlvalue_ty(ctx);
     layout = getJuliaRuntimeLayout(M);
+    gcLayout = getJuliaGCLayout(M, layout);
+}
+
+Value *JuliaPassContext::get_current_ptls_from_task(IRBuilder<> &builder, Value *task, MDNode *tbaa) const
+{
+    return ::get_current_ptls_from_task(builder, task, tbaa, gcLayout);
+}
+
+void JuliaPassContext::emit_gc_safepoint(IRBuilder<> &builder, Type *size, Value *ptls, MDNode *tbaa, bool final) const
+{
+    ::emit_gc_safepoint(builder, size, ptls, tbaa, final, gcLayout);
 }
 
 llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
