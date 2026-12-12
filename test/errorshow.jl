@@ -1247,7 +1247,11 @@ let t1 = @async(error(1)),
     showerror(buf, e)
     s = String(take!(buf))
     @test length(findall("Stacktrace:", s)) == 2
-    @test occursin("[1] error(s::Int", s)
+    if Sys.KERNEL === :WASI
+        @test occursin(r"nested task error: 1\n\s+Stacktrace:\n\s+\[1\] macro expansion\n\s+@ .*error\.jl:", s)
+    else
+        @test occursin("[1] error(s::Int", s)
+    end
 end
 
 module TestMethodShadow
