@@ -703,7 +703,8 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                     eval_body(stmts, s, next_ip, toplevel);
                     jl_unreachable();
                 }
-                JL_GC_POP();
+                if (s->continue_at)
+                    JL_GC_POP();
             }
             else {
                 if (!jl_setjmp(__eh.eh_ctx, 0)) {
@@ -721,8 +722,9 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             }
             else { // a real exception
                 jl_eh_restore_state(ct, &__eh);
+                if (!jl_enternode_catch_dest(stmt))
+                    jl_rethrow();
                 ip = catch_ip;
-                assert(jl_enternode_catch_dest(stmt) != 0);
                 continue;
             }
         }
