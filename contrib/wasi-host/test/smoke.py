@@ -296,8 +296,8 @@ def matrix(args, root):
         check(lean, name, lambda c, i: c.expect(i.julia(HERE / "smoke.jl", name, *argv), line))
     check(lean, "tcp-echo", lambda c, i: c.expect(i.julia(HERE / "sockets-julia.jl", "loopback"),
           b"TCP task echo passed on 127.0.0.1"))
-    check(lean, "stack-overflow", lambda c, i: c.run(
-        [HERE / "run-checks.sh", "--stack", c.work / "stack"], seconds=60))
+    check(lean, "stack-overflow", lambda c, i: c.expect(i.julia(HERE / "stack-depth.jl", "overflow"),
+          b"StackOverflowError caught and recovered"))
     check(lean, "interrupt", lambda c, i: c.expect(
         ["python3", HERE / "interrupt-run.py", "signal", "-", "35", *i.julia(HERE / "smoke.jl", "interrupt")],
         b"waiting in loop", b"caught InterruptException", b"status 0"))
