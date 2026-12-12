@@ -107,3 +107,30 @@ end
 @assert const_caller(1) == 13
 @assert dispatched_entry(mi, world) === cached
 @assert Base.invoke_in_world(world, const_caller, 1) == 12
+
+if Sys.KERNEL === :WASI
+    struct Offset{T}
+        value::T
+    end
+    update(x::Int, y) = x + y
+    (op::Offset)(x) = update(x, op.value)
+    mi = Base.method_instance(map!, (Offset{Int}, Vector{Int}, Vector{Int}))
+    input = [1, 2]
+    dest = similar(input)
+    world = Base.get_world_counter()
+    Base.invoke_in_typeinf_world(Base.Compiler.typeinf_ext_toplevel, mi, world,
+                                 Base.Compiler.SOURCE_MODE_GET_SOURCE, Base.Compiler.TRIM_NO)
+    update(x::Int, y) = x + y + 1
+    latest = Base.get_world_counter()
+    @assert precompile(mi, world)
+    compiled = dispatched_entry(mi, world)
+    @assert compiled.max_world < latest
+    @assert map!(Offset(2), dest, input) == [4, 5]
+    fallback = dispatched_entry(mi, latest)
+    @assert ccall(:jl_invoke_api, Cint, (Any,), fallback) == 3
+    @assert dispatched_entry(mi, world) === compiled
+    @assert Base.invoke_in_world(world, map!, Offset(2), dest, input) == [3, 4]
+    @assert map!(Offset(2), dest, input) == [4, 5]
+    @assert dispatched_entry(mi, latest) === fallback
+    @assert dispatched_entry(mi, world) === compiled
+end

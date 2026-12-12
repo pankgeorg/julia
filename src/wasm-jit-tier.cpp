@@ -1,14 +1,12 @@
 #ifdef __wasi__
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-// When code is compiled at run time (wasm-jit-tier.h): the interpreter counts the entries of
-// each CodeInstance it runs, and the policy decides when the run-time compiler is asked for
-// code. Counters and failures belong to the CodeInstance that was counted: a redefined
-// method is counted afresh by the new CodeInstance dispatch gives it, and a counter whose
-// compiled code was invalidated counts again from its next entry.
+// Interpreter counters belong to a CodeInstance. A boxed template can serve many signatures,
+// so its counters belong to the concrete MethodInstances instead. A counter whose compiled
+// code was invalidated counts again from its next entry.
 //
-// Neither hook raises: what a request or its preparation raises is caught, an interrupt is
-// left pending for the next poll, and the call runs the code chosen without the request's.
+// Failures during tier decisions leave the original entry callable. An interrupt stays
+// pending for the next poll.
 // No code is asked for while an image is being produced, nor under --compile=no.
 
 #include "julia.h"
@@ -44,7 +42,12 @@ JL_DLLEXPORT jl_wasm_tier_stats_t jl_wasm_tier_stats;
 namespace {
 
 enum class Policy : uint8_t { Off, Required, Automatic, Force };
-enum Shape : uint8_t { Plain, Eager };
+enum Shape : uint8_t { Plain, Eager, Boxed };
+
+// Give a repeatedly expensive caller a chance to eliminate its interpreted callees.
+constexpr uint32_t BoxedThresholdFactor = 4;
+constexpr uint32_t ImageThresholdFactor = 2 * BoxedThresholdFactor;
+constexpr uint64_t BoxedSampleNs = 1000000;
 
 // Retries after transient failures are at most this many per counter, whatever is configured:
 // the backoff doubles with each, and the failure count is a byte.
@@ -55,12 +58,13 @@ constexpr uint32_t MaxRetries = 16;
 constexpr uint32_t TableFullRun = 8;
 
 struct Counter {
-    jl_value_t *key = nullptr;              // the CodeInstance counted
+    jl_value_t *key = nullptr;              // CodeInstance or concrete MethodInstance
     jl_code_instance_t *compiled = nullptr; // the code a request gave it
     uint32_t entries = 0;
     uint32_t retry_at = 0;                  // entries before which no request is made again
     uintptr_t room = 0;                     // stack left above the limit when a request last ran out
     uint32_t statements = 0;
+    uint32_t visits = 0;                   // boxed calls since the last expensive sample
     uint8_t state = JL_WASM_TIER_COUNTING;
     uint8_t failures = 0;
     uint8_t last_status = 0;
@@ -68,7 +72,7 @@ struct Counter {
     int8_t module_option = -1;              // the module's own setting, when it is no or min
     bool forced = false;                    // JULIA_WASM_COMPILE_ALL names the method's module
     bool required = false;                  // a body the interpreter cannot run
-    bool image = false;                     // not counted: a method the image brought
+    bool image = false;                     // an interpreted method the image brought
 };
 
 // Open addressing on the key's address, with at most max_counters entries. The collector
@@ -405,6 +409,24 @@ NOINLINE void guarded_specialization(jl_method_t *def, jl_value_t *f, jl_value_t
     }
 }
 
+// Observing a shared template must not intern a signature or extend the
+// method's specializations. Only an existing specialization can be observed.
+NOINLINE void guarded_lookup(jl_method_t *def, jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                             jl_method_instance_t **mi, jl_value_t **error) JL_CANSAFEPOINT
+{
+    JL_TRY {
+        jl_tupletype_t *tt = jl_lookup_arg_tuple_type(f, args, nargs + 1, 1);
+        if (tt) {
+            JL_GC_PUSH1(&tt);
+            *mi = jl_specializations_get_linfo(def, (jl_value_t *)tt, nullptr);
+            JL_GC_POP();
+        }
+    }
+    JL_CATCH {
+        *error = jl_current_exception(jl_current_task);
+    }
+}
+
 // Records a request's result in the counter of `key`.
 void record(jl_value_t *key, Status status, jl_code_instance_t *code, uintptr_t room, const CompileStats &cs)
 {
@@ -577,7 +599,8 @@ Counter *first_entry(jl_code_instance_t *ci, jl_task_t *ct)
         init.statements = uint32_t(jl_array_nrows(src->code));
         // A loop in a method the image brought is compiled at the threshold like any other
         // body: the image's methods are many, and their inference costs the most.
-        bool loops = config.eager_loops > 1 || (config.eager_loops == 1 && !in_system_image(def));
+        init.image = in_system_image(def);
+        bool loops = config.eager_loops > 1 || (config.eager_loops == 1 && !init.image);
         if ((loops && has_backward_branch(src->code)) || jl_has_meta(src->code, jl_force_compile_sym))
             init.shape = Eager;
     }
@@ -668,7 +691,190 @@ jl_code_instance_t *required_entry(Counter &t, jl_value_t *f, jl_value_t **args,
     return code;
 }
 
+jl_code_instance_t *counted_entry(Counter *c, jl_method_instance_t *mi, jl_task_t *ct,
+                                  jl_value_t **sample = nullptr)
+{
+    auto &stats = jl_wasm_tier_stats;
+    const auto &config = jl_wasm_tier_config;
+    jl_value_t *key = c->key;
+    size_t world = ct->world_age;
+    if (c->state == JL_WASM_TIER_PROMOTED) {
+        // Reached in a world its code was not dispatched for, or by a caller that holds
+        // this CodeInstance: the code runs where it is valid. Past its last world, the
+        // compiled code was invalidated and this entry is counted as new code.
+        jl_code_instance_t *code = c->compiled;
+        if (valid_in(code, world)) {
+            ++stats.promoted_calls;
+            return code;
+        }
+        if (world < jl_atomic_load_relaxed(&code->min_world))
+            return nullptr;
+        ++stats.reset;
+        c->state = JL_WASM_TIER_COUNTING;
+        c->compiled = nullptr;
+        c->entries = 0;
+        c->visits = 0;
+        c->failures = 0;
+        c->retry_at = 0;
+        c->room = 0;
+        c->last_status = 0;
+    }
+    Policy policy = policy_of(*c);
+    if (c->state != JL_WASM_TIER_COUNTING || stats.disabled ||
+        (policy != Policy::Automatic && policy != Policy::Force))
+        return nullptr;
+    ++stats.entries;
+    int reason;
+    uint32_t due;
+    if (policy == Policy::Force) {
+        reason = JL_WASM_TIER_FORCE;
+        due = 1;
+    }
+    else if (c->shape == Eager) {
+        reason = JL_WASM_TIER_LOOP;
+        due = 1;
+    }
+    else {
+        reason = JL_WASM_TIER_THRESHOLD;
+        uint32_t factor = c->shape == Boxed ? BoxedThresholdFactor : c->image ? ImageThresholdFactor : 1;
+        due = saturating_add(0, uint64_t(threshold()) * factor);
+        if (c->shape == Boxed && c->entries < due - 1) {
+            // Back off the clock reads after each threshold of cheap samples.
+            // An expensive sample restores observation on every entry.
+            uint32_t visits = ++c->visits;
+            if (visits > due) {
+                uint64_t window = uint64_t(due) * due;
+                if (visits % (visits > window ? window : due) != 0)
+                    return nullptr;
+            }
+            *sample = key;
+            return nullptr;
+        }
+    }
+    count(*c);
+    if (c->entries < std::max(due, c->retry_at))
+        return nullptr;
+    uintptr_t room = stack_room(ct);
+    if ((policy == Policy::Automatic && room < config.min_stack) || (c->room && room <= c->room)) {
+        ++stats.deferred_stack;
+        c->retry_at = saturating_add(c->entries, threshold());
+        return nullptr;
+    }
+    if (policy == Policy::Automatic) {
+        if (c->statements > config.max_statements) {
+            ++stats.refused_size;
+            ++stats.never;
+            c->state = JL_WASM_TIER_NEVER;
+            return nullptr;
+        }
+        if (!within_budget()) {
+            ++stats.refused_budget;
+            return nullptr;
+        }
+    }
+    JL_GC_PUSH1(&key);
+    jl_code_instance_t *code = request(key, mi, world, reason);
+    JL_GC_POP();
+    if (code == nullptr || !valid_in(code, world))
+        return nullptr;
+    ++stats.promoted_calls;
+    return code;
+}
+
+Counter *boxed_counter(jl_method_instance_t *mi, jl_task_t *ct)
+{
+    jl_value_t *key = reinterpret_cast<jl_value_t *>(mi);
+    if (Counter *c = find(key))
+        return c;
+    jl_method_t *def = mi->def.method;
+    Counter init = describe(key, def);
+    Policy policy = policy_of(init);
+    if (policy != Policy::Force && (policy != Policy::Automatic ||
+        (!jl_wasm_tier_config.image_methods && in_system_image(def))))
+        return nullptr;
+    jl_code_info_t *src = nullptr;
+    jl_value_t *error = nullptr;
+    JL_GC_PUSH2(&src, &error);
+    guarded_source(mi, ct->world_age, &src, &error);
+    if (error)
+        caught(error);
+    if (src) {
+        init.shape = Boxed;
+        init.statements = uint32_t(jl_array_nrows(src->code));
+    }
+    JL_GC_POP();
+    if (!src)
+        return nullptr;
+    Counter *c = find(key);
+    return c ? c : insert(init);
+}
+
 } // namespace
+
+extern "C" jl_value_t *jl_wasm_tier_boxed(jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                                          jl_code_instance_t *ci, int sparam)
+{
+    jl_task_t *ct = jl_current_task;
+    if (jl_options.compile_enabled != JL_OPTIONS_COMPILE_ON || jl_generating_output() ||
+        compiler_running(ct) || jl_wasm_tier_stats.disabled || ci->owner != jl_nothing)
+        return nullptr;
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    jl_method_t *def = mi->def.method;
+    if (!jl_is_method(def) || !def->source || def->source == jl_nothing || def->is_for_opaque_closure)
+        return nullptr;
+    auto *tmpl = jl_atomic_load_relaxed(&def->unspecialized);
+    if (!tmpl)
+        return nullptr;
+    if (mi != tmpl) {
+        // A normalized specialization can also lend its entry to a different signature.
+        auto *origin = jl_atomic_load_relaxed(&tmpl->cache);
+        auto *ptr = jl_atomic_load_relaxed(&ci->specptr.fptr);
+        while (origin && jl_atomic_load_relaxed(&origin->specptr.fptr) != ptr)
+            origin = jl_atomic_load_relaxed(&origin->next);
+        if (!origin)
+            return nullptr;
+    }
+
+    const int last_errno = errno;
+    configure();
+    jl_value_t *sample = nullptr;
+    jl_value_t *error = nullptr;
+    jl_code_instance_t *code = nullptr;
+    JL_GC_PUSH5(&mi, &ci, &sample, &error, &code);
+    if (mi == tmpl || !jl_is_dispatch_tupletype(mi->specTypes)) {
+        mi = nullptr;
+        guarded_lookup(def, f, args, nargs, &mi, &error);
+        if (error)
+            caught(error);
+    }
+    if (mi && mi != tmpl && jl_is_dispatch_tupletype(mi->specTypes)) {
+        if (Counter *c = boxed_counter(mi, ct))
+            code = counted_entry(c, mi, ct, &sample);
+    }
+    errno = last_errno;
+    jl_value_t *result = nullptr;
+    if (code && code != ci)
+        result = jl_atomic_load_acquire(&code->invoke)(f, args, nargs, code);
+    else if (sample) {
+        // Count completed calls, excluding nested compiler time. Reacquire the
+        // counter after the call because nested dispatch may rebuild the table.
+        uint64_t start = jl_hrtime();
+        uint64_t spent = spent_ns;
+        if (sparam)
+            result = jl_atomic_load_relaxed(&ci->specptr.fptr3)(f, args, nargs, jl_get_ci_mi(ci)->sparam_vals);
+        else
+            result = jl_atomic_load_relaxed(&ci->specptr.fptr1)(f, args, nargs);
+        if (jl_hrtime() - start >= BoxedSampleNs + (spent_ns - spent)) {
+            Counter *c = find(sample);
+            if (c && c->state == JL_WASM_TIER_COUNTING) {
+                c->visits = 0;
+                count(*c);
+            }
+        }
+    }
+    JL_GC_POP();
+    return result;
+}
 
 // An image producer infers at dispatch. A package's cache file is written without code, and
 // its precompile process runs as the command without a compiler does: interpreted, nothing
@@ -692,7 +898,6 @@ extern "C" JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl
             return nullptr;
     }
     auto &stats = jl_wasm_tier_stats;
-    const auto &config = jl_wasm_tier_config;
     jl_task_t *ct = jl_current_task;
     if (compiler_running(ct)) {
         ++stats.suppressed;
@@ -718,74 +923,7 @@ extern "C" JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl
         ++(c->image ? stats.image : stats.templates);
         return nullptr;
     }
-    size_t world = ct->world_age;
-    if (c->state == JL_WASM_TIER_PROMOTED) {
-        // Reached in a world its code was not dispatched for, or by a caller that holds
-        // this CodeInstance: the code runs where it is valid. Past its last world, the
-        // compiled code was invalidated and this entry is counted as new code.
-        jl_code_instance_t *code = c->compiled;
-        if (valid_in(code, world)) {
-            ++stats.promoted_calls;
-            return code;
-        }
-        if (world < jl_atomic_load_relaxed(&code->min_world))
-            return nullptr;
-        ++stats.reset;
-        c->state = JL_WASM_TIER_COUNTING;
-        c->compiled = nullptr;
-        c->entries = 0;
-        c->failures = 0;
-        c->retry_at = 0;
-        c->room = 0;
-        c->last_status = 0;
-    }
-    Policy policy = policy_of(*c);
-    if (c->state != JL_WASM_TIER_COUNTING || stats.disabled ||
-        (policy != Policy::Automatic && policy != Policy::Force))
-        return nullptr;
-    ++stats.entries;
-    count(*c);
-    int reason;
-    uint32_t due;
-    if (policy == Policy::Force) {
-        reason = JL_WASM_TIER_FORCE;
-        due = 1;
-    }
-    else if (c->shape == Eager) {
-        reason = JL_WASM_TIER_LOOP;
-        due = 1;
-    }
-    else {
-        reason = JL_WASM_TIER_THRESHOLD;
-        due = threshold();
-    }
-    if (c->entries < std::max(due, c->retry_at))
-        return nullptr;
-    uintptr_t room = stack_room(ct);
-    if ((policy == Policy::Automatic && room < config.min_stack) || (c->room && room <= c->room)) {
-        ++stats.deferred_stack;
-        c->retry_at = saturating_add(c->entries, threshold());
-        return nullptr;
-    }
-    if (policy == Policy::Automatic) {
-        if (c->statements > config.max_statements) {
-            ++stats.refused_size;
-            ++stats.never;
-            c->state = JL_WASM_TIER_NEVER;
-            return nullptr;
-        }
-        if (!within_budget()) {
-            ++stats.refused_budget;
-            return nullptr;
-        }
-    }
-    JL_GC_PUSH1(&key);
-    jl_code_instance_t *code = request(key, jl_get_ci_mi(ci), world, reason);
-    JL_GC_POP();
-    if (code == nullptr || !valid_in(code, world))
-        return nullptr;
-    ++stats.promoted_calls;
-    return code;
+    return counted_entry(c, jl_get_ci_mi(ci), ct);
 }
 
 extern "C" int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci)

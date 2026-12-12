@@ -1124,22 +1124,8 @@ jl_code_info_t *jl_code_for_interpreter(jl_method_instance_t *mi, size_t world)
 
 // interpreter entry points
 
-#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
-// Where a run-time compiler is linked (wasm-jit-tier.cpp): the code to run for this call
-// instead of interpreting `codeinst`, or NULL.
-extern jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl_value_t **args, uint32_t nargs,
-                                              jl_code_instance_t *codeinst) __attribute__((weak));
-#endif
-
 jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
 {
-#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
-    if (jl_wasm_tier_entry) {
-        jl_code_instance_t *compiled = jl_wasm_tier_entry(f, args, nargs, codeinst);
-        if (compiled)
-            return jl_atomic_load_acquire(&compiled->invoke)(f, args, nargs, compiled);
-    }
-#endif
     interpreter_state *s;
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
     jl_task_t *ct = jl_current_task;
