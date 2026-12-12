@@ -4804,8 +4804,8 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
             // copy fptr from the template method definition, if present
             jl_method_instance_t *unspec = jl_atomic_load_relaxed(&def->unspecialized);
             if (unspec) {
-                codeinst = jl_atomic_load_relaxed(&unspec->cache);
-                if (codeinst && jl_atomic_load_acquire(&codeinst->invoke) != NULL) {
+                codeinst = jl_method_compiled(unspec, world);
+                if (codeinst) {
                     if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
                         codeinst = copy_to_mi_cache(mi, codeinst);
                         mi2 = mi;
