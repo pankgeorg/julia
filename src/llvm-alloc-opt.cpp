@@ -398,7 +398,7 @@ ssize_t Optimizer::getGCAllocSize(Instruction *I)
     auto CI = dyn_cast<ConstantInt>(call->getArgOperand(1));
     if (!CI)
         return -1;
-    size_t sz = (size_t)CI->getZExtValue();
+    uint64_t sz = CI->getZExtValue();
     if (sz < IntegerType::MAX_INT_BITS / 8 && sz < INT32_MAX)
         return sz;
     return -1;
