@@ -207,6 +207,9 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // `dirs` and `files` are made)}. For atomic publication from TMPDIR, use
 // {path: '/home/user', name: 'home', temporary: '/tmp'} with TMPDIR=/tmp.
 // This second root shares the device and quota but stores no names.
+// With both roots, seed: {path, name} on a mount installs the files under
+// an absolute path into a child of the mount on first use. The original
+// path becomes a symlink. Change name to seed a different version.
 // `out(fd, u8)` receives output (u8 is only valid during the call).
 // Returns {run, sys, fs, times,
 // bundleBytes, engineStack, persist} once the module has started; times are
@@ -246,10 +249,39 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
       mark(`unpacked ${files} files from ${url}`);
     }));
     for (const d of config.dirs ?? []) if (!fs.seedConflict(d)) fs.mkdirSync(d, { recursive: true });
-    for (const { path, text, url } of config.files ?? []) {
-      const bytes = url === undefined ? new TextEncoder().encode(text)
-        : new Uint8Array(await (await fetchAsset(url)).arrayBuffer());
-      fs.addFile(path, bytes);
+    const readFile = async ({ text, url }) => url === undefined ? new TextEncoder().encode(text)
+      : new Uint8Array(await (await fetchAsset(url)).arrayBuffer());
+    let files = config.files ?? [];
+    for (const { path: home, temporary, seed } of config.persist ?? []) {
+      if (!seed) continue;
+      const { path, name } = seed;
+      if (!temporary || !name || name.includes('/') || name === '.' || name === '..' ||
+          !path.startsWith('/') || path.endsWith('/') || path.split('/').includes('..'))
+        throw new TypeError('expected a temporary mount, a seed directory and a storage name');
+      const target = `${home}/${name}`;
+      const members = files.filter(f => f.path.startsWith(path + '/'));
+      if (!members.length) throw new Error(`no files to seed at ${path}`);
+      files = files.filter(f => !f.path.startsWith(path + '/'));
+      fs.mkdirSync(path.slice(0, path.lastIndexOf('/')) || '/', { recursive: true });
+      fs.symlinkSync(target, path);
+      if (fs.walk(target, false, 'seed', { rejectSymlinks: true }).node) {
+        if (!fs.statSync(target).isDirectory()) throw new Error(`expected directory at ${target}`);
+        continue;
+      }
+      // Only a complete tree may be visible on the next boot.
+      const start = performance.now();
+      const staging = `${temporary}/${name}`;
+      fs.mkdirSync(staging);
+      for (const f of members) {
+        const suffix = f.path.slice(path.length);
+        if (suffix.split('/').includes('..')) throw new TypeError('invalid seed member');
+        fs.addFile(staging + suffix, await readFile(f));
+      }
+      fs.renameSync(staging, target);
+      times[`seeded ${members.length} files at ${path}`] = Math.round(performance.now() - start);
+    }
+    for (const file of files) {
+      fs.addFile(file.path, await readFile(file));
     }
     for (const path of config.readOnly ?? []) fs.protect(path);
     const image = await loaded;
