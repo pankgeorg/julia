@@ -10,10 +10,32 @@ OPENBLAS_GIT_URL := https://github.com/xianyi/OpenBLAS.git
 OPENBLAS_TAR_URL = https://api.github.com/repos/xianyi/OpenBLAS/tarball/$1
 $(eval $(call git-external,openblas,OPENBLAS,,,$(BUILDDIR)))
 
+BLASTRAMPOLINE_GIT_URL := https://github.com/JuliaLinearAlgebra/libblastrampoline.git
+BLASTRAMPOLINE_TAR_URL = https://api.github.com/repos/JuliaLinearAlgebra/libblastrampoline/tarball/$1
+$(eval $(call git-external,blastrampoline,BLASTRAMPOLINE,,,$(BUILDDIR)))
+
+BLASTRAMPOLINE_WASI := $(SRCDIR)/blastrampoline-wasi
+BLASTRAMPOLINE_WASI_EXPORTS := $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/src/exported_funcs.inc
+BLASTRAMPOLINE_WASI_SUFFIX := $(if $(filter 1,$(USE_BLAS64)),64_)
+
 OPENBLAS_WASI_CFLAGS := -O2 -D_WASI_EMULATED_MMAN -DNO_SYSV_IPC
 OPENBLAS_BUILD_OPTS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)" HOSTCC="$(HOSTCC)" CROSS=1 \
 	TARGET=WASM128_GENERIC BINARY=$(BINARY) USE_THREAD=0 USE_OPENMP=0 NO_AFFINITY=1 \
-	NO_SHARED=1 NOFORTRAN=1 NO_LAPACKE=1 $(if $(filter 1,$(USE_BLAS64)),INTERFACE64=1) CFLAGS="$(OPENBLAS_WASI_CFLAGS)" MAKE_NB_JOBS=0
+	NO_SHARED=1 NOFORTRAN=1 NO_LAPACKE=1 $(if $(filter 1,$(USE_BLAS64)),INTERFACE64=1) MAKE_NB_JOBS=0
+
+# LP64's unsuffixed public names belong to the trampoline. Rename the backend
+# definitions and their internal callers together when compiling the archive.
+OPENBLAS_WASI_BACKEND_PREFIX := $(if $(BLASTRAMPOLINE_WASI_SUFFIX),,openblas_wasi_)
+ifneq ($(OPENBLAS_WASI_BACKEND_PREFIX),)
+OPENBLAS_WASI_RENAMES := $(abspath $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/wasi-symbols.h)
+OPENBLAS_WASI_CFLAGS += -include $(OPENBLAS_WASI_RENAMES)
+
+$(OPENBLAS_WASI_RENAMES): $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/source-extracted $(BLASTRAMPOLINE_WASI)/adapters.py \
+		| $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured
+	find $(dir $@) \( -name '*.o' -o -name '*.a' \) -delete
+	$(PYTHON) -I $(BLASTRAMPOLINE_WASI)/adapters.py --backend-header $(BLASTRAMPOLINE_WASI_EXPORTS) $(OPENBLAS_WASI_BACKEND_PREFIX) > $@.tmp
+	mv $@.tmp $@
+endif
 
 OPENBLAS_WASI_PATCHES := openblas-winexit openblas-cancellation openblas-default-allocator openblas-wasi openblas-sgelsd-prints
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted
@@ -42,8 +64,8 @@ $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR
 
 # Every call by name between the archive's objects has its callee's type;
 # calls through pointers are checked by the engine when made.
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-compiled: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured
-	$(MAKE) -C $(dir $<) $(OPENBLAS_BUILD_OPTS) libs netlib
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-compiled: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured $(OPENBLAS_WASI_RENAMES)
+	$(MAKE) -C $(dir $<) $(OPENBLAS_BUILD_OPTS) CFLAGS="$(OPENBLAS_WASI_CFLAGS)" libs netlib
 	$(WASI_NODE) $(JULIAHOME)/contrib/wasm-archive-functions.mjs --check $(dir $<)libopenblas.a > /dev/null
 	echo 1 > $@
 
@@ -68,11 +90,6 @@ fastcheck-openblas: check-openblas
 check-openblas: compile-openblas
 
 
-BLASTRAMPOLINE_GIT_URL := https://github.com/JuliaLinearAlgebra/libblastrampoline.git
-BLASTRAMPOLINE_TAR_URL = https://api.github.com/repos/JuliaLinearAlgebra/libblastrampoline/tarball/$1
-$(eval $(call git-external,blastrampoline,BLASTRAMPOLINE,,,$(BUILDDIR)))
-
-BLASTRAMPOLINE_WASI := $(SRCDIR)/blastrampoline-wasi
 BLASTRAMPOLINE_BUILD_ROOT := $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/wasi
 BLASTRAMPOLINE_CFLAGS := -O2 -I$(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/src -I$(build_includedir) -I$(BLASTRAMPOLINE_WASI) \
 	-DLBT_WASI_BACKEND='"libopenblas"'
@@ -82,8 +99,8 @@ $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/build-configured: $(BUILDDIR)/$(BLASTRAMPO
 	mkdir -p $(BLASTRAMPOLINE_BUILD_ROOT)
 	$(WASI_NODE) $(JULIAHOME)/contrib/wasm-archive-functions.mjs $(build_libdir)/libopenblas.a > $(BLASTRAMPOLINE_BUILD_ROOT)/openblas.functions
 	$(PYTHON) -I $(BLASTRAMPOLINE_WASI)/adapters.py $(BLASTRAMPOLINE_BUILD_ROOT)/openblas.functions \
-		$(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/src/exported_funcs.inc $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-netlib \
-		$(build_includedir)/cblas.h '$(if $(filter 1,$(USE_BLAS64)),64_)' $(if $(filter wasm64,$(ARCH)),j,i) \
+		$(BLASTRAMPOLINE_WASI_EXPORTS) $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-netlib \
+		$(build_includedir)/cblas.h '$(BLASTRAMPOLINE_WASI_SUFFIX)' '$(OPENBLAS_WASI_BACKEND_PREFIX)' $(if $(filter wasm64,$(ARCH)),j,i) \
 		$(BLASTRAMPOLINE_BUILD_ROOT)/lbt_wasi_adapters.c $(BLASTRAMPOLINE_BUILD_ROOT)/lbt_wasi_adapters.h \
 		$(BLASTRAMPOLINE_BUILD_ROOT)/adapters.txt
 	echo 1 > $@
