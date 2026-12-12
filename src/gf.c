@@ -4700,7 +4700,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         int mod_setting = jl_get_module_compile(((jl_method_t*)def)->module);
         if (mod_setting == JL_OPTIONS_COMPILE_OFF ||
             mod_setting == JL_OPTIONS_COMPILE_MIN)
-            compile_option = ((jl_method_t*)def)->module->compile;
+            compile_option = mod_setting;
     }
 
     // if compilation is disabled or source is unavailable, try calling unspecialized version
