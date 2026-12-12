@@ -5408,7 +5408,13 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
             ios_close(&f);
             if (jl_is_svec(result)) {
                 JL_GC_PUSH1(&result);
-                jl_wasm_pkg_capture((jl_svec_t*)result, digest);
+                JL_TRY {
+                    jl_wasm_pkg_capture((jl_svec_t*)result, digest);
+                }
+                JL_CATCH {
+                    if (jl_current_exception(jl_current_task) != jl_memory_exception)
+                        jl_rethrow();
+                }
                 JL_GC_POP();
             }
             return result;
