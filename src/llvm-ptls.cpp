@@ -153,6 +153,9 @@ void LowerPTLS::fix_pgcstack_use(CallInst *pgcstack, Function *pgcstack_getter, 
         return;
     }
     if (or_new) {
+        if (!gcLayout)
+            gcLayout = isWasm ? getJuliaGCLayout(*M, getJuliaRuntimeLayout(*M)) : runtimeGCLayout;
+        const auto &gc = *gcLayout;
         // pgcstack();
         // if (pgcstack != nullptr)
         //     last_gc_state = emit_gc_unsafe_enter(ctx);
@@ -195,9 +198,6 @@ void LowerPTLS::fix_pgcstack_use(CallInst *pgcstack, Function *pgcstack_getter, 
         builder.SetInsertPoint(fastTerm->getParent());
         fastTerm->removeFromParent();
         MDNode *tbaa = tbaa_gcframe;
-        if (!gcLayout)
-            gcLayout = getJuliaGCLayout(*M, getJuliaRuntimeLayout(*M));
-        const auto &gc = *gcLayout;
         Value *task = get_current_task_from_pgcstack(builder, pgcstack, gc);
         Value *ptls = get_current_ptls_from_task(builder, task, tbaa, gc);
         Value *prior = emit_gc_unsafe_enter(builder, T_size, ptls, true, gc);
