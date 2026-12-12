@@ -845,6 +845,10 @@ JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
         int old_hasinferred = jl_atomic_load_relaxed(&oldci->inferred) != NULL;
         int old_hasinvoke = old_hasinferred && jl_atomic_load_relaxed(&oldci->invoke) != NULL;
         size_t old_max_world = jl_atomic_load_relaxed(&oldci->max_world);
+#ifdef _OS_WASI_
+        if (old_hasinvoke && jl_atomic_load_relaxed(&oldci->invoke) == jl_fptr_interpret_call_addr)
+            old_hasinvoke = 0;
+#endif
         if (hasinvoke && !old_hasinvoke)
             break;
         if (hasinferred && !old_hasinferred)
