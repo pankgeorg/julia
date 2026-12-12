@@ -251,22 +251,22 @@
 +++ b/lapack-netlib/SRC/sormlq.c
 @@ -787 +787 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
 --- a/lapack-netlib/SRC/dormlq.c
 +++ b/lapack-netlib/SRC/dormlq.c
 @@ -788 +788 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
 --- a/lapack-netlib/SRC/sormqr.c
 +++ b/lapack-netlib/SRC/sormqr.c
 @@ -785 +785 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
 --- a/lapack-netlib/SRC/dormqr.c
 +++ b/lapack-netlib/SRC/dormqr.c
 @@ -786 +786 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
 --- a/lapack-netlib/SRC/ssytrf.c
 +++ b/lapack-netlib/SRC/ssytrf.c
 @@ -762 +762 @@
@@ -315,26 +315,70 @@
 +    rwork[1] = (doublereal) f2cmax(1,*n);
 --- a/lapack-netlib/SRC/cunmlq.c
 +++ b/lapack-netlib/SRC/cunmlq.c
-@@ -797 +797 @@
+@@ -797,3 +797,2 @@
 -	if (*m == 0 || *n == 0 || *k == 0) {
-+	if (*m != 0 && *n != 0 && *k == 0) {
-@@ -808 +808 @@
+-	    lwkopt = 1;
+-	} else {
++	{
++	    integer tsize;
+@@ -808 +807,2 @@
 -	    lwkopt = f2cmax(1,nw) * nb + 4160;
-+	    lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	    tsize = *m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160;
++	    lwkopt = f2cmax(1,nw) * nb + tsize;
 @@ -823,0 +824 @@
 +	work[1].r = 1.f, work[1].i = 0.f;
 --- a/lapack-netlib/SRC/zunmlq.c
 +++ b/lapack-netlib/SRC/zunmlq.c
 @@ -806 +806 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
 --- a/lapack-netlib/SRC/cunmqr.c
 +++ b/lapack-netlib/SRC/cunmqr.c
 @@ -803 +803 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
 --- a/lapack-netlib/SRC/zunmqr.c
 +++ b/lapack-netlib/SRC/zunmqr.c
 @@ -805 +805 @@
 -	lwkopt = f2cmax(1,nw) * nb + 4160;
-+	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 ? 65 * nb : 4160);
++	lwkopt = f2cmax(1,nw) * nb + (*m == 0 || *n == 0 || *k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/cunmql.c
++++ b/lapack-netlib/SRC/cunmql.c
+@@ -806 +806 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/cunmrq.c
++++ b/lapack-netlib/SRC/cunmrq.c
+@@ -808 +808 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/dormql.c
++++ b/lapack-netlib/SRC/dormql.c
+@@ -789 +789 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/dormrq.c
++++ b/lapack-netlib/SRC/dormrq.c
+@@ -791 +791 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/sormql.c
++++ b/lapack-netlib/SRC/sormql.c
+@@ -788 +788 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/sormrq.c
++++ b/lapack-netlib/SRC/sormrq.c
+@@ -790 +790 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/zunmql.c
++++ b/lapack-netlib/SRC/zunmql.c
+@@ -808 +808 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);
+--- a/lapack-netlib/SRC/zunmrq.c
++++ b/lapack-netlib/SRC/zunmrq.c
+@@ -809 +809 @@
+-	    lwkopt = nw * nb + 4160;
++	    lwkopt = nw * nb + (*k == 0 ? 65 * nb : 4160);

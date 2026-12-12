@@ -21,6 +21,100 @@ function check_empty_workspace(call, work, info)
     end
 end
 
+function check_zero_reflectors(call, C, work, info, query, result)
+    original = copy(C)
+    resize!(work, 1)
+    work[1] = NaN
+    call(-1)
+    @test info[] == 0
+    @test work[1] == query
+    @test C == original
+    queried = real(work[1])
+    if info[] == 0 && isinteger(queried) && 0 < queried <= 8192
+        resize!(work, Int(queried))
+        work[1] = NaN
+        call(Int(queried))
+        @test info[] == 0
+        @test work[1] == result
+        @test C == original
+    end
+end
+
+@testset "Zero LAPACK reflectors" begin
+    for (T, prefix) in ((Float32, :sorm), (Float64, :dorm),
+                        (ComplexF32, :cunm), (ComplexF64, :zunm))
+        for (suffix, wrapper) in ((:lq_, :ormlq!), (:qr_, :ormqr!),
+                                  (:ql_, :ormql!), (:rq_, :ormrq!))
+            symbol = Symbol(prefix, suffix)
+            rowwise = suffix in (:lq_, :rq_)
+            result = suffix in (:lq_, :qr_) ? 1 : 2176
+            @eval @testset $(string(symbol)) begin
+                work = zeros($T, 1)
+                info = Ref{BlasInt}()
+                tau = $T[]
+                for (side, dims) in (('L', (2, 3)), ('R', (3, 2))),
+                    trans in ('N', $T <: Real ? 'T' : 'C')
+                    m, n = dims
+                    A = $rowwise ? zeros($T, 0, 2) : zeros($T, 2, 0)
+                    C = fill($T(2), m, n)
+                    check_zero_reflectors(C, work, info, 2176, $result) do lwork
+                        ccall((@blasfunc($symbol), libblastrampoline), Cvoid,
+                              (Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ref{BlasInt}, Ref{BlasInt},
+                               Ptr{$T}, Ref{BlasInt}, Ptr{$T}, Ptr{$T}, Ref{BlasInt},
+                               Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong, Clong),
+                              side, trans, m, n, 0, A, max(1, stride(A, 2)), tau,
+                              C, m, work, lwork, info, 1, 1)
+                    end
+                    @test LAPACK.$wrapper(side, trans, A, tau, C) === C
+                    @test all(==(2), C)
+                end
+            end
+        end
+
+        hr, tr, br = (Symbol(prefix, suffix) for suffix in (:hr_, :tr_, :br_))
+        @eval @testset $(string(T)) begin
+            A = zeros($T, 1, 1)
+            tau = $T[]
+            work = zeros($T, 1)
+            info = Ref{BlasInt}()
+            for (side, dims) in (('L', (1, 3)), ('R', (3, 1))),
+                trans in ('N', $T <: Real ? 'T' : 'C')
+                m, n = dims
+                C = fill($T(2), m, n)
+                check_zero_reflectors(C, work, info, 96, 1) do lwork
+                    ccall((@blasfunc($hr), libblastrampoline), Cvoid,
+                          (Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ref{BlasInt}, Ref{BlasInt},
+                           Ref{BlasInt}, Ptr{$T}, Ref{BlasInt}, Ptr{$T}, Ptr{$T}, Ref{BlasInt},
+                           Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong, Clong),
+                          side, trans, m, n, 1, 1, A, 1, tau, C, m, work, lwork, info, 1, 1)
+                end
+                @test LAPACK.ormhr!(side, trans, 1, 1, A, tau, C) === C
+                @test all(==(2), C)
+                for uplo in ('U', 'L')
+                    check_zero_reflectors(C, work, info, 96, 1) do lwork
+                        ccall((@blasfunc($tr), libblastrampoline), Cvoid,
+                              (Ref{UInt8}, Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ref{BlasInt},
+                               Ptr{$T}, Ref{BlasInt}, Ptr{$T}, Ptr{$T}, Ref{BlasInt},
+                               Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong, Clong, Clong),
+                              side, uplo, trans, m, n, A, 1, tau, C, m, work, lwork, info, 1, 1, 1)
+                    end
+                    @test LAPACK.ormtr!(side, uplo, trans, A, tau, C) === C
+                    @test all(==(2), C)
+                end
+                for vect in ('Q', 'P')
+                    check_zero_reflectors(C, work, info, 96, 96) do lwork
+                        ccall((@blasfunc($br), libblastrampoline), Cvoid,
+                              (Ref{UInt8}, Ref{UInt8}, Ref{UInt8}, Ref{BlasInt}, Ref{BlasInt},
+                               Ref{BlasInt}, Ptr{$T}, Ref{BlasInt}, Ptr{$T}, Ptr{$T}, Ref{BlasInt},
+                               Ptr{$T}, Ref{BlasInt}, Ref{BlasInt}, Clong, Clong, Clong),
+                              vect, side, trans, m, n, 0, A, 1, tau, C, m, work, lwork, info, 1, 1, 1)
+                    end
+                end
+            end
+        end
+    end
+end
+
 @testset "Empty LAPACK workspace" begin
     for (T, trd, gelqf) in ((Float32, :ssytrd_, :sgelqf_), (Float64, :dsytrd_, :dgelqf_),
                             (ComplexF32, :chetrd_, :cgelqf_), (ComplexF64, :zhetrd_, :zgelqf_))
