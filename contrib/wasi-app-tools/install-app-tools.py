@@ -174,7 +174,8 @@ def install(a, compiler, check_only=False):
     producer = need(a.producer / 'julia.wasm',
                     'the producer module (made by the image stages of a compiler-free wasm64 build)')
     need(a.headers / 'julia.h', 'the built headers')
-    project_tools = ('wasm-split-data.py', 'wasm-image-stage.py', 'wasi-host/launcher.sh')
+    project_tools = ('wasm-split-data.py', 'wasm-image-stage.py', 'wasi-host/launcher.sh',
+                     'wasm-image/verify-project.jl')
     project_sources = ('base.jl', 'collector.jl', 'stdlib.jl', 'stdlib-full.txt', 'stdlib-precompile.jl',
                        f'frontend-roots-{a.arch}.txt', 'precompile-roots.jl', 'project.jl', 'prepare-project.jl')
     for name in project_sources:

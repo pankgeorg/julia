@@ -44,7 +44,18 @@ function inspect_package(name, source, libraries, trees, platform, problems)
     end
 end
 
-function prepare(project, data, destination, arch, adapted, libs...)
+function source_depots(path)
+    isempty(path) && return String[]
+    depots = String[]
+    startswith(path, ':') && push!(depots, joinpath(homedir(), ".julia"))
+    for dir in eachsplit(path, ':')
+        isempty(dir) ? Base.append_bundled_depot_path!(depots) : push!(depots, expanduser(dir))
+    end
+    return depots
+end
+
+function prepare(project, data, destination, lookup, arch, adapted, libs...)
+    depots = source_depots(lookup)
     platform = Base.BinaryPlatforms.Platform(arch, "wasi")
     manifest = Pkg.Types.read_manifest(joinpath(project, "Manifest.toml"))
     deps = Pkg.Types.read_project(joinpath(project, "Project.toml")).deps
@@ -78,7 +89,7 @@ function prepare(project, data, destination, arch, adapted, libs...)
         end
         name in resident && error(name, ": pinned tree would be shadowed by a resident standard library")
         relative = joinpath("packages", name, Base.version_slug(uuid, entry.tree_hash))
-        paths = filter(isdir, joinpath.(DEPOT_PATH, relative))
+        paths = filter(isdir, joinpath.(depots, relative))
         isempty(paths) && error("missing ", relative, " in depot; instantiate the project on the host first")
         source = first(paths)
         metadata = joinpath(source, "Project.toml")
@@ -103,7 +114,7 @@ function prepare(project, data, destination, arch, adapted, libs...)
     end
     for (hash, lazy) in trees
         relative = joinpath("artifacts", hash)
-        paths = filter(isdir, joinpath.(DEPOT_PATH, relative))
+        paths = filter(isdir, joinpath.(depots, relative))
         if isempty(paths)
             lazy && continue
             error("missing ", relative, " in depot")

@@ -64,11 +64,14 @@ check_link() (
         require_file "$wasi_share/ffi/$lib".{functions,decl,data}
     done
 )
-require_tool "${JULIA:-julia}" "$node" "$wasi_python" "$wasi_emitter" "$wasi_share/launcher.sh"
-require_file "$wasi_producer" "$wasi_host" "$wasi_share"/{runtime-layout.txt,wasm-image-stage.py,wasm-split-data.py}
+require_tool unshare "${JULIA:-julia}" "$node" "$wasi_python" "$wasi_emitter" "$wasi_share/launcher.sh"
+require_file "$wasi_producer" "$wasi_host" "$wasi_share"/{runtime-layout.txt,wasm-image-stage.py,wasm-split-data.py,verify-project.jl}
 if [[ $compiler != yes ]]; then check_link no; fi
 if [[ $compiler != no ]]; then check_link yes; fi
 if (( browser )); then require_tool tar; fi
+isolate=(unshare --user --map-current-user --net)
+"${isolate[@]}" true || fail "image builds require unprivileged user and network namespaces"
+unset NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE
 if (( ! check )); then
     echo "Stage 5 can take an hour or more and 10+ GiB scratch. Allow 12–23+ GiB of guest memory."
     echo "Stock Node limits wasm64 to 16 GiB. Only use trusted packages and precompile files."
@@ -77,8 +80,10 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 depot=$work/depot
 (( ! check )) || depot=
-"${JULIA:-julia}" --startup-file=no --project=@stdlib "$tools/prepare-project.jl" "$project" \
-    "$data" "$depot" "$wasi_arch" "$adapted" "${wasi_c_packages[@]}"
+lookup=${JULIA_DEPOT_PATH-:}
+JULIA_DEPOT_PATH=$work/host: JULIA_LOAD_PATH=@stdlib \
+    "${JULIA:-julia}" --startup-file=no --compiled-modules=existing --project=@stdlib \
+    "$tools/prepare-project.jl" "$project" "$data" "$depot" "$lookup" "$wasi_arch" "$adapted" "${wasi_c_packages[@]}"
 (( ! check )) || exit 0
 
 stage=$work/stage5
@@ -102,19 +107,19 @@ run_stage() {
         exit 1
     fi
 }
-guard=()
+guard=(--env=JULIA_PKG_OFFLINE=true --env=JULIA_PKG_SERVER=http://127.0.0.1:9
+       --env=no_proxy=127.0.0.1,localhost --env=NO_PROXY=127.0.0.1,localhost)
 for key in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
     guard+=("--env=$key=http://127.0.0.1:9")
 done
 run_stage guest "$data" "$data/Compiler" \
     "--copy=$data/stdlib::share/julia/stdlib" "--copy=$tools::share/julia/contrib/wasm-image" \
-    "${extra[@]}" "$wasi_share/launcher.sh" --node "$node" "$wasi_host" \
+    "${extra[@]}" "${isolate[@]}" "$wasi_share/launcher.sh" --node "$node" "$wasi_host" \
     "--image-dir=$work/root::/" --image-dir=@WASI_STAGE_SOURCES@::/julia \
     "--image-dir=$execdir::/julia/bin" "--image-dir=$depot::/depot" --image-dir=/dev::/dev \
     --image-dir=@WASI_STAGE_OUTPUT@::/julia/output --argv0=/julia/bin/julia-build.wasm \
     --reproducible-image --env=JULIA_NUM_THREADS=1 --env=JULIA_DEPOT_PATH=/depot \
-    --env=JULIA_PKG_OFFLINE=true --env=JULIA_PKG_SERVER=http://127.0.0.1:9 \
-    --env=no_proxy=127.0.0.1,localhost --env=NO_PROXY=127.0.0.1,localhost "${guard[@]}" \
+    "${guard[@]}" \
     "$wasi_producer" -J /julia/bin/julia-producer.wasm --compile=min "-Cnative,$wasi_features" \
     --startup-file=no --compress-sysimage=no --warn-overwrite=yes --depwarn=no -g1 -O1 \
     --compiled-modules=existing --pkgimages=no --output-unopt-bc /julia/output/stage.a \
@@ -144,15 +149,13 @@ install_image() {
 : "${WASM_HOST_OPTIONS:=--dir=/ --dir=$dir/../share/julia::/depot --host-env --allow-processes}"\
 export JULIA_PROJECT' "$wasi_share/launcher.sh" >"$dest/bin/julia"
     chmod +x "$dest/bin/julia"
-    JULIA_PROJECT="$dest/share/julia/environments/image" JULIA_DEPOT_PATH="$work/verify:" \
-        JULIA_LOAD_PATH=@:@stdlib NODE="$node" "$dest/bin/julia" --startup-file=no --compile=min -e '
-        for (name, uuid) in Base.parsed_toml(Base.active_project())["deps"]
-            id = Base.PkgId(Base.UUID(uuid), name)
-            Base.in_sysimage(id) || error("package missing from image: ", name)
-        end
-        llvm = ccall(:jl_get_LLVM_VERSION, UInt32, ())
-        (llvm != 0) == (ARGS[1] == "yes") || error("unexpected compiler setting")
-        println("Verified resident project dependencies, LLVM=", llvm)' "$2"
+    mkdir "$work/verify-$2" "$work/root-$2"
+    "${isolate[@]}" "$wasi_share/launcher.sh" --node "$node" "$dest/share/wasi-host/run.mjs" \
+        "--dir=$work/root-$2::/" "--dir=$dest::/julia" "--dir=$dest/share/julia::/depot" \
+        "--dir=$work/verify-$2::/tmp" --argv0=/julia/bin/julia --env=HOME=/tmp \
+        --env=JULIA_DEPOT_PATH=/tmp:/depot --env=JULIA_LOAD_PATH=@:@stdlib \
+        --env=JULIA_PROJECT=/depot/environments/image "${guard[@]}" -- "$dest/bin/julia.wasm" \
+        --startup-file=no --compiled-modules=existing --compile=min -e "$(<"$wasi_share/verify-project.jl")" "$2"
     if (( browser )); then
         mkdir "$dest/browser"
         ln "$dest"/bin/julia.wasm* "$dest/browser/"
