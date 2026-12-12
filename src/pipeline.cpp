@@ -1229,8 +1229,11 @@ public:
         : nativePipeline(std::move(pipeline)), level(level), options(options), PIC(PIC) {}
 
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
-        if (!M.getTargetTriple().isWasm())
-            return nativePipeline.run(M, AM);
+        if (!M.getTargetTriple().isWasm()) {
+            nativePipeline.run(M, AM);
+            // The inner manager already invalidated analyses in this same cache.
+            return PreservedAnalyses::allInSet<AllAnalysesOn<Module>>();
+        }
 
         auto profile = getJuliaWasmTargetProfile(M);
         auto TM = createJuliaWasmTargetMachine(M, profile, getSpeedupLevel(level));
