@@ -419,7 +419,13 @@ end
     Profile.print(ioc, C=true)
     str = String(take!(io))
     slash = Sys.iswindows() ? "\\" : "/"
-    @test occursin("@Compiler" * slash, str)
+    if Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
+        # Without a runtime code generator, dispatch can run this generator without inference.
+        @test occursin("compile_takes_1_second", str)
+        @test_skip occursin("@Compiler" * slash, str)
+    else
+        @test occursin("@Compiler" * slash, str)
+    end
     @test occursin("@Base" * slash, str)
     @test occursin("@InteractiveUtils" * slash, str)
     @test occursin("@LinearAlgebra" * slash, str)
