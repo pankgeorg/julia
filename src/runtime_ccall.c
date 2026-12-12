@@ -1419,13 +1419,11 @@ static jl_value_t *jl_interp_fmuladd(jl_value_t *target, jl_value_t *rt, jl_valu
         return NULL;
     if (jl_svec_len(at) != 3 || !jl_is_concrete_type(rt))
         return NULL;
-    for (size_t i = 0; i < 3; i++)
-        if (jl_svecref(at, i) != rt || !jl_typeis(args[i], rt))
-            return NULL;
     jl_datatype_t *dt = (jl_datatype_t*)rt;
-    jl_value_t *scalar = rt;
+    int vector = jl_is_tuple_type(dt);
+    jl_value_t *scalar = jl_is_vecelement_type(rt) ? jl_tparam0(rt) : rt;
     size_t n = 1;
-    if (jl_is_tuple_type(dt)) {
+    if (vector) {
         n = jl_datatype_nfields(dt);
         if (!n)
             return NULL;
@@ -1437,23 +1435,43 @@ static jl_value_t *jl_interp_fmuladd(jl_value_t *target, jl_value_t *rt, jl_valu
                 return NULL;
         scalar = jl_tparam0(elem);
     }
-    if (scalar != (jl_value_t*)jl_float32_type && scalar != (jl_value_t*)jl_float64_type)
+    const char *suffix;
+    if (scalar == (jl_value_t*)jl_float32_type)
+        suffix = "f32";
+    else if (scalar == (jl_value_t*)jl_float64_type)
+        suffix = "f64";
+    else if (scalar == (jl_value_t*)jl_float16_type)
+        suffix = "f16";
+    else if (scalar == (jl_value_t*)jl_bfloat16_type)
+        suffix = "bf16";
+    else
         return NULL;
-    int single = scalar == (jl_value_t*)jl_float32_type;
+    for (size_t i = 0; i < 3; i++) {
+        jl_value_t *t = jl_svecref(at, i);
+        if (!jl_typeis(args[i], t))
+            return NULL;
+        // A scalar VecElement lowers to its field type, unlike a one-lane vector.
+        if (!vector && jl_is_vecelement_type(t))
+            t = jl_tparam0(t);
+        if (t != (vector ? rt : scalar))
+            return NULL;
+    }
     const char *name = jl_interp_ccall_name(target);
     if (jl_is_string(target) && jl_string_len(target) != strlen(name))
         return NULL;
     if (strcmp(name, "llvm.fmuladd")) {
         char expected[48];
-        if (scalar == rt)
-            snprintf(expected, sizeof(expected), "llvm.fmuladd.f%d", single ? 32 : 64);
+        if (vector)
+            snprintf(expected, sizeof(expected), "llvm.fmuladd.v%zu%s", n, suffix);
         else
-            snprintf(expected, sizeof(expected), "llvm.fmuladd.v%zuf%d", n, single ? 32 : 64);
+            snprintf(expected, sizeof(expected), "llvm.fmuladd.%s", suffix);
         if (strcmp(name, expected))
             return NULL;
     }
+    if (scalar == (jl_value_t*)jl_float16_type || scalar == (jl_value_t*)jl_bfloat16_type)
+        jl_error("the interpreter supports llvm.fmuladd only for Float32 and Float64 scalars and vectors");
     jl_value_t *result = jl_new_struct_uninit(dt);
-    if (single) {
+    if (scalar == (jl_value_t*)jl_float32_type) {
         const float *a = (float*)args[0], *b = (float*)args[1], *c = (float*)args[2];
         for (size_t i = 0; i < n; i++)
             ((float*)result)[i] = a[i] * b[i] + c[i];

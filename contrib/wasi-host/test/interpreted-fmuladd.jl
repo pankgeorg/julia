@@ -15,6 +15,16 @@ for T in (Float32, Float64)
     end
 end
 
+for (T, suffix) in ((Float16, "f16"), (Core.BFloat16, "bf16"))
+    V = NTuple{2, VecElement{T}}
+    @eval madd(x::$T) = ccall($("llvm.fmuladd.$suffix"), llvmcall, $T, ($T, $T, $T), x, x, x)
+    @eval madd(x::$V) = ccall($("llvm.fmuladd.v2$suffix"), llvmcall, $V, ($V, $V, $V), x, x, x)
+end
+
+wrapped_arg(x) = ccall("llvm.fmuladd.f32", llvmcall, Float32,
+                       (Float32, VecElement{Float32}, Float32), x, VecElement(x), x)
+wrapped_result(x) = ccall("llvm.fmuladd", llvmcall, VecElement{Float64},
+                          (Float64, Float64, Float64), x, x, x)
 const Pair32 = NTuple{2, VecElement{Float32}}
 const Mixed = Tuple{VecElement{Float32}, VecElement{Int32}}
 const intrinsic_name = Symbol("llvm.fmuladd")
@@ -44,6 +54,13 @@ other_op(x) = ccall("llvm.fma.f32", llvmcall, Float32, (Float32, Float32, Float3
             c = ntuple(i -> VecElement(T(2i)), n)
             @test madd(a, b, c) === ntuple(i -> VecElement(T(i * (i - 2))), n)
         end
+    end
+    @test wrapped_arg(2f0) === 6f0
+    @test wrapped_result(2.0) === VecElement(6.0)
+    limit = "the interpreter supports llvm.fmuladd only for Float32 and Float64 scalars and vectors"
+    for x in (Float16(2), reinterpret(Core.BFloat16, 0x4000))
+        @test_throws limit madd(x)
+        @test_throws limit madd((VecElement(x), VecElement(x)))
     end
     @test base_name(2f0) === 6f0
     @test base_vector((VecElement(1f0), VecElement(2f0))) === (VecElement(2f0), VecElement(6f0))
