@@ -327,3 +327,30 @@ end
 GC.enable(true); GC.gc(false) # incremental collection
 @test typeof(dims54422) == Vector{Any}
 @test isempty(dims54422)
+
+# The runtime calls the image writer it holds when it writes an output image; the object
+# installed may be referenced by nothing else (here, a fresh box of an immutable callable).
+struct CollectHook
+    data::Vector{Int}
+end
+(h::CollectHook)(args...) = nothing
+@noinline function install_collect_hook(slot)
+    ccall(:jl_set_write_compiler_output_func, Cvoid, (Any,), CollectHook(collect(1:100)))
+    return WeakRef(unsafe_load(slot))
+end
+@testset "the installed image writer is a GC root" begin
+    slot = cglobal(:jl_write_compiler_output_func, Any)
+    old = unsafe_load(slot)
+    try
+        installed = install_collect_hook(slot)
+        GC.gc(true); GC.gc(false); GC.gc(true)
+        h = installed.value
+        @test h isa CollectHook
+        if h isa CollectHook
+            @test unsafe_load(slot) === h
+            @test h.data == 1:100
+        end
+    finally
+        ccall(:jl_set_write_compiler_output_func, Cvoid, (Any,), old)
+    end
+end
