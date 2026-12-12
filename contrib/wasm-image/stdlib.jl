@@ -30,12 +30,7 @@ let profile = ARGS[1]
             error("staged library did not become resident: ", id)
         Core.println("collect: stdlib: ", name, " loaded in ", ccall(:jl_clock_now, Float64, ()) - started, " s")
     end
-    for (mod, path, fsize, _, mtime) in Base._require_dependencies
-        (fsize == 0 || mtime == 0.0) && continue
-        push!(Base._included_files, (mod, path))
-    end
-    empty!(Base._require_dependencies)
-    Base._track_dependencies[] = false
+    WasmImageCollect.record_image_dependencies!()
     ccall(:jl_clear_implicit_imports, Cvoid, (Any,), Main)
     Core.println("collect: stdlib: ", length(names), " resident libraries")
     if isdefined(WasmImageCollect, :held_specializations)
