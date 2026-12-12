@@ -54,7 +54,14 @@ OPENSSL_WASI_CONFIGURE_OPTS := no-shared no-pic no-asm no-threads no-sock no-dso
 	--prefix=$(OPENSSL_WASI_PREFIX) --openssldir=$(OPENSSL_WASI_PREFIX)/ssl \
 	--libdir=$(OPENSSL_WASI_LIBDIR) \
 	-D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_PROCESS_CLOCKS
-$(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCDIR)/openssl.mk $(WASI_SDK_STAMP)
+$(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCDIR)/openssl.mk $(WASI_SDK_STAMP) \
+	$(BUILDDIR)/openssl-$(OPENSSL_VER)/wasi-config
+
+.PHONY: openssl-wasi-config-force
+$(BUILDDIR)/openssl-$(OPENSSL_VER)/wasi-config: openssl-wasi-config-force
+	@mkdir -p $(dir $@)
+	@printf '%s\n' $(call shell_escape,$(OPENSSL_WASI_PREFIX)) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 else
 OPENSSL_TARGET := unknown
 endif
@@ -104,10 +111,9 @@ endif
 
 ifeq ($(OS),WASI)
 OPENSSL_INSTALL = \
-	$$(MAKE) -C $1 install_dev DESTDIR="$2$$(build_prefix)" \
+	$$(MAKE) -C $1 install_dev DESTDIR="$2/openssl-destdir" \
 		libdir="$(OPENSSL_WASI_PREFIX)/$(OPENSSL_WASI_LIBDIR)" && \
-	mv "$2$$(build_prefix)$(OPENSSL_WASI_PREFIX)/"* "$2$$(build_prefix)" && \
-	rmdir "$2$$(build_prefix)$(OPENSSL_WASI_PREFIX)"
+	cp -R "$2/openssl-destdir$(OPENSSL_WASI_PREFIX)/." "$2$$(build_prefix)"
 else
 # Override bindir and only install runtime libraries, otherwise they'll go into build_depsbindir.
 OPENSSL_INSTALL = \
