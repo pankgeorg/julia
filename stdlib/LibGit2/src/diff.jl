@@ -114,7 +114,7 @@ end
 
 function count(diff::GitDiff)
     ensure_initialized()
-    return ccall((:git_diff_num_deltas, libgit2), Cint, (Ptr{Cvoid},), diff)
+    return Cint(ccall((:git_diff_num_deltas, libgit2), Csize_t, (Ptr{Cvoid},), diff))
 end
 
 function Base.getindex(diff::GitDiff, i::Integer)
