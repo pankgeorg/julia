@@ -21,11 +21,17 @@ function check_depth()
     @assert Base.JuliaSyntax.parsestmt(Expr, source) === :x
 end
 
-check_depth()
-fetch(@async check_depth())
-task = Task(1024 * 1024) do
-    @assert overflows(6000)
-    depth(128) == 128
+if ARGS == ["overflow"]
+    @assert overflows(100_000)
+    @assert depth(128) == 128
+    println("StackOverflowError caught and recovered")
+else
+    check_depth()
+    fetch(@async check_depth())
+    task = Task(1024 * 1024) do
+        @assert overflows(6000)
+        depth(128) == 128
+    end
+    @assert fetch(schedule(task))
+    println("stack checks passed")
 end
-@assert fetch(schedule(task))
-println("stack checks passed")

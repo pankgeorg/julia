@@ -13,6 +13,7 @@
 #   run-web-checks.sh --case e-1plus1 worker 10
 #
 #   --case persist worker   reload, crash and offline Pkg in a kept profile
+#   --case persist-reload worker   write and verify after reopening, in a kept profile
 #   --case persist-store worker   filesystem only, no Julia installation
 #   --case packaged-store worker  delayed metadata and split-image digest relay
 #
@@ -22,6 +23,7 @@
 #   RUN        prefix for every server run (for example a resource limiter)
 #   WORK       scratch directory (profiles, outputs)
 #   INSTALL    an installed wasm64 Julia: bin/julia.wasm and share/julia
+#   INSTALLED_WEB_HOST   set to 1 to serve the host modules from INSTALL/share/wasi-host
 #   BUNDLE     optional reusable tar of INSTALL's share/julia (made if missing)
 #   JIT_INSTALL  optional compiler command and standard libraries, in the same layout
 #   JIT_BUNDLE   optional reusable tar for JIT_INSTALL
@@ -65,6 +67,11 @@ RUN=${RUN:-}
 mkdir -p "$WORK/profiles" "$WORK/pids"
 WORK=$(realpath "$WORK") || exit 2
 inputs=()
+host_maps=(--map=h=../..)
+if [[ ${INSTALLED_WEB_HOST:-0} == 1 ]]; then
+  host=$(realpath "${INSTALL:?}/share/wasi-host") || exit 2
+  host_maps=(--map=h/test/web=. --map=h="$host")
+fi
 if [[ ${WEB_EXTENDED:-0} == 1 && -z $one ]]; then : "${FIXTURES32:?}" "${FIXTURES64:?}"; fi
 if [[ -n ${INSTALL:-} && $one != persist-store && $one != packaged-store && $one != hang && $one != spin-compiled64 && $one != stack-canary64 &&
       $one != fatal-stack-task && $one != jit-install* ]]; then
@@ -88,13 +95,19 @@ if [[ -n ${FIXTURES64:-} ]]; then inputs+=(--map=fixtures64="$(realpath "$FIXTUR
 failures=()
 fail() { failures+=("$1"); echo "FAIL: $1"; }
 
-# Processes left in the browser groups recorded under $1 (default $WORK).
+live_in_group() {
+  local pids
+  pids=$(pgrep -d , -g "$1") || return 0
+  ps -o stat= -p "$pids" | awk 'NF && $1 !~ /^Z/'
+}
+
+# Live processes left in the browser groups recorded under $1 (default $WORK).
 left_in() {
   local f g n=0
   for f in "${1:-$WORK}"/pids/*; do
     [ -f "$f" ] || continue
     g=$(cat "$f")
-    n=$((n + $(pgrep -g "$g" | wc -l)))
+    n=$((n + $(live_in_group "$g" | wc -l)))
   done
   echo $n
 }
@@ -153,7 +166,7 @@ server() {
   local rc=$?
   current=
   if [[ -z ${shared_profile:-} ]]; then rm -rf "$profile"; fi
-  if [ -f "$WORK/pids/$n" ] && pgrep -g "$(cat "$WORK/pids/$n")" > /dev/null; then
+  if [ -f "$WORK/pids/$n" ] && [ -n "$(live_in_group "$(cat "$WORK/pids/$n")")" ]; then
     fail "$n: browser processes outlived the server"
     kill -KILL -- "-$(cat "$WORK/pids/$n")" 2> /dev/null
     return 126
@@ -169,7 +182,7 @@ serve() {
     server "$n" --map=h=../.. --timeout=900 "$@" /h/test/web/hang.html
     rc=$?
   else
-    server "$n" --map=h=../.. "${inputs[@]}" --out="$WORK/$n.out" \
+    server "$n" "${host_maps[@]}" "${inputs[@]}" --out="$WORK/$n.out" \
       --file=/base/boot.jl=../../../../base/boot.jl \
       --file=/base/optimized_generics.jl=../../../../base/optimized_generics.jl \
       --timeout=900 --query="case=/h/test/web/cases/$c.json&where=$where" "$@" /h/test/web/run.html
@@ -217,12 +230,17 @@ persistent_cases() {
       --query="where=$where&step=verify&expected=/snap" /h/test/web/idbfs-check.html &&
     server store-client --map=h=../.. "${common[@]}" --query="where=page&step=client" /h/test/web/idbfs-check.html || rc=$?
   else
-    local c
-    for c in write verify crash-write crash-verify pkg-add pkg-use pkg-quota pkg-retry; do
+    local c cases=(write verify)
+    if [[ $one != persist-reload ]]; then
+      cases+=(crash-write crash-verify pkg-add pkg-use pkg-quota pkg-retry)
+    fi
+    for c in "${cases[@]}"; do
       serve "persist-$c" "persist-$c" "$where" "${common[@]}" --file=/expected.txt="$WORK/persist-write.out" ||
         { rc=$?; break; }
     done
-    if [[ $rc == 0 ]]; then grep -q 'WebPackage v0.1.0' "$WORK/persist-pkg-use.out" || rc=1; fi
+    if [[ $rc == 0 && $one != persist-reload ]]; then
+      grep -q 'WebPackage v0.1.0' "$WORK/persist-pkg-use.out" || rc=1
+    fi
   fi
   rm -rf "$shared_profile"
   return "$rc"
@@ -240,7 +258,7 @@ packaged_store_cases() {
 if [ -n "$one" ]; then
   passed=0
   for i in $(seq "$one_n"); do
-    if [[ $one == persist || $one == persist-store ]]; then
+    if [[ $one == persist || $one == persist-reload || $one == persist-store ]]; then
       persistent_cases "$one_where" "$@"
     elif [[ $one == packaged-store ]]; then
       packaged_store_cases "$@"
