@@ -15,13 +15,14 @@ Value* FinalLowerGC::lowerGCAllocBytes(CallInst *target, Function &F)
     auto type = target->getArgOperand(2);
     uint64_t derefBytes = 0;
     if (auto CI = dyn_cast<ConstantInt>(target->getArgOperand(1))) {
-        uint64_t sz = CI->getZExtValue();
+        uint64_t sz = isWasm ? CI->getZExtValue() : (size_t)CI->getZExtValue();
         int osize;
-        int offset = layout.classifyPool(sz, osize);
+        int offset = isWasm ? layout.classifyPool(sz, osize) : jl_gc_classify_pools(sz, &osize);
         if (offset < 0) {
+            uint64_t allocSize = isWasm ? sz + layout.tagSize : (size_t)sz + sizeof(void*);
             newI = builder.CreateCall(
                 bigAllocFunc,
-                { ptls, ConstantInt::get(T_size, sz + layout.tagSize), type });
+                { ptls, ConstantInt::get(T_size, allocSize), type });
             if (sz > 0)
                 derefBytes = sz;
         }
@@ -36,12 +37,17 @@ Value* FinalLowerGC::lowerGCAllocBytes(CallInst *target, Function &F)
         auto size = builder.CreateZExtOrTrunc(target->getArgOperand(1), T_size);
         // allocTypedFunc does not include the type tag in the allocation size!
         newI = builder.CreateCall(allocTypedFunc, { ptls, size, type });
-        derefBytes = F.getParent()->getDataLayout().getPointerSize();
+        derefBytes = isWasm ? F.getParent()->getDataLayout().getPointerSize() : sizeof(void*);
     }
     newI->setAttributes(newI->getCalledFunction()->getAttributes());
-    Align align = std::max(target->getRetAlign().valueOrOne(),
-                           F.getParent()->getDataLayout().getPointerABIAlignment(0));
-    newI->addRetAttr(Attribute::getWithAlignment(F.getContext(), align));
+    if (isWasm) {
+        Align align = std::max(target->getRetAlign().valueOrOne(), pointerAlign);
+        newI->addRetAttr(Attribute::getWithAlignment(F.getContext(), align));
+    }
+    else {
+        unsigned align = std::max((unsigned)target->getRetAlign().valueOrOne().value(), (unsigned)sizeof(void*));
+        newI->addRetAttr(Attribute::getWithAlignment(F.getContext(), Align(align)));
+    }
     if (derefBytes > 0)
         newI->addDereferenceableRetAttr(derefBytes);
     newI->takeName(target);
@@ -66,22 +72,23 @@ void FinalLowerGC::lowerWriteBarrier(CallInst *target, Function &F) {
     IRBuilder<> builder(target);
     builder.SetCurrentDebugLocation(target->getDebugLoc());
     auto parTag = EmitLoadTag(builder, T_size, parent, tbaa_tag);
-    auto parBits = builder.CreateAnd(parTag, layout.oldMarked, "parent_bits");
-    auto parOldMarked = builder.CreateICmpEQ(parBits, ConstantInt::get(T_size, layout.oldMarked), "parent_old_marked");
+    unsigned oldMarked = isWasm ? layout.oldMarked : GC_OLD_MARKED;
+    auto parBits = builder.CreateAnd(parTag, oldMarked, "parent_bits");
+    auto parOldMarked = builder.CreateICmpEQ(parBits, ConstantInt::get(T_size, oldMarked), "parent_old_marked");
     auto mayTrigTerm = SplitBlockAndInsertIfThen(parOldMarked, target, false);
     builder.SetInsertPoint(mayTrigTerm);
     mayTrigTerm->getParent()->setName("may_trigger_wb");
     // The same rule as `jl_gc_wb_must_remember`: remember the parent if the lowest
     // child level (young 0, old 1, permanent 9; the AND of the tags takes the minimum)
     // is at most the parent's threshold (4 if permanent but not in the image remset, else 0).
-    auto parThreshold = builder.CreateAnd(parTag, layout.permNotRemset, "parent_threshold");
+    auto parThreshold = builder.CreateAnd(parTag, isWasm ? layout.permNotRemset : GC_PERM_NOT_REMSET, "parent_threshold");
     Value *chldTags = NULL;
     for (Value *child : children) {
         Value *chldTag = EmitLoadTag(builder, T_size, child, tbaa_tag);
         chldTags = chldTags ? builder.CreateAnd(chldTags, chldTag, "child_tags") : chldTag;
     }
     assert(chldTags); // children is non-empty
-    auto chldLevel = builder.CreateAnd(chldTags, layout.permOrMarked, "child_level");
+    auto chldLevel = builder.CreateAnd(chldTags, isWasm ? layout.permOrMarked : (GC_PERM | GC_MARKED), "child_level");
     auto shouldTrigger = builder.CreateICmpULE(chldLevel, parThreshold, "should_trigger_wb");
     MDBuilder MDB(parent->getContext());
     SmallVector<uint32_t, 2> Weights{1, 9};
