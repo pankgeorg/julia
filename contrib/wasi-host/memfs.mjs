@@ -242,7 +242,7 @@ export class MemFS {
   // {dir, name, node}: the directory holding the last component, its name
   // and its node (null if missing). Links in inner components are followed;
   // the last one only with `follow`. For the root, name is null.
-  walk(path, follow, call) {
+  walk(path, follow, call, { rejectSymlinks = false } = {}) {
     let queue = MemFS.split(path, call);
     let dir = this.root;
     let links = 0;
@@ -257,6 +257,8 @@ export class MemFS {
         continue;
       }
       const node = dir.entries.get(c) ?? null;
+      if (rejectSymlinks && node?.type === S_IFLNK)
+        throw new TypeError(`readOnly path contains a symbolic link: ${path}`);
       if (node !== null && node.type === S_IFLNK && (!last || follow)) {
         if (++links > MAX_LINKS) throw fail('ELOOP', call, path);
         const t = node.target;
@@ -295,7 +297,7 @@ export class MemFS {
   // Protects inodes, including hard links to them. Symlink targets and other
   // devices retain their own protections.
   protect(path) {
-    const { dir, node } = this.walk(path, false, 'protect');
+    const { dir, node } = this.walk(path, false, 'protect', { rejectSymlinks: true });
     if (node === null) throw fail('ENOENT', 'protect', path);
     if (node.dev !== this.dev) throw fail('EINVAL', 'protect', path);
     for (let parent = dir; !parent.containsReadOnly; parent = parent.parent)
