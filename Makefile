@@ -426,6 +426,7 @@ endif
 install-wasm-app-tools: install
 	$(WASI_PYTHON) $(JULIAHOME)/contrib/wasi-app-tools/install-app-tools.py \
 		--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) \
+		$(if $(WASI_IMAGE_COMPILER_BUILD),--compiler-work $(abspath $(WASI_IMAGE_COMPILER_BUILD))/cli/wasm-$(JULIA_BUILD_MODE)) \
 		--producer $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage4 \
 		--emitter "$$(command -v $(call shell_escape,$(wasi_managed_emitter)))" \
 		--headers $(build_includedir)/julia --contrib $(JULIAHOME)/contrib \
