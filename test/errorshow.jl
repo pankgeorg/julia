@@ -881,12 +881,22 @@ end
 # Execute backtrace once before checking formatting, see #38858
 backtrace()
 
+if Sys.KERNEL === :WASI
+    stacktrace_frame(name) = Base.StackTraces.StackFrame(name, Symbol("demo.jl"), 1)
+end
+
 # issue #28442
 bt28442 = let
-    f28442(c) = g28442(c + 1)
-    g28442(c) = c > 10000 ? (return backtrace()) : f28442(c+1)
-    f28442(1)
+    if Sys.KERNEL === :WASI
+        f, g, tail = stacktrace_frame.((:f28442, :g28442, :tail28442))
+        [repeat([g, f], 5001); tail]
+    else
+        f28442(c) = g28442(c + 1)
+        g28442(c) = c > 10000 ? (return backtrace()) : f28442(c+1)
+        f28442(1)
+    end
 end
+
 @testset "Long stacktrace printing" begin
     bt = bt28442
     io = IOBuffer()
@@ -904,11 +914,17 @@ end
 end
 
 bt28442a = let
-    f28442a(n) = n ≤ 0 ? (return backtrace()) : g28442a(n - 1)
-    g28442a(n) = 80 > n > 20 ? h28442a(n - 1) : f28442a(n - 1)
-    h28442a(n) = n % 10 == 0 ? g28442a(n - 1) : h28442a(n - 1)
-    f28442a(100)
+    if Sys.KERNEL === :WASI
+        f, g, h, tail = stacktrace_frame.((:f28442a, :g28442a, :h28442a, :tail28442a))
+        [repeat([f, g], 10); repeat([fill(h, 9); g], 6); repeat([f, g], 10); f; tail]
+    else
+        f28442a(n) = n ≤ 0 ? (return backtrace()) : g28442a(n - 1)
+        g28442a(n) = 80 > n > 20 ? h28442a(n - 1) : f28442a(n - 1)
+        h28442a(n) = n % 10 == 0 ? g28442a(n - 1) : h28442a(n - 1)
+        f28442a(100)
+    end
 end
+
 @testset "Long stacktrace printing - nested repeated single frame" begin
     bt = bt28442a
     io = IOBuffer()
@@ -991,11 +1007,17 @@ end
 end
 
 bt59999 = let
-    f59999(c) = g59999(c + 1)
-    g59999(c) = h59999(c + 1)
-    h59999(c) = c > 10000 ? (return backtrace()) : f59999(c + 1)
-    f59999(1)
+    if Sys.KERNEL === :WASI
+        f, g, h, tail = stacktrace_frame.((:f59999, :g59999, :h59999, :tail59999))
+        [repeat([h, g, f], 3334); tail]
+    else
+        f59999(c) = g59999(c + 1)
+        g59999(c) = h59999(c + 1)
+        h59999(c) = c > 10000 ? (return backtrace()) : f59999(c + 1)
+        f59999(1)
+    end
 end
+
 @testset "Long stacktrace printing - cycle longer than two frames" begin
     bt = bt59999
     io = IOBuffer()
@@ -1225,7 +1247,11 @@ let t1 = @async(error(1)),
     showerror(buf, e)
     s = String(take!(buf))
     @test length(findall("Stacktrace:", s)) == 2
-    @test occursin("[1] error(s::Int", s)
+    if Sys.KERNEL === :WASI
+        @test occursin(r"nested task error: 1\n\s+Stacktrace:\n\s+\[1\] macro expansion\n\s+@ .*error\.jl:", s)
+    else
+        @test occursin("[1] error(s::Int", s)
+    end
 end
 
 module TestMethodShadow

@@ -3,7 +3,10 @@
 using Test, Libdl, LibUnwind_jll
 
 @testset "LibUnwind_jll" begin
-    if !Sys.isapple() && !Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        @test !LibUnwind_jll.is_available()
+        @test dlopen(LibUnwind_jll.libunwind; throw_error=false) === nothing
+    elseif !Sys.isapple() && !Sys.iswindows()
         @test dlsym(LibUnwind_jll.libunwind, :unw_backtrace; throw_error=false) !== nothing
     end
 

@@ -6,7 +6,11 @@ using Test, Zstd_jll
     let version = ccall((:ZSTD_versionNumber, libzstd), Cuint, ())
         @test 1_00_00 <= version < 2_00_00
     end
-    let version = read(`$(zstd()) --version`, String)
+    if Sys.KERNEL === :WASI
+        @test Zstd_jll.is_available()
+        @test_throws "Executable 'zstd' is not available on WASI" zstd()
+    else
+        version = read(`$(zstd()) --version`, String)
         @test contains(version, "Zstandard CLI")
     end
 end
