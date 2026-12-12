@@ -10,13 +10,11 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
 #include <llvm/IR/Function.h>
-#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/MathExtras.h>
-#include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include "llvm-codegen-shared.h"
@@ -59,13 +57,14 @@ uint32_t layoutInt(const MDNode &node, unsigned index) {
 }
 
 JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
-    auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
-    if (!flag) {
-        // Only WebAssembly and modules with a different pointer size require an explicit runtime layout.
-        if (M.getTargetTriple().isWasm() || !hasNativePointerSize(M))
+    if (!M.getTargetTriple().isWasm()) {
+        if (!hasNativePointerSize(M))
             report_fatal_error("Julia runtime layout record is required for a cross-target module");
         return nativeRuntimeLayout();
     }
+    auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
+    if (!flag)
+        report_fatal_error("Julia runtime layout record is required for a cross-target module");
     auto *node = dyn_cast<MDNode>(flag);
     if (!node || node->getNumOperands() != 4 + std::size(LayoutFields) ||
             layoutInt(*node, 0) != JL_RUNTIME_LAYOUT_VERSION)
@@ -76,7 +75,7 @@ JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
     if (!triple || Triple(triple->getString()) != M.getTargetTriple() ||
             DL.isDefault() || wordSize != DL.getPointerSize() ||
             (wordSize != 4 && wordSize != 8) ||
-            (M.getTargetTriple().isWasm() && wordSize != (M.getTargetTriple().isArch64Bit() ? 8u : 4u)))
+            wordSize != (M.getTargetTriple().isArch64Bit() ? 8u : 4u))
         report_fatal_error("Julia runtime layout disagrees with module target or pointer size");
     for (unsigned AS = AddressSpace::FirstSpecial; AS <= AddressSpace::LastSpecial; ++AS) {
         if (DL.getPointerSize(AS) != wordSize ||
@@ -282,6 +281,17 @@ void JuliaPassContext::initAll(Module &M)
     // Construct derived types.
     T_prjlvalue = JuliaType::get_prjlvalue_ty(ctx);
     layout = getJuliaRuntimeLayout(M);
+    gcLayout = getJuliaGCLayout(M, layout);
+}
+
+Value *JuliaPassContext::get_current_ptls_from_task(IRBuilder<> &builder, Value *task, MDNode *tbaa) const
+{
+    return ::get_current_ptls_from_task(builder, task, tbaa, gcLayout);
+}
+
+void JuliaPassContext::emit_gc_safepoint(IRBuilder<> &builder, Type *size, Value *ptls, MDNode *tbaa, bool final) const
+{
+    ::emit_gc_safepoint(builder, size, ptls, tbaa, final, gcLayout);
 }
 
 llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
@@ -307,14 +317,19 @@ llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
     return nullptr;
 }
 
-std::optional<uint64_t> JuliaPassContext::getInlineMemorySize(const CallInst *call) const
+std::optional<size_t> JuliaPassContext::getInlineMemorySize(const CallInst *call) const
 {
     if (!alloc_memory_func || call->getCalledOperand() != alloc_memory_func)
         return std::nullopt;
     auto nbytes = dyn_cast<ConstantInt>(call->getArgOperand(1));
-    if (!nbytes || nbytes->getZExtValue() > layout.maxPoolPayload - layout.memoryInlineOffset)
+    if (layout.isWasm()) {
+        if (!nbytes || nbytes->getZExtValue() > layout.maxPoolPayload - layout.memoryInlineOffset)
+            return std::nullopt;
+        return layout.memoryInlineOffset + nbytes->getZExtValue();
+    }
+    if (!nbytes || !jl_genericmemory_data_inline(nbytes->getZExtValue()))
         return std::nullopt;
-    return layout.memoryInlineOffset + nbytes->getZExtValue();
+    return JL_GENERICMEMORY_INLINE_DATA_OFFSET + nbytes->getZExtValue();
 }
 
 llvm::Function *JuliaPassContext::getOrNull(
