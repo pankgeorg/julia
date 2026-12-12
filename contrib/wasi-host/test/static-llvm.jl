@@ -28,12 +28,17 @@ function check_cmpxchg(handle, ctx)
     end
 end
 
+base_call(x::Int32) = Base.llvmcall("ret i32 %0", Int32, Tuple{Int32}, x)
+core_call(x::Int32) = Core.Intrinsics.llvmcall("ret i32 %0", Int32, Tuple{Int32}, x)
+
 @testset "Linked LLVM" begin
     compiler = ccall(:jl_get_LLVM_VERSION, UInt32, ()) != 0
     @test libLLVM_jll.is_available() == compiler
     @test (Base.libllvm_path() !== nothing) == compiler
     handle = dlopen("libLLVM"; throw_error=false)
     if compiler
+        @test base_call(Int32(17)) == 17
+        @test core_call(Int32(23)) == 23
         @test handle == dlopen(String(Base.libllvm_path()))
         create = dlsym(handle, :LLVMContextCreate)
         ctx = ccall(create, Ptr{Cvoid}, ())
