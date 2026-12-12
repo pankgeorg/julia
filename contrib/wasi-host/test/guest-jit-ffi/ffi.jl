@@ -254,8 +254,32 @@ function expect_error(@nospecialize(f), @nospecialize(args::Tuple), parts::Tuple
     return ok
 end
 
+rt_ref_identity(x::RefAggregate) = (full_gc(); x)
+rt_ref_pointer() = @cfunction(rt_ref_identity, RefAggregate, (RefAggregate,))
+rt_ref_call(p::Ptr{Cvoid}, x::RefAggregate) = ccall(p, RefAggregate, (RefAggregate,), x)
+interp_ref_pointer() = @cfunction(rt_ref_identity, RefAggregate, (RefAggregate,))
+interp_ref_call(p::Ptr{Cvoid}, x::RefAggregate) = ccall(p, RefAggregate, (RefAggregate,), x)
+
+function ref_callbacks()
+    x = RefAggregate(Base.RefValue{Int64}(Int64(37)), Int64(5))
+    compiled(rt_ref_identity, (x,))
+    compiled(rt_ref_pointer, ())
+    compiled(rt_ref_call, (img_ref_pointer(), x))
+    for (make, call, tier) in Any[(interp_ref_pointer, interp_ref_call, 0),
+                                   (img_ref_pointer, img_ref_call, 1),
+                                   (rt_ref_pointer, rt_ref_call, 2)]
+        p = make()
+        check(jf_tier(sig(make, ())) == tier, "callback creation tier")
+        for invoke_ptr in (interp_ref_call, img_ref_call, rt_ref_call)
+            check(invoke_ptr(p, x) === x, "reference aggregate across tiers")
+        end
+        check(jf_tier(sig(call, (p, x))) == tier, "callback caller tier")
+    end
+end
+
 # Julia calling C: every case of the survey that is not a diagnostic, compiled and right.
 function calls()
+    ref_callbacks()
     set_ptrs()
     for case in CASES
         label, f, args, expected = case

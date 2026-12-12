@@ -71,9 +71,19 @@ function img_catch(@nospecialize(f), x::Int64)
     end
 end
 
+struct RefAggregate
+    cell::Base.RefValue{Int64}
+    offset::Int64
+end
+img_ref_identity(x::RefAggregate) = x
+img_ref_pointer() = @cfunction(img_ref_identity, RefAggregate, (RefAggregate,))
+img_ref_call(p::Ptr{Cvoid}, x::RefAggregate) = ccall(p, RefAggregate, (RefAggregate,), x)
+
 # The image collector (jl_set_collect_and_infer_func): the compiler's for the listed
 # signatures, keeping code for them alone.
 const compile_list = Any[Tuple{typeof(img_add), Int64, Int64}, Tuple{typeof(img_add_loop), Int64},
+    Tuple{typeof(img_ref_identity), RefAggregate}, Tuple{typeof(img_ref_pointer)},
+    Tuple{typeof(img_ref_call), Ptr{Cvoid}, RefAggregate},
     Tuple{typeof(img_big), Int64, Int64}, Tuple{typeof(img_trampoline), Int64},
     Tuple{typeof(img_apply), Any, Int64}, Tuple{typeof(img_catch), Any, Int64},
     Tuple{typeof(img_cfunction_pointer)}, Tuple{typeof(img_call_own), Int64},

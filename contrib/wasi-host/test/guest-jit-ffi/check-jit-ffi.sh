@@ -10,9 +10,24 @@ if [[ $# -lt 1 || ( $1 != 64 && $1 != 32 ) ]]; then
 fi
 width=$1
 shift
-modes=("$@")
-if [[ ${#modes[@]} == 0 ]]; then modes=(survey calls callbacks throws diagnostics measure); fi
 here=$(cd "$(dirname "$0")" && pwd)
+if [[ $# == 0 ]]; then
+    set -- survey calls callbacks throws diagnostics measure
+    if [[ -n ${INSTALL:-} ]]; then set -- "$@" refstruct; fi
+fi
+# refstruct uses full Base, including Sys and Experimental, absent from the seed.
+modes=()
+for mode in "$@"; do
+    if [[ $mode == refstruct ]]; then
+        : "${INSTALL:?Set INSTALL to an installed WASI Julia of the selected width}"
+        NODE=${WASI_NODE:-${NODE:-node}} JULIA_WASM_TIER_THRESHOLD=1 \
+            "$INSTALL/bin/julia" --startup-file=no --history-file=no \
+            -e "@assert Sys.KERNEL === :WASI && Sys.WORD_SIZE == $width; include(ARGS[1])" "$here/refstruct.jl"
+    else
+        modes+=("$mode")
+    fi
+done
+if [[ ${#modes[@]} == 0 ]]; then exit 0; fi
 tree=$(cd "$here/../../../.." && pwd)
 : "${WASI_JULIA_INPUTS:?Set WASI_JULIA_INPUTS to the runtime-codegen build directory}"
 : "${WASI_JIT_OUTPUT:?Set WASI_JIT_OUTPUT to the output directory}"
