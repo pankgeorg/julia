@@ -48,7 +48,7 @@ function eager_mode()
     # Zstd_jll.eager_mode() # Not lazy yet
     dlopen(libLLVM)
 end
-is_available() = Sys.KERNEL !== :WASI
+is_available() = Sys.KERNEL !== :WASI || Base.libllvm_path() !== nothing
 
 # JLLWrappers path compatibility accessor
 get_libLLVM_path() = libLLVM_path
