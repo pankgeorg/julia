@@ -23,6 +23,8 @@ wasi_stdlib_ffi := $(filter %.jl,$(filter $(addsuffix /src/%,$(wasi_stdlib_dirs)
 
 WASI_IMAGE_STDLIB_SOURCE ?=
 WASI_IMAGE_STDLIB_ROOTS ?=
+WASI_IMAGE_STDLIB_PRECOMPILE ?= $(if $(filter full,$(WASI_IMAGE_STDLIB_PROFILE)),$(wasi_collect_dir)/stdlib-precompile.jl)
+wasi_stdlib_precompile := $(abspath $(WASI_IMAGE_STDLIB_PRECOMPILE))
 wasi_stdlib_extra_source := $(abspath $(WASI_IMAGE_STDLIB_SOURCE))
 wasi_stdlib_extra_roots := $(abspath $(WASI_IMAGE_STDLIB_ROOTS))
 wasi_stdlib_extra_files := $(wasi_stdlib_extra_source) $(wasi_stdlib_extra_roots)
@@ -66,9 +68,15 @@ wasi_stdlib_extra_guest_roots := $(if $(wasi_stdlib_extra_roots),$(wasi_stdlib_e
 wasi_stage_5_guest_sources += $(wasi_stdlib_extra_guest_source) $(wasi_stdlib_extra_guest_roots)
 wasi_stage_5_source_dirs += $(if $(wasi_stdlib_extra_source),"--copy=$(wasi_stdlib_extra_source)::stdlib-extra/source.jl") \
 	$(if $(wasi_stdlib_extra_roots),"--copy=$(wasi_stdlib_extra_roots)::stdlib-extra/roots.txt")
-wasi_stage_5_args += "$(wasi_stdlib_extra_guest_source)" "$(wasi_stdlib_extra_guest_roots)"
 wasi_stage_5_link_sources += $(wasi_stdlib_extra_source)
 endif
+ifneq (,$(wasi_stdlib_precompile))
+wasi_stdlib_guest_precompile := $(WASI_IMAGE_ROOT)/stdlib-precompile.jl
+wasi_stage_5_sources += $(wasi_stdlib_precompile) $(wasi_collect_dir)/precompile-roots.jl
+wasi_stage_5_guest_sources += $(wasi_stdlib_guest_precompile) $(wasi_collect_guest_dir)/precompile-roots.jl
+wasi_stage_5_source_dirs += "--copy=$(wasi_stdlib_precompile)::stdlib-precompile.jl"
+endif
+wasi_stage_5_args += "$(wasi_stdlib_extra_guest_source)" "$(wasi_stdlib_extra_guest_roots)" "$(wasi_stdlib_guest_precompile)"
 $(eval $(call wasi_image_stage,5,$(wasi_full_dir),$(call wasi_stage_module,4),$(wasi_base_dir)/stage.ji))
 
 .PHONY: wasm-image-preflight-graph wasm-image-emit-graph wasm-image-publish-graph \
