@@ -288,7 +288,7 @@ diff --git a/src/Pkg.jl b/src/Pkg.jl
 @@ -1140,7 +1140,7 @@
          DEPOT_LAST_GC_TIMESTAMPS[depot] = last_gc
      end
- 
+
 -    return if curr_time - DEPOT_LAST_GC_TIMESTAMPS[depot] > delay_secs
 +    return if curr_time - get(DEPOT_LAST_GC_TIMESTAMPS, depot, curr_time) > delay_secs
          printpkgstyle(ctx.io, :Info, "We haven't cleaned this depot up for a bit, running Pkg.gc()...", color = Base.info_color())
@@ -300,7 +300,7 @@ diff --git a/src/API.jl b/src/API.jl
 @@ -1459,6 +1459,18 @@
      end
      pkgids = Base.PkgId[Base.PkgId(pkg.uuid, pkg.name) for pkg in pkgs]
- 
+
 +    # A WASI command without a code generator cannot write package images, which hold
 +    # native code; the child process for each package would fail. Configurations that
 +    # ask for `.ji` caches only are still written.
