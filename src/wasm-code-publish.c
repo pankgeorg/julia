@@ -40,8 +40,9 @@ void jl_wasm_end_shadowing(jl_code_instance_t *ci)
     JL_LOCK(&world_counter_lock);
     for (jl_code_instance_t *other = jl_atomic_load_relaxed(&mi->cache); other && other != ci;
          other = jl_atomic_load_relaxed(&other->next)) {
+        jl_value_t *inferred = jl_atomic_load_relaxed(&other->inferred);
         if (other->owner != jl_nothing || jl_atomic_load_relaxed(&other->invoke) != jl_fptr_interpret_call_addr ||
-            jl_atomic_load_relaxed(&other->inferred) != jl_nothing)
+            (inferred && inferred != jl_nothing))
             continue;
         size_t other_min = jl_atomic_load_relaxed(&other->min_world);
         size_t end = min_world > other_min ? min_world - 1 : other_min - 1;

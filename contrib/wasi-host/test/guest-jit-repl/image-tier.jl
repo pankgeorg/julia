@@ -14,10 +14,9 @@ function batch(kernel, offset)
     return total
 end
 
-function entry(f, types)
+function entry(f, types, world = Base.get_world_counter())
     mi = Base.method_instance(f, types)
     ci = isdefined(mi, :cache) ? mi.cache : nothing
-    world = Base.get_world_counter()
     while ci !== nothing
         if ci.owner === nothing && ci.min_world <= world <= ci.max_world
             api = ccall(:jl_invoke_api, Cint, (Any,), ci)
@@ -60,3 +59,17 @@ counted(x) = (calls[] += 1; x + 1)
 @assert calls[] == 0
 @assert entry(counted, (Int,)) ∉ (0, 4)
 @assert counted(2) == 3 && calls[] == 1
+
+# A new interpreter entry can precede inferred code whose world range has ended.
+callee(x) = x + 1
+caller(x) = callee(x)
+mi = Base.method_instance(caller, (Int,))
+world = Base.get_world_counter()
+Base.invoke_in_typeinf_world(Base.Compiler.typeinf_ext_toplevel, mi, world,
+                             Base.Compiler.SOURCE_MODE_GET_SOURCE, Base.Compiler.TRIM_NO)
+callee(x) = x + 2
+@assert caller(1) == 3
+@assert precompile(mi, world)
+@assert entry(caller, (Int,), world) ∉ (0, 4)
+@assert Base.invoke_in_world(world, caller, 1) == 2
+@assert caller(1) == 3
