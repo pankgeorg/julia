@@ -37,7 +37,7 @@ try {
   if (relay) check(self.origin === 'null' && crypto.subtle, 'expected a secure document on an opaque origin');
   const original = URL.createObjectURL;
   URL.createObjectURL = (blob) => original(new Blob([
-    relay ? (forceDigest ? "Object.defineProperty(globalThis, 'crypto', { value: undefined });\n" : '')
+    relay ? (forceDigest ? "Object.defineProperty(crypto, 'subtle', { value: undefined });\n" : '')
       : `(${delayPackaging})();\n`,
     blob,
   ], { type: blob.type }));
