@@ -1471,10 +1471,11 @@ cleanup:
 
 bool AllocOpt::doInitialization(Module &M)
 {
-    initAll(M);
+    initFunctions(M);
     if (!alloc_obj_func && !alloc_memory_func)
         return false;
 
+    T_prjlvalue = JuliaType::get_prjlvalue_ty(M.getContext());
     DL = &M.getDataLayout();
 
     lifetime_start = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::lifetime_start, { PointerType::get(M.getContext(), DL->getAllocaAddrSpace()) });
@@ -1489,6 +1490,9 @@ bool AllocOpt::runOnFunction(Function &F, function_ref<DominatorTree&()> GetDT)
         LLVM_DEBUG(dbgs() << "AllocOpt: no allocation function found, skipping pass\n");
         return false;
     }
+    if ((!alloc_obj_func || alloc_obj_func->use_empty()) && (!alloc_memory_func || alloc_memory_func->use_empty()))
+        return false;
+    layout = getJuliaRuntimeLayout(*F.getParent());
     Optimizer optimizer(F, *this, std::move(GetDT));
     optimizer.initialize();
     optimizer.optimizeAll();
