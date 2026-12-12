@@ -408,6 +408,7 @@ endif
 	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
 	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
 	cp -pR -L $(build_datarootdir)/julia/. $(DESTDIR)$(datarootdir)/julia/
+	rm -f $(addprefix $(DESTDIR)$(datarootdir)/julia/base/,Makefile *.jl.d)
 endif
 # What compiling and linking a program for this target needs without the build directory: the
 # producer module of the stage before the standard libraries (the code generating runtime with that
