@@ -734,6 +734,8 @@ the system image supplied the method definition. A force-compile marker or a
 loop outside the system image triggers a request on the first entry.
 Set `JULIA_WASM_TIER_IMAGE=0` to skip automatic requests for system image
 methods. Methods loaded from source or a package cache are still counted.
+Under `yes` and `all`, `precompile` explicitly requests code for an eligible
+specialization without waiting for its interpreter entry count.
 `--compile=all` asks for every method on its first call. These differ from a
 native build, where `yes` and `all` compile through inference at dispatch: here
 both go through the interpreter's entry, which also reuses code already

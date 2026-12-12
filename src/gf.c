@@ -5398,15 +5398,30 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
     else {
 #if defined(_OS_WASI_)
         // An interpreter entry installed by a call does not answer a precompile request.
-        if (jl_wasi_without_codegen() && jl_is_method(mi->def.method) && !jl_method_is_macro(mi->def.method) &&
+        if (jl_is_method(mi->def.method) && !jl_method_is_macro(mi->def.method) &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN) {
             int mod_setting = jl_get_module_compile(mi->def.method->module);
-            jl_code_instance_t *codeinst = jl_method_compiled(mi, world);
-            if (mod_setting != JL_OPTIONS_COMPILE_OFF && mod_setting != JL_OPTIONS_COMPILE_MIN &&
-                codeinst && jl_atomic_load_relaxed(&codeinst->invoke) == jl_fptr_interpret_call) {
-                (void)jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
-                return;
+            if (mod_setting != JL_OPTIONS_COMPILE_OFF && mod_setting != JL_OPTIONS_COMPILE_MIN) {
+#ifndef JL_NO_CODEGEN
+                if (jl_wasm_tier_interprets_first && !mi->def.method->is_for_opaque_closure &&
+                    mi != jl_atomic_load_relaxed(&mi->def.method->unspecialized)) {
+                    jl_code_instance_t *ci = jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
+                    if (ci && !jl_is_compiled_codeinst(ci)) {
+                        JL_GC_PUSH1(&ci);
+                        jl_compile_codeinst(ci);
+                        JL_GC_POP();
+                    }
+                    return;
+                }
+#endif
+                if (jl_wasi_without_codegen()) {
+                    jl_code_instance_t *ci = jl_method_compiled(mi, world);
+                    if (ci && jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call) {
+                        (void)jl_type_infer(mi, world, SOURCE_MODE_ABI, jl_options.trim);
+                        return;
+                    }
+                }
             }
         }
 #endif
