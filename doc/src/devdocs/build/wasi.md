@@ -729,12 +729,11 @@ In such a command, `--compile` selects when the compiler is asked for code.
 for bodies the interpreter cannot run, such as `llvmcall`, and on explicit
 requests for a code instance's code (`jl_compile_codeinst`, as `invoke` with a
 code instance makes); so do `yes` and `all`. `--compile=yes`, the default,
-also interprets a method first and asks for it on its third interpreter entry. A method that has a loop or a
-force-compile marker is asked for on its first call. Under `yes` this applies only to methods
-the image did not bring: the image's own methods keep the code the image gave them, because
-inferring one can mean inferring much of the image's uninferred code
-(`JULIA_WASM_TIER_IMAGE=1` counts them too). A package's methods are counted whether
-they were loaded from source or from its cache file.
+also asks for a specialization on its third interpreter entry, including when
+the system image supplied the method definition. A force-compile marker or a
+loop outside the system image triggers a request on the first entry.
+Set `JULIA_WASM_TIER_IMAGE=0` to skip automatic requests for system image
+methods. Methods loaded from source or a package cache are still counted.
 `--compile=all` asks for every method on its first call. These differ from a
 native build, where `yes` and `all` compile through inference at dispatch: here
 both go through the interpreter's entry, which also reuses code already

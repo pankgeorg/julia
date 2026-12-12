@@ -17,8 +17,8 @@ extern "C" {
 //   min: only for a body the interpreter cannot run (llvmcall), and on an explicit request
 //        for code (jl_compile_codeinst);
 //   yes: once the interpreter has entered the method `threshold` times, or on its first call
-//        when its body asks to be compiled or has a backward branch, for a method the image
-//        did not bring (by default, image_methods);
+//        when its body asks to be compiled or has a backward branch
+//        outside the system image;
 //   all: on its first call.
 // Never while an image is being produced. Top-level code, opaque closures and a method's
 // unspecialized template are interpreted under every setting (a template whose body the
@@ -40,7 +40,7 @@ typedef struct {
                                  // counters of code dispatch no longer chooses are dropped, then those that
                                  // only count, and code is not counted while it stays full
     uint32_t trace;              // JULIA_WASM_TIER_TRACE (0): one line per request on stderr
-    uint32_t image_methods;      // JULIA_WASM_TIER_IMAGE (0): under yes, 0 leaves a method the image brought
+    uint32_t image_methods;      // JULIA_WASM_TIER_IMAGE (1): under yes, 0 leaves a method the image brought
                                  // with the code the image gave it (but for a body the interpreter cannot
                                  // run), 1 counts it as any other
 } jl_wasm_tier_config_t;
