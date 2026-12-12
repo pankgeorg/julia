@@ -318,6 +318,69 @@ including any custom sections kept in it. The data chunks still contribute
 to total transfer size and must fit at their original offsets in initial
 linear memory.
 
+### Building a Julia image from a project
+
+Start with an installed wasm64 Julia that includes the application tools
+described below. Set `JULIA` to a **native** Julia of the same version
+(default `julia` on PATH). Supply a directory containing `Project.toml` and
+its resolved v2 `Manifest.toml`. First populate the native depot yourself,
+for example with `julia --project=myproject -e 'using Pkg; Pkg.instantiate()'`
+if you want Pkg to fetch missing sources. The image builder reads
+`JULIA_DEPOT_PATH` and never runs Pkg to install, build or resolve packages.
+Use trusted inputs. The guest runs package code, evaluates precompile
+signatures and starts the resulting Julia during verification.
+
+```sh
+JULIA=/path/to/native/bin/julia "$prefix/bin/julia-wasm-image" myproject my-wasm \
+    --compiler=no --precompile statements.jl
+NODE=/path/to/node24 my-wasm/bin/julia --startup-file=no -e 'using DataStructures'
+```
+
+The output directory must be new. It holds a normal launcher, the split
+module and data files, and a private copy of the project, package sources
+and cached portable artifacts in `share/julia`. The launcher defaults to
+that project. Leave `JULIA_PROJECT` unset and keep the bundled depot on
+the depot path. Like a native sysimage, the image retains the versions of
+modules it loaded, even if a different project is activated later.
+
+* `--check` stops after host preflight. It checks the manifest version,
+  direct dependency UUIDs and local trees. Re-resolve with the target Julia
+  version if `julia_version` differs. Replace path dependencies with pinned
+  trees. Warnings list artifact bindings, `deps/build.jl` and possible
+  unlinked libraries in `ccall` and `@ccall` in package source and extensions.
+  The scan is advisory. It can report inactive branches and miss computed
+  names. A host binary, an external process or a build script cannot supply a
+  missing target library. A linked library name does not guarantee every
+  symbol and signature is available.
+* `--compiler=no` (default) interprets calls without compiled code.
+  `--compiler=yes` links the run-time compiler. `--compiler=both` links
+  the same emitted image twice into `lean/` and `compiler/` under the output.
+  The latter two settings need the optional compiler archives described below.
+* `--precompile FILE` adds one `precompile(Tuple{...})` per line, for example
+  `precompile(Tuple{typeof(Base.pop!), DataStructures.Stack{Int}})`.
+  Blank lines and comment lines are ignored. Stage 5 loads the full library
+  list and the project's direct dependencies, including the dependencies
+  and extensions those imports actually load. It keeps the standard
+  precompile roots and skips the additional held-specialization pass
+  (`WASI_IMAGE_HELD=0`). It reports user lines without an exact concrete
+  specialization and continues. Accepted roots request compilation.
+  The host preflight cannot check guest method resolution.
+* `--browser` adds `browser/` in each prefix with the module and sidecars,
+  host modules and `julia-share.tar` for `boot` below. Use
+  `JULIA_PROJECT=/julia/share/julia/environments/image` in the browser.
+  Packages that store absolute build paths may also need the depot at
+  `/depot`. The default Node launcher maps this path when
+  `WASM_HOST_OPTIONS` is unset. Review bundled sources, manifests, preferences
+  and artifacts before distributing an image.
+
+Allow an hour or more, at least 10 GiB of temporary disk and substantial
+memory. A full stage can use 12 GiB of guest memory and large workloads
+can exceed 23 GiB. Set `TMPDIR` for scratch space. Stock Node limits
+wasm64 memory to 16 GiB. Going higher requires both a producer built
+with a suitable `WASI_MAX_MEMORY` (0 omits the maximum) and a higher-limit
+engine selected with `NODE`. Splitting data helps keep the code module
+below V8's 1 GiB module limit. It does not lower guest memory requirements.
+
 ### Tools for building programs
 
 `make install-wasm-app-tools` installs, on top of `make install` and with the
@@ -330,6 +393,14 @@ If `WASI_IMAGE_PRODUCER` is set, keep the shared producer's stage 4, including
 `cli/wasm-<mode>/stage4/julia.wasm`, and its host emitter available as well as
 stage 5. The goal stops with an error for wasm32 and for builds given
 `WASI_IMAGE_MANIFEST` or `WASI_IMAGE_OBJECTS`.
+
+To include the compiler link for project images, first complete a matching
+run-time-codegen command build as described below, then install from the
+compiler-free build with
+`make -C "$build" install-wasm-app-tools prefix="$prefix" WASI_IMAGE_COMPILER_BUILD="$jit_build"`.
+This includes the second command's link recipe, runtime, LLVM archives and
+foreign-call tables. The image builder checks both links against the same
+runtime layout.
 
 * `libexec/julia/julia-producer.wasm` is the producer module of the Base
   stage: the code-generating runtime with Base's heap and code linked in. It
