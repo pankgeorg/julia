@@ -1,5 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+include(joinpath(@__DIR__, "..", "image-dispatch.jl"))
+
 # Run with the compiler command and its default settings. The indirect call keeps the
 # generated method in Base visible to dispatch even when the loop itself is compiled.
 struct TupleKernel
@@ -15,16 +17,12 @@ function batch(kernel, offset)
 end
 
 function entry(f, types, world = Base.get_world_counter())
-    mi = Base.method_instance(f, types)
-    ci = isdefined(mi, :cache) ? mi.cache : nothing
-    while ci !== nothing
-        if ci.owner === nothing && ci.min_world <= world <= ci.max_world
-            api = ccall(:jl_invoke_api, Cint, (Any,), ci)
-            api == 0 || return api
-        end
-        ci = isdefined(ci, :next) ? ci.next : nothing
-    end
-    return 0
+    ci = dispatched_entry(Base.method_instance(f, types), world)
+    ci === nothing && return 0
+    invoke = getfield(ci, :invoke, :acquire)
+    api = ccall(:jl_invoke_api, Cint, (Any,), ci)
+    @assert (invoke in FPTR_UNCOMPILED) == (api == 4)
+    return api
 end
 
 kernel = TupleKernel(ntuple)
