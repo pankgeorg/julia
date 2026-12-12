@@ -4,7 +4,8 @@ depth(n) = n == 0 ? 0 : 1 + depth(n - 1)
 
 function overflows(n)
     try
-        depth(n)
+        # Stack overflow is outside the inferred effects, so keep this handler reachable.
+        Base.inferencebarrier(depth)(n)
         return false
     catch err
         err isa StackOverflowError || rethrow()
@@ -22,6 +23,9 @@ end
 
 check_depth()
 fetch(@async check_depth())
-task = Task(() -> overflows(6000), 1024 * 1024)
+task = Task(1024 * 1024) do
+    @assert overflows(6000)
+    depth(128) == 128
+end
 @assert fetch(schedule(task))
 println("stack checks passed")
