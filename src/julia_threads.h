@@ -239,6 +239,9 @@ typedef struct _jl_tls_states_t {
     uv_cond_t wake_signal;
     // nonzero while jl_task_get_next takes, waits on or holds sleep_lock
     _Atomic(int8_t) sleep_parked;
+#if defined(_OS_WASI_) && !defined(WITH_THIRD_PARTY_HEAP)
+    jl_gc_page_stack_t wasi_swept_pages;
+#endif
 #endif
 } jl_tls_states_t;
 
