@@ -8916,6 +8916,21 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         if (argt_inst)
             argt = argt_inst;
     }
+#ifdef _CPU_WASM_
+    if (jl_wasm_julia_signature(written_rt, argt)) {
+        if (argt_inst)
+            jl_temporary_root(ctx, (jl_value_t*)argt_inst);
+        Value *F = ctx.builder.CreateCall(prepare_call(jlinterpretcfunction_func), {
+                literal_pointer_val(ctx, output_type),
+                boxed(ctx, fexpr_val),
+                literal_pointer_val(ctx, written_rt),
+                literal_pointer_val(ctx, (jl_value_t*)argt),
+                literal_pointer_val(ctx, (jl_value_t*)jl_symbol("ccall"))
+            });
+        JL_GC_POP();
+        return mark_julia_type(ctx, F, true, output_type);
+    }
+#endif
     Type *lrt;
     bool retboxed;
     bool static_rt;

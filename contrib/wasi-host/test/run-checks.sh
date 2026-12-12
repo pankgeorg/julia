@@ -367,6 +367,8 @@ if [[ $group == stack ]]; then
     julia_script 0 "stack checks passed" "$HERE/stack-depth.jl"
 fi
 if [[ $group == julia ]]; then
+  check "Julia: callbacks with reference fields" \
+    julia_script 0 "reference callbacks passed" "$HERE/guest-jit-ffi/refstruct.jl"
   check "Julia: child standard streams" julia_script 0 "child stdio and exit passed" "$HERE/spawn-stdio.jl"
   check "Julia: child descriptors" julia_script 0 "" "$HERE/spawn-fds.jl"
   check "Julia: TCP echo with a task and a child" julia_script 0 "TCP task and child echo passed on 127.0.0.1" \
