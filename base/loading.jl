@@ -3191,6 +3191,31 @@ end
 const _precompile_track_dep_load = Ref{Bool}(false)
 const _precompile_dep_load_ns = Ref{UInt64}(0)
 const _precompile_dep_load_depth = Ref{Int}(0)
+
+if Sys.KERNEL === :WASI
+    const _sysimage_requirements = Dict{Module,Vector{Pair{PkgId,Module}}}()
+
+    function sysimage_dependencies_match(mod::Module, seen::IdSet{Module})
+        deps = get(_sysimage_requirements, mod, nothing)
+        deps === nothing && return true
+        mod in seen && return true
+        push!(seen, mod)
+        pkg = PkgId(mod)
+        table = preresolved_table()
+        for (dep, expected) in deps
+            resolved = table === nothing ? nothing : get(table.names, (pkg, dep.name), nothing)
+            resolved === nothing && (resolved = _nothing_or_first(identify_package_env(pkg, dep.name)))
+            resolved == dep || return false
+            get(loaded_modules, dep, nothing) === expected || return false
+            sysimage_dependencies_match(expected, seen) || return false
+        end
+        return true
+    end
+
+    sysimage_dependencies_match(mod::Module) =
+        !haskey(_sysimage_requirements, mod) || sysimage_dependencies_match(mod, IdSet{Module}())
+end
+
 function _require_prelocked(uuidkey::PkgId, env=nothing)
     assert_havelock(require_lock)
     track = _precompile_track_dep_load[]
@@ -3201,6 +3226,13 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
     end
     try
         m = start_loading(uuidkey, UInt128(0), true)
+        resident = nothing
+        if Sys.KERNEL === :WASI && m isa Module && !sysimage_dependencies_match(m)
+            start_loading(uuidkey, UInt128(0), false)
+            resident = pop!(loaded_modules, uuidkey)
+            resident_origin = pop!(pkgorigins, uuidkey, nothing)
+            m = nothing
+        end
         if m === nothing
             last = toplevel_load[]
             try
@@ -3209,6 +3241,14 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
                 m isa Module || check_package_module_loaded_error(uuidkey)
             finally
                 toplevel_load[] = last
+                if Sys.KERNEL === :WASI && resident !== nothing && m === nothing
+                    loaded_modules[uuidkey] = resident
+                    if resident_origin === nothing
+                        delete!(pkgorigins, uuidkey)
+                    else
+                        pkgorigins[uuidkey] = resident_origin
+                    end
+                end
                 end_loading(uuidkey, m)
             end
             insert_extension_triggers(uuidkey)
@@ -3383,7 +3423,7 @@ function __require_prelocked(pkg::PkgId, env)
         error("Precompiled image $pkg not available with flags $(CacheFlags())$(list_reasons(reasons; full=true))")
     end
 
-    if JLOptions().use_compiled_modules == 1
+    if JLOptions().use_compiled_modules == 1 && !(Sys.KERNEL === :WASI && in_sysimage(pkg))
         if !generating_output(#=incremental=#false)
             # If a background precompile task is working on this package,
             # temporarily monitor it until done, then retry from cache.
@@ -5263,6 +5303,10 @@ end
                 # which cannot differ, are accepted on that basis; everything else is checked below
                 # against its located source and on-disk cache.
                 if PkgId(M) == req_key && module_build_id(M) === req_build_id && (!ignore_loaded || in_sysimage(req_key))
+                    if Sys.KERNEL === :WASI && stalecheck && !sysimage_dependencies_match(M)
+                        record_reason(reasons, :dep_identity_changed)
+                        return true
+                    end
                     depmods[i] = M
                     continue
                 elseif M == Core
