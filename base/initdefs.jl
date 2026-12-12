@@ -567,6 +567,10 @@ function _atexit(exitcode::Cint)
             println(stderr)
         end
     end
+    @static if Sys.isunix()
+        _flush_atexit_buffer(stdout)
+        _flush_atexit_buffer(stderr)
+    end
 end
 
 ## system image setup ##

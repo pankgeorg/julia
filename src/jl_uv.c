@@ -18,6 +18,9 @@
 #include "errno.h"
 #include <unistd.h>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <poll.h>
 #endif
 
 #include "julia.h"
@@ -730,6 +733,53 @@ JL_DLLEXPORT int jl_uv_write(uv_stream_t *stream, const char *data, size_t n,
     JL_SIGATOMIC_END();
     return err;
 }
+
+#ifndef _OS_WINDOWS_
+// The caller holds the I/O lock. Leave any unsent bytes with the caller.
+JL_DLLEXPORT size_t jl_uv_write_at_exit(uv_stream_t *stream, const char *data, size_t n,
+                                       size_t max_write) JL_NOTSAFEPOINT
+{
+    uv_os_fd_t fd;
+    if (max_write == 0 || !uv_is_writable(stream) || uv_is_closing((uv_handle_t*)stream) ||
+            uv_stream_get_write_queue_size(stream) != 0 ||
+            uv_fileno((uv_handle_t*)stream, &fd) != 0)
+        return 0;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags == -1 || !(flags & O_NONBLOCK))
+        return 0;
+    if (stream->type != UV_TTY) {
+        // A best-effort write must not run a SIGPIPE handler or terminate the process.
+        struct sigaction action;
+        if (sigaction(SIGPIPE, NULL, &action) != 0 || action.sa_handler != SIG_IGN)
+            return 0;
+    }
+
+    uint64_t start = uv_hrtime();
+    size_t written = 0;
+    while (written < n) {
+        size_t remaining = n - written;
+        uv_buf_t buf = { .base = (char*)data + written,
+                         .len = remaining < max_write ? remaining : max_write };
+        int count = uv_try_write(stream, &buf, 1);
+        if (count > 0) {
+            written += count;
+            continue;
+        }
+        if (count == UV_EAGAIN && stream->type != UV_TTY) {
+            const uint64_t budget = 100000000; // ns
+            uint64_t elapsed = uv_hrtime() - start;
+            if (elapsed < budget) {
+                struct pollfd out = { .fd = fd, .events = POLLOUT };
+                int timeout = (int)((budget - elapsed + 999999) / 1000000);
+                if (poll(&out, 1, timeout) == 1 && out.revents == POLLOUT)
+                    continue;
+            }
+        }
+        break;
+    }
+    return written;
+}
+#endif
 
 static void jl_uv_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
 {
