@@ -7,6 +7,7 @@
 #include "llvm-runtime-layout.h"
 #include "passes.h"
 #include "wasm-jit.h"
+#include "wasm-code-publish.h"
 #include "wasm-pkgimage-emit.h"
 #include "wasm-jit-tier.h"
 #include "wasm-limits.h"
@@ -52,7 +53,6 @@ extern "C" JL_DLLEXPORT NOINLINE void jl_wasm_on_compiler_stack(void (*fn)(void 
     __stack_pointer = sp;
     ptls->stack_limit = jl_wasm_stack_limit = limit;
 }
-extern "C" JL_DLLEXPORT void jl_wasm_register_engine_step(size_t step, size_t step_out) JL_NOTSAFEPOINT;
 
 // The compiler-rt functions the backend calls for 128-bit integer operations, which
 // code compiled here calls where the module defines them.
@@ -117,14 +117,14 @@ struct Job {
 };
 
 Installed *installed;
-bool compiling = false;
 
-// Held from the capability probe until the entry is published or rolled back, so a host
-// callback made during installation cannot start a second compilation. Nothing raises a
+// Releases the shared installation guard. A compilation holds it from the capability probe
+// until the entry is published or rolled back, and a package capture while it generates, so
+// a host callback cannot start a second compilation or installation. Nothing raises a
 // Julia exception while it is held, other than inside JL_TRY.
 struct Active {
-    Active() JL_NOTSAFEPOINT { compiling = true; }
-    ~Active() JL_NOTSAFEPOINT { compiling = false; }
+    Active() JL_NOTSAFEPOINT = default;
+    ~Active() JL_NOTSAFEPOINT { jl_wasm_install_end(); }
 };
 
 // The memory a request must be able to allocate when it starts to generate code, or it
@@ -601,65 +601,11 @@ Status infer(Job &job, jl_method_instance_t *mi, size_t world, CompileStats &sta
     return status;
 }
 
-// Publication, as the native JIT's (jitlayers.cpp, jl_publish_compiled_ci): whoever
-// sets specptr from null owns the CodeInstance's entry; the specialized flag is set
-// before invoke is released, and invoke matching specptr is flagged last, so a reader
-// that sees both pointers (jl_read_codeinst_invoke) sees a complete entry.
-void publish(jl_code_instance_t *ci, const Entry &entry) JL_NOTSAFEPOINT
-{
-    void *prev = nullptr;
-    void *spec = reinterpret_cast<void *>(entry.specptr);
-    jl_callptr_t invoke = entry.api == JL_INVOKE_SPECSIG ? reinterpret_cast<jl_callptr_t>(entry.invoke)
-                                                         : jl_invoke_api_callptr(entry.api);
-    bool owner = jl_atomic_cmpswap_acqrel(&ci->specptr.fptr, &prev, spec);
-    assert(owner && "publication was checked before installation was kept");
-    (void)owner;
-    if (entry.api == JL_INVOKE_SPECSIG)
-        jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SPECPTR_SPECIALIZED);
-    jl_atomic_store_release(&ci->invoke, invoke);
-    jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR);
-}
-
-// After publication, the dispatch state that would still choose other code for the
-// CodeInstance's signature in its worlds: cache entries that send it to the method's
-// template, which are ended as adding code to the native JIT ends them
-// (jl_add_codeinsts_to_jit), and interpreter entries of the same MethodInstance cached
-// ahead of it, which are made invalid from its first world on. An interpreter entry
-// runs the same method; ending it early changes nothing an older world sees.
-void end_shadowing(jl_code_instance_t *ci)
-{
-    jl_method_instance_t *mi = jl_get_ci_mi(ci);
-    if (!jl_is_method(mi->def.method))
-        return;
-    size_t min_world = jl_atomic_load_relaxed(&ci->min_world);
-    JL_LOCK(&world_counter_lock);
-    for (auto *other = jl_atomic_load_relaxed(&mi->cache); other && other != ci;
-         other = jl_atomic_load_relaxed(&other->next)) {
-        if (other->owner != jl_nothing || jl_atomic_load_relaxed(&other->invoke) != jl_fptr_interpret_call_addr ||
-            jl_atomic_load_relaxed(&other->inferred) != jl_nothing)
-            continue;
-        size_t other_min = jl_atomic_load_relaxed(&other->min_world);
-        size_t end = min_world > other_min ? min_world - 1 : other_min - 1;
-        if (jl_atomic_load_relaxed(&other->max_world) > end)
-            jl_atomic_store_release(&other->max_world, end);
-    }
-    JL_UNLOCK(&world_counter_lock);
-    jl_method_instance_t *unspec = jl_atomic_load_relaxed(&mi->def.method->unspecialized);
-    if (unspec == nullptr || unspec == mi)
-        return;
-    jl_array_t *pairs = jl_alloc_vec_any(2);
-    JL_GC_PUSH1(&pairs);
-    jl_array_ptr_set(pairs, 0, reinterpret_cast<jl_value_t *>(unspec));
-    jl_array_ptr_set(pairs, 1, mi->specTypes);
-    jl_method_table_invalidate_deferred(pairs, 0);
-    JL_GC_POP();
-}
-
 }
 
 bool compiler_busy()
 {
-    return compiling;
+    return jl_wasm_install_busy();
 }
 
 const Entry *lookup(jl_code_instance_t *ci, size_t world)
@@ -731,10 +677,12 @@ void generate_template(void *arg)
 
 Status emit_package(Capture &capture, jl_code_instance_t *ci, size_t world)
 {
-    if (compiling)
+    if (!jl_wasm_install_begin())
         return Status::Busy;
-    if (!compiler_stack_contained() || !memory_available())
+    if (!compiler_stack_contained() || !memory_available()) {
+        jl_wasm_install_end();
         return Status::Stack;
+    }
     auto job = std::make_unique<Job>();
     job->capture = &capture;
     job->installed.entry.ci = ci;
@@ -753,7 +701,8 @@ Status emit_package(Capture &capture, jl_code_instance_t *ci, size_t world)
             jl_wasm_on_compiler_stack(generate_template, &g);
     }
     JL_CATCH {
-        compiling = false;
+        // The throw skipped Active's destructor.
+        jl_wasm_install_end();
         jl_wasm_allocation_failure_fatal = nullptr;
         jl_set_stack_limit(ct->ptls, ct);
         (void)job->context.release();
@@ -773,7 +722,7 @@ namespace {
 Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry, CompileStats *stats,
                            jl_value_t **error)
 {
-    if (compiling)
+    if (!jl_wasm_install_begin())
         return Status::Busy;
     Active active;
     Status status = host_available();
@@ -837,12 +786,12 @@ Status compile_and_publish(jl_method_instance_t *mi, size_t world, Entry *entry,
     // A task's limit is set from the reserve when it starts or is switched to; the
     // running task enters the new code with the reserve that includes it.
     jl_set_stack_limit(ct->ptls, ct);
-    publish(ci, installed->entry);
+    jl_wasm_publish(ci, installed->entry.specptr, installed->entry.invoke, installed->entry.api);
     *entry = installed->entry;
     JL_GC_POP();
     {
         JL_TRY {
-            end_shadowing(ci);
+            jl_wasm_end_shadowing(ci);
         }
         JL_CATCH {
             *error = jl_current_exception(jl_current_task);

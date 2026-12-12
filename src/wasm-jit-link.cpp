@@ -3,7 +3,6 @@
 
 #include "julia.h"
 #include "julia_internal.h"
-#include "wasm-host.h"
 #include "wasm-jit-link.h"
 #include "wasm-jit-object.h"
 #include "wasm-jit-template.h"
@@ -20,126 +19,29 @@ using namespace llvm;
 using namespace llvm::wasm;
 using namespace llvm::object;
 
-#ifdef _P64
-#define JL_WASM_TABLE_WORD "i64"
-#else
-#define JL_WASM_TABLE_WORD "i32"
-#endif
-
-extern "C" uintptr_t jl_wasm_jit_table_size();
-extern "C" uintptr_t jl_wasm_jit_grow_table(uintptr_t);
-extern "C" void jl_wasm_jit_clear_slots(uintptr_t, uintptr_t);
-
-asm(
-    ".text\n"
-    ".tabletype __indirect_function_table, funcref\n"
-    ".globl jl_wasm_jit_table_size\n"
-    "jl_wasm_jit_table_size:\n"
-    ".functype jl_wasm_jit_table_size () -> (" JL_WASM_TABLE_WORD ")\n"
-    "table.size __indirect_function_table\n"
-    "end_function\n"
-    ".globl jl_wasm_jit_grow_table\n"
-    "jl_wasm_jit_grow_table:\n"
-    ".functype jl_wasm_jit_grow_table (" JL_WASM_TABLE_WORD ") -> (" JL_WASM_TABLE_WORD ")\n"
-    "ref.null_func\n"
-    "local.get 0\n"
-    "table.grow __indirect_function_table\n"
-    "end_function\n"
-    ".globl jl_wasm_jit_clear_slots\n"
-    "jl_wasm_jit_clear_slots:\n"
-    ".functype jl_wasm_jit_clear_slots (" JL_WASM_TABLE_WORD ", " JL_WASM_TABLE_WORD ") -> ()\n"
-    "local.get 0\n"
-    "ref.null_func\n"
-    "local.get 1\n"
-    "table.fill __indirect_function_table\n"
-    "end_function\n"
-);
-#undef JL_WASM_TABLE_WORD
-
 namespace jl_wasm_jit {
 
 namespace {
 constexpr unsigned Width = 8 * sizeof(uintptr_t);
 constexpr ValType Word = Width == 64 ? ValType::I64 : ValType::I32;
 constexpr unsigned Limits = Width == 64 ? WASM_LIMITS_FLAG_IS_64 : 0;
-constexpr uint32_t InstallIO = 41;
-
-enum class Operation : uint32_t { Probe, Install };
-
-struct Request {
-    uint32_t version = InstallVersion;
-    Operation op;
-    uint32_t width = Width;
-    uint32_t slots = 0;
-    uint64_t first = 0;
-    uint64_t module = 0;
-    uint64_t bytes = 0;
-    uint32_t bindings = 0;
-    uint32_t reserved = 0;
-};
-
-struct Binding {
-    uint32_t kind;
-    uint32_t reserved = 0;
-    uint64_t slot = 0;
-};
-
-struct Reply {
-    uint64_t compile_ns = 0;
-    uint64_t instantiate_ns = 0;
-};
-
-static_assert(sizeof(Request) == 48 && sizeof(Binding) == 16 && sizeof(Reply) == 16);
-static_assert(offsetof(Request, first) == 16 && offsetof(Request, bindings) == 40);
-
-extern "C" JL_WASM_HOST_IMPORT("io")
-int32_t jl_wasm_jit_io(uint32_t, const void *, size_t, void *, size_t, uint64_t);
-
-Status transact(Request req, Reply &reply, ArrayRef<Binding> bindings = {})
-{
-    SmallVector<char, 256> wire;
-    req.bindings = bindings.size();
-    wire.append(reinterpret_cast<const char *>(&req), reinterpret_cast<const char *>(&req + 1));
-    if (!bindings.empty()) {
-        auto *body = reinterpret_cast<const char *>(bindings.data());
-        wire.append(body, body + bindings.size() * sizeof(Binding));
-    }
-    const int32_t result = jl_wasm_jit_io(InstallIO, wire.data(), wire.size(), &reply, sizeof(reply), 0);
-    if (result == -ENOSYS)
-        return Status::Unavailable;
-    if (result < 0 || result > static_cast<int32_t>(Status::Protocol))
-        return Status::Protocol;
-    return static_cast<Status>(result);
-}
+using Binding = jl_wasm_binding_t;
 
 struct Reservation {
     uint32_t &retired;
     uint32_t count = 0;
     uintptr_t first = 0;
-    bool pending = false;
+    jl_wasm_reservation_t held{};
 
     Status reserve()
     {
-        static uint32_t allocated = 0;
-        if (count > SlotBudget - allocated)
-            return Status::TableFull;
-        auto actual = jl_wasm_jit_grow_table(count);
-        if (actual == UINTPTR_MAX)
-            return Status::TableFull;
-        pending = true;
-        allocated += count;
-        if (actual == first)
-            return Status::Ok;
-        first = actual;
-        return Status::Protocol;
+        return static_cast<Status>(jl_wasm_reserve(&held, first, count));
     }
 
     ~Reservation()
     {
-        if (pending) {
-            jl_wasm_jit_clear_slots(first, count);
-            retired = count;
-        }
+        retired = held.count;
+        jl_wasm_retire(&held);
     }
 };
 
@@ -709,7 +611,7 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
         return status;
     if (linker.memories != 1)
         return Status::BadObject;
-    if (linker.bindings.size() > (ChunkBudget - sizeof(Request)) / sizeof(Binding))
+    if (linker.bindings.size() > (ChunkBudget - JL_WASM_INSTALL_HEADER) / sizeof(Binding))
         return Status::ChunkLimit;
     auto reserve_size = object.functions().size();
     SmallVector<unsigned, 4> offsets;
@@ -823,8 +725,7 @@ Status make_template(ArrayRef<char> bytes, ArrayRef<StringRef> entries, Template
 
 Status host_available()
 {
-    Reply reply;
-    return transact({InstallVersion, Operation::Probe}, reply);
+    return static_cast<Status>(jl_wasm_install_probe());
 }
 
 Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> entries,
@@ -858,15 +759,18 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
     if (status != Status::Ok)
         return status;
 
-    Reply reply;
-    status = transact({InstallVersion, Operation::Install, Width, reservation.count,
-                       reservation.first, reinterpret_cast<uintptr_t>(module.data()), module.size()}, reply, bindings);
+    SmallVector<char, 256> wire(JL_WASM_INSTALL_WIRE_BYTES(bindings.size()));
+    if (!bindings.empty())
+        memcpy(wire.data() + JL_WASM_INSTALL_HEADER, bindings.data(), bindings.size() * sizeof(Binding));
+    jl_wasm_install_reply_t reply{};
+    status = static_cast<Status>(jl_wasm_install_code(&reservation.held, module.data(), module.size(),
+                                                      wire.data(), bindings.size(), &reply));
     stats.host_compile_ns = reply.compile_ns;
     stats.host_instantiate_ns = reply.instantiate_ns;
     if (status == Status::Ok && publishable && !publishable())
         status = Status::World;
     if (status == Status::Ok) {
-        reservation.pending = false;
+        reservation.held.count = 0;
         code = std::move(prepared);
     }
     return status;
