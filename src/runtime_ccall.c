@@ -907,8 +907,7 @@ static const char *jl_ffi_callback_signature(void *f, size_t *slot) JL_NOTSAFEPO
     return NULL;
 }
 
-// A signature with no linked indirect call has no C entry point. Its
-// handles start above the largest possible wasm function table.
+// Julia-only handles start above the largest possible wasm function table.
 static size_t jl_ffi_julia_slots;
 
 static jl_value_t *jl_ffi_invoke_julia(void *ptr, jl_value_t *rt, jl_svec_t *at, jl_value_t **args)
@@ -1714,28 +1713,32 @@ static void jl_ffi_release(void *cfunction) JL_NOTSAFEPOINT
     uv_mutex_unlock(&jl_ffi_lock);
 }
 
-// A free slot of `pool`, or the permanent one that has `f` and `types`, or -1.
+// Managed callbacks can also use slots beyond the linked C pools.
 static ssize_t jl_ffi_take_slot(size_t pool, jl_value_t *f, jl_svec_t *types, int permanent, int managed) JL_NOTSAFEPOINT
 {
     const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
     ssize_t free_slot = -1;
     uv_mutex_lock(&jl_ffi_lock);
-    size_t first = pool == SIZE_MAX ? jl_ffi_nslots_total() : pool * a->nslots;
-    size_t count = pool == SIZE_MAX ? jl_ffi_julia_slots : a->nslots;
-    for (size_t k = 0; k < count; k++) {
-        size_t slot = first + k;
+    size_t linked = jl_ffi_nslots_total();
+    size_t count = pool == SIZE_MAX ? 0 : a->nslots;
+    size_t limit = count + (managed ? jl_ffi_julia_slots : 0);
+    // A permanent handle stays canonical even if a linked slot becomes free.
+    for (size_t k = 0; k < limit; k++) {
+        size_t slot = k < count ? pool * count + k : linked + (k - count);
         jl_ffi_slot_t *s = &jl_ffi_slots[slot];
         if (!s->used) {
             if (free_slot < 0)
                 free_slot = slot;
+            if (!permanent)
+                break;
         }
         else if (permanent && s->owner == NULL && s->f == f && s->types == types) {
             uv_mutex_unlock(&jl_ffi_lock);
             return slot;
         }
     }
-    if (free_slot < 0 && pool == SIZE_MAX) {
-        size_t total = first + count;
+    if (free_slot < 0 && managed) {
+        size_t total = linked + jl_ffi_julia_slots;
         if (total >= SIZE_MAX / sizeof(jl_ffi_slot_t)) {
             uv_mutex_unlock(&jl_ffi_lock);
             return -1;
@@ -1875,7 +1878,7 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     if (permanent)
         fobj = jl_as_global_root(fobj, 1);
     ssize_t slot = jl_ffi_take_slot(pool, fobj, types, permanent, managed);
-    if (pool < 0 && slot < 0)
+    if (managed && slot < 0)
         jl_throw(jl_memory_exception);
     if (slot < 0) {
         // the CFunctions that own callbacks of this type may be garbage
@@ -1887,8 +1890,9 @@ jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_
     if (slot < 0)
         jl_errorf("@cfunction: all %d callbacks of wasm type %s are in use",
                   (int)a->nslots, wtype);
-    void *fptr = pool < 0 ? (void*)(uintptr_t)(JL_WASM_MAX_TABLE_SIZE + slot - jl_ffi_nslots_total()) :
-                           a->pools[pool].functions[slot % a->nslots];
+    size_t linked = jl_ffi_nslots_total();
+    void *fptr = (size_t)slot < linked ? a->pools[pool].functions[slot % a->nslots] :
+                 (void*)(uintptr_t)(JL_WASM_MAX_TABLE_SIZE + ((size_t)slot - linked));
     if (as_pointer) {
         JL_GC_POP();
         return jl_box_voidpointer(fptr);
