@@ -55,10 +55,16 @@ guest checks live flags, identity and world validity again before publication.
 
 ## Embedding
 
-`localPackageImage(code, pin + ':' + cache)` in pkgimage-node.mjs returns
-a promise for the lookup function to pass as `packageImage` to
-`instantiate(code, options)`. Use the same immutable bytes for verification
-and instantiation. The portable `packageImage(input)` in pkgimage-load.mjs
+Call `const admit = localPackageImages(code)` from pkgimage-node.mjs
+once at boot. It hashes the exact monolith, including its data segments.
+Use the same immutable bytes for instantiation. Reuse `admit` for that
+boot only. Each `admit(pin + ':' + cache)` verifies the files afresh and
+returns a synchronous lookup to pass as `packageImage` to
+`instantiate(code, options)`. The CLI computes the boot digest only when
+configured with a receipt pin. This fixed cost remains even if Julia
+subsequently disables package images.
+
+The portable `packageImage(input)` in pkgimage-load.mjs
 accepts the binary records, pinned digests, ji and chunks of `verifyPair`.
 Its caller must authenticate the boot bytes against the pinned runtime,
 validate the graph and provide immutable inputs. Pass the lookup to

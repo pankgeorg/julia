@@ -7,7 +7,7 @@ import { CODE_INSTALL_IO, codeInstaller } from '../../code-install.mjs';
 import { juliaHost } from '../../julia.mjs';
 import { ExitStatus } from '../../kernel.mjs';
 import { decodeChunk, decodeRecord } from '../../pkgimage-format.mjs';
-import { localPackageImage } from '../../pkgimage-node.mjs';
+import { localPackageImages } from '../../pkgimage-node.mjs';
 import { instantiate } from '../../run.mjs';
 
 const [exe, cache, pin, mode, admitted = cache] = process.argv.slice(2);
@@ -19,8 +19,11 @@ const witness = shifted || mode.startsWith('witness-');
 const saved = witness || mode === 'tier' || mode === 'off';
 const compile = mode.endsWith('tier') || mode === 'force' ? 'yes' : 'no';
 const started = performance.now();
-const packageImage = mode === 'data' || mode === 'force' ? null : await localPackageImage(code, pin + ':' + admitted);
-const admission = packageImage ? performance.now() - started : 0;
+const admit = mode === 'data' || mode === 'force' ? null : localPackageImages(code);
+const ready = performance.now();
+const bootHash = admit ? ready - started : 0;
+const packageImage = admit?.(pin + ':' + admitted);
+const admission = admit ? performance.now() - ready : 0;
 const julia = juliaHost({ fail(error) { throw error; } });
 const hostExtra = { ...julia.imports };
 let compiled = 0, instantiated = 0, installed = 0;
@@ -84,7 +87,7 @@ try {
   }
   await session.sys.drainOutput();
   const slots = Number(table.length) - base;
-  console.log(JSON.stringify({ mode, initial, base, slots, installed, results, admission, compiled, instantiated }));
+  console.log(JSON.stringify({ mode, initial, base, slots, installed, results, bootHash, admission, compiled, instantiated }));
   if (witness) assert.deepEqual(results, [333833500, 333833500]);
   assert.equal(base - initial, shifted ? 11 : 0);
   if (saved) {

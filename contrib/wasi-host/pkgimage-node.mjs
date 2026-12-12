@@ -26,16 +26,19 @@ function read(file, limit) {
   }
 }
 
-export async function localPackageImage(code, option) {
-  return admit(code, option);
+// Bind admissions to one boot without retaining the module bytes or
+// reusing a digest across different instantiations of a mutable buffer.
+export function localPackageImages(code) {
+  const boot = { length: code.length, sha256: hash(code) };
+  return option => admit(boot, option);
 }
 
-export function localPackageLookup(code, option, onError) {
+export function localPackageLookup(admitImage, option, onError) {
   let lookup;
   return (...args) => {
     if (lookup === undefined) {
       try {
-        lookup = admit(code, option);
+        lookup = admitImage(option);
       } catch (error) {
         lookup = null;
         onError?.(error);
@@ -45,7 +48,7 @@ export function localPackageLookup(code, option, onError) {
   };
 }
 
-function admit(code, option) {
+function admit(boot, option) {
   requireImage(/^[0-9a-f]{64}:.+\.ji$/.test(option), 'SCHEMA', 'expected SHA256:CACHE.ji');
   const cache = option.slice(65);
   const sidecar = (name, cap = limits.metadata) => read(join(cache + '.wasm', name), cap);
@@ -56,7 +59,7 @@ function admit(code, option) {
   requireImage(hash(runtimeRecord) === expectedRuntime, 'RUNTIME', 'wrong runtime record');
   const runtime = decodeRecord('runtime', runtimeRecord);
   // A monolith's complete digest covers both code and all active data segments.
-  requireImage(!runtime.split && runtime.code.length === code.length && hash(code) === runtime.code.sha256,
+  requireImage(!runtime.split && runtime.code.length === boot.length && runtime.code.sha256 === boot.sha256,
     'RUNTIME', 'wrong boot module');
   const manifestRecord = sidecar('manifest.bin');
   requireImage(hash(manifestRecord) === expectedManifest, 'HASH', 'wrong manifest');

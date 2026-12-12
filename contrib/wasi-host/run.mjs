@@ -388,8 +388,8 @@ async function main(argv) {
     let packageImage = null;
     if (packageOption && !imageData && !reproducibleSeed) {
       // Only a restore allowed by Julia's parsed options issues io(47).
-      const { localPackageLookup } = await import('./pkgimage-node.mjs');
-      packageImage = localPackageLookup(bytes, packageOption, error => {
+      const { localPackageImages, localPackageLookup } = await import('./pkgimage-node.mjs');
+      packageImage = localPackageLookup(localPackageImages(bytes), packageOption, error => {
         if (trace) process.stderr.write(`[host] package image skipped: ${error.message}\n`);
       });
     }

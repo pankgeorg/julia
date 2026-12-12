@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync as read, writeFileSync as write } from 'node:fs';
 import { decodeRecord, encodeRecord } from '../../pkgimage-format.mjs';
 import { hash } from '../../pkgimage-emit.mjs';
-import { localPackageImage } from '../../pkgimage-node.mjs';
+import { localPackageImages } from '../../pkgimage-node.mjs';
 
 const [mode, cache, original, exe] = process.argv.slice(2);
 const dir = cache + '.wasm/';
@@ -44,6 +44,7 @@ if (mode === 'receipt') {
   pin = hash(read(file));
   reason = runtime ? /wrong boot module/ : /preferences hash mismatch/;
 }
-await assert.rejects(localPackageImage(read(exe + '.wasm'), pin + ':' + cache), reason);
+const admit = localPackageImages(read(exe + '.wasm'));
+assert.throws(() => admit(pin + ':' + cache), reason);
 console.error(mode, String(reason));
 console.log(pin);

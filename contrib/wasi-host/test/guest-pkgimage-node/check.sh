@@ -44,6 +44,7 @@ mv original moved
 depot moved
 cache=$JULIA_DEPOT_PATH/${cache#*/original/}
 side=$cache.wasm
+"$NODE" "$here/admission.mjs" "$exe" "$pin:$cache"
 consume() {
     local mode=$1
     shift
