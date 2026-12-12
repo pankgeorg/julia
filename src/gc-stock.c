@@ -510,11 +510,16 @@ STATIC_INLINE void clear_weak_ref(jl_ptls_t ptls, jl_weakref_t *wr, int remember
 static void clear_weak_refs(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
 #ifdef _OS_WASI_
-    small_arraylist_t *refs = &ptls->gc_tls_common.heap.weak_refs;
-    for (size_t i = 0; i < refs->len; i++) {
-        jl_weakref_t *wr = (jl_weakref_t*)refs->items[i];
-        if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
-            clear_weak_ref(ptls, wr, jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED);
+    for (int tid = 0; tid < gc_n_threads; tid++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[tid];
+        if (ptls2 == NULL)
+            continue;
+        small_arraylist_t *refs = &ptls2->gc_tls_common.heap.weak_refs;
+        for (size_t i = 0; i < refs->len; i++) {
+            jl_weakref_t *wr = (jl_weakref_t*)refs->items[i];
+            if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
+                clear_weak_ref(ptls2, wr, jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED);
+        }
     }
     for (size_t i = 0; i < image_remset.len; i++) {
         jl_value_t *obj = (jl_value_t*)image_remset.items[i];
@@ -556,14 +561,19 @@ STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
 static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 {
 #ifdef _OS_WASI_
-    small_arraylist_t *refs = &gc_all_tls_states[0]->gc_tls_common.heap.weak_refs;
-    size_t len = 0;
-    for (size_t i = 0; i < refs->len; i++) {
-        void *wr = refs->items[i];
-        if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
-            refs->items[len++] = wr;
+    for (int tid = 0; tid < gc_n_threads; tid++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[tid];
+        if (ptls2 == NULL)
+            continue;
+        small_arraylist_t *refs = &ptls2->gc_tls_common.heap.weak_refs;
+        size_t len = 0;
+        for (size_t i = 0; i < refs->len; i++) {
+            void *wr = refs->items[i];
+            if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
+                refs->items[len++] = wr;
+        }
+        refs->len = len;
     }
-    refs->len = len;
 #else
     assert(gc_n_threads != 0);
     // Outside of full collections, old WeakRefs stay alive with an old value
