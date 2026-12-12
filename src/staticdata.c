@@ -1611,6 +1611,13 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
 
     // Handle the fields requiring special attention
     jl_module_t *newm = (jl_module_t*)&s->s->buf[reloc_offset];
+    size_t line_end = offsetof(jl_module_t, line) + sizeof(newm->line);
+    size_t flags_end = offsetof(jl_module_t, has_reexports) + sizeof(newm->has_reexports);
+    size_t lock_count_end = offsetof(jl_module_t, lock.count) + sizeof(newm->lock.count);
+    // These ranges must contain only alignment padding in jl_module_t and jl_mutex_t.
+    memset((char*)newm + line_end, 0, offsetof(jl_module_t, usings_backedges) - line_end);
+    memset((char*)newm + flags_end, 0, offsetof(jl_module_t, lock) - flags_end);
+    memset((char*)newm + lock_count_end, 0, offsetof(jl_module_t, hash) - lock_count_end);
     newm->name = NULL;
     arraylist_push(&s->relocs_list, (void*)(reloc_offset + offsetof(jl_module_t, name)));
     arraylist_push(&s->relocs_list, (void*)backref_id(s, m->name, s->link_ids_relocs));
