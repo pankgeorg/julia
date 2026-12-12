@@ -1170,6 +1170,7 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
                    << *f->getFunctionType()->getParamType(i)
                    << " does not match expected argument type " << **it;
             emit_error(ctx, stream.str());
+            JL_GC_POP();
             return jl_cgval_t();
         }
     }
