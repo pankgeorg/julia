@@ -20,6 +20,7 @@
 //                        its guest subtree for these mounts
 //   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
 //   --image-sources=FILE hash the newline-separated guest paths listed in FILE
+//   --pkgimage=SHA256:CACHE.ji  pin the local package image receipt for this cache
 //   --trace              log each call of that module to standard error
 //
 // With no explicit preopens the module is trusted: it sees the
@@ -110,7 +111,7 @@ export const memoryIs64 = (bytes) => memoryType(bytes) === true;
 // if instantiation fails, what it had opened is released before it throws.
 export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {}, extra = {}, trace = false,
   preopens = [{ host: '/', guest: '/' }], processes = true, installCode = true, inherited = [], self = null,
-  held = [], imageKey = null, imageData = null }) {
+  held = [], imageKey = null, imageData = null, packageImage = null }) {
   const is64 = memoryIs64(bytes);
   const module = new WebAssembly.Module(bytes);
   const marker = imageMarker(module);
@@ -126,7 +127,7 @@ export function instantiate(bytes, { args, env, moduleName = null, hostExtra = {
   if (imageKey !== null) Object.assign(sys, seedInputs(imageKey, env.SOURCE_DATE_EPOCH));
   const log = trace ? (line) => process.stderr.write(`[host] ${line}\n`) : null;
   const linked = link(module, { args, env, moduleName, hostExtra, extra, preopens, processes, installCode,
-    inherited, is64, sys, trace: log });
+    inherited, is64, sys, packageImage, trace: log });
   let instance;
   try {
     instance = new WebAssembly.Instance(module, linked.imports);
@@ -210,6 +211,7 @@ function guestText(s) {
 
 async function main(argv) {
   let moduleName = null;
+  let packageOption = null;
   let trace = false;
   let argv0 = null;
   let inherited = [];
@@ -227,7 +229,8 @@ async function main(argv) {
   while (argv.length > 0 && argv[0].startsWith('--')) {
     const a = argv.shift();
     if (a === '--') break;
-    if (a === '--allow-processes') allowProcesses = true;
+    if (a.startsWith('--pkgimage=')) packageOption = a.slice('--pkgimage='.length);
+    else if (a === '--allow-processes') allowProcesses = true;
     else if (a === '--host-env') hostEnv = true;
     else if (a.startsWith('--env=')) vars.push(a.slice('--env='.length));
     else if (a.startsWith('--module-name=')) moduleName = a.slice('--module-name='.length);
@@ -382,12 +385,22 @@ async function main(argv) {
     const bytes = readFileSync(moduleFile);
     const args = [command, ...(control === null ? argv.slice(1) : control.args.map(stringBytes))];
     const imageKey = reproducibleSeed ? await imageInputKey(bytes, args, guestEnv ?? env, imageSources, mapped) : null;
+    let packageImage = null;
+    if (packageOption && !imageData && !reproducibleSeed && args.includes('--pkgimages=existing') &&
+        !args.includes('--compiled-modules=no') && !args.includes('--pkgimages=no')) {
+      try {
+        const { localPackageImage } = await import('./pkgimage-node.mjs');
+        packageImage = await localPackageImage(bytes, packageOption);
+      } catch (e) {
+        if (trace) process.stderr.write(`[host] package image skipped: ${e.message}\n`);
+      }
+    }
     instantiated = true;
     inst = instantiate(bytes, {
       args, env: guestEnv ?? env, moduleName, trace, preopens, inherited, self,
       processes: trusted || allowProcesses, hostExtra: julia.imports,
       held: controlFd === null ? [] : [controlFd],
-      imageKey, imageData,
+      imageKey, imageData, packageImage,
     });
     inst.kernel.signalExitGrace = signalExitGrace;
     inst.kernel.onTerminate = terminate;

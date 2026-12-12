@@ -12,6 +12,9 @@ import {
   decodeRecord, encodeChunk, encodeRecord, limits, readJiHeader, verifyPair,
 } from './pkgimage-format.mjs';
 import { checkChunkRuntime, root } from './pkgimage-chunk.mjs';
+import { leafProfile } from './pkgimage-load.mjs';
+
+export { leafProfile };
 
 export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const blob = bytes => ({ length: bytes.length, sha256: hash(bytes) });
@@ -68,12 +71,6 @@ async function capture({ exe, code, name, cache, digest, ordinal, flags, noise =
     session.dispose();
   }
 }
-
-export const leafProfile = {
-  ji: { cacheFlags: 34, coverage: 0, syntax: 0 }, codeFlags: 162,
-  codegen: ['debug-info-0', 'no-instrumentation', 'prefer-specsig', 'runtime-O2'],
-  preferenceProfile: 'default', syntaxEdition: { major: 1, minor: 13 },
-};
 
 export function helper(name, signature) {
   const type = c => ({ i: 0x7f, j: 0x7e })[c];
