@@ -413,6 +413,9 @@ if [[ $group == julia ]]; then
   check "Julia: file-backed Mmap" julia_script 0 "" "$HERE/mmap-wasi.jl"
   check "Julia: file events polled without busy waiting" julia_script 0 "" "$HERE/fs-event-poll.jl"
   check "Julia: C stdout after the stdio objects are dropped" julia_script 0 "" "$HERE/stdio-uninit.jl"
+  check "Julia: interpreted floating-point multiply-add" \
+    julia_script 0 "" --compile=no "$HERE/interpreted-fmuladd.jl"
+  check "Julia: static LAPACK and sparse libraries" julia_script 0 "" "$HERE/static-linalg.jl"
   check "Julia: LAPACK workspace for empty inputs" julia_script 0 "" "$HERE/lapack-empty-workspace.jl"
   check "Julia: loopback downloads set only options libcurl knows" python3 "$HERE/downloads.py" "$INSTALL/bin/julia"
 fi
