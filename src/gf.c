@@ -5143,8 +5143,20 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
     return m->rettype_const;
 }
 
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+extern jl_value_t *jl_wasm_tier_boxed(jl_value_t *, jl_value_t **, uint32_t,
+                                      jl_code_instance_t *, int) __attribute__((weak));
+#endif
+
 jl_value_t *jl_fptr_args(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+    if (jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&m->inferred)) {
+        jl_value_t *result = jl_wasm_tier_boxed(f, args, nargs, m, 0);
+        if (result)
+            return result;
+    }
+#endif
     jl_fptr_args_t invoke = jl_atomic_load_relaxed(&m->specptr.fptr1);
     assert(invoke && "Forgot to set specptr for jl_fptr_args!");
     return invoke(f, args, nargs);
@@ -5161,6 +5173,13 @@ JL_DLLEXPORT jl_value_t *jl_sparam_slot_value(jl_value_t *sp JL_PROPAGATES_ROOT)
 
 jl_value_t *jl_fptr_sparam(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *m)
 {
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+    if (jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&m->inferred)) {
+        jl_value_t *result = jl_wasm_tier_boxed(f, args, nargs, m, 1);
+        if (result)
+            return result;
+    }
+#endif
     jl_svec_t *sparams = jl_get_ci_mi(m)->sparam_vals;
     assert(sparams != jl_emptysvec);
     jl_fptr_sparam_t invoke = jl_atomic_load_relaxed(&m->specptr.fptr3);
