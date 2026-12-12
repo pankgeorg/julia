@@ -5547,14 +5547,14 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
 
 #if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
 extern jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *, jl_value_t **, uint32_t,
-                                               jl_code_instance_t *) __attribute__((weak));
+                                               jl_code_instance_t *) JL_CANSAFEPOINT __attribute__((weak));
 extern jl_value_t *jl_wasm_tier_boxed(jl_value_t *, jl_value_t **, uint32_t,
-                                      jl_code_instance_t *, int) __attribute__((weak));
+                                      jl_code_instance_t *, int) JL_CANSAFEPOINT __attribute__((weak));
 
 // Only dispatch on a MethodInstance may substitute another entry. A call to a
 // CodeInstance's invoke pointer must run that entry even after promotion.
 STATIC_INLINE jl_value_t *jl_wasm_try_tier(jl_value_t *f, jl_value_t **args, uint32_t nargs,
-                                            jl_code_instance_t *ci, jl_callptr_t invoke)
+                                            jl_code_instance_t *ci, jl_callptr_t invoke) JL_CANSAFEPOINT
 {
     if (invoke == jl_fptr_interpret_call && jl_wasm_tier_entry) {
         jl_code_instance_t *compiled = jl_wasm_tier_entry(f, args, nargs, ci);

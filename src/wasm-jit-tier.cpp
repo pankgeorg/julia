@@ -412,7 +412,7 @@ NOINLINE void guarded_specialization(jl_method_t *def, jl_value_t *f, jl_value_t
 // Observing a shared template must not intern a signature or extend the
 // method's specializations. Only an existing specialization can be observed.
 NOINLINE void guarded_lookup(jl_method_t *def, jl_value_t *f, jl_value_t **args, uint32_t nargs,
-                             jl_method_instance_t **mi, jl_value_t **error)
+                             jl_method_instance_t **mi, jl_value_t **error) JL_CANSAFEPOINT
 {
     JL_TRY {
         jl_tupletype_t *tt = jl_lookup_arg_tuple_type(f, args, nargs + 1, 1);
