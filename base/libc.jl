@@ -562,9 +562,11 @@ function getpw()
     return pd
 end
 
+const Cuv_uid_t = Sys.iswindows() ? Cuchar : Cuint
+
 function getpwuid(uid::Unsigned, throw_error::Bool=true)
     ref_pd = Ref(Cpasswd())
-    ret = ccall(:uv_os_get_passwd2, Cint, (Ref{Cpasswd}, Culong), ref_pd, uid)
+    ret = ccall(:uv_os_get_passwd2, Cint, (Ref{Cpasswd}, Cuv_uid_t), ref_pd, uid)
     if ret != 0
         throw_error && Base.uv_error("getpwuid", ret)
         return
@@ -584,7 +586,7 @@ end
 
 function getgrgid(gid::Unsigned, throw_error::Bool=true)
     ref_gp = Ref(Cgroup())
-    ret = ccall(:uv_os_get_group, Cint, (Ref{Cgroup}, Culong), ref_gp, gid)
+    ret = ccall(:uv_os_get_group, Cint, (Ref{Cgroup}, Cuv_uid_t), ref_gp, gid)
     if ret != 0
         throw_error && Base.uv_error("getgrgid", ret)
         return
