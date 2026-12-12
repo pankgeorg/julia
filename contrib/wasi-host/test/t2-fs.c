@@ -35,9 +35,9 @@ static int sync_close(int fd) {
 
 static void test_mkdtemp(void) {
   uv_fs_t req;
-  CHECK_EQ(uv_fs_mkdtemp(NULL, &req, "w3fs-XXXXXX", NULL), 0);
+  CHECK_EQ(uv_fs_mkdtemp(NULL, &req, "uv-fs-XXXXXX", NULL), 0);
   snprintf(dir, sizeof(dir), "%s", req.path);
-  CHECK(strncmp(dir, "w3fs-", 5) == 0 && strcmp(dir, "w3fs-XXXXXX") != 0);
+  CHECK(strncmp(dir, "uv-fs-", sizeof("uv-fs-") - 1) == 0 && strcmp(dir, "uv-fs-XXXXXX") != 0);
   uv_fs_req_cleanup(&req);
   OK("mkdtemp");
 }
