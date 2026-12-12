@@ -62,36 +62,45 @@ function takeLock(name) {
 // read-only sessions mounted while another tab is writing.
 async function readAll(db, metadata, chunk) {
   const tx = db.transaction(['meta', 'nodes', 'chunks'], 'readonly');
-  const [meta, records] = await Promise.all([request(tx.objectStore('meta').get('super')),
-    request(tx.objectStore('nodes').getAll())]);
-  if (meta === undefined && (records.length || await request(tx.objectStore('chunks').count()) ||
-      await request(tx.objectStore('meta').count())))
-    throw new Error('missing superblock in populated store');
-  metadata(meta, records);
-  const ranges = [];
-  let start, end, size = 0;
-  for (const r of records) {
-    for (let i = 0; i < r.chunks; i++) {
-      const n = Math.min(CHUNK, r.size - i * CHUNK);
-      if (size + n > 16 * CHUNK) {
-        ranges.push(IDBKeyRange.bound(start, end));
-        size = 0;
+  const finished = new Promise((resolve) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => resolve(tx.error ?? new DOMException('IndexedDB read aborted', 'AbortError'));
+  });
+  try {
+    const [meta, records] = await Promise.all([request(tx.objectStore('meta').get('super')),
+      request(tx.objectStore('nodes').getAll())]);
+    if (meta === undefined && (records.length || await request(tx.objectStore('chunks').count()) ||
+        await request(tx.objectStore('meta').count())))
+      throw new Error('missing superblock in populated store');
+    metadata(meta, records);
+    const ranges = [];
+    let start, end, size = 0;
+    for (const r of records) {
+      for (let i = 0; i < r.chunks; i++) {
+        const n = Math.min(CHUNK, r.size - i * CHUNK);
+        if (size + n > 16 * CHUNK) {
+          ranges.push(IDBKeyRange.bound(start, end));
+          size = 0;
+        }
+        end = [r.ino, i];
+        if (!size) start = end;
+        size += n;
       }
-      end = [r.ino, i];
-      if (!size) start = end;
-      size += n;
     }
-  }
-  if (size) ranges.push(IDBKeyRange.bound(start, end));
-  const store = tx.objectStore('chunks');
-  let next = 0;
-  async function lane() {
-    while (next < ranges.length) {
-      for (const v of await request(store.getAll(ranges[next++]))) chunk(v.ino, v.i, v.b);
+    if (size) ranges.push(IDBKeyRange.bound(start, end));
+    const store = tx.objectStore('chunks');
+    let next = 0;
+    async function lane() {
+      while (next < ranges.length) {
+        for (const v of await request(store.getAll(ranges[next++]))) chunk(v.ino, v.i, v.b);
+      }
     }
+    await Promise.all([lane(), lane()]);
+    return records;
+  } finally {
+    const error = await finished;
+    if (error) throw error;
   }
-  await Promise.all([lane(), lane()]);
-  return records;
 }
 
 // Guest fsync requests a write and returns before IndexedDB commits.
