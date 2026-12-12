@@ -342,7 +342,13 @@ for (const bits of [32, 64]) {
   const wrongSplit = encodeRecord('runtime', { ...splitR, split: { ...splitR.split, layout: 'f0'.repeat(32) } });
   await assert.rejects(verifyRuntime({ ...splitPair, record: wrongSplit, expectedRuntime: await sha256(wrongSplit) }),
     reject('RUNTIME'));
+  const malformed = raw([0]);
+  await assert.rejects(verifyRuntime({ ...splitPair, record: malformed }), reject('RUNTIME'));
+  for (const [field, code] of [['runtimeRecord', 'RUNTIME'], ['requestRecord', 'REQUEST'], ['manifestRecord', 'HASH']])
+    await assert.rejects(verifyPair({ ...pair, [field]: malformed }), reject(code));
   const data = await verifyDataPair(pair);
+  await assert.rejects(verifyDependency(data, 0, malformed, depRequestRecord), reject('DEPENDENCY'));
+  await assert.rejects(verifyDependency(data, 0, depRecord, malformed), reject('DEPENDENCY'));
   const loaded = await verifyPair(pair);
   assert.deepEqual(await verifyDependency(data, 0, depRecord, depRequestRecord), depManifest);
   assert.deepEqual((await verifyDataPair({
@@ -395,7 +401,7 @@ for (const bits of [32, 64]) {
   await assert.rejects(verifyPair({ ...pair, ji: changed(ji, b => { b[b.length - 1] ^= 1; }) }), reject('HASH'));
   await assert.rejects(verifyDependency(data, 0, encodeRecord('manifest', { ...depManifest, runtime: 'ff'.repeat(32) }),
     depRequestRecord),
-    reject('RUNTIME'));
+    reject('DEPENDENCY'));
   await assert.rejects(verifyDependency(data, 0, depRecord, requestRecord), reject('DEPENDENCY'));
 
   const newer = jiBytes(bits, r.jiAbi, [owner], [dep, core], profile.ji, 0x44);

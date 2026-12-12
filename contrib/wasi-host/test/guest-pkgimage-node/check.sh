@@ -70,7 +70,7 @@ bad() {
 (cd moved && sha256sum -c ../hashes)
 cp -R "$side" clean
 cp "$cache" clean.ji
-for mode in receipt companion runtime preferences corrupt-data; do
+for mode in receipt request companion runtime preferences corrupt-data; do
     (bad "$mode")
     cp -R clean/. "$side/"
     cp clean.ji "$cache"

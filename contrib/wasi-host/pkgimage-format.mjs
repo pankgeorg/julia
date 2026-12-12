@@ -407,10 +407,15 @@ async function checkBlob(ref, bytes, label) {
   requireImage(await sha256(bytes) === ref.sha256, 'HASH', label + ' hash mismatch');
 }
 
+async function authenticate(bytes, expected, code, message) {
+  requireImage(bytesOf(bytes).length <= limits.metadata, 'LIMIT', 'metadata too large');
+  requireImage(await sha256(bytes) === expected, code, message);
+}
+
 export async function verifyRuntime({ record, expectedRuntime, code, imageData }) {
   digest(expectedRuntime);
+  await authenticate(record, expectedRuntime, 'RUNTIME', 'runtime descriptor hash mismatch');
   const r = decodeRecord('runtime', record);
-  requireImage(await sha256(record) === expectedRuntime, 'RUNTIME', 'runtime descriptor hash mismatch');
   await checkBlob(r.code, code, 'boot code');
   await checkBlob(r.imageData, imageData, 'system data');
   requireImage(hasImagePrefix(code) === (r.split !== null), 'RUNTIME', 'runtime split mode mismatch');
@@ -519,14 +524,14 @@ export async function verifyDataPair({ runtimeRecord, requestRecord, manifestRec
   digest(expectedRuntime);
   digest(expectedRequest);
   digest(expectedManifest);
+  await authenticate(runtimeRecord, expectedRuntime, 'RUNTIME', 'runtime descriptor hash mismatch');
+  await authenticate(requestRecord, expectedRequest, 'REQUEST', 'request hash mismatch');
+  await authenticate(manifestRecord, expectedManifest, 'HASH', 'manifest hash mismatch');
   const r = decodeRecord('runtime', runtimeRecord);
   const k = decodeRecord('request', requestRecord);
   const m = decodeRecord('manifest', manifestRecord);
-  requireImage(await sha256(runtimeRecord) === expectedRuntime && k.runtime === expectedRuntime &&
-    m.runtime === expectedRuntime, 'RUNTIME', 'mixed runtime identities');
-  requireImage(await sha256(requestRecord) === expectedRequest && m.request === expectedRequest,
-    'REQUEST', 'mixed request identities');
-  requireImage(await sha256(manifestRecord) === expectedManifest, 'HASH', 'manifest hash mismatch');
+  requireImage(k.runtime === expectedRuntime && m.runtime === expectedRuntime, 'RUNTIME', 'mixed runtime identities');
+  requireImage(m.request === expectedRequest, 'REQUEST', 'mixed request identities');
   requireImage(m.target.pointerBits === r.target.pointerBits && m.target.tableBits === r.target.tableBits,
     'WIDTH', 'manifest target mismatch');
   requireImage(sameProfile(k.profile, m.profile), 'FLAGS', 'request and manifest profile mismatch');
@@ -585,14 +590,15 @@ export async function verifyPair({ liveProfile, chunks, ...data }) {
 export async function verifyDependency({ request, manifest }, index, dependencyRecord, dependencyRequestRecord) {
   const dep = manifest.required[uint(index, manifest.required.length - 1)];
   requireImage(dep.cache !== null, 'DEPENDENCY', 'dependency supplied by the runtime');
+  await authenticate(dependencyRecord, dep.cache.manifest, 'DEPENDENCY', 'dependency manifest hash mismatch');
   const child = decodeRecord('manifest', dependencyRecord);
   requireImage(child.runtime === manifest.runtime, 'RUNTIME', 'dependency runtime mismatch');
-  requireImage(await sha256(dependencyRecord) === dep.cache.manifest &&
-    child.ji.sha256 === dep.cache.ji.sha256 && child.ji.length === dep.cache.ji.length &&
+  requireImage(child.ji.sha256 === dep.cache.ji.sha256 && child.ji.length === dep.cache.ji.length &&
     sameModule(child.providers[0], dep.id), 'DEPENDENCY', 'dependency generation mismatch');
+  await authenticate(dependencyRequestRecord, child.request, 'DEPENDENCY', 'dependency request hash mismatch');
   const childRequest = decodeRecord('request', dependencyRequestRecord);
   requireImage(childRequest.runtime === child.runtime, 'RUNTIME', 'dependency request runtime mismatch');
-  requireImage(await sha256(dependencyRequestRecord) === child.request && childRequest.package === dep.id.uuid,
+  requireImage(childRequest.package === dep.id.uuid,
     'DEPENDENCY', 'dependency request does not match the selected generation');
   requireImage(sameProfile(childRequest.profile, child.profile), 'FLAGS', 'dependency request profile mismatch');
 

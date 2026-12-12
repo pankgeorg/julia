@@ -20,6 +20,9 @@ function flip(path) {
 if (mode === 'receipt') {
   write(file, 'invalid JSON');
   reason = /untrusted receipt/;
+} else if (mode === 'request') {
+  write(dir + 'request.bin', 'invalid request');
+  reason = /request hash mismatch/;
 } else if (mode === 'companion') {
   flip(dir + 'chunk-0.bin');
   reason = /companion hash mismatch/;
