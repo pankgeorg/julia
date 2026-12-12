@@ -1199,12 +1199,16 @@ int clear_next_edge(jl_array_t *list JL_PROPAGATES_ROOT, int i,
     return i;
 }
 
+// Both slots of an (invokesig, caller) pair exist before either is written: a growth that
+// fails leaves the list as it was, never a signature without the caller get_next_edge reads
+// after it.
 void push_edge(jl_array_t *list, jl_value_t *invokesig, jl_code_instance_t *caller)
 {
+    size_t i = jl_array_nrows(list);
+    jl_array_grow_end(list, invokesig ? 2 : 1);
     if (invokesig)
-        jl_array_ptr_1d_push(list, invokesig);
-    jl_array_ptr_1d_push(list, (jl_value_t*)caller);
-    return;
+        jl_array_ptr_set(list, i++, invokesig);
+    jl_array_ptr_set(list, i, (jl_value_t*)caller);
 }
 
 void jl_mi_done_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t old_flags) {
