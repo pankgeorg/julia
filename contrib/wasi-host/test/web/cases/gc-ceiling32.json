@@ -1,6 +1,6 @@
 {
  "config": {
-  "module": "/w3-32/gc-ceiling.wasm",
+  "module": "/fixtures32/gc-ceiling.wasm",
   "args": [
    "gc-ceiling",
    "nested-pressure"

@@ -1145,6 +1145,10 @@ int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int 
 jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
 #if defined(_CPU_WASM_)
+#define JL_FFI_MAX_CALLBACK_ARGS 64
+int jl_wasm_julia_signature(jl_value_t *rt, jl_svec_t *at) JL_NOTSAFEPOINT;
+jl_value_t *jl_wasm_call_julia(void *ptr, jl_value_t *rt, jl_svec_t *at, jl_value_t **args,
+                               jl_unionall_t *env, jl_svec_t *sparams) JL_CANSAFEPOINT;
 // `ccall` and `@cfunction` in interpreted code, with evaluated operands
 jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
                                      jl_value_t *cc, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;

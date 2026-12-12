@@ -1,6 +1,6 @@
 {
  "config": {
-  "module": "/w3-64/gc-ceiling.wasm",
+  "module": "/fixtures64/gc-ceiling.wasm",
   "args": [
    "gc-ceiling",
    "self-interrupt"
