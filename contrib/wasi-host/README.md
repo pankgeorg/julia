@@ -8,6 +8,17 @@ guest's `TMPDIR` to `/tmp` to stage atomic renames on the same filesystem.
 A Web Lock admits one writer. Another tab can read a snapshot and export
 its current contents, including private in-memory changes.
 
+To give the guest a writable installation, add
+`seed: { path: "/opt/app", name: ".app-v1" }` to a mount with a temporary
+directory. The first boot stages all individual packaged and configured
+files below `/opt/app/` on the temporary device, then renames that tree
+to `.app-v1` in the mount root. The guest sees `/opt/app` as a symlink.
+Reserve this absolute path outside the mounts and tar bundles. Choose
+a single directory name inside the home. A saved directory replaces the
+entire seed on later boots so deletions persist too. A new name installs
+a separate version and leaves previous versions in the home export.
+Allow enough space for the whole tree in addition to the startup cache.
+
 Pages with a split image and packaged guest files can use one host
 interface for both the home and the startup cache. The browser host sets
 `JULIA_WASI_NO_SPAWN=1`, so Julia defaults to `--compiled-modules=existing`.
