@@ -108,6 +108,9 @@ Glossary
 
 #include "julia.h"
 #include "julia_internal.h"
+#ifdef _OS_WASI_
+#include "wasm-pkgimage.h"
+#endif
 #include "julia_gcext.h"
 #include "builtin_proto.h"
 #include "processor.h"
@@ -5394,6 +5397,24 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
             "Cache file \"%s\" not found.\n", fname);
     }
     jl_image_t pkgimage = {};
+#ifdef _OS_WASI_
+    if (jl_wasm_pkg_hook && !completeinfo && !jl_generating_output() &&
+        jl_options.use_compiled_modules != JL_OPTIONS_USE_COMPILED_MODULES_NO &&
+        jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_EXISTING) {
+        uint8_t digest[32];
+        jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
+        if (jl_wasm_pkg_snapshot(&f, &buf, digest)) {
+            jl_value_t *result = jl_restore_incremental_from_buf(buf, &pkgimage, depmods, 0, pkgname, 1);
+            ios_close(&f);
+            if (jl_is_svec(result)) {
+                JL_GC_PUSH1(&result);
+                jl_wasm_pkg_capture((jl_svec_t*)result, digest);
+                JL_GC_POP();
+            }
+            return result;
+        }
+    }
+#endif
     jl_value_t *ret = jl_restore_package_image_from_stream(&f, &pkgimage, depmods, completeinfo, pkgname, 1);
     ios_close(&f);
     return ret;

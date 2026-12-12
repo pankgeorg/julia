@@ -12,6 +12,9 @@
 #include <string.h>
 #include "julia.h"
 #include "julia_internal.h"
+#ifdef _OS_WASI_
+#include "wasm-pkgimage.h"
+#endif
 #ifndef _OS_WINDOWS_
 #include <unistd.h>
 #endif
@@ -599,9 +602,21 @@ JL_DLLEXPORT jl_value_t *jl_call_in_typeinf_world(jl_value_t **args, int nargs) 
     ct->world_age = jl_typeinf_world;
     int last_pure = ct->ptls->in_pure_callback;
     ct->ptls->in_pure_callback = 0;
+#ifdef _OS_WASI_
+    jl_wasm_pkg_t *pkg = jl_wasm_pkg_take(args, nargs);
+    JL_GC_PUSH1(&pkg);
+#endif
     jl_value_t *ret = jl_apply(args, nargs);
     ct->ptls->in_pure_callback = last_pure;
     ct->world_age = last_age;
+#ifdef _OS_WASI_
+    if (pkg && ret == jl_nothing && jl_wasm_pkg_hook) {
+        JL_GC_PUSH1(&ret);
+        jl_wasm_pkg_hook(pkg);
+        JL_GC_POP();
+    }
+    JL_GC_POP();
+#endif
     return ret;
 }
 
