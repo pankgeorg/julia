@@ -86,10 +86,6 @@ uint64_t parse_heap_size_option(const char *optarg, const char *option_name, int
 
 static int jl_options_initialized = 0;
 
-#ifdef _OS_WASI_
-JL_DLLIMPORT uint32_t jl_get_LLVM_VERSION(void) JL_NOTSAFEPOINT;
-#endif
-
 JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
 {
     if (jl_options_initialized)
@@ -140,11 +136,12 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         JL_OPTIONS_HANDLE_SIGNALS_ON,
                         JL_OPTIONS_USE_EXPERIMENTAL_FEATURES_NO,
                         JL_OPTIONS_USE_SYSIMAGE_NATIVE_CODE_YES,
-#ifdef _OS_WASI_
-                        jl_get_LLVM_VERSION() == 0 ? JL_OPTIONS_USE_COMPILED_MODULES_EXISTING :
-#endif
                         JL_OPTIONS_USE_COMPILED_MODULES_YES,
+#ifdef _OS_WASI_
+                        JL_OPTIONS_USE_PKGIMAGES_NO,
+#else
                         JL_OPTIONS_USE_PKGIMAGES_YES,
+#endif
                         NULL, // bind-to
                         NULL, // output-bc
                         NULL, // output-unopt-bc
@@ -203,19 +200,17 @@ static const char opts[]  =
     "                                               load `~/.julia/config/startup.jl`\n"
     " --handle-signals={yes*|no}                    Enable or disable Julia's default signal handlers\n"
     " --sysimage-native-code={yes*|no}              Use native code from system image if available\n"
-#ifdef _OS_WASI_
-    " --compiled-modules={yes|no|existing|strict}   Enable or disable incremental precompilation of\n"
-    "                                               modules. The default is `yes` with a code generator\n"
-    "                                               and `existing` without one. `existing` allows use of existing\n"
-#else
     " --compiled-modules={yes*|no|existing|strict}  Enable or disable incremental precompilation of\n"
     "                                               modules. The `existing` option allows use of existing\n"
-#endif
     "                                               compiled modules that were previously precompiled,\n"
     "                                               but disallows creation of new precompile files.\n"
     "                                               The `strict` option is similar, but will error if no\n"
     "                                               precompile file is found.\n"
+#ifdef _OS_WASI_
+    " --pkgimages={no*|existing}                    Enable or disable usage of native code caching in the\n"
+#else
     " --pkgimages={yes*|no|existing}                Enable or disable usage of native code caching in the\n"
+#endif
     "                                               form of pkgimages. The `existing` option allows use\n"
     "                                               of existing pkgimages but disallows creation of new\n"
     "                                               ones ($)\n\n"
@@ -1199,6 +1194,8 @@ restart_switch:
     jl_options.code_coverage = codecov;
     jl_options.malloc_log = malloclog;
 #ifdef _OS_WASI_
+    if (jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_YES)
+        jl_error("julia: --pkgimages=yes is unsupported on WASI; use --pkgimages=no to cache compiled modules");
     if (jl_wasm_seed && jl_options.strip_ir)
         jl_error("--output-wasm-seed is incompatible with --strip-ir");
     if (jl_wasm_seed && (!jl_options.outputunoptbc || !jl_options.outputji ||
