@@ -4686,6 +4686,11 @@ static jl_code_instance_t *copy_to_mi_cache(jl_method_instance_t *mi JL_PROPAGAT
             JL_LOCK(&world_counter_lock);
             if (jl_atomic_load_relaxed(&codeinst2->max_world) == ~(size_t)0) {
                 jl_method_instance_add_backedge(mi, NULL, codeinst);
+                // the edge `copy_edge` records: invalidating codeinst2 walks the backedges
+                // of its own MethodInstance
+                jl_method_instance_t *mi2 = jl_get_ci_mi(codeinst2);
+                if (mi2 != mi && jl_is_method(m))
+                    jl_method_instance_add_backedge(mi2, m->sig, codeinst);
                 jl_atomic_store_relaxed(&codeinst->max_world, ~(size_t)0); // jl_promote_ci_to_current
             }
             JL_UNLOCK(&world_counter_lock);
