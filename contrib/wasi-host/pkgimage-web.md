@@ -44,7 +44,8 @@ the bundled package tree when the active manifest calls for it. An explicit
 empty `JULIA_DEPOT_PATH` disables the projection. A rejected bundle leaves
 ordinary project and depot loading available.
 
-`loadImage(url, { identify: true })` exposes the monolithic `bootIdentity`.
+`loadImage(url, { identify: true })` exposes the monolithic `bootIdentity`
+or a `bootIdentityError` when optional identification fails.
 The same `readPackageBundle(config, { boot, signal, fetchAsset })` reader can
 consume a pin obtained from an authenticated service response. Its result has
 `mount(fs)` and the synchronous N5 `lookup` to pass as `packageImage` to

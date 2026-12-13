@@ -32,6 +32,13 @@ const config = {
   },
   packageBundle: input.bundle,
 };
+const { sources } = JSON.parse(readFileSync(join('blobs', input.bundle.manifest.sha256)));
+const fallback = {
+  ...config,
+  files: [...config.files, { path: '/fallback.jl', text: readFileSync(join(fixture, 'fallback.jl'), 'utf8') },
+    ...sources.map(({ path, sha256 }) => ({ path: '/fallback-depot/' + path, text: readFileSync(join('blobs', sha256), 'utf8') }))],
+  env: { ...config.env, JULIA_DEPOT_PATH: '/home/depot::/fallback-depot' },
+};
 
 let packageRequests = 0;
 let carrierRequests = 0;
@@ -105,36 +112,48 @@ try {
   await page.goto('http://127.0.0.1:' + server.address().port);
   await page.evaluate(async () => { await navigator.serviceWorker.register('/offline.mjs', { type: 'module' }); });
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-  await page.evaluate(async ({ config, ji }) => {
+  await page.evaluate(async ({ config, fallback, ji, runtimeSize }) => {
     const { browserStorage } = await import('/h/web-store.mjs');
     const { addTar, MemFS } = await import('/h/memfs.mjs');
-    window.startGuest = async function (mode) {
+    window.startGuest = async function (mode, skipped) {
+      const packaging = new URL('/carriers/packaging.json', location.href).href;
       const storage = browserStorage({ packaging: '/carriers/packaging.json', cacheName: 'fixture-carriers' });
-      const worker = storage.openWorker();
+      const worker = mode === 'digest'
+        ? new Worker('/h/test/guest-pkgimage-web/digest-worker.mjs?runtimeSize=' + runtimeSize, { type: 'module' })
+        : storage.openWorker();
+      if (mode === 'digest') worker.postMessage({ type: 'load-package', packaging, cacheName: 'fixture-carriers' });
       const decode = new TextDecoder();
+      const expected = (skipped ? 'source sum=333833500' : 'compiled sum=333833500 requests=0') + ' mode=' + mode;
       let out = '', start, timer;
       const guest = new Promise((resolve, reject) => {
         timer = setTimeout(() => reject(new Error(`guest startup timed out\n${out}`)), 120_000);
         worker.addEventListener('error', event => reject(new Error(event.message)));
         worker.addEventListener('message', ({ data }) => {
           if (data.type === 'loader-ready') worker.postMessage({ type: 'start', config: {
-            ...config, args: ['julia', '--startup-file=no', '--compile=no', '--pkgimages=existing',
-              '--compiled-modules=existing', '/probe.jl', '/wasi-package-depot/' + ji, mode],
+            ...(skipped ? fallback : config), args: ['julia', '--startup-file=no', '--compile=no', '--pkgimages=existing',
+              '--compiled-modules=existing', skipped ? '/fallback.jl' : '/probe.jl', '/wasi-package-depot/' + ji, mode],
           } });
           else if (data.type === 'error') reject(new Error(data.message));
           else if (data.type === 'exit') reject(new Error(`guest exited ${data.code}\n${out}`));
           else if (data.type === 'started') start = data.times;
           else if (data.type === 'out') out += decode.decode(data.bytes, { stream: true });
-          if (start && out.includes('compiled sum=333833500 requests=0 mode=' + mode)) {
-            if (!Object.hasOwn(start, 'mounted package bundle')) reject(new Error('missing bundle mount timing'));
+          if (start && out.includes(expected)) {
+            if (Object.hasOwn(start, 'mounted package bundle') === Boolean(skipped))
+              reject(new Error(`unexpected package bundle mount state\n${out}`));
+            const notices = out.split('\n').filter(line => line.startsWith('host: package bundle skipped: '));
+            if (skipped ? notices.length !== 1 || !notices[0].includes(skipped) : notices.length)
+              reject(new Error(`unexpected package bundle diagnostics\n${out}`));
             resolve();
           }
         });
       });
       try { await guest; }
-      finally { clearTimeout(timer); }
+      finally {
+        clearTimeout(timer);
+        if (mode === 'digest') worker.terminate();
+      }
       console.log(out.trim());
-      window.storage = storage;
+      if (!skipped) window.storage = storage;
     };
     window.homeTar = async function () {
       await storage.flush();
@@ -152,7 +171,7 @@ try {
       port1.onmessage = ({ data }) => { port1.close(); resolve(data); };
       navigator.serviceWorker.controller.postMessage({ offline }, [port2]);
     });
-  }, { config, ji: input.ji });
+  }, { config, fallback, ji: input.ji, runtimeSize: packaging.code.size });
 
   await page.evaluate(() => window.startGuest('cold'));
   assert.ok(packageRequests > 0);
@@ -208,6 +227,9 @@ try {
   await context.setOffline(false);
   offline = false;
   assert.equal(await page.evaluate(() => window.setShellOffline(false)), false);
+  const beforeDigestFailure = packageRequests;
+  await page.evaluate(() => window.startGuest('digest', 'injected boot digest failure'));
+  assert.equal(packageRequests, beforeDigestFailure);
   const beforeConcurrent = packageRequests;
   await page.evaluate(async input => {
     const { readPackageBundle } = await import('/h/pkgimage-web.mjs');

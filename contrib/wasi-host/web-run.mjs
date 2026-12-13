@@ -119,7 +119,7 @@ export async function loadImage(url, { verify = true, signal, fetchAsset = globa
     ]);
     ({ imageData } = image);
     if (imageData) splitImages.set(image.module, imageData);
-    return { module: image.module, is64, bootIdentity: image.bootIdentity };
+    return { module: image.module, is64, bootIdentity: image.bootIdentity, bootIdentityError: image.bootIdentityError };
   } finally {
     if (!imageData) abort.abort();
   }
@@ -298,13 +298,15 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
     let bundle;
     if (identify) {
       try {
+        if (image.bootIdentityError) throw image.bootIdentityError;
+        if (!image.bootIdentity) throw new Error('no boot module identity');
         bundle = await readPackageBundle(config.packageBundle, {
           boot: image.bootIdentity, signal: loading, fetchAsset,
           digest: digest && (async bytes => hex(new Uint8Array(await digest(bytes)))),
         });
       } catch (error) {
         loading.throwIfAborted();
-        out(2, new TextEncoder().encode(`host: package bundle skipped: ${error.message}\n`));
+        out(2, new TextEncoder().encode(`host: package bundle skipped: ${error?.message ?? error}\n`));
       }
       if (bundle) {
         bundle.mount(fs);
