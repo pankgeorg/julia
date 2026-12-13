@@ -231,14 +231,31 @@ try {
   const beforeDigestFailure = packageRequests;
   await page.evaluate(() => window.startGuest('digest', 'injected boot digest failure'));
   assert.equal(packageRequests, beforeDigestFailure);
-  const beforeConcurrent = packageRequests;
-  await page.evaluate(async input => {
+  const secondTab = await context.newPage();
+  await secondTab.goto('http://127.0.0.1:' + server.address().port);
+  const admit = async ({ input, pause }) => {
     const { readPackageBundle } = await import('/h/pkgimage-web.mjs');
-    const read = () => readPackageBundle(input.bundle, { boot: input.boot });
-    await Promise.all([read(), read()]);
-  }, input);
+    await readPackageBundle(input.bundle, {
+      boot: input.boot,
+      fetchAsset: async (url, init) => {
+        if (pause && !window.resumeAdmission) await new Promise(resolve => { window.resumeAdmission = resolve; });
+        return fetch(url, init);
+      },
+    });
+  };
+  const beforeConcurrent = packageRequests;
+  const firstAdmission = page.evaluate(admit, { input, pause: true });
+  firstAdmission.catch(() => {});
+  await page.waitForFunction(() => window.resumeAdmission !== undefined);
+  const secondAdmission = secondTab.evaluate(admit, { input });
+  secondAdmission.catch(() => {});
+  await secondTab.waitForFunction(async runtime =>
+    (await navigator.locks.query()).pending.some(lock => lock.name.endsWith(runtime)), input.bundle.runtime);
+  await page.evaluate(() => window.resumeAdmission());
+  await Promise.all([firstAdmission, secondAdmission]);
   assert.equal(packageRequests - beforeConcurrent, before.packageRequests);
-  console.log('concurrent admissions made one network read per unique package blob');
+  await secondTab.close();
+  console.log('two tabs admitting concurrently made one network read per unique package blob');
   await page.evaluate(files => window.startGuest('collision', 'package depot already exists at /wasi-package-depot', {
     files,
     persist: [{ path: '/home', name: 'pkgimage-fixture-seed-home', temporary: '/seed-tmp',
@@ -339,6 +356,27 @@ try {
     verify(cancelled && (await storage.usage()).bundles === 0, 'cancelled stream left a receipt');
     await storage.clear();
     console.log('cancelled transfer released its stream and published no receipt');
+
+    const worker = new Worker('/h/test/guest-pkgimage-web/publication-worker.mjs', { type: 'module' });
+    let timer;
+    try {
+      await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('worker did not begin publication')), 10_000);
+        worker.onerror = event => reject(new Error(event.message));
+        worker.onmessage = ({ data }) => data === 'publication paused' ? resolve() : reject(new Error(data));
+        worker.postMessage(input);
+      });
+    } finally {
+      clearTimeout(timer);
+      worker.terminate();
+    }
+    const orphaned = await storage.usage();
+    verify(orphaned.bytes > 0 && orphaned.bundles === 0, 'terminated worker left no orphan or published a receipt');
+    await rejects(/network unavailable/, { fetchAsset: missing });
+    (await read()).mount(new MemFS());
+    verify((await storage.usage()).bundles === 1, 'admission did not recover after worker termination');
+    await storage.clear();
+    console.log('terminated worker left only unreceipted blobs and the next admission recovered');
   }, input);
   console.log('browser package image store passed');
 } finally {
