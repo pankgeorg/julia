@@ -729,21 +729,36 @@ In such a command, `--compile` selects when the compiler is asked for code.
 for bodies the interpreter cannot run, such as `llvmcall`, and on explicit
 requests for a code instance's code (`jl_compile_codeinst`, as `invoke` with a
 code instance makes); so do `yes` and `all`. `--compile=yes`, the default,
-also interprets a method first and asks for it on its third interpreter entry. A method that has a loop or a
-force-compile marker is asked for on its first call. Under `yes` this applies only to methods
-the image did not bring: the image's own methods keep the code the image gave them, because
-inferring one can mean inferring much of the image's uninferred code
-(`JULIA_WASM_TIER_IMAGE=1` counts them too). A package's methods are counted whether
-they were loaded from source or from its cache file.
-`--compile=all` asks for every method on its first call. These differ from a
-native build, where `yes` and `all` compile through inference at dispatch: here
-both go through the interpreter's entry, which also reuses code already
-compiled for the specialization or its template. Top-level code, opaque
-closures and a method's unspecialized template stay interpreted under every
-setting; a template whose body the interpreter cannot run leads to a request
-for the specialization of the call. Code that runs while a request or inference
-runs is not counted. Nothing is asked for while an image is being produced. A
-process that writes a package's cache file runs as the command without a
+also asks for a specialization on the third interpreter entry for a method
+outside the system image. A force-compile marker or a loop outside the
+system image triggers a request on the first entry.
+
+An explicit `invoke` keeps the supplied CodeInstance's callable entry.
+Under `yes`, dispatch counts boxed template calls separately for each
+existing concrete specialization. Observation never creates a specialization.
+The next call after eleven samples of at least one millisecond each
+(excluding nested compilation) requests specialized code. To limit clock
+reads on cheap calls, dispatch samples every call for the first twelve
+visits, every twelfth up to visit 144, then every 144th. An expensive
+sample restarts this schedule. The intervals use the boxed threshold
+and its square.
+
+Interpreted methods from the system image normally request code on entry 24.
+This gives a hot boxed caller time to specialize and inline its callees.
+The three thresholds scale together as one, four and eight times
+`JULIA_WASM_TIER_THRESHOLD`. Set `JULIA_WASM_TIER_IMAGE=0` to skip automatic
+requests for system image methods. Methods loaded from source or a package
+cache are still counted.
+
+Under `yes` and `all`, `precompile` explicitly requests code for an eligible
+specialization without waiting for its entry count. `--compile=all` asks
+on the first interpreter entry and keeps existing compiled entries.
+Top-level code, opaque closures and an interpreted unspecialized template
+stay interpreted under every setting. A template whose body the interpreter
+cannot run leads to a request for the specialization of the call. Code that
+runs during a request or inference is not counted. Nothing is asked for while
+an image is being produced. A process that writes a package's cache file
+runs as the command without a
 compiler does: calls are interpreted and not inferred at dispatch, except a call
 whose body the interpreter cannot run, which is still inferred at dispatch. A
 module's `Base.Experimental.@compiler_options compile=min`, the only value the

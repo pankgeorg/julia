@@ -62,7 +62,12 @@ function eager_mode()
     end
     dlopen(libssh2)
 end
-is_available() = Sys.KERNEL !== :WASI
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libssh2"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libssh2 is not linked into this WASI image"
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessor
 get_libssh2_path() = libssh2_path

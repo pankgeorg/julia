@@ -38,6 +38,24 @@ const INPUT_COMPILER_WORLD = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(
 compiler_world() = Core.Intrinsics.pointerref(Core.Intrinsics.cglobal(:jl_typeinf_world, UInt), 1, 1)
 set_compiler_world(w::UInt) = Core.Intrinsics.pointerset(Core.Intrinsics.cglobal(:jl_typeinf_world, UInt), w, 1, 1)
 
+function record_image_dependencies!()
+    for (mod, path, size, _, mtime) in Base._require_dependencies
+        if size == 0 && mtime == 0.0
+            Base.PkgId(mod).uuid === nothing && continue
+            dep = Base.binunpack(path)
+            dependency = Base.maybe_root_module(dep)
+            dependency === nothing && continue
+            edges = get!(Vector{Pair{Base.PkgId,Module}}, Base._sysimage_requirements, Base.moduleroot(mod))
+            edge = dep => dependency
+            edge in edges || push!(edges, edge)
+        elseif size != 0 && mtime != 0.0
+            push!(Base._included_files, (mod, path))
+        end
+    end
+    empty!(Base._require_dependencies)
+    Base._track_dependencies[] = false
+end
+
 function fail(parts...)
     Core.println(Core.stderr, "collect: ", parts...)
     throw(ErrorException("WASI stage collection failed"))

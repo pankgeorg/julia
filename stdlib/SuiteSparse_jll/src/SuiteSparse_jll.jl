@@ -247,7 +247,28 @@ function eager_mode()
     dlopen(libsuitesparseconfig)
     dlopen(libumfpack)
 end
-is_available() = Sys.KERNEL !== :WASI || dlopen("libsuitesparseconfig"; throw_error=false) !== nothing
+@static if Sys.KERNEL === :WASI
+    const wasi_required_libraries = ("libsuitesparseconfig", "libldl", "libbtf", "libcolamd",
+                                      "libamd", "libcamd", "libccolamd", "libklu")
+    const wasi_optional_libraries = ("librbio", "libcholmod", "libspqr", "libumfpack")
+
+    is_available() = availability_reason() === nothing
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason()
+        for product in wasi_required_libraries
+            reason = availability_reason(product)
+            reason === nothing || return reason
+        end
+        return nothing
+    end
+    function availability_reason(product::AbstractString)
+        (product in wasi_required_libraries || product in wasi_optional_libraries) ||
+            throw(ArgumentError("Unknown SuiteSparse product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = Sys.KERNEL !== :WASI || dlopen("libsuitesparseconfig"; throw_error=false) !== nothing
+end
 
 # JLLWrappers path compatibility accessors
 get_libamd_path() = libamd_path

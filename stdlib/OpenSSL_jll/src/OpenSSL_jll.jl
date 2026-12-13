@@ -53,7 +53,17 @@ function eager_mode()
     dlopen(libcrypto)
     dlopen(libssl)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    function availability_reason()
+        for product in ("libssl", "libcrypto")
+            dlopen(product; throw_error=false) === nothing && return "$product is not linked into this WASI image"
+        end
+        return nothing
+    end
+    is_available() = availability_reason() === nothing
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessors
 get_libcrypto_path() = libcrypto_path

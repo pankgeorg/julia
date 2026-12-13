@@ -212,7 +212,8 @@ static const char opts[]  =
     "                                               The `strict` option is similar, but will error if no\n"
     "                                               precompile file is found.\n"
 #ifdef _OS_WASI_
-    "                                               Defaults to `existing` when the host cannot spawn processes.\n"
+    "                                               Defaults to `existing` when the host cannot spawn\n"
+    "                                               processes.\n"
     " --pkgimages={no*|existing}                    Enable or disable usage of native code caching in the\n"
 #else
     " --pkgimages={yes*|no|existing}                Enable or disable usage of native code caching in the\n"

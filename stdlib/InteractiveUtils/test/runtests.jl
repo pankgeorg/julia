@@ -2,6 +2,8 @@
 
 using Test, InteractiveUtils
 
+const HAVE_CODE_DUMPS = Sys.KERNEL !== :WASI
+
 @test isempty(Test.detect_closure_boxes(InteractiveUtils))
 
 @testset "highlighting" begin
@@ -168,13 +170,17 @@ let a = @code_typed 1 + 1
     @test length(b) == 0
 end
 
-# Issue #16326
-mktemp() do f, io
-    OLDSTDOUT = stdout
-    redirect_stdout(io)
-    @test try @code_native map(abs, rand(3)); true; catch; false; end
-    redirect_stdout(OLDSTDOUT)
-    nothing
+if HAVE_CODE_DUMPS
+    # Issue #16326
+    mktemp() do f, io
+        OLDSTDOUT = stdout
+        redirect_stdout(io)
+        @test try @code_native map(abs, rand(3)); true; catch; false; end
+        redirect_stdout(OLDSTDOUT)
+        nothing
+    end
+else
+    @test_skip "Issue #16326 requires a native assembly dump"
 end
 
 module _test_varinfo_
@@ -552,7 +558,9 @@ end
 # manually generate a broken function, which will break codegen
 # and make sure Julia doesn't crash (when using a non-asserts build)
 is_asserts() = ccall(:jl_is_assertsbuild, Cint, ()) == 1
-if !is_asserts()
+if !HAVE_CODE_DUMPS
+    @test_skip "The broken-function regression exercises code generation"
+elseif !is_asserts()
 @eval @noinline Base.@constprop :none f_broken_code() = 0
 let m = which(f_broken_code, ())
    let src = Base.uncompressed_ast(m)
@@ -704,8 +712,12 @@ function test_code_reflections(tester, freflect)
     test_code_reflection(freflect, muladd, Tuple{Float64, Float64, Float64}, tester)
 end
 
-test_code_reflections(test_bin_reflection, code_llvm)
-test_code_reflections(test_bin_reflection, code_native)
+if Sys.KERNEL === :WASI
+    @test_skip "LLVM IR and native assembly dumps are unavailable on WASI"
+else
+    test_code_reflections(test_bin_reflection, code_llvm)
+    test_code_reflections(test_bin_reflection, code_native)
+end
 
 end # module ReflectionTest
 
@@ -714,12 +726,16 @@ end # module ReflectionTest
 @test_throws ErrorException("argument tuple type must contain only types") code_native(sum, (Int64,1))
 @test_throws ErrorException("expected tuple type") code_native(sum, Vector{Int64})
 
-# Issue #18883, code_llvm/code_native for generated functions
-@generated f18883() = nothing
-@test !isempty(sprint(code_llvm, f18883, Tuple{}))
-@test !isempty(sprint(code_llvm, (typeof(f18883),)))
-@test !isempty(sprint(code_native, f18883, Tuple{}))
-@test !isempty(sprint(code_native, (typeof(f18883),)))
+if HAVE_CODE_DUMPS
+    # Issue #18883, code_llvm/code_native for generated functions
+    @generated f18883() = nothing
+    @test !isempty(sprint(code_llvm, f18883, Tuple{}))
+    @test !isempty(sprint(code_llvm, (typeof(f18883),)))
+    @test !isempty(sprint(code_native, f18883, Tuple{}))
+    @test !isempty(sprint(code_native, (typeof(f18883),)))
+else
+    @test_skip "Issue #18883 requires LLVM IR and assembly dumps for generated functions"
+end
 
 ix86 = r"i[356]86"
 
@@ -764,12 +780,16 @@ if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
     end
 end
 
-# `Type{T}` is not a dispatch slot, make sure we still disassemble the method rather than
-# the lazy JIT placeholder
-native_type_arg(::Type{T}) where {T} = sizeof(T)
-let output = sprint(io -> code_native(io, native_type_arg, (Type{Int},); dump_module=false))
-    @test occursin("within `native_type_arg`", output)
-    @test !occursin("jl_fptr_wait_for_compiled", output)
+if HAVE_CODE_DUMPS
+    # `Type{T}` is not a dispatch slot, make sure we still disassemble the method rather than
+    # the lazy JIT placeholder
+    native_type_arg(::Type{T}) where {T} = sizeof(T)
+    let output = sprint(io -> code_native(io, native_type_arg, (Type{Int},); dump_module=false))
+        @test occursin("within `native_type_arg`", output)
+        @test !occursin("jl_fptr_wait_for_compiled", output)
+    end
+else
+    @test_skip "Disassembling a method specialized on Type{T} requires a native assembly dump"
 end
 
 @testset "error message" begin
@@ -1110,6 +1130,10 @@ file, ln = functionloc(Core.Compiler.tmeet, Tuple{Int, Float64})
 end
 
 @testset "Issue #34434" begin
+    if !HAVE_CODE_DUMPS
+        @test_skip "Issue #34434 inspects a native assembly dump, which is unavailable on WASI"
+        return
+    end
     io = IOBuffer()
     code_native(io, eltype, Tuple{Int})
     @test occursin("eltype", String(take!(io)))
@@ -1157,6 +1181,25 @@ end
                     end
                     """)
 
+                import_report = r"┌ [\d.]+ ms Foo3242\.__init__\(\)[^\n]*\n\s+[\d.]+ ms  Foo3242"
+                if Sys.KERNEL === :WASI
+                    cacheflags = Base.CacheFlags(; use_pkgimages=false)
+                    Base.compilecache(Base.PkgId("Foo3242"); flags=`--pkgimages=no`, cacheflags)
+                    script = """
+                        using InteractiveUtils
+                        @time_imports using Foo3242
+                        @trace_dispatch @assert Foo3242.bar() == 1
+                        """
+                    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=existing --pkgimages=no -e $script`,
+                                 "JULIA_LOAD_PATH" => "$dir:@stdlib")
+                    out, err = PipeBuffer(), PipeBuffer()
+                    run(pipeline(cmd; stdout=out, stderr=err))
+                    @test occursin(import_report, read(out, String))
+                    @test occursin("precompile(", read(err, String))
+                    @test_skip "Compilation tracing requires code generation"
+                    return
+                end
+
                 Base.compilecache(Base.PkgId("Foo3242"))
 
                 fname = tempname()
@@ -1168,7 +1211,7 @@ end
                 buf = read(fname)
                 rm(fname)
 
-                @test occursin(r"┌ [\d.]+ ms Foo3242\.__init__\(\)[^\n]*\n\s+[\d.]+ ms  Foo3242", String(buf))
+                @test occursin(import_report, String(buf))
 
                 fname = tempname()
                 f = open(fname, "w")
@@ -1205,18 +1248,22 @@ let # `default_tt` should work with any function with one method
     @test (code_warntype(devnull, function (a::Int)
         sin(a)
     end); true)
-    @test (code_llvm(devnull, function ()
-        sin(42)
-    end); true)
-    @test (code_llvm(devnull, function (a::Int)
-        sin(a)
-    end); true)
-    @test (code_native(devnull, function ()
-        sin(42)
-    end); true)
-    @test (code_native(devnull, function (a::Int)
-        sin(a)
-    end); true)
+    if HAVE_CODE_DUMPS
+        @test (code_llvm(devnull, function ()
+            sin(42)
+        end); true)
+        @test (code_llvm(devnull, function (a::Int)
+            sin(a)
+        end); true)
+        @test (code_native(devnull, function ()
+            sin(42)
+        end); true)
+        @test (code_native(devnull, function (a::Int)
+            sin(a)
+        end); true)
+    else
+        @test_skip "Default argument tuple inference for code_llvm and code_native requires emitted code"
+    end
 end
 
 let # specifying calls as argtypes (incl. arg0) should be supported
@@ -1226,21 +1273,29 @@ let # specifying calls as argtypes (incl. arg0) should be supported
     @test (code_warntype(devnull, (typeof(function (a::Int)
         sin(42)
     end), Int)); true)
-    @test (code_llvm(devnull, (typeof(function ()
-        sin(42)
-    end),)); true)
-    @test (code_llvm(devnull, (typeof(function (a::Int)
-        sin(42)
-    end), Int)); true)
-    @test (code_native(devnull, (typeof(function ()
-        sin(42)
-    end),)); true)
-    @test (code_native(devnull, (typeof(function (a::Int)
-        sin(42)
-    end), Int)); true)
+    if HAVE_CODE_DUMPS
+        @test (code_llvm(devnull, (typeof(function ()
+            sin(42)
+        end),)); true)
+        @test (code_llvm(devnull, (typeof(function (a::Int)
+            sin(42)
+        end), Int)); true)
+        @test (code_native(devnull, (typeof(function ()
+            sin(42)
+        end),)); true)
+        @test (code_native(devnull, (typeof(function (a::Int)
+            sin(42)
+        end), Int)); true)
+    else
+        @test_skip "Call signatures passed to code_llvm and code_native require emitted code"
+    end
 end
 
 @testset "code_llvm on opaque_closure" begin
+    if !HAVE_CODE_DUMPS
+        @test_skip "LLVM code dumps are unavailable on WASI"
+        return
+    end
     let ci = code_typed(+, (Int, Int))[1][1]
         ir = Core.Compiler.inflate_ir(ci)
         ir.argtypes[1] = Tuple{}
@@ -1260,8 +1315,12 @@ end
         redirect_stdout(io) do
             a = [1,2]
             @test (@code_typed a[1:end]).second == Vector{Int}
-            @test (@code_llvm a[begin:2]) === nothing
-            @test (@code_native a[begin:end]) === nothing
+            if HAVE_CODE_DUMPS
+                @test (@code_llvm a[begin:2]) === nothing
+                @test (@code_native a[begin:end]) === nothing
+            else
+                @test_skip "LLVM IR and assembly dumps for indexing expressions require emitted code"
+            end
         end
     end
 end
@@ -1377,17 +1436,21 @@ const hvncat_v = [1, 2]
     @test_throws "Splatting ... in an hvncat with multiple dimensions is not supported" @which [hvncat_v... ;; 1 ;;; 2 ;; 3]
 end
 
-let code = """
-        using InteractiveUtils
-        @activate Compiler[:codegen, :reflection]
-        println("done compiling")
-    """
-    orig_compiler = realpath(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "Compiler"))
-    mktempdir() do dir
-        new_compiler = joinpath(dir, "Compiler")
-        cp(orig_compiler, new_compiler)
-        output = read(`$(Base.julia_cmd()) -g0 -O0 --startup-file=no --project=$(new_compiler) -e $code`, String)
-        @test occursin("done compiling", output)
+if Sys.KERNEL === :WASI
+    @test_skip "Activating a replacement compiler for codegen requires code generation"
+else
+    let code = """
+            using InteractiveUtils
+            @activate Compiler[:codegen, :reflection]
+            println("done compiling")
+        """
+        orig_compiler = realpath(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "Compiler"))
+        mktempdir() do dir
+            new_compiler = joinpath(dir, "Compiler")
+            cp(orig_compiler, new_compiler)
+            output = read(`$(Base.julia_cmd()) -g0 -O0 --startup-file=no --project=$(new_compiler) -e $code`, String)
+            @test occursin("done compiling", output)
+        end
     end
 end
 
@@ -1411,8 +1474,10 @@ const _interactiveutils_some_var_ = 0
         Base.Int64(x::Displacement) = x.val
         struct NotReal; val; end
         Base.isless(x, y::NotReal) = isless(x, y.val)
-        code_llvm(devnull, sin, (Float64,))
-        code_native(devnull, sin, (Float64,))
+        if Sys.KERNEL !== :WASI
+            code_llvm(devnull, sin, (Float64,))
+            code_native(devnull, sin, (Float64,))
+        end
         code_warntype(devnull, sin, (Float64,))
         """
     trace = mktemp() do path, io

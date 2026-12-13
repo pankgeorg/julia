@@ -74,7 +74,11 @@ SRCS := \
 	$(GC_SRCS)
 
 ifeq ($(OS),WASI)
-SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode
+SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode wasm-pkgimage wasm-code-install wasm-code-publish
+SRCS += wasm-pkgimage-reader wasm-pkgimage-install
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+SRCS += wasm-pkgimage-load
+endif
 endif
 
 RT_LLVMLINK :=
@@ -99,7 +103,7 @@ ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
 # cache, disassembler, optimization pipeline or passes that run after emission.
 CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
 ifeq ($(WASM_RUNTIME_CODEGEN),1)
-CODEGEN_SRCS += wasm-jit wasm-jit-tier wasm-jit-link wasm-frames pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
+CODEGEN_SRCS += wasm-jit wasm-jit-tier wasm-jit-link wasm-pkgimage-emit wasm-frames pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
 	llvm-alloc-opt llvm-alloc-helpers llvm-remove-addrspaces llvm-remove-ni llvm-julia-licm \
 	llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify $(GC_CODEGEN_SRCS)
 endif
@@ -632,6 +636,12 @@ $(BUILDDIR)/jltypes.o $(BUILDDIR)/jltypes.dbg.obj $(BUILDDIR)/jltypes.static.o $
 $(BUILDDIR)/static_exports.static.o $(BUILDDIR)/static_exports.static.dbg.obj: $(SRCDIR)/jl_exported_data_defs.inc $(SRCDIR)/jl_exported_data.inc $(SRCDIR)/jl_exported_funcs.inc
 ifeq ($(OS),WASI)
 $(BUILDDIR)/static_exports.static.o $(BUILDDIR)/static_exports.static.dbg.obj: $(SRCDIR)/static_exports.h
+$(BUILDDIR)/wasm-code-install.static.o $(BUILDDIR)/wasm-code-install.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-code-install.h wasm-host.h)
+$(BUILDDIR)/wasm-code-publish.static.o $(BUILDDIR)/wasm-code-publish.static.dbg.obj: $(SRCDIR)/wasm-code-publish.h
+$(BUILDDIR)/wasm-pkgimage.static.o $(BUILDDIR)/wasm-pkgimage.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage.h wasm-pkgimage-private.h)
+$(BUILDDIR)/wasm-pkgimage-reader.static.o $(BUILDDIR)/wasm-pkgimage-reader.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-reader.h wasm-code-install.h)
+$(BUILDDIR)/wasm-pkgimage-install.static.o $(BUILDDIR)/wasm-pkgimage-install.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-install.h wasm-pkgimage-reader.h wasm-pkgimage.h wasm-pkgimage-private.h wasm-code-install.h wasm-code-publish.h static_exports.h)
+$(BUILDDIR)/wasm-pkgimage-load.static.o $(BUILDDIR)/wasm-pkgimage-load.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-install.h wasm-pkgimage-reader.h wasm-pkgimage.h wasm-code-install.h wasm-host.h)
 endif
 $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvm-codegen-shared.h $(BUILDDIR)/julia_version.h
 $(BUILDDIR)/llvm-alloc-helpers.o $(BUILDDIR)/llvm-alloc-helpers.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-alloc-helpers.h
@@ -665,10 +675,11 @@ $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BU
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
 ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
 $(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-bfloat.h $(SRCDIR)/wasm-loop-poll.h $(SRCDIR)/wasm-setjmp.h
-$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h jitlayers.h aotcompile.h wasm-limits.h)
+$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h wasm-code-install.h wasm-code-publish.h jitlayers.h aotcompile.h wasm-limits.h wasm-pkgimage.h wasm-pkgimage-emit.h wasm-jit-template.h)
+$(BUILDDIR)/wasm-pkgimage-emit.static.o $(BUILDDIR)/wasm-pkgimage-emit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-emit.h wasm-pkgimage.h wasm-jit-template.h wasm-jit-link.h wasm-jit-tier.h builtin_proto.h wasm-host.h)
 $(BUILDDIR)/wasm-jit-tier.static.o $(BUILDDIR)/wasm-jit-tier.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h)
 $(BUILDDIR)/wasm-frames.static.o $(BUILDDIR)/wasm-frames.static.dbg.obj: $(SRCDIR)/aotcompile.h
-$(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-host.h)
+$(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-jit-template.h wasm-host.h wasm-code-install.h)
 endif
 $(BUILDDIR)/llvm_api.o $(BUILDDIR)/llvm_api.dbg.obj: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc jitlayers.h llvm-codegen-shared.h objcache.h)
 $(BUILDDIR)/objcache.o $(BUILDDIR)/objcache.dbg.obj: $(SRCDIR)/objcache.h $(SRCDIR)/jitlayers.h $(BUILDDIR)/jl_codegen_hash.inc

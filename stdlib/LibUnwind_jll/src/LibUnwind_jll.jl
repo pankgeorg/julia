@@ -34,7 +34,12 @@ function eager_mode()
     Zlib_jll.eager_mode()
     dlopen(libunwind)
 end
-is_available() = @static(Sys.islinux() || Sys.isfreebsd()) ? true : false
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libunwind"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libunwind is not linked into this WASI image"
+else
+    is_available() = @static(Sys.islinux() || Sys.isfreebsd()) ? true : false
+end
 
 # JLLWrappers path compatibility accessor
 get_libunwind_path() = libunwind_path

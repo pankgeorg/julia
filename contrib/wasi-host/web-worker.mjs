@@ -2,6 +2,7 @@
 
 // A dedicated worker that runs one module (web-run.mjs boot). Messages in:
 //   {type: 'start', config}     see boot(); once
+//   {type: 'cancel-start'}     cancel an in-progress boot
 //   {type: 'input', bytes}      bytes for standard input
 //   {type: 'eof'}               end of standard input
 //   {type: 'interrupt'}         an interrupt request
@@ -28,6 +29,7 @@ import { boot, errorText } from './web-run.mjs';
 import { relayLoopback } from './loopback.mjs';
 
 export function workerHandler(bootSession = boot) {
+  const startup = new AbortController();
   let session = null;
   const pending = [];
   const connections = new Map();
@@ -67,13 +69,17 @@ export function workerHandler(bootSession = boot) {
 
   return async (e) => {
     const m = e.data;
+    if (m.type === 'cancel-start') {
+      if (session === null) startup.abort();
+      return;
+    }
     if (m.type !== 'start') {
       if (session === null) pending.push(m); else handle(m);
       return;
     }
     try {
       const out = (fd, u8) => postMessage({ type: 'out', fd, bytes: u8.slice() });
-      session = await bootSession(m.config, out);
+      session = await bootSession(m.config, out, { signal: startup.signal });
       postMessage({ type: 'started', times: session.times, bundleBytes: session.bundleBytes, engineStack: session.engineStack });
       for (const p of pending.splice(0)) handle(p);
       const code = await session.run.done;

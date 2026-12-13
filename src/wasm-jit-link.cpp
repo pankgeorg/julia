@@ -3,9 +3,9 @@
 
 #include "julia.h"
 #include "julia_internal.h"
-#include "wasm-host.h"
 #include "wasm-jit-link.h"
 #include "wasm-jit-object.h"
+#include "wasm-jit-template.h"
 #include "llvm/Object/Wasm.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
@@ -19,126 +19,29 @@ using namespace llvm;
 using namespace llvm::wasm;
 using namespace llvm::object;
 
-#ifdef _P64
-#define JL_WASM_TABLE_WORD "i64"
-#else
-#define JL_WASM_TABLE_WORD "i32"
-#endif
-
-extern "C" uintptr_t jl_wasm_jit_table_size();
-extern "C" uintptr_t jl_wasm_jit_grow_table(uintptr_t);
-extern "C" void jl_wasm_jit_clear_slots(uintptr_t, uintptr_t);
-
-asm(
-    ".text\n"
-    ".tabletype __indirect_function_table, funcref\n"
-    ".globl jl_wasm_jit_table_size\n"
-    "jl_wasm_jit_table_size:\n"
-    ".functype jl_wasm_jit_table_size () -> (" JL_WASM_TABLE_WORD ")\n"
-    "table.size __indirect_function_table\n"
-    "end_function\n"
-    ".globl jl_wasm_jit_grow_table\n"
-    "jl_wasm_jit_grow_table:\n"
-    ".functype jl_wasm_jit_grow_table (" JL_WASM_TABLE_WORD ") -> (" JL_WASM_TABLE_WORD ")\n"
-    "ref.null_func\n"
-    "local.get 0\n"
-    "table.grow __indirect_function_table\n"
-    "end_function\n"
-    ".globl jl_wasm_jit_clear_slots\n"
-    "jl_wasm_jit_clear_slots:\n"
-    ".functype jl_wasm_jit_clear_slots (" JL_WASM_TABLE_WORD ", " JL_WASM_TABLE_WORD ") -> ()\n"
-    "local.get 0\n"
-    "ref.null_func\n"
-    "local.get 1\n"
-    "table.fill __indirect_function_table\n"
-    "end_function\n"
-);
-#undef JL_WASM_TABLE_WORD
-
 namespace jl_wasm_jit {
 
 namespace {
 constexpr unsigned Width = 8 * sizeof(uintptr_t);
 constexpr ValType Word = Width == 64 ? ValType::I64 : ValType::I32;
 constexpr unsigned Limits = Width == 64 ? WASM_LIMITS_FLAG_IS_64 : 0;
-constexpr uint32_t InstallIO = 41;
-
-enum class Operation : uint32_t { Probe, Install };
-
-struct Request {
-    uint32_t version = InstallVersion;
-    Operation op;
-    uint32_t width = Width;
-    uint32_t slots = 0;
-    uint64_t first = 0;
-    uint64_t module = 0;
-    uint64_t bytes = 0;
-    uint32_t bindings = 0;
-    uint32_t reserved = 0;
-};
-
-struct Binding {
-    uint32_t kind;
-    uint32_t reserved = 0;
-    uint64_t slot = 0;
-};
-
-struct Reply {
-    uint64_t compile_ns = 0;
-    uint64_t instantiate_ns = 0;
-};
-
-static_assert(sizeof(Request) == 48 && sizeof(Binding) == 16 && sizeof(Reply) == 16);
-static_assert(offsetof(Request, first) == 16 && offsetof(Request, bindings) == 40);
-
-extern "C" JL_WASM_HOST_IMPORT("io")
-int32_t jl_wasm_jit_io(uint32_t, const void *, size_t, void *, size_t, uint64_t);
-
-Status transact(Request req, Reply &reply, ArrayRef<Binding> bindings = {})
-{
-    SmallVector<char, 256> wire;
-    req.bindings = bindings.size();
-    wire.append(reinterpret_cast<const char *>(&req), reinterpret_cast<const char *>(&req + 1));
-    if (!bindings.empty()) {
-        auto *body = reinterpret_cast<const char *>(bindings.data());
-        wire.append(body, body + bindings.size() * sizeof(Binding));
-    }
-    const int32_t result = jl_wasm_jit_io(InstallIO, wire.data(), wire.size(), &reply, sizeof(reply), 0);
-    if (result == -ENOSYS)
-        return Status::Unavailable;
-    if (result < 0 || result > static_cast<int32_t>(Status::Protocol))
-        return Status::Protocol;
-    return static_cast<Status>(result);
-}
+using Binding = jl_wasm_binding_t;
 
 struct Reservation {
     uint32_t &retired;
     uint32_t count = 0;
     uintptr_t first = 0;
-    bool pending = false;
+    jl_wasm_reservation_t held{};
 
     Status reserve()
     {
-        static uint32_t allocated = 0;
-        if (count > SlotBudget - allocated)
-            return Status::TableFull;
-        auto actual = jl_wasm_jit_grow_table(count);
-        if (actual == UINTPTR_MAX)
-            return Status::TableFull;
-        pending = true;
-        allocated += count;
-        if (actual == first)
-            return Status::Ok;
-        first = actual;
-        return Status::Protocol;
+        return static_cast<Status>(jl_wasm_reserve(&held, first, count));
     }
 
     ~Reservation()
     {
-        if (pending) {
-            jl_wasm_jit_clear_slots(first, count);
-            retired = count;
-        }
+        retired = held.count;
+        jl_wasm_retire(&held);
     }
 };
 
@@ -300,6 +203,7 @@ struct Segment {
 struct Layout {
     LinkedCode::Data storage{nullptr, &free};
     SmallVector<Segment, 8> segments;
+    size_t size = 0, alignment = 1;
 };
 
 Status layout_data(const WasmObjectFile &object, ArrayRef<uint8_t> data_section, Layout &out)
@@ -321,6 +225,8 @@ Status layout_data(const WasmObjectFile &object, ArrayRef<uint8_t> data_section,
     }
     if (offsets.empty())
         return Status::Ok;
+    out.size = size;
+    out.alignment = size ? alignment : 1;
     out.storage.reset(aligned_alloc(alignment, alignTo(std::max(size, size_t(1)), alignment)));
     if (!out.storage)
         return Status::OutOfMemory;
@@ -335,11 +241,28 @@ Status layout_data(const WasmObjectFile &object, ArrayRef<uint8_t> data_section,
     return Status::Ok;
 }
 
+std::string signature(const WasmSignature &sig)
+{
+    auto letter = [](ValType type) {
+        switch (type) {
+        case ValType::I32: return 'i';
+        case ValType::I64: return 'j';
+        default: return '?';
+        }
+    };
+    std::string text(1, sig.Returns.empty() ? 'v' : sig.Returns.size() == 1 ? letter(sig.Returns[0]) : '?');
+    for (auto type : sig.Params)
+        text += letter(type);
+    return text;
+}
+
 struct Linker {
     const WasmObjectFile &object;
     const Symbols &symbols;
     const Layout &layout;
     LinkStats &stats;
+    Template *recipe;
+    SmallVector<uint32_t, 8> function_imports;
     SmallVector<const WasmSymbol *, 16> object_symbols;
     SmallVector<uintptr_t, 16> imported_slots;
     SmallVector<Binding, 16> bindings;
@@ -355,6 +278,8 @@ struct Linker {
         name(imports, std::to_string(bindings.size()));
         imports.push_back(kind);
         bindings.push_back({kind, 0, slot});
+        if (recipe)
+            recipe->imports.push_back({kind, UINT32_MAX, {}, {}});
     }
 
     Status failed_symbol(Status status, StringRef name)
@@ -376,6 +301,8 @@ struct Linker {
         if (tags++)
             return Status::BadObject;
         bind(WASM_EXTERNAL_TAG);
+        if (recipe)
+            recipe->imports.back().type = type;
         imports.push_back(0);
         uleb(imports, type);
         return Status::Ok;
@@ -401,12 +328,24 @@ struct Linker {
             case WASM_EXTERNAL_FUNCTION: {
                 if (input.Module != "env" || input.SigIndex >= object.types().size())
                     return Status::Unresolved;
-                uintptr_t slot;
-                Status status = resolve(symbols, input.Field, &object.types()[input.SigIndex], slot);
-                if (status != Status::Ok)
-                    return failed_symbol(status, input.Field);
-                imported_slots.push_back(slot);
-                bind(WASM_EXTERNAL_FUNCTION, slot);
+                if (recipe) {
+                    if (input.Field.contains('\0'))
+                        return Status::Unresolved;
+                    function_imports.push_back(bindings.size());
+                    bind(WASM_EXTERNAL_FUNCTION);
+                    auto &import = recipe->imports.back();
+                    import.type = input.SigIndex;
+                    import.name = input.Field.str();
+                    import.signature = signature(object.types()[input.SigIndex]);
+                }
+                else {
+                    uintptr_t slot;
+                    Status status = resolve(symbols, input.Field, &object.types()[input.SigIndex], slot);
+                    if (status != Status::Ok)
+                        return failed_symbol(status, input.Field);
+                    imported_slots.push_back(slot);
+                    bind(WASM_EXTERNAL_FUNCTION, slot);
+                }
                 uleb(imports, input.SigIndex);
                 break;
             }
@@ -507,7 +446,62 @@ struct Linker {
         return Status::Relocation;
     }
 
-    Status relocate(const WasmSection &section, MutableArrayRef<uint8_t> code, uint64_t first)
+    Status record(const WasmRelocation &reloc, Format format, MutableArrayRef<uint8_t> where,
+                  bool data, size_t base)
+    {
+        if (format.bits != Width || data != (format.encoding == Encoding::Fixed) ||
+            reloc.Index >= object_symbols.size() || recipe->fixups.size() >= 65536)
+            return Status::Relocation;
+        const auto &sym = *object_symbols[reloc.Index];
+        auto encoding = data ? (format.value == Value::Relative ? Template::PCRel : Template::Fixed)
+            : format.encoding == Encoding::SignedLEB ? Template::SLEB : Template::ULEB;
+        auto *storage = static_cast<uint8_t *>(layout.storage.get());
+        size_t offset = data ? size_t(where.data() - storage) : base + reloc.Offset;
+        Template::Fixup f{data ? 3u : 1u, encoding, uint32_t(offset), Template::RootCell, 0, reloc.Addend};
+        if (format.value == Value::Slot) {
+            if (!sym.isTypeFunction() || reloc.Addend)
+                return Status::Relocation;
+            unsigned index = sym.Info.ElementIndex;
+            if (index < function_imports.size()) {
+                f.target = Template::ImportSlot;
+                f.index = function_imports[index];
+            }
+            else {
+                f.target = Template::ChunkSlot;
+                f.index = index - function_imports.size();
+                if (f.index >= object.functions().size())
+                    return Status::Relocation;
+            }
+        }
+        else if (!sym.isTypeData()) {
+            return Status::Relocation;
+        }
+        else if (sym.isUndefined()) {
+            auto &roots = recipe->roots;
+            auto cell = llvm::find_if(roots, [&](const auto &r) { return r.symbol == sym.Info.Name; });
+            if (cell == roots.end() || reloc.Addend)
+                return Status::Unresolved;
+            f.index = cell - roots.begin();
+        }
+        else {
+            const auto ref = sym.Info.DataRef;
+            if (ref.Segment >= layout.segments.size() || !layout.size)
+                return Status::Relocation;
+            auto segment = layout.segments[ref.Segment].mapped;
+            if (ref.Offset > segment.size())
+                return Status::Relocation;
+            f.target = Template::DataAddress;
+            f.index = segment.data() - storage + ref.Offset;
+            if (f.addend < -int64_t(f.index) || f.addend > int64_t(layout.size - f.index))
+                return Status::Relocation;
+        }
+        if (!patch(where, format, 0))
+            return Status::Relocation;
+        recipe->fixups.push_back(f);
+        return Status::Ok;
+    }
+
+    Status relocate(const WasmSection &section, MutableArrayRef<uint8_t> code, uint64_t first, size_t base = 0)
     {
         size_t last = 0;
         for (const auto &reloc : section.Relocations) {
@@ -539,6 +533,14 @@ struct Linker {
                 where = seg->mapped.slice(offset, size);
             }
 
+            if (recipe && (format->value == Value::Address || format->value == Value::Relative ||
+                           format->value == Value::Slot)) {
+                Status status = record(reloc, *format, where, section.Type == WASM_SEC_DATA, base);
+                if (status != Status::Ok)
+                    return status;
+                continue;
+            }
+
             uint64_t target;
             Status status = value(reloc, format->value, first, target);
             if (status != Status::Ok)
@@ -564,7 +566,7 @@ struct Linker {
 
 Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<StringRef> entries,
                Reservation &reservation, LinkedCode &out, Bytes &module,
-               SmallVectorImpl<Binding> &bindings, LinkStats &stats)
+               SmallVectorImpl<Binding> &bindings, LinkStats &stats, Template *recipe = nullptr)
 {
     if (!object.isRelocatableObject() || object.isSharedObject() || object.hasUnmodeledTypes() ||
         !object.exports().empty() || !object.tables().empty() || !object.memories().empty() ||
@@ -606,13 +608,13 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
     Status status = layout_data(object, data_section ? data_section->Content : ArrayRef<uint8_t>{}, layout);
     if (status != Status::Ok)
         return status;
-    Linker linker{object, symbols, layout, stats};
+    Linker linker{object, symbols, layout, stats, recipe};
     status = linker.bind_imports();
     if (status != Status::Ok)
         return status;
     if (linker.memories != 1)
         return Status::BadObject;
-    if (linker.bindings.size() > (ChunkBudget - sizeof(Request)) / sizeof(Binding))
+    if (linker.bindings.size() > (ChunkBudget - JL_WASM_INSTALL_HEADER) / sizeof(Binding))
         return Status::ChunkLimit;
     auto reserve_size = object.functions().size();
     SmallVector<unsigned, 4> offsets;
@@ -627,22 +629,10 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
 
     // Slots are numbered from the current table end. The table grows only once the final
     // module is complete and within budget; reserve() rejects any other first slot.
-    reservation.first = jl_wasm_jit_table_size();
+    reservation.first = recipe ? 0 : jl_wasm_jit_table_size();
     reservation.count = reserve_size;
-    if (reservation.first == 0 || reserve_size > UINTPTR_MAX - reservation.first)
+    if (!recipe && (reservation.first == 0 || reserve_size > UINTPTR_MAX - reservation.first))
         return Status::TableFull;
-
-    Bytes code(code_section->Content.begin(), code_section->Content.end());
-    Bytes globals;
-    if (global_section)
-        globals.assign(global_section->Content.begin(), global_section->Content.end());
-    status = linker.relocate(*code_section, code, reservation.first);
-    if (status == Status::Ok && data_section)
-        status = linker.relocate(*data_section, {}, reservation.first);
-    if (status == Status::Ok && global_section)
-        status = linker.relocate(*global_section, globals, reservation.first);
-    if (status != Status::Ok)
-        return status;
 
     const uint8_t header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
     module.append(std::begin(header), std::end(header));
@@ -652,26 +642,63 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
     imports.append(linker.imports);
     section(module, WASM_SEC_IMPORT, imports);
     section(module, WASM_SEC_FUNCTION, fun_section->Content);
-    if (global_section)
-        section(module, WASM_SEC_GLOBAL, globals);
+    size_t globals = 0;
+    if (global_section) {
+        section(module, WASM_SEC_GLOBAL, global_section->Content);
+        globals = module.size() - global_section->Content.size();
+    }
     Bytes elements;
     uleb(elements, 1);
     uleb(elements, 0);
     elements.push_back(Width == 64 ? WASM_OPCODE_I64_CONST : WASM_OPCODE_I32_CONST);
+    size_t base_offset = elements.size();
     uint8_t enc[10];
-    unsigned bytes = encodeSLEB128(SignExtend64(reservation.first, Width), enc);
+    unsigned bytes = encodeSLEB128(SignExtend64(reservation.first, Width), enc, recipe ? (Width + 6) / 7 : 0);
     elements.append(enc, enc + bytes);
     elements.push_back(WASM_OPCODE_END);
     uleb(elements, reserve_size);
     for (const auto &fn : object.functions())
         uleb(elements, fn.Index);
     section(module, WASM_SEC_ELEM, elements);
-    section(module, WASM_SEC_CODE, code);
+    if (recipe)
+        recipe->fixups.push_back({1, Template::SLEB, uint32_t(module.size() - elements.size() + base_offset),
+                                  Template::ElementBase, 0, 0});
+    section(module, WASM_SEC_CODE, code_section->Content);
+    size_t code = module.size() - code_section->Content.size();
+    status = linker.relocate(*code_section, MutableArrayRef(module).drop_front(code), reservation.first, code);
+    if (status == Status::Ok && data_section)
+        status = linker.relocate(*data_section, {}, reservation.first);
+    if (status == Status::Ok && global_section)
+        status = linker.relocate(*global_section, MutableArrayRef(module).slice(globals, global_section->Content.size()),
+                                 reservation.first, globals);
+    if (status != Status::Ok)
+        return status;
+    stats.module_bytes = module.size();
     if (module.size() > ChunkBudget)
         return Status::ChunkLimit;
     for (auto [i, offset] : enumerate(offsets)) {
+        if (offset >= object.functions().size())
+            return Status::BadObject;
         auto &fn = object.functions()[offset];
+        if (recipe) {
+            recipe->entries.push_back({offset, signature(object.types()[fn.SigIndex])});
+            continue;
+        }
         out.entries.try_emplace(entries[i], Symbol{uintptr_t(reservation.first + offset), object.types()[fn.SigIndex]});
+    }
+    if (recipe) {
+        if (layout.alignment > 65536 || linker.bindings.size() > 4096 || recipe->fixups.size() > 65536)
+            return Status::ChunkLimit;
+        if (global_section)
+            llvm::sort(recipe->fixups, [](const auto &a, const auto &b) {
+                return a.area == b.area ? a.offset < b.offset : a.area < b.area;
+            });
+        recipe->slots = reserve_size;
+        recipe->alignment = layout.alignment;
+        auto *data = static_cast<uint8_t *>(layout.storage.get());
+        if (layout.size)
+            recipe->data.append(data, data + layout.size);
+        return Status::Ok;
     }
     bindings.append(linker.bindings);
     out.data = std::move(layout.storage);
@@ -679,10 +706,29 @@ Status prepare(const WasmObjectFile &object, const Symbols &symbols, ArrayRef<St
 }
 }
 
+Status make_template(ArrayRef<char> bytes, ArrayRef<StringRef> entries, Template &result)
+{
+    if (bytes.size() > ChunkBudget)
+        return Status::ChunkLimit;
+    Status status = object_input::validate(bytes);
+    if (status != Status::Ok)
+        return status;
+    Error error = Error::success();
+    WasmObjectFile object({StringRef(bytes.data(), bytes.size()), "package object"}, error);
+    if (error) {
+        consumeError(std::move(error));
+        return Status::BadObject;
+    }
+    LinkStats stats;
+    Reservation reservation{stats.retired_slots};
+    SmallVector<Binding, 0> bindings;
+    LinkedCode unused;
+    return prepare(object, {}, entries, reservation, unused, result.module, bindings, stats, &result);
+}
+
 Status host_available()
 {
-    Reply reply;
-    return transact({InstallVersion, Operation::Probe}, reply);
+    return static_cast<Status>(jl_wasm_install_probe());
 }
 
 Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> entries,
@@ -713,19 +759,21 @@ Status link(ArrayRef<char> bytes, const Symbols &symbols, ArrayRef<StringRef> en
     LinkedCode prepared;
     status = prepare(object, symbols, entries, reservation, prepared, module, bindings, stats);
     stats.prepare_ns = jl_hrtime() - start;
-    stats.module_bytes = module.size();
     if (status != Status::Ok)
         return status;
 
-    Reply reply;
-    status = transact({InstallVersion, Operation::Install, Width, reservation.count,
-                       reservation.first, reinterpret_cast<uintptr_t>(module.data()), module.size()}, reply, bindings);
+    SmallVector<char, 256> wire(JL_WASM_INSTALL_WIRE_BYTES(bindings.size()));
+    if (!bindings.empty())
+        memcpy(wire.data() + JL_WASM_INSTALL_HEADER, bindings.data(), bindings.size() * sizeof(Binding));
+    jl_wasm_install_reply_t reply{};
+    status = static_cast<Status>(jl_wasm_install_code(&reservation.held, module.data(), module.size(),
+                                                      wire.data(), bindings.size(), &reply));
     stats.host_compile_ns = reply.compile_ns;
     stats.host_instantiate_ns = reply.instantiate_ns;
     if (status == Status::Ok && publishable && !publishable())
         status = Status::World;
     if (status == Status::Ok) {
-        reservation.pending = false;
+        reservation.held.count = 0;
         code = std::move(prepared);
     }
     return status;

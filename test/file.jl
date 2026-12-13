@@ -2460,6 +2460,20 @@ end
         path = joinpath(dir, "file")
         write(path, "data")
         fopen() = Base.Filesystem.open(path, Base.Filesystem.JL_O_RDWR)
+        if Sys.KERNEL === :WASI
+            f = fopen()
+            try
+                @test_throws SystemError("trylockfile", -Base.UV_ENOSYS) Base.Filesystem.trylockfile(f)
+                @test_throws SystemError("trylockfile", -Base.UV_ENOSYS) Base.Filesystem.trylockfile(f; shared=true)
+                @test_throws SystemError("unlockfile", -Base.UV_ENOSYS) Base.Filesystem.unlockfile(f)
+                @test read(path, String) == "data"
+            finally
+                close(f)
+            end
+            @test_throws ArgumentError Base.Filesystem.trylockfile(f)
+            return
+        end
+
         # whether a lock can be taken from another process
         other_process_locks() = readchomp(`$(Base.julia_cmd()) --startup-file=no -e '
             using Base.Filesystem: open, JL_O_RDWR, trylockfile, unlockfile

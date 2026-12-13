@@ -1746,7 +1746,9 @@ end
         # and the extensions they make loadable (including via already loaded triggers)
         # are precompiled in one session, rather than one per package and extension.
         # The REPL only runs on a tty, so drive a child on a fake pty.
-        if !Sys.iswindows()
+        if Sys.KERNEL === :WASI
+            @test_skip "The REPL look-ahead fixture requires a POSIX PTY"
+        elseif !Sys.iswindows()
             isdefined(Main, :FakePTYs) || @eval Main include(joinpath(@__DIR__, "testhelpers", "FakePTYs.jl"))
             proj = joinpath(@__DIR__, "project", "Extensions", "HasDepWithExtensions.jl")
             # run `lines` in a REPL child with an empty depot and return the transcript
@@ -2040,6 +2042,10 @@ end
     end
 end
 
+# WASI can write serialized module caches without emitting a package image.
+const PACKAGE_IMAGE_GENERATION = Sys.KERNEL !== :WASI
+const SERIALIZED_CACHE_FLAGS = PACKAGE_IMAGE_GENERATION ? `` : `--compiled-modules=yes --pkgimages=no`
+
 pkgimage(val) = val == 1 ? `--pkgimages=yes` : `--pkgimages=no`
 opt_level(val) = `-O$val`
 debug_level(val) = `-g$val`
@@ -2204,7 +2210,7 @@ end
 
         # In our depot, `precompile` this `Foo` package.
         @test loading_test_success(addenv(
-            `$(Base.julia_cmd()) --project=$foo_path --startup-file=no -e 'Base.Precompilation.precompilepkgs(["Foo51989"]); exit(0)'`,
+            `$(Base.julia_cmd()) --project=$foo_path $SERIALIZED_CACHE_FLAGS --startup-file=no -e 'Base.Precompilation.precompilepkgs(["Foo51989"]); exit(0)'`,
             "JULIA_DEPOT_PATH" => depot,
         ))
 
@@ -2225,14 +2231,19 @@ end
 
         # Try to load `Foo`; this should trigger recompilation, not an error!
         @test loading_test_success(addenv(
-            `$(Base.julia_cmd()) --project=$foo_path --startup-file=no -e 'using Foo51989; exit(0)'`,
+            `$(Base.julia_cmd()) --project=$foo_path $SERIALIZED_CACHE_FLAGS --startup-file=no -e 'using Foo51989; exit(0)'`,
             "JULIA_DEPOT_PATH" => depot,
         ))
 
-        # Ensure that the new build took the old one's place: there is still only one `.ji`
-        # file, and its size changed.
-        new_cache_path = joinpath(foo_compiled_path, only(filter(endswith(".ji"), readdir(foo_compiled_path))))
-        @test !isfile(cache_path)
+        cachefiles = filter(endswith(".ji"), readdir(foo_compiled_path))
+        if Sys.KERNEL === :WASI
+            # The cache keeps old builds when it cannot acquire an advisory lock.
+            @test isfile(cache_path)
+            filter!(!=(basename(cache_path)), cachefiles)
+        else
+            @test !isfile(cache_path)
+        end
+        new_cache_path = joinpath(foo_compiled_path, only(cachefiles))
         @test filesize(new_cache_path) != cache_size
     end
 end
@@ -2302,7 +2313,7 @@ end
             "JULIA_DEPOT_PATH" => depot * s,
         ))
         @test success(addenv(
-            `$(Base.julia_cmd()) --project=$badmanifest_test_dir4 --startup-file=no -e 'Base.Precompilation.precompilepkgs(; io=devnull)'`,
+            `$(Base.julia_cmd()) --project=$badmanifest_test_dir4 $SERIALIZED_CACHE_FLAGS --startup-file=no -e 'Base.Precompilation.precompilepkgs(; io=devnull)'`,
             "JULIA_DEPOT_PATH" => depot,
         ))
         ext_cache_dir = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "SparseArraysExt")
@@ -2311,6 +2322,10 @@ end
 end
 
 @testset "code coverage disabled during precompilation" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     mkdepottempdir() do depot
         cov_test_dir = joinpath(depot, "CovTest.jl")
         cp(joinpath(@__DIR__, "project", "deps", "CovTest.jl"), cov_test_dir)
@@ -2373,6 +2388,10 @@ end
 end
 
 @testset "coverage of an inlined function with a compiled copy in a package image" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     mkdepottempdir() do depot
         mktempdir() do dir
             dir = realpath(dir) # the tracked path is resolved but the source paths are not
@@ -2509,6 +2528,10 @@ end
 
 # with an instrumented system image, path coverage cannot use plain caches
 @testset "path coverage uses plain caches without code from the tracked path" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     Base.match_cache_coverage(Base.CacheFlags(coverage=0), Base.CacheFlags(coverage=1)) && return
     mkdepottempdir() do depot
         # tracked paths are compared as resolved, and macOS temp dirs sit behind a symlink
@@ -2688,12 +2711,18 @@ end
         @test !occursin(r"Loading cache file .+ for Parent", log)
 
         # the default is `--compiled-modules=yes`, which should now precompile Parent
-        log = load_package("Parent", `--pkgimages=no`)
+        cache_flags = PACKAGE_IMAGE_GENERATION ? `--pkgimages=no` : SERIALIZED_CACHE_FLAGS
+        log = load_package("Parent", cache_flags)
         @test !occursin(r"Generating cache file for Child", log)
         @test occursin(r"Loading cache file .+ for Child", log)
         @test occursin(r"Generating cache file for Parent", log)
         @test occursin(r"Loading cache file .+ for Parent", log)
 
+
+        if !PACKAGE_IMAGE_GENERATION
+            @test_skip "Object cache generation requires package image support"
+            return
+        end
 
         ## tests for `--pkgimages`, which generates object cache files
 
@@ -2883,6 +2912,10 @@ end
 end
 
 @testset "require_stdlib loading duplication" begin
+    if !PACKAGE_IMAGE_GENERATION
+        @test_skip "This test requires package images"
+        return
+    end
     # Run with default bounds checking so that the bundled stdlib pkgimages are usable;
     # the ones for `--check-bounds=yes` are not bundled by default.
     depot_path = mkdepottempdir()
@@ -2937,13 +2970,15 @@ end
     pushfirst!(LOAD_PATH, $(repr(dir)))
     Printf_key = Base.PkgId(Base.UUID($(repr(printf_uuid))), "Printf")
     Printf = Base.require_stdlib(Printf_key)
-    @test !haskey(Base.loaded_modules, Printf_key)
+    if Sys.KERNEL !== :WASI || !Base.in_sysimage(Printf_key)
+        @test !haskey(Base.loaded_modules, Printf_key)
+    end
     using B, A
     @test get(Base.loaded_modules, Printf_key, nothing) === Printf
     @test Base.get_extension(B, :BPrintfExt) isa Module
     """
     sep = Sys.iswindows() ? ';' : ':'
-    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $script`,
+    cmd = addenv(`$(Base.julia_cmd()) $SERIALIZED_CACHE_FLAGS --check-bounds=auto --startup-file=no -e $script`,
                  "JULIA_DEPOT_PATH" => depot_path * sep)
     # The first run loads A right after compiling it, and the second run loads it from the cache.
     for _ in 1:2
@@ -2969,45 +3004,86 @@ end
 @testset "dependency loaded with require_stdlib is checked against the environment" begin
     # A manifest from before JuliaSyntaxHighlighting changed its UUID (#59365).
     depot_path = mkdepottempdir()
-    dir = mktempdir()
-    write(joinpath(dir, "Project.toml"), """
-        [deps]
-        InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
-        """)
-    write(joinpath(dir, "Manifest.toml"), """
-        manifest_format = "2.0"
-
-        [[deps.InteractiveUtils]]
-        deps = ["Markdown"]
-        uuid = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
-
-        [[deps.Markdown]]
-        deps = ["JuliaSyntaxHighlighting", "StyledStrings"]
-        uuid = "d6f4376e-aef5-505a-96c1-9c027394607a"
-
-        [[deps.JuliaSyntaxHighlighting]]
-        deps = ["StyledStrings"]
-        uuid = "dc6e5ff7-fb65-4e79-a425-ec3bc9c03011"
-
-        [[deps.StyledStrings]]
-        uuid = "f489334b-da3d-4c2e-b8f0-e476e12c162b"
-        """)
-    # Test itself depends on Markdown, so it cannot be loaded in this environment.
-    script = """
-    Markdown_key = Base.PkgId(Base.UUID("d6f4376e-aef5-505a-96c1-9c027394607a"), "Markdown")
-    Base.require_stdlib(Markdown_key)
-    loaded = try
-        @eval using InteractiveUtils
-        true
-    catch
-        false
-    end
-    exit(loaded || haskey(Base.loaded_modules, Markdown_key))
-    """
+    interactive_uuid = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+    markdown_uuid = "d6f4376e-aef5-505a-96c1-9c027394607a"
+    highlighting_uuid = "ac6e5ff7-fb65-4e79-a425-ec3bc9c03011"
+    old_uuid = "dc6e5ff7-fb65-4e79-a425-ec3bc9c03011"
     sep = Sys.iswindows() ? ';' : ':'
-    cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no --project=$dir -e $script`,
-                 "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => "@$(sep)@stdlib")
-    @test success(pipeline(cmd; stdout, stderr=devnull))
+    for (scenario, uuid) in (("matching", highlighting_uuid), ("missing", old_uuid), ("installed", old_uuid))
+        dir = mktempdir()
+        write(joinpath(dir, "Project.toml"), "[deps]\nInteractiveUtils = \"$interactive_uuid\"\n")
+        path_entry = ""
+        if scenario == "installed"
+            source = joinpath(Sys.STDLIB, "JuliaSyntaxHighlighting")
+            target = joinpath(dir, "JuliaSyntaxHighlighting")
+            mkpath(target)
+            cp(joinpath(source, "src"), joinpath(target, "src"); follow_symlinks=true)
+            project = read(joinpath(source, "Project.toml"), String)
+            write(joinpath(target, "Project.toml"), replace(project, highlighting_uuid => uuid))
+            path_entry = "path = \"JuliaSyntaxHighlighting\""
+        end
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.InteractiveUtils]]
+            deps = ["Markdown"]
+            uuid = "$interactive_uuid"
+
+            [[deps.Markdown]]
+            deps = ["JuliaSyntaxHighlighting", "StyledStrings"]
+            uuid = "$markdown_uuid"
+
+            [[deps.JuliaSyntaxHighlighting]]
+            deps = ["StyledStrings"]
+            uuid = "$uuid"
+            $path_entry
+
+            [[deps.StyledStrings]]
+            uuid = "f489334b-da3d-4c2e-b8f0-e476e12c162b"
+            """)
+        script = """
+        let
+            interactive_key = Base.PkgId(Base.UUID("$interactive_uuid"), "InteractiveUtils")
+            markdown_key = Base.PkgId(Base.UUID("$markdown_uuid"), "Markdown")
+            highlighting_key = Base.PkgId(Base.UUID("$uuid"), "JuliaSyntaxHighlighting")
+            original_interactive = Base.maybe_root_module(interactive_key)
+            original_markdown = Base.maybe_root_module(markdown_key)
+            Base.require_stdlib(markdown_key)
+            if "$scenario" == "missing"
+                failure = try
+                    @eval using InteractiveUtils
+                    nothing
+                catch err
+                    err
+                end
+                while failure isa LoadError
+                    failure = failure.error
+                end
+                @assert failure isa ArgumentError
+                message = sprint(showerror, failure)
+                @assert occursin("JuliaSyntaxHighlighting", message) && occursin("$uuid", message)
+                @assert occursin("does not seem to be installed", message)
+                @assert Base.maybe_root_module(interactive_key) === original_interactive
+                @assert Base.maybe_root_module(markdown_key) === original_markdown
+                @assert Base.maybe_root_module(highlighting_key) === nothing
+            else
+                @eval using InteractiveUtils
+                markdown = InteractiveUtils.Markdown
+                highlighting = Base.root_module(highlighting_key)
+                @assert parentmodule(markdown.highlight!) === highlighting
+                if original_interactive !== nothing && original_markdown !== nothing
+                    @assert (InteractiveUtils === original_interactive) == ("$scenario" == "matching")
+                    @assert (markdown === original_markdown) == ("$scenario" == "matching")
+                end
+            end
+        end
+        """
+        cache_flags = scenario == "missing" ? `--compiled-modules=existing` : ``
+        cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no $cache_flags --project=$dir -e $script`,
+                     "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => "@$(sep)@stdlib")
+        imported = success(pipeline(cmd; stdout, stderr))
+        @test imported
+    end
 end
 
 # Test `import Package as M`
@@ -3104,7 +3180,7 @@ end
         run(pipeline(cmd, stdout=out, stderr=out))
         output = read(out, String)
         # Should not precompile since it loads from bundled depot
-        @test contains(output, "Loading object cache file")
+        @test contains(output, "Loading object cache file") skip=!PACKAGE_IMAGE_GENERATION
         @test !contains(output, "Precompiling")
         @test contains(output, "SUCCESS")
     finally
@@ -3131,7 +3207,7 @@ end
         listsep = Sys.iswindows() ? ";" : ":"
         childenv = ["JULIA_DEPOT_PATH" => depot * listsep,
                     "JULIA_LOAD_PATH" => pkgdir * listsep * "@stdlib"]
-        runchild(script) = run(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, childenv...))
+        runchild(script) = run(addenv(`$(Base.julia_cmd()) $SERIALIZED_CACHE_FLAGS --startup-file=no -e $script`, childenv...))
 
         # generate a genuine cachefile, then stash it away (leaving the depot
         # cold). The stash/delete happens in *this* process: the child that

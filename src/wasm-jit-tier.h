@@ -16,12 +16,13 @@ extern "C" {
 //   no:  never;
 //   min: only for a body the interpreter cannot run (llvmcall), and on an explicit request
 //        for code (jl_compile_codeinst);
-//   yes: once the interpreter has entered the method `threshold` times, or on its first call
-//        when its body asks to be compiled or has a backward branch, for a method the image
-//        did not bring (by default, image_methods);
-//   all: on its first call.
+//   yes: at the interpreter threshold (eight times that for system image methods), or on
+//        first entry for a force marker or a backward branch outside the system image.
+//        Compiled templates count expensive calls per concrete signature at four times
+//        the threshold.
+//   all: on the first interpreter entry.
 // Never while an image is being produced. Top-level code, opaque closures and a method's
-// unspecialized template are interpreted under every setting (a template whose body the
+// interpreted template stay interpreted under every setting (a template whose body the
 // interpreter cannot run leads to a request for its specialization). The fields are read at
 // each decision; the environment variables named set them when the first decision is made.
 typedef struct {
@@ -40,7 +41,7 @@ typedef struct {
                                  // counters of code dispatch no longer chooses are dropped, then those that
                                  // only count, and code is not counted while it stays full
     uint32_t trace;              // JULIA_WASM_TIER_TRACE (0): one line per request on stderr
-    uint32_t image_methods;      // JULIA_WASM_TIER_IMAGE (0): under yes, 0 leaves a method the image brought
+    uint32_t image_methods;      // JULIA_WASM_TIER_IMAGE (1): under yes, 0 leaves a method the image brought
                                  // with the code the image gave it (but for a body the interpreter cannot
                                  // run), 1 counts it as any other
 } jl_wasm_tier_config_t;
@@ -54,7 +55,7 @@ enum {
 };
 
 typedef struct {
-    uint64_t entries;           // interpreter entries counted
+    uint64_t entries;           // interpreter and boxed entries considered
     uint64_t suppressed;        // interpreter entries during a request or inference, not counted
     uint64_t templates;         // interpreter entries not counted: of a method's unspecialized template, or
                                 // under min of inferred code the interpreter can run
@@ -72,7 +73,7 @@ typedef struct {
     uint64_t refused_size;      // requests not made: body over max_statements
     uint64_t refused_budget;    // requests not made: cumulative budget spent
     uint64_t deferred_stack;    // requests put off: less than min_stack left
-    uint64_t promoted_calls;    // entries that ran the promoted code instead of the interpreter
+    uint64_t promoted_calls;    // entries that ran promoted code instead of a fallback
     uint64_t reset;             // promoted entries counted again: their compiled code was invalidated
     uint64_t caught;            // exceptions raised by a request or its preparation, not raised by the hooks
     uint64_t request_ns;        // time in requests
@@ -96,7 +97,11 @@ extern JL_DLLEXPORT jl_wasm_tier_config_t jl_wasm_tier_config;
 extern JL_DLLEXPORT jl_wasm_tier_stats_t jl_wasm_tier_stats;
 JL_DLLEXPORT jl_wasm_tier_counter_t jl_wasm_tier_counter(jl_value_t *code) JL_NOTSAFEPOINT;
 
-// The interpreter's entry (interpreter.c): the code to run for this call instead of
+// Method dispatch (gf.c) receives the call result, or NULL to run the template.
+jl_value_t *jl_wasm_tier_boxed(jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                                jl_code_instance_t *ci, int sparam) JL_CANSAFEPOINT;
+
+// Method dispatch (gf.c): the code to run for this call instead of
 // interpreting `ci`, or NULL. Raises nothing, and keeps errno.
 JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl_value_t **args, uint32_t nargs,
                                                     jl_code_instance_t *ci) JL_CANSAFEPOINT;

@@ -127,7 +127,10 @@ $(fixture_dir)/obj/control.o $(fixture_dir)/obj/wasm-jit-link.o: $(fixture_dir)/
 fixture_wrap_flag := -Wl,@$(wasi_wrap_response)
 fixture_standalone_wasm := $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_standalone)))
 $(fixture_standalone_wasm): $(fixture_dir)/%.wasm: $(fixture_dir)/obj/%.o
-$(fixture_control_wasm): $(fixture_dir)/obj/control.o $(fixture_dir)/obj/wasm-jit-link.o $(wasi_llvm_deps) | $(WASI_LLVM_PREFIX_CHECK)
+$(fixture_dir)/obj/wasm-code-install.o: $(wasi_src)/wasm-code-install.c $(fixture_dir)/config $(fixture_rules)
+	@mkdir -p "$(@D)"
+	@$(call PRINT_CC,$(CC) $(fixture_cflags) -MMD -MP -MF "$(@:.o=.d)" -c "$<" -o "$@")
+$(fixture_control_wasm): $(fixture_dir)/obj/wasm-code-install.o $(fixture_dir)/obj/control.o $(fixture_dir)/obj/wasm-jit-link.o $(wasi_llvm_deps) | $(WASI_LLVM_PREFIX_CHECK)
 # Both controls expose the table. The fixed control exercises table exhaustion.
 $(fixture_dir)/jit-control.wasm: fixture_link_extra := -Wl,--export-table,--growable-table
 $(fixture_dir)/jit-control-fixed.wasm: fixture_link_extra := -Wl,--export-table
