@@ -101,7 +101,11 @@ async function guest(test, input, expected, options = {}, state = test) {
     files['Manifest.toml'] = files['Manifest.toml'].replace(/git-tree-sha1 = ".*"/, 'path = "' + path + '"');
   }
   if (test === 'private') files['LocalPreferences.toml'] = '[PCLeaf]\nlocal = true\n';
-  if (test === 'changed') files.replacement = inputs(queue.plan(changed)).project['Manifest.toml'];
+  if (test === 'changed') {
+    const next = inputs(queue.plan(changed));
+    files.replacement = next.project['Manifest.toml'];
+    for (const { path, bytes } of next.sources) write(join(depot, path), bytes);
+  }
   if (test === 'modified') write(join(depot, sources[0].path), Buffer.concat([sources[0].bytes, Buffer.from('\n')]));
   for (const [file, text] of Object.entries(files)) write(join(project, file), text);
   const file = join(dir, 'client.json');
