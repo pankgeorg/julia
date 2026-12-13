@@ -131,8 +131,11 @@ export async function loadImage(url, { verify = true, signal, fetchAsset = globa
 // `preopens`: [{host, guest}], MemFS directories. `engineStack`: the value
 // for the module's engine_stack export, measured if not given
 // (engineStackHint). Returns {instance, kernel, host, julia, done,
-// stop(code), engineStack (engineStackHint's result)}; `done` resolves to the
-// exit status once the module has ended and its output was handed on.
+// stop(code), engineStack (engineStackHint's result), failure}; `done`
+// resolves to the exit status once the module has ended and its output was
+// handed on. `failure` is null unless the host ended the run because of an
+// error (a trap, the engine's stack exhausted), which it then holds: status 1
+// alone does not tell such an end from the module's own exit(1).
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
   moduleName = null, processes = true, installCode = true, engineStack = null, onMemory, packageImage, signal }) {
   let finished = false;
@@ -140,6 +143,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   const result = new Promise((resolve) => { done = resolve; });
   let stopInterrupts = () => {};
   let linked = null;
+  let failure = null;
   const finish = (code) => {
     if (finished) return;
     finished = true;
@@ -150,6 +154,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   };
   const failed = (error) => {
     if (error instanceof ExitStatus) return finish(error.code);
+    if (!finished) failure ??= error;
     const text = isStackExhaustion(error)
       ? `host: the engine's stack was exhausted (${error.message}), which the runtime cannot recover from; exiting\n`
       : `host: ${error?.stack ?? error}\n`;
@@ -196,7 +201,8 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   const instantiated = performance.now();
   const run = WebAssembly.promising(instance.exports._start);
   run().then(() => finish(0), failed);
-  return { instance, kernel, host, julia, done: result, stop: finish, instantiated, engineStack };
+  return { instance, kernel, host, julia, done: result, stop: finish, instantiated, engineStack,
+    get failure() { return failure; } };
 }
 
 // Everything from a description to a running module, in the realm that
