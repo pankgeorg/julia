@@ -9,6 +9,11 @@ const original_depots = copy(DEPOT_PATH)
 @assert ENV["JULIA_PKG_PRECOMPILE_AUTO"] == "0"
 @assert ENV["JULIA_PKG_OFFLINE"] == "true"
 @assert Base.JLOptions().use_compiled_modules == 2
+if mode == "warmup"
+    using Pkg
+    @assert Base.identify_package(name) === nothing
+    Pkg.add(name)
+end
 const id = Base.identify_package(name)
 @assert !haskey(Base.loaded_modules, id)
 if mode == "incompatible"

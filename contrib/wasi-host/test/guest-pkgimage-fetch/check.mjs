@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { builder } from '../../pkgimage-builder/builder.mjs';
 import { inputs } from '../../pkgimage-builder/inputs.mjs';
 import { releaseFor } from '../../pkgimage-builder/release.mjs';
+import { dashed } from '../../pkgimage-builder/sources.mjs';
 import { offline } from '../../pkgimage-builder/sandbox.mjs';
 import { decodeChunk, decodeRecord } from '../../pkgimage-format.mjs';
 import { indexType, signer } from '../../pkgimage-service/index.mjs';
@@ -95,6 +96,18 @@ async function guest(test, input, expected, options = {}, state = test) {
   const resolved = queue.plan(input);
   const { root, sources, project: files } = inputs(resolved);
   for (const { path, bytes } of sources) write(join(depot, path), bytes);
+  if (test === 'warmup') {
+    const registry = join(depot, 'registries', 'Local');
+    const id = dashed(root.uuid);
+    write(join(registry, 'Registry.toml'),
+      'name = "Local"\nuuid = "786f7a94-9f98-4266-8c36-175ff1853001"\n[packages]\n' +
+      `"${id}" = { name = "PCLeaf", path = "P/PCLeaf" }\n`);
+    write(join(registry, 'P/PCLeaf/Package.toml'),
+      `name = "PCLeaf"\nuuid = "${id}"\nrepo = "http://127.0.0.1:9/PCLeaf.git"\n`);
+    write(join(registry, 'P/PCLeaf/Versions.toml'), `["${root.version}"]\ngit-tree-sha1 = "${root.tree}"\n`);
+    delete files['Manifest.toml'];
+    files['Project.toml'] = '[deps]\n';
+  }
   if (test === 'path') {
     const path = dirname(join(depot, sources.find(s => s.path.endsWith('/PCLeaf/Project.toml') ||
       s.path.endsWith('Project.toml')).path));
