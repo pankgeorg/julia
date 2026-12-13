@@ -2,3 +2,8 @@ LINEARALGEBRA_BRANCH = release-1.14
 LINEARALGEBRA_SHA1 = 198a8e2ac32a810dfc279e5094884ff7e709b28c
 LINEARALGEBRA_GIT_URL := https://github.com/JuliaLang/LinearAlgebra.jl.git
 LINEARALGEBRA_TAR_URL = https://api.github.com/repos/JuliaLang/LinearAlgebra.jl/tarball/$1
+
+ifeq ($(OS),WASI)
+LINEARALGEBRA_WASI_SHA1 := 4169db652ca8cf521da39a9cfbaf8ca7dc5d42ac
+LINEARALGEBRA_WASI_GIT_URL := https://github.com/pankgeorg/LinearAlgebra.jl.git
+endif

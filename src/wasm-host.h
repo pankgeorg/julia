@@ -33,7 +33,7 @@ struct _jl_wasm_execution_t;
 JL_WASM_HOST_IMPORT("task_switch")
 void jl_wasm_host_task_switch(struct _jl_wasm_execution_t *self, struct _jl_wasm_execution_t *next, int32_t start);
 
-// libuv's wait (deps/patches/libuv-wasi.patch, src/unix/wasi-host.h). With
+// libuv's wait (src/unix/wasi-host.h). With
 // deadline 0 and the token JL_WASM_HOST_NO_OPERATION, which no operation has,
 // it lets the host's event loop run once and takes no event.
 #define JL_WASM_HOST_NO_OPERATION UINT64_MAX

@@ -67,11 +67,11 @@ $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libu
 
 # The patched source is a copy of the shared extraction, made again when the patch changes.
 LIBGIT2_SRC_PATH := $(abspath $(BUILDDIR)/$(LIBGIT2_SRC_DIR)-wasi-src)
-$(LIBGIT2_SRC_PATH)/source-extracted: $(SRCCACHE)/$(LIBGIT2_SRC_DIR)/source-extracted $(SRCDIR)/patches/libgit2-wasi.patch
+$(LIBGIT2_SRC_PATH)/source-extracted: $(SRCCACHE)/$(LIBGIT2_SRC_DIR)/source-extracted $(WASI_RECIPES)/LibGit2/patches/libgit2-wasi.patch
 	rm -rf $(dir $@)
 	mkdir -p $(dir $@)
 	cp -R $(SRCCACHE)/$(LIBGIT2_SRC_DIR)/. $(dir $@)
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libgit2-wasi.patch
+	cd $(dir $@) && patch -p1 -f < $(WASI_RECIPES)/LibGit2/patches/libgit2-wasi.patch
 	echo 1 > $@
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: $(SRCDIR)/libgit2.mk
 endif

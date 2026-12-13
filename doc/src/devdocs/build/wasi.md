@@ -18,6 +18,11 @@ libraries need those libraries linked into the module. See
 
 ## Prerequisites
 
+* The source builds of GMP, libgit2, OpenBLAS and SuiteSparse read patches
+  from the WASI JLL recipes. Make fetches the Git commit pinned in
+  `deps/wasi-jll-recipes.version` into the source cache. To use a local
+  checkout instead, set `WASI_JLL_DIR` to its absolute path in `Make.user`.
+  It should contain `recipes/<Name>/patches/`.
 * Install the native C and C++ build tools from the [general build
   instructions](build.md#required-build-tools-and-external-libraries),
   including Git, GNU Make 4.3 or later and CMake 3.23 or later for SuiteSparse.
@@ -66,11 +71,9 @@ in separate `include/<triple>` and `lib/<triple>` directories.
   `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`), built statically with setjmp
   and dlmalloc enabled.
 * The wasm64 SDK uses the memory64 port in `trcrsired/wasi-libc` at
-  `33983baf671eaa50da2ec0f7c9e9eeceb1f089b1`. The tested build applies
-  `wasi-libc64-setjmp-rt.patch`, which takes the setjmp runtime from the
-  wasm32 pin above with its 32-bit label and `__c_longjmp` tag, and
-  `wasi-libc64-int64-constants.patch`, which corrects the types of the
-  64-bit constants and their format macros in `<stdint.h>` and `<inttypes.h>`
+  `33983baf671eaa50da2ec0f7c9e9eeceb1f089b1` with the setjmp runtime from
+  the wasm32 pin above, including its 32-bit label and `__c_longjmp` tag.
+  The port corrects the types of the 64-bit constants and their format macros
   for `int64_t` and `uint64_t`. At wasm64 the single-thread pthread stubs are
   in the separate `libwasi-emulated-pthread.a` archive. At wasm32 the
   requisite stubs are in `libc.a`.
@@ -85,8 +88,8 @@ in separate `include/<triple>` and `lib/<triple>` directories.
   in `libc++abi.a`. A libc++ patch restricts the z/OS locale fallback in
   `libcxx/include/__locale_dir/locale_base_api.h` to `__MVS__`.
 
-The recipe carries the libc and libc++ patches in `deps/patches/` and
-stages the SDK at `$build/deps/wasi-sdk/<triple>/sysroot`. It builds
+The recipe uses the Git commits in `deps/wasi-sdk.version` and
+`deps/llvm.version` and stages the SDK at `$build/deps/wasi-sdk/<triple>/sysroot`. It builds
 compiler-rt builtins from the pinned LLVM revision if Clang's resource
 directory lacks them. The build uses a resource directory at
 `$sysroot/lib/clang-resource` inside the generated sysroot. Pass
@@ -154,7 +157,10 @@ before it creates the directories.
 `PYTHON` selects the interpreter for dependency staging, while `WASI_PYTHON`
 selects it for the command link and the image preflight. The checkout needs
 to be writable for the default dependency and standard-library source caches.
-The recipes fetch inputs during the build. Run `make -C "$build/deps" get`
+The recipes fetch inputs during the build. WASI-specific Git sources use
+a shallow fetch of the commit in each `.version` file. For a local mirror,
+use Git's `url.<base>.insteadOf` setting to redirect the repository URLs.
+The cache stores bare repositories by name and commit. Run `make -C "$build/deps" get`
 and `make -C "$build/stdlib" get` to fetch the inputs for the selected target
 configuration ahead of time. The standard-library target downloads JLL
 `StdlibArtifacts.toml` metadata directly into the checkout. The native
@@ -552,7 +558,7 @@ public and generated headers under `include/llvm` and `include/llvm-c`.
 When staging an existing LLVM build tree, use its `llvm-headers` install
 component and copy its static component archives into `lib/`.
 
-Use the pinned fork and the WASI patches and settings in `deps/llvm.mk`.
+Use the WASI commit in `deps/llvm.version` and the settings in `deps/llvm.mk`.
 The generated `include/llvm/Support/VCSRevision.h` records the reported fork
 revision. Build LLVM with RTTI, C++ exceptions, assertions and ABI-breaking
 checks disabled, and leave `LLVM_ASSERTIONS=0` in Julia's configuration.

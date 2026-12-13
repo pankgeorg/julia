@@ -67,12 +67,12 @@ GMP_SOURCE_PATCHED := $(SRCCACHE)/gmp-$(GMP_VER)/source-patched
 ifeq ($(OS),WASI)
 GMP_WASI_SRCDIR := $(abspath $(BUILDDIR)/gmp-$(GMP_VER)-wasi-src)
 
-$(GMP_WASI_SRCDIR)/wasi-patched: $(GMP_SOURCE_PATCHED) $(SRCDIR)/patches/gmp-wasi-powm.patch $(SRCDIR)/patches/gmp-wasi-iset-d.patch $(SRCDIR)/gmp.mk
+$(GMP_WASI_SRCDIR)/wasi-patched: $(GMP_SOURCE_PATCHED) $(WASI_RECIPES)/GMP/patches/gmp-wasi-powm.patch $(WASI_RECIPES)/GMP/patches/gmp-wasi-iset-d.patch $(SRCDIR)/gmp.mk
 	rm -rf $(dir $@)
 	mkdir -p $(dir $@)
 	cp -pR $(dir $<). $(dir $@)
-	cd $(dir $@) && patch -p1 --fuzz=0 -f < $(SRCDIR)/patches/gmp-wasi-powm.patch
-	cd $(dir $@) && patch -p1 --fuzz=0 -f < $(SRCDIR)/patches/gmp-wasi-iset-d.patch
+	cd $(dir $@) && patch -p1 --fuzz=0 -f < $(WASI_RECIPES)/GMP/patches/gmp-wasi-powm.patch
+	cd $(dir $@) && patch -p1 --fuzz=0 -f < $(WASI_RECIPES)/GMP/patches/gmp-wasi-iset-d.patch
 	echo 1 > $@
 
 GMP_SOURCE_PATCHED := $(GMP_WASI_SRCDIR)/wasi-patched

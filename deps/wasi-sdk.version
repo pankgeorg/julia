@@ -1,2 +1,7 @@
 WASI_LIBC32_REV := 2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13
 WASI_LIBC64_REV := 33983baf671eaa50da2ec0f7c9e9eeceb1f089b1
+
+ifeq ($(OS),WASI)
+WASI_LIBC64_WASI_SHA1 := 780598b75222357be58b5a192195fc3adcec64c4
+WASI_LIBC64_WASI_GIT_URL := https://github.com/pankgeorg/wasi-libc.git
+endif
