@@ -8,7 +8,7 @@ const saved = expected == "code"
 const original_depots = copy(DEPOT_PATH)
 @assert ENV["JULIA_PKG_PRECOMPILE_AUTO"] == "0"
 @assert ENV["JULIA_PKG_OFFLINE"] == "true"
-@assert Base.JLOptions().use_compiled_modules == 2
+@assert Base.JLOptions().use_compiled_modules == (mode == "background" ? 1 : 2)
 if mode == "warmup"
     using Pkg
     @assert Base.identify_package(name) === nothing
@@ -45,19 +45,52 @@ if mode in ("borrow-hit", "borrow-miss", "borrow-interrupt")
     end
     @assert direct === Base.root_module(id)
 end
-if mode == "incompatible"
+if mode == "background"
+    const paused, release = Ref(false), Ref(false)
+    Base.CACHE_FETCH_HOOK[] = function (pkg, path)
+        pkg == id || return false
+        paused[] = true
+        timedwait(() -> release[], 30)
+        return false
+    end
+    background = @async Base.Precompilation.precompilepkgs([id]; strict=true)
+    direct = try
+        @assert timedwait(() -> paused[] || istaskdone(background), 30) == :ok
+        @assert Base.Precompilation.is_package_pending(id)
+        loaded = Base.require(id)
+        @assert Base.Precompilation.is_package_pending(id)
+        @assert Base.pkgorigins[id].cachepath !== nothing
+        loaded
+    finally
+        Base.CACHE_FETCH_HOOK[] = nothing
+        release[] = true
+    end
+    wait(background)
+    @assert Base.require(id) === direct
+elseif mode == "incompatible"
     using WorldDep
     @assert Base.pkgorigins[Base.PkgId(WorldDep)].cachepath === nothing
 elseif mode == "warmup"
     @assert Base.warmup_pkgimage(id)
     @assert !haskey(Base.loaded_modules, id)
-elseif mode in ("concurrent", "changed", "race")
+elseif mode in ("concurrent", "changed", "race", "initializing")
+    const saw_waiter = Ref(false)
+    function wait_during_init()
+        waiting() = Base.@lock Base.require_lock !isempty(Base.package_locks[id][2].waitq)
+        @assert timedwait(waiting, 10) == :ok
+        saw_waiter[] = true
+    end
     task = @async begin
         sleep(0.05)
         @assert !islocked(Base.require_lock) && !haskey(Base.package_locks, id)
         if mode == "changed"
             project = dirname(Base.active_project())
             write(joinpath(project, "Manifest.toml"), read(joinpath(project, "replacement")))
+        elseif mode == "initializing"
+            path = Base.locate_package(id)
+            write(path, replace(read(path, String), "initializations[] += 1" =>
+                "initializations[] += 1; Main.wait_during_init()"))
+            Base.require(id)
         elseif mode == "race"
             Base.require(Base.identify_package("WorldDep"))
             Base.require(id)
@@ -74,8 +107,9 @@ else
     using WorldPkg
 end
 const elapsed = time_ns() - started
-if mode in ("concurrent", "changed", "race")
+if mode in ("concurrent", "changed", "race", "initializing")
     result = fetch(task)
+    mode == "initializing" && @assert saw_waiter[]
     mode != "changed" && @assert result === WorldPkg
 end
 const target = name == "PCLeaf" ? PCLeaf.sumsq : WorldPkg.caller

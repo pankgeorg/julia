@@ -41,11 +41,11 @@ const proxy = createServer(async (req, res) => {
   const index = req.url.startsWith(route + 'index/');
   const event = { url: req.url, method: req.method };
   events.push(event);
-  if (index && ['concurrent', 'changed', 'timeout', 'race'].includes(mode)) await sleep(600);
+  if (index && ['concurrent', 'changed', 'timeout', 'race', 'initializing'].includes(mode)) await sleep(600);
   if (res.destroyed) return;
-  if (index && mode === 'rollback') {
+  if (index && ['rollback', 'bad-signature'].includes(mode)) {
     res.writeHead(200, { 'content-type': indexType });
-    res.end(JSON.stringify(old));
+    res.end(JSON.stringify(mode === 'rollback' ? old : { ...old, signature: '00'.repeat(64) }));
     return;
   }
   const headers = req.method === 'POST' ? { 'content-type': req.headers['content-type'] } : {};
@@ -123,7 +123,8 @@ async function guest(test, input, expected, options = {}, state = test) {
   for (const [file, text] of Object.entries(files)) write(join(project, file), text);
   const file = join(dir, 'client.json');
   write(file, JSON.stringify({ ...config, directory: join(out, 'state', state), ...options }));
-  const flags = ['--startup-file=no', '--compile=no', '--compiled-modules=existing',
+  const flags = ['--startup-file=no', '--compile=no',
+    test === 'background' ? '--compiled-modules=yes' : '--compiled-modules=existing',
     test === 'disabled' ? '--pkgimages=no' : '--pkgimages=existing'];
   const output = await run(exe, [...flags, join(here, 'probe.jl'), test, root.name, expected], {
     NODE: process.execPath, HOME: dir, TMPDIR: dir, JULIA_DEPOT_PATH: depot, JULIA_LOAD_PATH: project + ':@stdlib',
@@ -140,6 +141,7 @@ async function guest(test, input, expected, options = {}, state = test) {
   if (['path', 'private', 'modified', 'incompatible', 'offline', 'disabled', 'empty',
     'borrow-miss', 'borrow-interrupt'].includes(test))
     assert.equal(events.length, 0);
+  else if (test === 'bad-signature') assert(events.length === 1 && lookups.length === 1);
   else if (test === 'wait') assert(lookups.length >= 2 && builds.length === 1 && builds[0].status === 202);
   else if (test === 'cold') assert(lookups.length === 1 && builds.length === 1 && builds[0].status === 202);
   else if (test === 'warmup') assert.equal(lookups.length, 2);
@@ -185,10 +187,13 @@ try {
   assert.equal(service.stats.failed, 0);
   await guest('concurrent', original, 'code');
   await guest('race', original, 'source');
+  await guest('initializing', original, 'source');
+  await guest('bad-signature', original, 'source');
   await guest('changed', original, 'source');
   await guest('timeout', original, 'source', { timeout: 150 });
   await guest('incompatible', original, 'source');
   await guest('warmup', leaf, 'code');
+  await guest('background', leaf, 'code');
   await guest('borrow-hit', leaf, 'code');
   for (const test of ['borrow-miss', 'borrow-interrupt'])
     await guest(test, leaf, 'source', { offlineLoopback: false });
