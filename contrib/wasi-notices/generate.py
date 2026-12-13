@@ -122,7 +122,7 @@ def notice_pin(file, key, expected):
 
 
 def llvm_pin():
-    return notice_pin("llvm", "LLVM_WASI_SHA1", "998dcd33d849921c6d45fba9ae02d89401bc51b3")
+    return notice_pin("llvm", "LLVM_WASI_SHA1", "9b5123ff39ab2aa9ee772dbd9a6d25298cfe8887")
 
 
 LLVM = pinned("llvm", "LLVM_WASI_GIT_URL").removesuffix(".git")
@@ -205,7 +205,7 @@ def driver_inputs(work):
 def pinned_sdk(notices, name, paths, triple, revision):
     width = triple.removeprefix("wasm").split("-")[0]
     pins = {"32": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
-            "64": "33983baf671eaa50da2ec0f7c9e9eeceb1f089b1"}
+            "64": "780598b75222357be58b5a192195fc3adcec64c4"}
     if name in WASI_LIBC:
         key = "WASI_LIBC32_REV" if width == "32" else "WASI_LIBC64_WASI_SHA1"
         pin = notice_pin("wasi-sdk", key, pins[width])

@@ -25,6 +25,6 @@ LLVM_BASE_REF := llvm:llvmorg-23.1.4
 LLVM_JULIA_REF := JuliaLang:$(LLVM_SHA1)
 
 ifeq ($(OS),WASI)
-LLVM_WASI_SHA1 := 998dcd33d849921c6d45fba9ae02d89401bc51b3
-LLVM_WASI_GIT_URL := https://github.com/JuliaLang/llvm-project.git
+LLVM_WASI_SHA1 := 9b5123ff39ab2aa9ee772dbd9a6d25298cfe8887
+LLVM_WASI_GIT_URL := https://github.com/pankgeorg/llvm-project.git
 endif
