@@ -16,6 +16,35 @@ if mode == "warmup"
 end
 const id = Base.identify_package(name)
 @assert !haskey(Base.loaded_modules, id)
+if mode in ("borrow-hit", "borrow-miss", "borrow-interrupt")
+    const entered, resume = Base.Event(), Base.Event()
+    push!(LOAD_PATH, @__DIR__)
+    borrower = current_task()
+    owner = @async begin
+        m = Base.require(Main, :PausedSource)
+        mode == "borrow-interrupt" && schedule(borrower, InterruptException(); error=true)
+        m
+    end
+    wait(entered)
+    @assert Base.LOADING_CACHE[] !== nothing
+    notify(resume)
+    direct = try
+        Base.require(id)
+    catch e
+        mode == "borrow-interrupt" && e isa InterruptException || rethrow()
+        nothing
+    end
+    @assert istaskdone(owner) && nameof(fetch(owner)) == :PausedSource
+    @assert Base.LOADING_CACHE[] === nothing
+    pop!(LOAD_PATH)
+    @assert (@__DIR__) ∉ Base.load_path()
+    if mode == "borrow-interrupt"
+        @assert direct === nothing && !haskey(Base.loaded_modules, id)
+        println("PASS ", mode)
+        exit()
+    end
+    @assert direct === Base.root_module(id)
+end
 if mode == "incompatible"
     using WorldDep
     @assert Base.pkgorigins[Base.PkgId(WorldDep)].cachepath === nothing

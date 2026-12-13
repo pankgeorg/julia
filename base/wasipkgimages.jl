@@ -111,6 +111,7 @@ function wasm_image_fetch(pkg, project)
         handle >= 2 || return
         fd = RawFD(handle - 2)
         try
+            # A direct require may have borrowed a cache owned by another task. Re-resolve uncached.
             LOADING_CACHE[] = nothing
             unlock(require_lock)
             try
@@ -119,7 +120,6 @@ function wasm_image_fetch(pkg, project)
                 lock(require_lock)
                 LOADING_CACHE[] = nothing
                 empty!(TOML_CACHE.d)
-                LOADING_CACHE[] = LoadingCache()
             end
             before == invokelatest(wasm_image_snapshot, pkg, project) || return
             reply = Vector{UInt8}(undef, 4096)

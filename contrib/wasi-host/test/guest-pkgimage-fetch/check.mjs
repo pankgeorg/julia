@@ -137,7 +137,8 @@ async function guest(test, input, expected, options = {}, state = test) {
     assert.equal(event.url, route + 'build');
     assert.equal(queue.plan(event.body).key, resolved.key);
   }
-  if (['path', 'private', 'modified', 'incompatible', 'offline', 'disabled', 'empty'].includes(test))
+  if (['path', 'private', 'modified', 'incompatible', 'offline', 'disabled', 'empty',
+    'borrow-miss', 'borrow-interrupt'].includes(test))
     assert.equal(events.length, 0);
   else if (test === 'wait') assert(lookups.length >= 2 && builds.length === 1 && builds[0].status === 202);
   else if (test === 'cold') assert(lookups.length === 1 && builds.length === 1 && builds[0].status === 202);
@@ -188,6 +189,9 @@ try {
   await guest('timeout', original, 'source', { timeout: 150 });
   await guest('incompatible', original, 'source');
   await guest('warmup', leaf, 'code');
+  await guest('borrow-hit', leaf, 'code');
+  for (const test of ['borrow-miss', 'borrow-interrupt'])
+    await guest(test, leaf, 'source', { offlineLoopback: false });
   for (const test of ['path', 'private', 'modified', 'disabled']) await guest(test, leaf, 'source');
   await guest('empty', leaf, 'source', { offlineLoopback: false });
   const fresh = builder({ prefix, releaseFile, scratch: join(out, 'independent') });
