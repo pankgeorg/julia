@@ -3,7 +3,7 @@
 using Test, Libdl, libLLVM_jll
 
 @testset "libLLVM_jll" begin
-    if Sys.KERNEL === :WASI
+    if Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
         @test !libLLVM_jll.is_available()
         @test dlopen(libLLVM_jll.libLLVM; throw_error=false) === nothing
     else
