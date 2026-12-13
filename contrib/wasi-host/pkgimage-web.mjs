@@ -132,7 +132,8 @@ export async function readPackageBundle({ base, runtime, manifest }, {
       mount(fs) {
         signal?.throwIfAborted();
         if (fs.walk(packageDepot, false, 'package depot').node) throw new Error(`package depot already exists at ${packageDepot}`);
-        for (const [path, bytes] of files) fs.addFile(packageDepot + '/' + path, bytes.slice());
+        const copies = Array.from(files, ([path, bytes]) => [path, bytes.slice()]);
+        for (const [path, bytes] of copies) fs.addFile(packageDepot + '/' + path, bytes);
         fs.protect(packageDepot);
       },
     });

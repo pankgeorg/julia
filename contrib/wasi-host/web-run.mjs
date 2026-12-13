@@ -295,24 +295,23 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
     const image = await loaded;
     mark('compiled');
     let activeEnv = env;
-    let bundle;
+    let packageImage;
     if (identify) {
       try {
         if (image.bootIdentityError) throw image.bootIdentityError;
         if (!image.bootIdentity) throw new Error('no boot module identity');
-        bundle = await readPackageBundle(config.packageBundle, {
+        const bundle = await readPackageBundle(config.packageBundle, {
           boot: image.bootIdentity, signal: loading, fetchAsset,
           digest: digest && (async bytes => hex(new Uint8Array(await digest(bytes)))),
         });
-      } catch (error) {
-        loading.throwIfAborted();
-        out(2, new TextEncoder().encode(`host: package bundle skipped: ${error?.message ?? error}\n`));
-      }
-      if (bundle) {
         bundle.mount(fs);
         activeEnv = [`JULIA_DEPOT_PATH=${depot ?? '~/.julia:'}:${packageDepot}`,
           ...env.filter(entry => !entry.startsWith('JULIA_DEPOT_PATH='))];
+        packageImage = bundle.lookup;
         mark('mounted package bundle');
+      } catch (error) {
+        loading.throwIfAborted();
+        out(2, new TextEncoder().encode(`host: package bundle skipped: ${error?.message ?? error}\n`));
       }
     }
     for (const path of config.readOnly ?? []) fs.protect(path);
@@ -322,7 +321,7 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
       fs, terminal: config.terminal ?? null, pid: config.pid ?? (session ? 100 + (session % 1000000) : 1),
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
-    const run = await start({ ...image, sys, args: config.args, env: activeEnv, packageImage: bundle?.lookup,
+    const run = await start({ ...image, sys, args: config.args, env: activeEnv, packageImage,
       installCode: config.installCode, engineStack: config.engineStack ?? null, onMemory, signal: loading });
     times.instantiated = Math.round(run.instantiated - t0);
     const split = splitImages.get(image.module);

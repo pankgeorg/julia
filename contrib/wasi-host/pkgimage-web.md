@@ -42,7 +42,8 @@ depot is `/wasi-package-depot`. It is read-only and follows the existing depots.
 The project's regular package resolution still locates sources, including
 the bundled package tree when the active manifest calls for it. An explicit
 empty `JULIA_DEPOT_PATH` disables the projection. A rejected bundle leaves
-ordinary project and depot loading available.
+ordinary project and depot loading available. An existing file, directory,
+mount or symlink at the depot path takes precedence over the projection.
 
 `loadImage(url, { identify: true })` exposes the monolithic `bootIdentity`
 or a `bootIdentityError` when optional identification fails.

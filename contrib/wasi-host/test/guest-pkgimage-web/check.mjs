@@ -115,9 +115,9 @@ try {
   await page.evaluate(async ({ config, fallback, ji, runtimeSize }) => {
     const { browserStorage } = await import('/h/web-store.mjs');
     const { addTar, MemFS } = await import('/h/memfs.mjs');
-    window.startGuest = async function (mode, skipped) {
+    window.startGuest = async function (mode, skipped, overrides) {
       const packaging = new URL('/carriers/packaging.json', location.href).href;
-      const storage = browserStorage({ packaging: '/carriers/packaging.json', cacheName: 'fixture-carriers' });
+      const storage = browserStorage({ packaging, cacheName: 'fixture-carriers' });
       const worker = mode === 'digest'
         ? new Worker('/h/test/guest-pkgimage-web/digest-worker.mjs?runtimeSize=' + runtimeSize, { type: 'module' })
         : storage.openWorker();
@@ -130,7 +130,7 @@ try {
         worker.addEventListener('error', event => reject(new Error(event.message)));
         worker.addEventListener('message', ({ data }) => {
           if (data.type === 'loader-ready') worker.postMessage({ type: 'start', config: {
-            ...(skipped ? fallback : config), args: ['julia', '--startup-file=no', '--compile=no', '--pkgimages=existing',
+            ...(skipped ? fallback : config), ...overrides, args: ['julia', '--startup-file=no', '--compile=no', '--pkgimages=existing',
               '--compiled-modules=existing', skipped ? '/fallback.jl' : '/probe.jl', '/wasi-package-depot/' + ji, mode],
           } });
           else if (data.type === 'error') reject(new Error(data.message));
@@ -151,6 +151,7 @@ try {
       finally {
         clearTimeout(timer);
         if (mode === 'digest') worker.terminate();
+        else if (skipped) storage.stop();
       }
       console.log(out.trim());
       if (!skipped) window.storage = storage;
@@ -238,6 +239,11 @@ try {
   }, input);
   assert.equal(packageRequests - beforeConcurrent, before.packageRequests);
   console.log('concurrent admissions made one network read per unique package blob');
+  await page.evaluate(files => window.startGuest('collision', 'package depot already exists at /wasi-package-depot', {
+    files,
+    persist: [{ path: '/home', name: 'pkgimage-fixture-seed-home', temporary: '/seed-tmp',
+      seed: { path: '/wasi-package-depot', name: 'fixture-seed' } }],
+  }), [...fallback.files, { path: '/wasi-package-depot/marker.txt', text: 'seed state' }]);
   await page.evaluate(async (input) => {
     const { PackageImageCache } = await import('/h/pkgimage-web-cache.mjs');
     const { readPackageBundle, packageDepot } = await import('/h/pkgimage-web.mjs');
