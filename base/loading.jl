@@ -3213,7 +3213,7 @@ if Sys.KERNEL === :WASI
     end
 
     sysimage_dependencies_match(mod::Module) =
-        !haskey(_sysimage_requirements, mod) || sysimage_dependencies_match(mod, IdSet{Module}())
+        !haskey(_sysimage_requirements, mod) || @lock require_lock sysimage_dependencies_match(mod, IdSet{Module}())
 end
 
 function _require_prelocked(uuidkey::PkgId, env=nothing)
