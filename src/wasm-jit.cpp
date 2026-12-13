@@ -265,7 +265,7 @@ void link_call_targets(Job &job, size_t world, CompileStats &stats)
         auto [ci, api] = key;
         if (!call.decl->isDeclarationForLinker() || call.decl->use_empty())
             continue;
-        if (auto symbol = callee_symbol(ci, jl_invoke_api_t(api), world, stats)) {
+        if (auto symbol = job.capture ? std::nullopt : callee_symbol(ci, jl_invoke_api_t(api), world, stats)) {
             job.symbols.entries.try_emplace(call.decl->getName(), *symbol);
             job.bound.push_back(ci);
             continue;
@@ -392,21 +392,32 @@ Status generate_ir(Job &job, jl_code_instance_t *ci, jl_code_info_t *src, size_t
     if (!funcs || !funcs->specptr || !out.external_fns.empty() || !out.coverage_counters.empty())
         return Status::Unsupported;
     if (job.capture) {
-        if (!out.call_targets.empty()) {
-            job.capture->reason = "EDGE";
-            return Status::Unsupported;
+        for (const auto &target : out.call_targets) {
+            if (!package_edge(ci, target.first.first, world)) {
+                job.capture->reason = "EDGE";
+                return Status::Unsupported;
+            }
         }
+        link_call_targets(job, world, stats);
         if (!out.cfuncs.empty() || !out.llvmcall_modules.empty() || !out.libMapGV.empty() ||
             !out.symMapDefault.empty() || !out.allPltMap.empty() || !out.image_coverage_counters.empty())
             return Status::Unsupported;
         if (!funcs->invoke || funcs->invoke_api != JL_INVOKE_SPECSIG)
             return Status::Signature;
-        if (out.global_targets.size() != 1 || out.global_targets.begin()->first != ci ||
-            !relocatable(*job.module)) {
+        for (auto [addr, global] : out.global_targets) {
+            if (!package_root(*job.capture, ci, (jl_value_t*)addr, global->getName(), world)) {
+                job.capture->reason = "ROOT";
+                return Status::Unsupported;
+            }
+        }
+        auto &roots = job.capture->recipe.roots;
+        llvm::sort(roots, [](const auto &a, const auto &b) {
+            return std::tie(a.kind, a.index) < std::tie(b.kind, b.index);
+        });
+        if (roots.empty() || roots.front().kind != 1 || !relocatable(*job.module)) {
             job.capture->reason = "ROOT";
             return Status::Unsupported;
         }
-        job.capture->recipe.frame = out.global_targets.begin()->second->getName().str();
     }
     else {
         emit_always_inline(out, jl_get_method_ir);
@@ -695,7 +706,7 @@ Status emit_package(Capture &capture, jl_code_instance_t *ci, size_t world)
         g.src = compile_source(ci);
         if (!g.src)
             g.status = Status::NoIR;
-        else if (auto reason = check_source(g.src, world))
+        else if (auto reason = check_source(ci, g.src, world))
             capture.reason = reason;
         else
             jl_wasm_on_compiler_stack(generate_template, &g);

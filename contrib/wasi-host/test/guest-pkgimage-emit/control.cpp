@@ -18,7 +18,7 @@ static const unsigned char object[] = {
 int main()
 {
     Template r;
-    r.frame = "cell";
+    r.roots.push_back({1, 1, "cell"});
     auto status = make_template({reinterpret_cast<const char *>(object), sizeof(object)}, {"entry"}, r);
     if (status != Status::Ok || r.slots != 2 || r.entries.size() != 1 || r.entries[0].signature != "ii" ||
         r.alignment < sizeof(void*) || r.data.empty())

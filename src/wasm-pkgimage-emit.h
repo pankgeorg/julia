@@ -17,7 +17,9 @@ struct Capture {
     const char *reason = "UNSUPPORTED";
 };
 
-const char *check_source(jl_code_info_t *src, size_t world);
+const char *check_source(jl_code_instance_t *ci, jl_code_info_t *src, size_t world);
+uint32_t package_edge(jl_code_instance_t *ci, jl_code_instance_t *target, size_t world);
+bool package_root(Capture &capture, jl_code_instance_t *ci, jl_value_t *v, llvm::StringRef name, size_t world);
 Status emit_package(Capture &capture, jl_code_instance_t *ci, size_t world);
 
 }

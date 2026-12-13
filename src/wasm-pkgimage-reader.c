@@ -49,7 +49,6 @@ typedef struct {
     range_t *ranges;
     char (*types)[66];
     uint32_t *defs;
-    jl_pi_entry_t **cells;
     uint8_t *used;
 } reader_t;
 
@@ -331,10 +330,10 @@ static jl_pi_reason_t wasm(reader_t *r, jl_pi_chunk_t *c, const jl_pi_map_t *map
 static jl_pi_reason_t entries(reader_t *r, jl_pi_chunk_t *c, const jl_pi_map_t *map)
 {
     section_t roots = r->sections[ROOTS];
-    REQUIRE(roots.n <= c->nentries, ROOT);
-    r->used = (uint8_t*)calloc(c->slots, 1);
-    r->cells = (jl_pi_entry_t**)calloc(roots.n + 1, sizeof(*r->cells));
-    REQUIRE(r->used && r->cells, OUT_OF_MEMORY);
+    c->nroots = roots.n;
+    r->used = (uint8_t*)calloc(roots.n > c->slots ? roots.n : c->slots, 1);
+    c->roots = (jl_pi_root_t*)calloc(roots.n + 1, sizeof(*c->roots));
+    REQUIRE(r->used && c->roots, OUT_OF_MEMORY);
     uint32_t previous = 0, root = 0;
     for (uint32_t i = 0; i < c->nentries; i++) {
         const uint8_t *p = r->sections[ENTRIES].p + 48 * i;
@@ -352,12 +351,25 @@ static jl_pi_reason_t entries(reader_t *r, jl_pi_chunk_t *c, const jl_pi_map_t *
         entry->spec = c->first + spec;
         entry->invoke = c->first + invoke;
         memcpy(entry->witness, p + 16, 32);
-        if (root < roots.n && u32(roots.p + root * 8 + 4) == entry->ordinal) {
-            REQUIRE(u32(roots.p + root * 8) == 1, ROOT);
-            r->cells[root++] = entry;
+        if (root < roots.n && u32(roots.p + root * 8) == 1 &&
+            u32(roots.p + root * 8 + 4) == entry->ordinal) {
+            c->roots[root++] = (jl_pi_root_t){1, i, NULL};
         }
     }
-    REQUIRE(root == roots.n, ROOT);
+    if (root < roots.n) {
+        REQUIRE(c->nentries == 1 && root == 1, ROOT);
+        uint32_t kind = 1, index = 0;
+        for (; root < roots.n; root++) {
+            const uint8_t *p = roots.p + root * 8;
+            jl_pi_root_t *cell = c->roots + root;
+            cell->kind = u32(p);
+            cell->index = u32(p + 4);
+            REQUIRE(cell->kind >= 2 && cell->kind <= 4 && cell->index && cell->index <= 65536, ROOT);
+            REQUIRE(cell->kind > kind || (cell->kind == kind && cell->index > index), ORDER);
+            kind = cell->kind;
+            index = cell->index;
+        }
+    }
     memset(r->used, 0, roots.n);
     return JL_PI_OK;
 }
@@ -421,7 +433,8 @@ static jl_pi_reason_t fixups(reader_t *r, jl_pi_chunk_t *c, const jl_pi_map_t *m
             break;
         case ROOT_CELL:
             REQUIRE(index < r->sections[ROOTS].n, ROOT);
-            value = (uintptr_t)&r->cells[index]->ci;
+            value = c->roots[index].kind == 1 ? (uintptr_t)&c->entries[c->roots[index].index].ci :
+                                               (uintptr_t)&c->roots[index].value;
             r->used[index] = 1;
             break;
         case DATA_ADDRESS:
@@ -479,7 +492,6 @@ jl_pi_reason_t jl_pi_prepare(jl_pi_chunk_t *c, const uint8_t *bytes, size_t leng
         status = fixups(&r, c, map, 1);
     free(r.types);
     free(r.defs);
-    free(r.cells);
     free(r.ranges);
     free(r.used);
     return status;
@@ -511,6 +523,7 @@ void jl_pi_release(jl_pi_chunk_t *c, int committed)
     if (!committed) {
         jl_wasm_retire(&c->reservation);
         free(c->entries);
+        free(c->roots);
         free(c->data);
     }
     free(c->module);

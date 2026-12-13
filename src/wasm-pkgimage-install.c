@@ -37,6 +37,9 @@ static void scan_code(int full) JL_NOTSAFEPOINT
             jl_pi_chunk_t *c = g->chunks + i;
             for (uint32_t j = 0; j < c->nentries; j++)
                 jl_gc_mark_queue_obj(ptls, (jl_value_t*)c->entries[j].ci);
+            for (uint32_t j = 0; j < c->nroots; j++)
+                if (c->roots[j].value)
+                    jl_gc_mark_queue_obj(ptls, (jl_value_t*)c->roots[j].value);
         }
     }
 }
@@ -50,7 +53,73 @@ static int entry_abi(const char *spec, const char *invoke)
     return jl_wasm_pkg_entry_abi(&key, spec, invoke);
 }
 
-static jl_pi_reason_t prepare(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_receipt_t *receipt)
+static jl_pi_reason_t source_status(jl_wasm_pkg_t *pkg, uint32_t ordinal, jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    size_t at = RECORDS + STRIDE * (ordinal - 1);
+    jl_value_t *ir = jl_atomic_load_acquire(&ci->inferred);
+    if (!ir || !jl_is_string(ir) || !jl_string_len(ir))
+        return JL_PI_NO_IR;
+    if (ir != jl_svecref(pkg, at + INFERRED))
+        return JL_PI_REINFERRED;
+    jl_svec_t *edges = jl_atomic_load_acquire(&ci->edges);
+    if (!edges || (jl_value_t*)edges != jl_svecref(pkg, at + EDGES))
+        return JL_PI_EDGE;
+    return JL_PI_OK;
+}
+
+static jl_pi_reason_t resolve_roots(jl_pi_chunk_t *c, size_t world) JL_NOTSAFEPOINT
+{
+    for (uint32_t i = 0; i < c->nroots; i++) {
+        jl_pi_root_t *root = c->roots + i;
+        if (root->kind == 1)
+            continue;
+        jl_value_t *v = jl_wasm_pkg_root((jl_code_instance_t*)c->entries->ci, root->kind, root->index, world);
+        if (!v || (root->value && root->value != v))
+            return JL_PI_ROOT;
+        for (uint32_t j = 0; j < i; j++)
+            if (c->roots[j].value == v)
+                return JL_PI_ROOT;
+        root->value = v;
+    }
+    return JL_PI_OK;
+}
+
+static jl_pi_reason_t resolve_chunk(jl_pi_chunk_t *c, jl_wasm_pkg_t *pkg, const jl_pi_receipt_t *receipt) JL_CANSAFEPOINT
+{
+    jl_wasm_pkg_key_t key;
+    memcpy(key.digest, receipt->pair.ji, 32);
+    key.uuid = receipt->uuid;
+    key.build = receipt->build;
+    key.width = sizeof(void*) * 8;
+    key.return_abi = 2;
+    key.invoke = JL_INVOKE_SPECSIG;
+    for (uint32_t j = 0; j < c->nentries; j++) {
+        jl_pi_entry_t *entry = c->entries + j;
+        key.ordinal = entry->ordinal;
+        memcpy(key.witness, entry->witness, 32);
+        jl_code_instance_t *ci;
+        jl_wasm_pkg_status_t status = jl_wasm_pkg_lookup(pkg, &key, &ci);
+        switch (status) {
+        case JL_WASM_PKG_OK: break;
+        case JL_WASM_PKG_WORLD: return JL_PI_WORLD;
+        case JL_WASM_PKG_BUILD: return JL_PI_PROVIDER;
+        case JL_WASM_PKG_OWNER: return JL_PI_OWNER;
+        case JL_WASM_PKG_ABI: return JL_PI_SIGNATURE;
+        case JL_WASM_PKG_SOURCE: {
+            size_t at = RECORDS + STRIDE * (entry->ordinal - 1);
+            jl_pi_reason_t reason = source_status(pkg, entry->ordinal, (jl_code_instance_t*)jl_svecref(pkg, at + OBJECT));
+            return reason ? reason : JL_PI_IDENTITY;
+        }
+        default: return JL_PI_IDENTITY;
+        }
+        if (entry->ci && entry->ci != ci)
+            return JL_PI_IDENTITY;
+        entry->ci = ci;
+    }
+    return resolve_roots(c, jl_get_world_counter());
+}
+
+static jl_pi_reason_t prepare(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_receipt_t *receipt) JL_CANSAFEPOINT
 {
     if (jl_options.use_pkgimages != JL_OPTIONS_USE_PKGIMAGES_EXISTING ||
         jl_options.use_compiled_modules == JL_OPTIONS_USE_COMPILED_MODULES_NO || jl_generating_output() ||
@@ -83,6 +152,7 @@ static jl_pi_reason_t prepare(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_
     if (!g || !t->symbols || !t->seen)
         return JL_PI_OUT_OF_MEMORY;
     uintptr_t first = jl_wasm_jit_table_size();
+    jl_pi_reason_t skipped = JL_PI_OK;
     for (uint32_t i = 0; i < receipt->nsymbols; i++) {
         const jl_pi_symbol_t *s = receipt->symbols + i;
         if (!s->name || !*s->name || (i && strcmp(s[-1].name, s->name) >= 0))
@@ -101,14 +171,28 @@ static jl_pi_reason_t prepare(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_
         jl_pi_reason_t status = jl_pi_prepare(c, b->bytes, b->length, &receipt->pair, i, &map, first);
         if (status)
             return status;
-        if (c->slots > JL_WASM_SLOT_LIMIT - jl_wasm_slots_charged() - g->slots)
-            return JL_PI_TABLE_FULL;
         for (uint32_t j = 0; j < c->nentries; j++) {
             uint32_t ordinal = c->entries[j].ordinal;
             if (t->seen[ordinal])
                 return JL_PI_DUPLICATE;
             t->seen[ordinal] = 1;
         }
+        status = resolve_chunk(c, pkg, receipt);
+        if (t->world != jl_get_world_counter())
+            return JL_PI_WORLD;
+        // Ineligible chunks consume no slots. The remaining group is still
+        // staged and published atomically at the current table suffix.
+        if (status == JL_PI_WORLD || status == JL_PI_ROOT) {
+            skipped = status;
+            jl_pi_release(c, 0);
+            memset(c, 0, sizeof(*c));
+            g->count--;
+            continue;
+        }
+        if (status)
+            return status;
+        if (c->slots > JL_WASM_SLOT_LIMIT - jl_wasm_slots_charged() - g->slots)
+            return JL_PI_TABLE_FULL;
         g->slots += c->slots;
         g->entries += c->nentries;
         first += c->slots;
@@ -117,66 +201,18 @@ static jl_pi_reason_t prepare(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_
         if (g->step_out < c->step_out)
             g->step_out = c->step_out;
     }
+    if (!g->count)
+        return skipped;
     return jl_wasm_engine_step_fits(g->step, g->step_out) ? JL_PI_OK : JL_PI_STACK;
-}
-
-static jl_pi_reason_t source_status(jl_wasm_pkg_t *pkg, uint32_t ordinal, jl_code_instance_t *ci) JL_NOTSAFEPOINT
-{
-    size_t at = RECORDS + STRIDE * (ordinal - 1);
-    jl_value_t *ir = jl_atomic_load_acquire(&ci->inferred);
-    if (!ir || !jl_is_string(ir) || !jl_string_len(ir))
-        return JL_PI_NO_IR;
-    if (ir != jl_svecref(pkg, at + INFERRED))
-        return JL_PI_REINFERRED;
-    jl_svec_t *edges = jl_atomic_load_acquire(&ci->edges);
-    if (!edges || (jl_value_t*)edges != jl_svecref(pkg, at + EDGES))
-        return JL_PI_EDGE;
-    return JL_PI_OK;
-}
-
-static jl_pi_reason_t resolve(group_t *g, jl_wasm_pkg_t *pkg, const jl_pi_receipt_t *receipt) JL_CANSAFEPOINT
-{
-    jl_wasm_pkg_key_t key;
-    memcpy(key.digest, receipt->pair.ji, 32);
-    key.uuid = receipt->uuid;
-    key.build = receipt->build;
-    key.width = sizeof(void*) * 8;
-    key.return_abi = 2;
-    key.invoke = JL_INVOKE_SPECSIG;
-    for (uint32_t i = 0; i < g->count; i++) {
-        jl_pi_chunk_t *c = g->chunks + i;
-        for (uint32_t j = 0; j < c->nentries; j++) {
-            jl_pi_entry_t *entry = c->entries + j;
-            key.ordinal = entry->ordinal;
-            memcpy(key.witness, entry->witness, 32);
-            jl_code_instance_t *ci;
-            jl_wasm_pkg_status_t status = jl_wasm_pkg_lookup(pkg, &key, &ci);
-            switch (status) {
-            case JL_WASM_PKG_OK: break;
-            case JL_WASM_PKG_WORLD: return JL_PI_WORLD;
-            case JL_WASM_PKG_BUILD: return JL_PI_PROVIDER;
-            case JL_WASM_PKG_OWNER: return JL_PI_OWNER;
-            case JL_WASM_PKG_ABI: return JL_PI_SIGNATURE;
-            case JL_WASM_PKG_SOURCE: {
-                size_t at = RECORDS + STRIDE * (entry->ordinal - 1);
-                jl_pi_reason_t reason = source_status(pkg, entry->ordinal, (jl_code_instance_t*)jl_svecref(pkg, at + OBJECT));
-                return reason ? reason : JL_PI_IDENTITY;
-            }
-            default: return JL_PI_IDENTITY;
-            }
-            if (entry->ci && entry->ci != ci)
-                return JL_PI_IDENTITY;
-            entry->ci = ci;
-        }
-    }
-    return JL_PI_OK;
 }
 
 // A lookup that fails after the world advanced may have selected a replacement
 // method, so the advance is the reason.
 static jl_pi_reason_t resolve_in(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_receipt_t *receipt) JL_CANSAFEPOINT
 {
-    jl_pi_reason_t status = resolve(t->group, pkg, receipt);
+    jl_pi_reason_t status = JL_PI_OK;
+    for (uint32_t i = 0; !status && i < t->group->count; i++)
+        status = resolve_chunk(t->group->chunks + i, pkg, receipt);
     return status && t->world != jl_get_world_counter() ? JL_PI_WORLD : status;
 }
 
@@ -191,6 +227,8 @@ static jl_pi_reason_t publishable(transaction_t *t, jl_wasm_pkg_t *pkg) JL_NOTSA
         return JL_PI_STACK;
     for (uint32_t i = 0; i < g->count; i++) {
         jl_pi_chunk_t *c = g->chunks + i;
+        if (resolve_roots(c, t->world))
+            return JL_PI_ROOT;
         for (uint32_t j = 0; j < c->nentries; j++) {
             jl_pi_entry_t *e = c->entries + j;
             jl_code_instance_t *ci = (jl_code_instance_t*)e->ci;
@@ -225,9 +263,7 @@ static jl_pi_reason_t install(transaction_t *t, jl_wasm_pkg_t *pkg, const jl_pi_
         return status;
     group_t *g = t->group;
     jl_gc_set_cb_root_scanner(scan_code, 1);
-    status = resolve_in(t, pkg, receipt);
-    if (!status)
-        status = publishable(t, pkg);
+    status = publishable(t, pkg);
     for (uint32_t i = 0; !status && i < g->count; i++)
         status = jl_pi_stage(g->chunks + i);
     if (!status)

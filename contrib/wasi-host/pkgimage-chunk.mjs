@@ -10,7 +10,7 @@ export const binding = Object.freeze({ FUNCTION: 0, TABLE: 1, MEMORY: 2, STACK: 
 export const encoding = Object.freeze({ FIXED: 1, SLEB: 2, ULEB: 3, PCREL: 4 });
 export const reference = Object.freeze({ ELEMENT_BASE: 1, CHUNK_SLOT: 2, IMPORT_SLOT: 3,
   DATA_ADDRESS: 4, ROOT_CELL: 5, STATIC_DATA: 6 });
-export const root = Object.freeze({ CI_FRAME_CELL: 1 });
+export const root = Object.freeze({ CI_FRAME_CELL: 1, METHOD_LITERAL: 2, EDGE_MI: 3, EDGE_FUNCTION: 4 });
 export const invoke = Object.freeze({ ARGS: 1, SPARAM: 3, SPECSIG: 5 });
 export const returns = Object.freeze({ BOXED: 1, REGISTER: 2, SRET: 3, UNION: 4, GHOST: 5 });
 export const omissionReasons = Object.freeze(['NO_IR', 'OWNER', 'IDENTITY', 'ABI', 'ROOT', 'EDGE',
@@ -224,12 +224,17 @@ function checkEntries(chunk, wasm) {
     slots.add(entry.spec);
   }
   requireImage(ordinals.size > 0, 'LIMIT', 'a chunk must contain an entry');
-  let priorRoot = 0;
+  let kind = 0, index = 0;
   for (const item of array(chunk.roots, limits.roots)) {
-    oneOf(item.kind, [root.CI_FRAME_CELL]);
-    requireImage(ordinals.has(item.ordinal), 'ROOT', 'frame root has no entry in chunk');
-    requireImage(item.ordinal > priorRoot, 'ORDER', 'root ordinals must increase');
-    priorRoot = item.ordinal;
+    oneOf(item.kind, Object.values(root));
+    if (item.kind === root.CI_FRAME_CELL)
+      requireImage(ordinals.has(item.ordinal), 'ROOT', 'frame root has no entry in chunk');
+    else
+      requireImage(ordinals.size === 1 && kind && chunk.roots[0].kind === root.CI_FRAME_CELL &&
+        uint(item.ordinal, limits.ordinals) > 0, 'ROOT', 'expected a single owner and one-based root index');
+    requireImage(item.kind > kind || (item.kind === kind && item.ordinal > index), 'ORDER', 'unordered roots');
+    kind = item.kind;
+    index = item.ordinal;
   }
 }
 

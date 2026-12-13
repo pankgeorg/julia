@@ -18,7 +18,10 @@ JL_WASM_HOST_EXPORT("charged") uint32_t charged(void) { return jl_wasm_slots_cha
 JL_WASM_HOST_EXPORT("retired") uint32_t retired(void) { return jl_wasm_slots_retired(); }
 JL_WASM_HOST_EXPORT("busy") int busy(void) { return jl_wasm_install_busy(); }
 JL_WASM_HOST_EXPORT("base") void *base(unsigned i) { return chunks[i].data; }
-JL_WASM_HOST_EXPORT("cell") void *cell(unsigned i) { return &chunks[i].entries[0].ci; }
+JL_WASM_HOST_EXPORT("cell") void *cell(unsigned i, unsigned j)
+{
+    return j ? &chunks[i].roots[j].value : &chunks[i].entries[0].ci;
+}
 JL_WASM_HOST_EXPORT("symbol") uintptr_t symbol(unsigned i) { return i ? (uintptr_t)identity : (uintptr_t)data; }
 JL_WASM_HOST_EXPORT("scratch") void *scratch(unsigned i) { return chunks[i].module; }
 

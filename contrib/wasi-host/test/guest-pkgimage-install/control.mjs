@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { instantiate } from '../../run.mjs';
 import { CODE_INSTALL_IO, codeInstaller } from '../../code-install.mjs';
-import { decodeChunk, decodeRecord, prepareChunk, sha256 } from '../../pkgimage-format.mjs';
+import { reference, root } from '../../pkgimage-chunk.mjs';
+import { decodeChunk, decodeRecord, encodeChunk, prepareChunk, sha256 } from '../../pkgimage-format.mjs';
 
 const [path, width] = process.argv.slice(2);
 // jl_pi_reason_t (src/wasm-pkgimage-reader.h)
@@ -69,6 +70,31 @@ try {
       bad.copy(view(x.bytes(i), bad.length));
       assert.equal(x.prepare(i, bad.length, word(8)), expected);
     }
+    const extended = decodeChunk(blob);
+    for (const kind of [root.METHOD_LITERAL, root.EDGE_MI, root.EDGE_FUNCTION]) {
+      const index = extended.roots.length;
+      extended.roots.push({ kind, ordinal: 1 });
+      Object.assign(extended.fixups[2 + index], { target: reference.ROOT_CELL, index, addend: 0n });
+    }
+    const bytes = Buffer.from(encodeChunk(extended));
+    bytes.copy(view(x.bytes(i), bytes.length));
+    assert.equal(x.prepare(i, bytes.length, word(8)), reason.OK);
+    const ptr = n => BigInt.asUintN(bits, BigInt(n));
+    const cells = extended.roots.map((_, j) => ptr(x.cell(i, j)));
+    const ref = prepareChunk(extended, runtime, { first: 8n, dataBase: ptr(x.base(i)),
+      rootCells: cells, symbolValues: [ptr(x.symbol(0)), ptr(x.symbol(1))] });
+    assert.deepEqual(view(x.base(i), ref.data.length), Buffer.from(ref.data));
+    assert.throws(() => prepareChunk(extended, runtime, { first: 8n, dataBase: ptr(x.base(i)),
+      rootCells: cells.fill(cells[0]), symbolValues: [ptr(x.symbol(0)), ptr(x.symbol(1))] }),
+      { code: 'ROOT' });
+    const roots = bytes.readUInt32LE(128 + 16 * 4 + 4);
+    for (const [offset, value, expected] of [[8, 0, 'ROOT'], [12, 0, 'ROOT'], [16, 2, 'ORDER']]) {
+      const bad = Buffer.from(bytes);
+      bad.writeUInt32LE(value, roots + offset);
+      assert.throws(() => decodeChunk(bad));
+      bad.copy(view(x.bytes(i), bad.length));
+      assert.equal(x.prepare(i, bad.length, word(8)), reason[expected]);
+    }
     blob.copy(view(x.bytes(i), blob.length));
   }
   assert.equal(x.charged(), 0);
@@ -83,7 +109,7 @@ try {
         assert.equal(x.prepare(i, blob.length, word(slot)), 0);
         const asWord = n => BigInt.asUintN(bits, BigInt(n));
         const ref = prepareChunk(chunk, runtime, { first: slot, dataBase: asWord(x.base(i)),
-          rootCells: [asWord(x.cell(i))], symbolValues: [asWord(x.symbol(0)), asWord(x.symbol(1))] });
+          rootCells: [asWord(x.cell(i, 0))], symbolValues: [asWord(x.symbol(0)), asWord(x.symbol(1))] });
         assert.deepEqual(view(x.scratch(i), ref.module.length), Buffer.from(ref.module));
         assert.deepEqual(view(x.base(i), ref.data.length), Buffer.from(ref.data));
         assert.deepEqual(view(x.bytes(i), blob.length), blob);

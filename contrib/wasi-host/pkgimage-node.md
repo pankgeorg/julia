@@ -72,6 +72,21 @@ validate the graph and provide immutable inputs. Pass the lookup to
 attaching the instance. This only enables code lookup. It never mounts
 or deserializes a cache. Disable code installation with `installCode: false`.
 
+For a parent with one direct dependency supplied by a standalone cache,
+pass `input.dependency` to the asynchronous API. It contains the child's
+`requestRecord`, `manifestRecord`, `ji` and `chunks`. The parent pins the
+child manifest, request graph and cache generation. The child itself must
+use only system dependencies and the same profile. A child without saved
+code can supply an empty chunks array. The lookup must observe the child's
+actual digest in the same instance before releasing the parent's code.
+The synchronous CLI path remains limited to system dependencies.
+
+To produce this pair, call the exported `emit` on the child first. Supply
+the same dependency object plus the child's `cache` path to the parent
+emission. See `test/guest-pkgimage-worlds/check.sh PREFIX BUILD NEW_DIRECTORY`
+for a package with a weak extension trigger, a changed callee, an old task
+and a separate JIT run.
+
 The guest enables lookup with the pkgimage_enable export before startup.
 After successful backedge verification, synchronous io operation 47 takes
 the 32-byte SHA-256 of the .ji buffer restored by Julia and token zero.

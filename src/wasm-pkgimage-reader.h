@@ -46,9 +46,15 @@ typedef struct {
 } jl_pi_entry_t;
 
 typedef struct {
+    uint32_t kind, index;
+    void *value;
+} jl_pi_root_t;
+
+typedef struct {
     uintptr_t first;
-    uint32_t slots, step, step_out, nentries, nbindings, bytes;
+    uint32_t slots, step, step_out, nentries, nroots, nbindings, bytes;
     jl_pi_entry_t *entries;
+    jl_pi_root_t *roots;
     jl_wasm_binding_t *bindings;
     uint8_t *module, *data, *wire;
     jl_wasm_reservation_t reservation;

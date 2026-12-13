@@ -477,8 +477,11 @@ struct Linker {
             return Status::Relocation;
         }
         else if (sym.isUndefined()) {
-            if (recipe->frame.empty() || sym.Info.Name != recipe->frame || reloc.Addend)
+            auto &roots = recipe->roots;
+            auto cell = llvm::find_if(roots, [&](const auto &r) { return r.symbol == sym.Info.Name; });
+            if (cell == roots.end() || reloc.Addend)
                 return Status::Unresolved;
+            f.index = cell - roots.begin();
         }
         else {
             const auto ref = sym.Info.DataRef;

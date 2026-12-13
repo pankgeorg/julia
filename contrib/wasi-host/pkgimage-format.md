@@ -45,12 +45,32 @@ most 65,536 fixup ordinals and the register/SPECSIG subset with spec
 `(word,word,word)->word` and invoke `(word,word,i32,word)->word`.
 `jl_wasm_pkg_entry_abi` and `jl_wasm_pkg_helper` provide the live type checks.
 
-The only v1 root kind is `CI_FRAME_CELL` (1). Its payload is an original CI
-ordinal in the same chunk's entries. Its address is the address of a
-pointer-width cell containing that independently resolved CI. The cell lives
-in installer-owned storage that the GC scans and that lasts as long as installed
-code can run. Resolve and root it after uniquing. No offset or raw object address
-is used to resolve Julia objects.
+A root refers to a pointer-width cell resolved after uniquing. Installer
+storage and GC scanning keep its referent alive for the lifetime of the
+instance. A root ordinal is a one-based index from 1 through 65,536.
+The kind determines the vector and the object stored in the cell.
+
+| Kind | Ordinal | Referent |
+| --- | --- | --- |
+| 1 CI_FRAME_CELL | Original CI ordinal among this chunk's entries | The verified CI for stack walking |
+| 2 METHOD_LITERAL | Index in the defining method's roots | A unique mutable object in the same image, with one ordinary mutable Int field |
+| 3 EDGE_MI | Index in the CI's verified edges | The MethodInstance of the target CodeInstance |
+| 4 EDGE_FUNCTION | Index in the CI's verified edges | The singleton function from the target MethodInstance's dispatch tuple |
+
+Kinds 2 through 4 require a single entry and its frame cell in the chunk.
+The exact image and local method identity fix the original method roots.
+An edge must name an ordinary Julia-owned CI in range in the live world,
+with a singleton function, one Int argument and an Int result. The producer
+requires the invoke target and function to match the same verified edge.
+It uses the runtime invoke adapter even if the build instance already has
+code for the callee. No direct package slot survives capture. Generated
+methods use the same checks on their saved compressed IR.
+
+Resolve the cells again before publication. If the restored CI is already
+out of world or a root cannot be resolved during initial selection, omit
+that chunk before reserving any slots. Stage the remaining chunks at the
+actual suffix and commit them together. A change during installation
+invalidates the transaction.
 
 ## Runtime, request and result records
 
@@ -241,7 +261,7 @@ conversion. All offsets are zero-based. Missing binary indices are exactly
 | 2 IMPORTS | Count times 12 bytes. Each is `u32 kind, u32 symbol, u32 type`. |
 | 3 DATA | `u32 align, u32 length, length bytes` for one private allocation. The payload includes zero-fill, if any. Alignment is a power of two up to 65,536. Empty data is explicitly count 0, alignment 1 and length 0. Otherwise count is 1. |
 | 4 FIXUPS | Count times 24 bytes, as specified below. |
-| 5 ROOTS | Count times 8 bytes. Each is `u32 kind, u32 ordinal`. Sort by CI ordinal. Each root is used by at least one fixup. Empty list is allowed. |
+| 5 ROOTS | Count times 8 bytes. Each is `u32 kind, u32 ordinal`. Sort strictly by kind, then ordinal. Each root is used by at least one fixup. Empty list is allowed. |
 | 6 ENTRIES | Count times 48 bytes. Each is `u32 ordinal, u8 returnAbi, u8 invokeApi, u16 flags=0, u32 spec, u32 invoke, 32 bytes witness`. Strictly increasing CI ordinals, at least one entry. |
 | 7 STEPS | Count 1, `u32 step, u32 stepOut` in bytes. Zero means no contribution. Copy both maxima from frame sizing. `step` bounds growth between checks ending in this object. `stepOut` bounds growth on outgoing dispatch paths from unrecorded frames, including the runtime dispatch allowance. Register maxima and refresh the live task stack bound before publication. |
 
@@ -316,7 +336,7 @@ after the DATA section's 8-byte prefix, respectively.
 | 2 CHUNK_SLOT | Chunk-local slot index | Current table suffix start plus the specified slot offset. |
 | 3 IMPORT_SLOT | IMPORTS vector index of a function | Verified static function slot. |
 | 4 DATA_ADDRESS | Offset in initializer allocation | Private data allocation base plus index. |
-| 5 ROOT_CELL | ROOTS vector index | Address of the live rooted CI frame cell. |
+| 5 ROOT_CELL | ROOTS vector index | Address of the live root cell. |
 | 6 STATIC_DATA | R symbol index of static data | Address of the type-checked live static data symbol. |
 
 The signed addend must fit the specified width before resolution. Slot and
@@ -375,7 +395,7 @@ distinct from the numeric status of `io(41)`.
 | `RUNTIME`, `REQUEST`, `HASH`, `JI` | Mixed R, mixed K, integrity mismatch or wrong/unsupported Julia cache pairing. |
 | `PROVIDER`, `DEPENDENCY`, `IDENTITY` | Provider order or ID mismatch, required module order or graph/generation mismatch, or unsupported witness ABI or failed live CI identity. |
 | `WASM`, `SIGNATURE`, `UNRESOLVED` | Template shape, incompatible function/tag type or missing verified static slot/data symbol. |
-| `FIXUP`, `OVERLAP`, `OVERFLOW`, `ROOT` | Invalid target or placeholder/range, overlapping fixups, target arithmetic overflow, or missing/unsupported frame-cell provenance. |
+| `FIXUP`, `OVERLAP`, `OVERFLOW`, `ROOT` | Invalid target or placeholder/range, overlapping fixups, target arithmetic overflow, or missing/unsupported root provenance. |
 | `UNAVAILABLE`, `BUSY`, `TABLE_FULL`, `STACK` | Installer unavailable or active, or insufficient live slot or stack budget. |
 | `COMPILE`, `INSTANTIATE`, `PROTOCOL`, `OUT_OF_MEMORY`, `WORLD` | Engine compile/instantiate error, malformed live install protocol, allocation failure or changed world/publication ownership. |
 
