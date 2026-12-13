@@ -1,7 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import assert from 'node:assert/strict';
-import { cpSync, renameSync, mkdirSync, readFileSync as read, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, renameSync, mkdirSync, readFileSync as read, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { builder } from './builder.mjs';
 import { canonical } from './graph.mjs';
@@ -52,21 +52,26 @@ cpSync(directory(pkg), copy, { recursive: true });
 verifiedSources(pkg, copy);
 writeFileSync(join(copy, 'src/WorldPkg.jl'), 'changed');
 assert.throws(() => verifiedSources(pkg, copy), /unreviewed/);
+rmSync(join(copy, 'src/WorldPkg.jl'));
+symlinkSync(join(directory(pkg), 'src/WorldPkg.jl'), join(copy, 'src/WorldPkg.jl'));
+assert.throws(() => verifiedSources(pkg, copy), /unsupported source file/);
 rmSync(copy, { recursive: true });
 assert.deepEqual(queue.stats.builds, []);
-console.log('source mutation rejected before execution');
+console.log('source mutation and symlink rejected before execution');
 
-for (const [label, opts, error] of [['timeout', { timeout: 1000 }, /worker timeout/],
-  ['limit', { bytes: 1024 }, /worker (output|size) limit/]]) {
+async function checkFailure(label, opts, error) {
   const failed = local(label, opts);
   await assert.rejects(failed.submit(original), error);
   assert.deepEqual(readdirSync(join(scratch, label)), []);
   console.log(label, 'rejected, scratch empty');
 }
 
+await checkFailure('timeout', { timeout: 1000 }, /worker timeout/);
+await checkFailure('growth', { bytes: 1024 }, /worker size limit/);
 const a = queue.submit(original);
 assert.equal(a, queue.submit(reversed));
 const first = await a;
+await checkFailure('output', { bytes: first.receipt.dependency.ji.length + 256 }, /worker output limit/);
 assert.deepEqual(queue.stats.builds, ['WorldDep', 'WorldPkg']);
 assert.equal(queue.stats.joined, 1);
 assert.deepEqual((await queue.submit(original)).receipt, first.receipt);
