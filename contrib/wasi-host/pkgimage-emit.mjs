@@ -33,7 +33,7 @@ if length(ARGS) == 6
 end
 `;
 
-async function capture({ exe, code, name, cache, digest, ordinal, flags, noise = 0, coverage = false, dependencyArgs }) {
+async function capture({ exe, code, name, cache, digest, ordinal, flags, noise = 0, coverage = false, dependencyArgs, host }) {
   const args = [exe, '--startup-file=no', '--pkgimages=existing', '--compiled-modules=strict',
     '--compile=no', ...(coverage ? ['--code-coverage=user'] : []),
     ...(coverage === 2 ? ['--code-coverage-mode=count'] : []),
@@ -44,7 +44,7 @@ async function capture({ exe, code, name, cache, digest, ordinal, flags, noise =
   for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'])
     env[key] = env[key.toUpperCase()] = key === 'no_proxy' ? '127.0.0.1,localhost' : env.JULIA_PKG_SERVER;
   const julia = juliaHost({ fail(error) { throw error; } });
-  const session = instantiate(code, { args, env, processes: false, installCode: false, hostExtra: julia.imports });
+  const session = host.instantiate(code, { args, env, processes: false, installCode: false, hostExtra: julia.imports });
   try {
     const live = session.instance.exports;
     const kib = key => Number(process.execArgv.findLast(a => a.startsWith('--' + key + '='))?.split('=')[1] ?? 984);
@@ -102,11 +102,12 @@ function encodeRecipe(r, runtime, header) {
   return encodeChunk(chunk);
 }
 
-export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal = 0, noise = 0, dependency }) {
+export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal = 0, noise = 0, dependency,
+  host = { instantiate, readFileSync, realpathSync } }) {
   const runtime = decodeRecord('runtime', runtimeRecord);
   const request = decodeRecord('request', requestRecord);
   const expectedRuntime = hash(runtimeRecord), expectedRequest = hash(requestRecord);
-  const code = readFileSync(exe + '.wasm'), ji = readFileSync(cache);
+  const code = host.readFileSync(exe + '.wasm'), ji = host.readFileSync(cache);
   check(runtime.variant === 'jit' && !runtime.split && isDeepStrictEqual(blob(code), runtime.code) &&
     request.runtime === expectedRuntime, 'expected matching monolithic JIT release');
   const { providers, required, preferences, flags } = readJiHeader(ji, runtime);
@@ -120,19 +121,19 @@ export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal =
   const requirements = required.map(id => {
     if (runtime.systemModules.some(system => isDeepStrictEqual(system, id))) return { id, cache: null };
     check(dependency && !dependencyArgs.length, 'expected a single dependency');
-    dependencyArgs.push(id.uuid, id.name, realpathSync(dependency.cache));
+    dependencyArgs.push(id.uuid, id.name, host.realpathSync(dependency.cache));
     return { id, cache: { manifest: hash(dependency.manifestRecord), ji: blob(dependency.ji) } };
   });
   const depDigest = await verifiedDependency({ runtime, request,
     manifest: { runtime: expectedRuntime, required: requirements } }, runtimeRecord, dependency);
-  if (depDigest) check(hash(readFileSync(dependency.cache)) === depDigest, 'wrong dependency cache');
+  if (depDigest) check(hash(host.readFileSync(dependency.cache)) === depDigest, 'wrong dependency cache');
   const coverage = flags.coverage;
   const selected = isDeepStrictEqual(request.profile, leafProfile) && !preferences.length;
   const digest = hash(ji);
-  const result = await capture({ exe, code, name: primary.name, cache: realpathSync(cache),
-    digest, ordinal, noise, coverage, dependencyArgs, flags: selected ? request.profile.codeFlags : -1 });
-  if (depDigest) check(hash(readFileSync(dependency.cache)) === depDigest, 'changed dependency cache');
-  check(result.uuid === primary.uuid && result.buildId === primary.buildId && hash(readFileSync(cache)) === digest,
+  const result = await capture({ exe, code, name: primary.name, cache: host.realpathSync(cache),
+    digest, ordinal, noise, coverage, dependencyArgs, host, flags: selected ? request.profile.codeFlags : -1 });
+  if (depDigest) check(hash(host.readFileSync(dependency.cache)) === depDigest, 'changed dependency cache');
+  check(result.uuid === primary.uuid && result.buildId === primary.buildId && hash(host.readFileSync(cache)) === digest,
     'changed provider or cache');
   check(result.triple === runtime.triple && hash(result.layout + '\n') === runtime.layout &&
     runtime.cpu === 'generic' && runtime.eh === 'exnref' && runtime.sjlj &&
