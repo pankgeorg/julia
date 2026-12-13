@@ -402,24 +402,48 @@ export function decodeRecord(kind, bytes) {
 
 export function recordDigest(kind, value) { return sha256(encodeRecord(kind, value)); }
 
-async function checkBlob(ref, bytes, label) {
-  requireImage(bytesOf(bytes).length === ref.length, 'LENGTH', label + ' length mismatch');
-  requireImage(await sha256(bytes) === ref.sha256, 'HASH', label + ' hash mismatch');
+// The guest's restore callback cannot suspend. Both drivers run the same
+// checks in the same order, yielding only the bounded bytes to hash.
+async function verify(checks) {
+  let step = checks.next();
+  while (!step.done) step = checks.next(await sha256(step.value));
+  return step.value;
 }
 
-export async function verifyRuntime({ record, expectedRuntime, code, imageData }) {
+export function verifyPairSync(input, hash) {
+  const checks = checkPair(input);
+  let step = checks.next();
+  while (!step.done) step = checks.next(hash(step.value));
+  return step.value;
+}
+
+function* checkBlob(ref, bytes, label) {
+  requireImage(bytesOf(bytes).length === ref.length, 'LENGTH', label + ' length mismatch');
+  requireImage((yield bytes) === ref.sha256, 'HASH', label + ' hash mismatch');
+}
+
+function* authenticate(bytes, expected, code, message) {
+  requireImage(bytesOf(bytes).length <= limits.metadata, 'LIMIT', 'metadata too large');
+  requireImage((yield bytes) === expected, code, message);
+}
+
+export function verifyRuntime(input) {
+  return verify(checkRuntime(input));
+}
+
+function* checkRuntime({ record, expectedRuntime, code, imageData }) {
   digest(expectedRuntime);
+  yield* authenticate(record, expectedRuntime, 'RUNTIME', 'runtime descriptor hash mismatch');
   const r = decodeRecord('runtime', record);
-  requireImage(await sha256(record) === expectedRuntime, 'RUNTIME', 'runtime descriptor hash mismatch');
-  await checkBlob(r.code, code, 'boot code');
-  await checkBlob(r.imageData, imageData, 'system data');
+  yield* checkBlob(r.code, code, 'boot code');
+  yield* checkBlob(r.imageData, imageData, 'system data');
   requireImage(hasImagePrefix(code) === (r.split !== null), 'RUNTIME', 'runtime split mode mismatch');
   if (r.split !== null) {
     requireImage(hex(code.subarray(IMAGE_PREFIX_SIZE, IMAGE_PREFIX_SIZE + 32)) === r.split.layout,
       'RUNTIME', 'boot split layout mismatch');
     let offset = 0;
     for (const chunk of r.split.chunks) {
-      await checkBlob(chunk, imageData.subarray(offset, offset + chunk.length), 'boot data chunk');
+      yield* checkBlob(chunk, imageData.subarray(offset, offset + chunk.length), 'boot data chunk');
       offset += chunk.length;
     }
   }
@@ -514,19 +538,23 @@ function sameProfile(a, b) {
 }
 
 // Call with authenticated hashes and immutable byte views.
-export async function verifyDataPair({ runtimeRecord, requestRecord, manifestRecord, expectedRuntime,
+export function verifyDataPair(input) {
+  return verify(checkDataPair(input));
+}
+
+function* checkDataPair({ runtimeRecord, requestRecord, manifestRecord, expectedRuntime,
   expectedRequest, expectedManifest, ji }) {
   digest(expectedRuntime);
   digest(expectedRequest);
   digest(expectedManifest);
+  yield* authenticate(runtimeRecord, expectedRuntime, 'RUNTIME', 'runtime descriptor hash mismatch');
+  yield* authenticate(requestRecord, expectedRequest, 'REQUEST', 'request hash mismatch');
+  yield* authenticate(manifestRecord, expectedManifest, 'HASH', 'manifest hash mismatch');
   const r = decodeRecord('runtime', runtimeRecord);
   const k = decodeRecord('request', requestRecord);
   const m = decodeRecord('manifest', manifestRecord);
-  requireImage(await sha256(runtimeRecord) === expectedRuntime && k.runtime === expectedRuntime &&
-    m.runtime === expectedRuntime, 'RUNTIME', 'mixed runtime identities');
-  requireImage(await sha256(requestRecord) === expectedRequest && m.request === expectedRequest,
-    'REQUEST', 'mixed request identities');
-  requireImage(await sha256(manifestRecord) === expectedManifest, 'HASH', 'manifest hash mismatch');
+  requireImage(k.runtime === expectedRuntime && m.runtime === expectedRuntime, 'RUNTIME', 'mixed runtime identities');
+  requireImage(m.request === expectedRequest, 'REQUEST', 'mixed request identities');
   requireImage(m.target.pointerBits === r.target.pointerBits && m.target.tableBits === r.target.tableBits,
     'WIDTH', 'manifest target mismatch');
   requireImage(sameProfile(k.profile, m.profile), 'FLAGS', 'request and manifest profile mismatch');
@@ -543,18 +571,22 @@ export async function verifyDataPair({ runtimeRecord, requestRecord, manifestRec
   const primary = graph.get(k.package);
   requireImage(m.providers[0].uuid === primary.uuid && m.providers[0].name === primary.name,
     'JI', 'manifest provider does not match the request');
-  await checkBlob(m.ji, ji, '.ji');
+  yield* checkBlob(m.ji, ji, '.ji');
   const header = readJiHeader(ji, r);
   requireImage(sameModules(m.providers, header.providers), 'PROVIDER', '.ji provider order or ID mismatch');
   requireImage(sameModules(m.required.map(dep => dep.id), header.required),
     'DEPENDENCY', '.ji dependency order or ID mismatch');
   requireImage(sameFlags(m.profile.ji, header.flags), 'FLAGS', '.ji header flags mismatch');
-  requireImage(await sha256(header.preferences) === m.preferences, 'HASH', '.ji preferences hash mismatch');
+  requireImage((yield header.preferences) === m.preferences, 'HASH', '.ji preferences hash mismatch');
   return { runtime: r, request: k, manifest: m };
 }
 
-export async function verifyPair({ liveProfile, chunks, ...data }) {
-  const { runtime: r, request: k, manifest: m } = await verifyDataPair(data);
+export function verifyPair(input) {
+  return verify(checkPair(input));
+}
+
+function* checkPair({ liveProfile, chunks, ...data }) {
+  const { runtime: r, request: k, manifest: m } = yield* checkDataPair(data);
   profile(liveProfile);
   requireImage(sameProfile(m.profile, liveProfile), 'FLAGS', 'exact code profile mismatch');
   requireImage(m.chunks.length === 0 || r.identityAbi === identityAbiV1,
@@ -564,7 +596,7 @@ export async function verifyPair({ liveProfile, chunks, ...data }) {
   const ordinals = new Set(m.omissions.map(omission => omission.ordinal));
   let slots = 0;
   for (let i = 0; i < chunks.length; ++i) {
-    await checkBlob(m.chunks[i], chunks[i], 'companion');
+    yield* checkBlob(m.chunks[i], chunks[i], 'companion');
     const c = decodeChunk(chunks[i]);
     requireImage(c.runtime === m.runtime, 'RUNTIME', 'chunk runtime mismatch');
     requireImage(c.request === m.request, 'REQUEST', 'chunk request mismatch');
@@ -582,17 +614,22 @@ export async function verifyPair({ liveProfile, chunks, ...data }) {
   return { runtime: r, request: k, manifest: m, chunks: decoded };
 }
 
-export async function verifyDependency({ request, manifest }, index, dependencyRecord, dependencyRequestRecord) {
+export function verifyDependency(parent, index, dependencyRecord, dependencyRequestRecord) {
+  return verify(checkDependency(parent, index, dependencyRecord, dependencyRequestRecord));
+}
+
+function* checkDependency({ request, manifest }, index, dependencyRecord, dependencyRequestRecord) {
   const dep = manifest.required[uint(index, manifest.required.length - 1)];
   requireImage(dep.cache !== null, 'DEPENDENCY', 'dependency supplied by the runtime');
+  yield* authenticate(dependencyRecord, dep.cache.manifest, 'DEPENDENCY', 'dependency manifest hash mismatch');
   const child = decodeRecord('manifest', dependencyRecord);
   requireImage(child.runtime === manifest.runtime, 'RUNTIME', 'dependency runtime mismatch');
-  requireImage(await sha256(dependencyRecord) === dep.cache.manifest &&
-    child.ji.sha256 === dep.cache.ji.sha256 && child.ji.length === dep.cache.ji.length &&
+  requireImage(child.ji.sha256 === dep.cache.ji.sha256 && child.ji.length === dep.cache.ji.length &&
     sameModule(child.providers[0], dep.id), 'DEPENDENCY', 'dependency generation mismatch');
+  yield* authenticate(dependencyRequestRecord, child.request, 'DEPENDENCY', 'dependency request hash mismatch');
   const childRequest = decodeRecord('request', dependencyRequestRecord);
   requireImage(childRequest.runtime === child.runtime, 'RUNTIME', 'dependency request runtime mismatch');
-  requireImage(await sha256(dependencyRequestRecord) === child.request && childRequest.package === dep.id.uuid,
+  requireImage(childRequest.package === dep.id.uuid,
     'DEPENDENCY', 'dependency request does not match the selected generation');
   requireImage(sameProfile(childRequest.profile, child.profile), 'FLAGS', 'dependency request profile mismatch');
 

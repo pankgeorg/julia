@@ -76,6 +76,9 @@ SRCS := \
 ifeq ($(OS),WASI)
 SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode wasm-pkgimage wasm-code-install wasm-code-publish
 SRCS += wasm-pkgimage-reader wasm-pkgimage-install
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+SRCS += wasm-pkgimage-load
+endif
 endif
 
 RT_LLVMLINK :=
@@ -638,6 +641,7 @@ $(BUILDDIR)/wasm-code-publish.static.o $(BUILDDIR)/wasm-code-publish.static.dbg.
 $(BUILDDIR)/wasm-pkgimage.static.o $(BUILDDIR)/wasm-pkgimage.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage.h wasm-pkgimage-private.h)
 $(BUILDDIR)/wasm-pkgimage-reader.static.o $(BUILDDIR)/wasm-pkgimage-reader.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-reader.h wasm-code-install.h)
 $(BUILDDIR)/wasm-pkgimage-install.static.o $(BUILDDIR)/wasm-pkgimage-install.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-install.h wasm-pkgimage-reader.h wasm-pkgimage.h wasm-pkgimage-private.h wasm-code-install.h wasm-code-publish.h static_exports.h)
+$(BUILDDIR)/wasm-pkgimage-load.static.o $(BUILDDIR)/wasm-pkgimage-load.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-install.h wasm-pkgimage-reader.h wasm-pkgimage.h wasm-code-install.h wasm-host.h)
 endif
 $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvm-codegen-shared.h $(BUILDDIR)/julia_version.h
 $(BUILDDIR)/llvm-alloc-helpers.o $(BUILDDIR)/llvm-alloc-helpers.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-alloc-helpers.h

@@ -1,13 +1,14 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { codeInstaller } from '../../code-install.mjs';
 import { manifestIdentityBytes } from '../../image-data.mjs';
 import {
   PackageImageError, decodeChunk, decodeRecord, encodeChunk, encodeRecord, prepareChunk, readJiHeader,
-  recordDigest, sha256, verifyDataPair, verifyDependency, verifyPair, verifyRuntime,
+  recordDigest, sha256, verifyDataPair, verifyDependency, verifyPair, verifyPairSync, verifyRuntime,
 } from '../../pkgimage-format.mjs';
 import { binding, encoding, invoke, reference, returns, root, section } from '../../pkgimage-chunk.mjs';
 
@@ -342,8 +343,17 @@ for (const bits of [32, 64]) {
   const wrongSplit = encodeRecord('runtime', { ...splitR, split: { ...splitR.split, layout: 'f0'.repeat(32) } });
   await assert.rejects(verifyRuntime({ ...splitPair, record: wrongSplit, expectedRuntime: await sha256(wrongSplit) }),
     reject('RUNTIME'));
+  const malformed = raw([0]);
+  await assert.rejects(verifyRuntime({ ...splitPair, record: malformed }), reject('RUNTIME'));
+  for (const [field, code] of [['runtimeRecord', 'RUNTIME'], ['requestRecord', 'REQUEST'], ['manifestRecord', 'HASH']])
+    await assert.rejects(verifyPair({ ...pair, [field]: malformed }), reject(code));
   const data = await verifyDataPair(pair);
+  await assert.rejects(verifyDependency(data, 0, malformed, depRequestRecord), reject('DEPENDENCY'));
+  await assert.rejects(verifyDependency(data, 0, depRecord, malformed), reject('DEPENDENCY'));
   const loaded = await verifyPair(pair);
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  assert.deepEqual(verifyPairSync(pair, hash), loaded);
+  assert.throws(() => verifyPairSync({ ...pair, requestRecord: malformed }, hash), reject('REQUEST'));
   assert.deepEqual(await verifyDependency(data, 0, depRecord, depRequestRecord), depManifest);
   assert.deepEqual((await verifyDataPair({
     ...pair, requestRecord: depRequestRecord, expectedRequest: depManifest.request,
@@ -395,7 +405,7 @@ for (const bits of [32, 64]) {
   await assert.rejects(verifyPair({ ...pair, ji: changed(ji, b => { b[b.length - 1] ^= 1; }) }), reject('HASH'));
   await assert.rejects(verifyDependency(data, 0, encodeRecord('manifest', { ...depManifest, runtime: 'ff'.repeat(32) }),
     depRequestRecord),
-    reject('RUNTIME'));
+    reject('DEPENDENCY'));
   await assert.rejects(verifyDependency(data, 0, depRecord, requestRecord), reject('DEPENDENCY'));
 
   const newer = jiBytes(bits, r.jiAbi, [owner], [dep, core], profile.ji, 0x44);

@@ -85,7 +85,8 @@ export function guestPath(preopens, path) {
 // at the host. If linking fails, what it had opened is released before it
 // throws.
 export function link(module, { is64, sys, args, env, moduleName = null, hostExtra = {}, extra = {},
-  trace = null, installCode = false, preopens = [{ host: '/', guest: '/' }], processes = true, inherited = [] }) {
+  trace = null, installCode = false, packageImage = null,
+  preopens = [{ host: '/', guest: '/' }], processes = true, inherited = [] }) {
   const name = hostModuleName(module, moduleName);
   let instance = null;
   const mem = new Memory(is64, () => instance.exports.memory);
@@ -105,6 +106,10 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     for (const { host: dir, guest } of preopens)
       kernel.preopen(guest, sys.preopen(kernel, dir), preopenStart);
     uv = uvHost({ mem, kernel, sys, is64, processes, env });
+    if (installCode && packageImage) {
+      const io = uv.imports.io;
+      uv.imports.io = (op, ...args) => op === 47 ? packageImage(mem, ...args) : io(op, ...args);
+    }
     const host = { ...uv.imports };
     if (installCode && WebAssembly.Module.exports(module).some(
       ({ name, kind }) => name === '__indirect_function_table' && kind === 'table')) {
@@ -126,6 +131,7 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     }
     const attach = (inst) => {
       instance = inst;
+      if (installCode && packageImage) instance.exports.pkgimage_enable?.();
       const request = inst.exports.request_signal_exit;
       if (typeof request === 'function') {
         kernel.onSignalExit = (signum) => {
