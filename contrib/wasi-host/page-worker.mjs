@@ -58,9 +58,11 @@ function codeStream(pieces, read, signal) {
 }
 
 function packagedBoot(packaging, pkg, cacheName, reportMemory, total) {
-  return async (config, out) => {
+  return async (config, out, { signal } = {}) => {
+    signal?.throwIfAborted();
     const digest = workerDigest();
     const abort = new AbortController();
+    const loading = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
     let loaded = 0, stored = 0, posted = 0;
     const read = carrierReader(packaging, pkg.carriers, cacheName, digest, (bytes, cached) => {
       loaded += bytes;
@@ -74,7 +76,7 @@ function packagedBoot(packaging, pkg, cacheName, reportMemory, total) {
     const module = new URL(pkg.module, packaging).href;
     const imageDir = new URL('./', module).href;
     const parts = pkg.fs.parts.map(async (part) => {
-      const bytes = new Uint8Array(await new Response(await read(part, abort.signal)).arrayBuffer());
+      const bytes = new Uint8Array(await new Response(await read(part, loading)).arrayBuffer());
       if (bytes.length !== part.length || hex(new Uint8Array(await digest(bytes))) !== part.sha256)
         throw new Error(`${part.file}: guest files do not match their hash`);
       return bytes;
@@ -117,7 +119,7 @@ function packagedBoot(packaging, pkg, cacheName, reportMemory, total) {
     }
     try {
       return await boot({ ...config, module, files: [...files, ...(config.files ?? [])] }, out,
-        { fetchAsset, digest, onMemory });
+        { fetchAsset, digest, onMemory, signal: loading });
     } finally {
       abort.abort();
     }

@@ -5,13 +5,11 @@
 #include "julia_internal.h"
 #include "julia_gcext.h"
 #include "wasm-pkgimage.h"
+#include "wasm-pkgimage-private.h"
 #include <openssl/sha.h>
 
 void (*jl_wasm_pkg_hook)(jl_wasm_pkg_t *pkg);
 static jl_wasm_pkg_t *pending;
-
-enum { MODULE, DIGEST, METHODS, VERIFY, RECORDS };
-enum { OBJECT, INFERRED, EDGES, STRIDE };
 
 static void mark_pending(int full) JL_NOTSAFEPOINT
 {
@@ -175,7 +173,7 @@ static jl_wasm_pkg_status_t describe(jl_wasm_pkg_t *pkg, uint32_t ordinal,
     if (sig != m->sig || !jl_is_dispatch_tupletype(sig) || jl_nparams(sig) != 2 ||
         !jl_is_datatype(jl_tparam0(sig)) || !jl_is_datatype_singleton((jl_datatype_t*)jl_tparam0(sig)) ||
         jl_tparam1(sig) != (jl_value_t*)jl_long_type || ci->rettype != (jl_value_t*)jl_long_type ||
-        ci->rettype_const || m->isva || m->nargs != 2 || m->generator || m->external_mt ||
+        ci->rettype_const || m->isva || m->nargs != 2 || m->external_mt ||
         m->is_for_opaque_closure || jl_svec_len(mi->sparam_vals))
         return JL_WASM_PKG_ABI;
     size_t world = jl_get_world_counter(), min = 0, max = ~(size_t)0;
@@ -251,6 +249,51 @@ jl_wasm_pkg_status_t jl_wasm_pkg_frame(jl_wasm_pkg_t *pkg, const jl_wasm_pkg_key
     return root == (jl_value_t*)ci ? JL_WASM_PKG_OK : JL_WASM_PKG_ROOT;
 }
 
+jl_value_t *jl_wasm_pkg_root(jl_code_instance_t *ci, unsigned kind, uint32_t index, size_t world)
+{
+    if (!index || index > 65536)
+        return NULL;
+    if (kind == JL_WASM_METHOD_LITERAL) {
+        jl_method_t *m = jl_get_ci_mi(ci)->def.method;
+        jl_array_t *roots = m->roots;
+        if (!roots || index > jl_array_nrows(roots) || jl_array_nrows(roots) > 65536)
+            return NULL;
+        jl_value_t *v = jl_array_ptr_ref(roots, index - 1);
+        if (!v || jl_external_blob_index(v) != jl_external_blob_index((jl_value_t*)ci))
+            return NULL;
+        jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(v);
+        if (!jl_is_mutable(dt) || jl_datatype_nfields(dt) != 1 || jl_field_isatomic(dt, 0) ||
+            jl_field_isconst(dt, 0) || jl_field_type_concrete(dt, 0) != (jl_value_t*)jl_long_type)
+            return NULL;
+        for (size_t j = 0; j < jl_array_nrows(roots); j++)
+            if (j != index - 1 && jl_array_ptr_ref(roots, j) == v)
+                return NULL;
+        return v;
+    }
+    jl_svec_t *edges = jl_atomic_load_acquire(&ci->edges);
+    if (!edges || index > jl_svec_len(edges) || jl_svec_len(edges) > 65536)
+        return NULL;
+    jl_value_t *edge = jl_svecref(edges, index - 1);
+    if (!edge || !jl_is_code_instance(edge))
+        return NULL;
+    jl_code_instance_t *target = (jl_code_instance_t*)edge;
+    if (target->owner != jl_nothing || !jl_is_method_instance(target->def) ||
+        world < jl_atomic_load_relaxed(&target->min_world) || world > jl_atomic_load_acquire(&target->max_world))
+        return NULL;
+    jl_method_instance_t *mi = (jl_method_instance_t*)target->def;
+    jl_value_t *sig = mi->specTypes;
+    if (!jl_is_method(mi->def.value) || mi->def.method->is_for_opaque_closure ||
+        !jl_is_dispatch_tupletype(sig) || jl_nparams(sig) != 2 || !jl_is_datatype(jl_tparam0(sig)) ||
+        !jl_is_datatype_singleton((jl_datatype_t*)jl_tparam0(sig)) ||
+        jl_tparam1(sig) != (jl_value_t*)jl_long_type || target->rettype != (jl_value_t*)jl_long_type)
+        return NULL;
+    if (kind == JL_WASM_EDGE_MI)
+        return (jl_value_t*)mi;
+    if (kind == JL_WASM_EDGE_FUNCTION)
+        return ((jl_datatype_t*)jl_tparam0(sig))->instance;
+    return NULL;
+}
+
 int jl_wasm_pkg_entry_abi(const jl_wasm_pkg_key_t *key, const char *spec, const char *invoke) JL_NOTSAFEPOINT
 {
     if (!spec || !invoke || key->width != 8 * sizeof(void*) ||
@@ -277,6 +320,7 @@ uintptr_t jl_wasm_pkg_helper(const char *name, const char *signature) JL_NOTSAFE
     if (!strcmp(name, "__multi3"))
         return !strcmp(signature, multiply) ? (uintptr_t)&__multi3 : 0;
     if (strcmp(name, "jl_wasm_stack_check") && strcmp(name, "jl_wasm_safepoint_poll") &&
+        strcmp(name, "jl_invoke") && strcmp(name, "ijl_invoke") &&
         strcmp(name, "jl_get_pgcstack") && strcmp(name, "ijl_get_pgcstack") &&
         strcmp(name, "jl_box_int64") && strcmp(name, "ijl_box_int64") &&
         strcmp(name, "jl_box_int32") && strcmp(name, "ijl_box_int32"))

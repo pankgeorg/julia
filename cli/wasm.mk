@@ -45,7 +45,8 @@ wasi_suitesparse := suitesparseconfig amd btf camd ccolamd colamd klu ldl \
 wasi_packages := uv utf8proc gmp mpfr pcre2-8 dSFMT curl ssl crypto z zstd picosat target_parsing git2 \
 	blastrampoline openblas $(wasi_suitesparse)
 wasi_c_packages := $(filter-out target_parsing,$(wasi_packages))
-wasi_libraries := julia libc $(wasi_c_packages)
+wasi_llvm_api := $(if $(wasi_codegen),LLVM)
+wasi_libraries := julia libc $(wasi_c_packages) $(wasi_llvm_api)
 wasi_archives = $(addprefix $(build_libdir)/lib,$(addsuffix .a,$1))
 wasi_lib_aliases = $(or $(wasi_aliases_$1),lib$1)
 wasi_aliases_julia := libjulia-internal,libjulia
@@ -129,7 +130,14 @@ $(wasi_work)/julia.functions $(wasi_work)/julia.data: $(wasi_runtime) $(wasi_ffi
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(if $(filter %.data,$@),--data) $(wasi_nm) $(wasi_runtime) > $@
 $(wasi_work)/libc.functions: $(wasi_sdk) $(wasi_ffi) $(wasi_rules) | $(wasi_work)
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $(wasi_sdk) > $@
-$(filter-out $(wasi_work)/julia.functions $(wasi_work)/libc.functions $(wasi_work)/openblas.functions,$(wasi_functions)): \
+ifneq ($(wasi_llvm_api),)
+wasi_llvm_ir := $(addprefix $(WASI_LLVM_LIBDIR)/libLLVM,$(addsuffix .a,Core IRReader Analysis BitReader BitWriter))
+$(wasi_work)/LLVM.functions: $(wasi_llvm_deps) $(wasi_ffi) $(wasi_rules) | $(wasi_work) $(WASI_LLVM_PREFIX_CHECK)
+	$(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $(wasi_llvm_ir) > $@.tmp
+	grep '^LLVM' $@.tmp > $@
+	rm -f $@.tmp
+endif
+$(filter-out $(wasi_work)/LLVM.functions $(wasi_work)/julia.functions $(wasi_work)/libc.functions $(wasi_work)/openblas.functions,$(wasi_functions)): \
 		$(wasi_work)/%.functions: $(build_libdir)/lib%.a $(wasi_ffi) $(wasi_rules) | $(wasi_work)
 	$(WASI_PYTHON) $(wasi_ffi) symbols $(wasi_nm) $< > $@
 # An ILP64 OpenBLAS exports its BLAS, LAPACK and CBLAS interface under the suffixed names that
@@ -184,7 +192,7 @@ $(filter-out $(wasi_work)/libc.data,$(wasi_referenced_data)): \
 # Generated BigInt and BigFloat wrappers construct names from the public C APIs.
 wasi_libc_root_decl := $(addprefix $(wasi_work)/,stdio.decl inet.decl)
 wasi_root_decl := $(wasi_libc_root_decl) $(addprefix $(wasi_work)/, \
-	$(addsuffix .decl,$(filter-out mpfr,$(wasi_c_packages))) mpfr-api.decl)
+	$(addsuffix .decl,$(filter-out mpfr,$(wasi_c_packages)) $(wasi_llvm_api)) mpfr-api.decl)
 # The WASI C runtime has no floating-point environment for MPFR's long double API.
 $(wasi_work)/mpfr-api.decl: $(wasi_work)/mpfr.decl $(wasi_rules)
 	awk '$$1 !~ /^mpfr_.*_ld(_|$$)/' $< > $@
@@ -198,6 +206,8 @@ wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.
 	sched.h setjmp.h signal.h stdarg.h stdio.h stdlib.h string.h strings.h time.h unistd.h wchar.h wctype.h \
 	arpa/inet.h netdb.h netinet/in.h sys/file.h sys/ioctl.h sys/mman.h sys/resource.h sys/select.h sys/socket.h \
 	sys/stat.h sys/statvfs.h sys/time.h sys/types.h sys/uio.h sys/wait.h
+wasi_headers_LLVM := llvm-c/Core.h llvm-c/IRReader.h llvm-c/Analysis.h llvm-c/BitReader.h llvm-c/BitWriter.h
+wasi_flags_LLVM = -I$(WASI_LLVM_INCDIR)
 wasi_headers_uv := uv.h $(wasi_contrib)/wasi-host/uv-io.h
 wasi_headers_utf8proc := utf8proc.h
 wasi_headers_gmp := stdio.h gmp.h
@@ -298,7 +308,7 @@ else
 endif
 
 $(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) $(wasi_runtime) \
-		$(call wasi_archives,$(wasi_packages)) $(wasi_sdk) $(wasi_contrib)/wasm-ffi-adapters.mjs $(wasi_rules) $(wasi_work)/config
+		$(call wasi_archives,$(wasi_packages)) $(wasi_llvm_ir) $(wasi_sdk) $(wasi_contrib)/wasm-ffi-adapters.mjs $(wasi_rules) $(wasi_work)/config
 	$(WASI_NODE) $(wasi_contrib)/wasm-ffi-adapters.mjs $(filter %.a %.o %.obj,$^) > $@
 
 # The retained symbol table maps aliases to the linker-selected function types.

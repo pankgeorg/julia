@@ -11,7 +11,10 @@ import { ExitStatus } from './kernel.mjs';
 import {
   decodeRecord, encodeChunk, encodeRecord, limits, readJiHeader, verifyPair,
 } from './pkgimage-format.mjs';
-import { checkChunkRuntime, root } from './pkgimage-chunk.mjs';
+import { checkChunkRuntime } from './pkgimage-chunk.mjs';
+import { leafProfile, verifiedDependency } from './pkgimage-load.mjs';
+
+export { leafProfile };
 
 export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const blob = bytes => ({ length: bytes.length, sha256: hash(bytes) });
@@ -24,20 +27,24 @@ const restore = `
 const noise = [zeros(UInt8, 1024) for _ in 1:parse(Int, ARGS[3])]
 m = Base.require(Main, Symbol(ARGS[1]))
 @assert realpath(Base.pkgorigins[Base.PkgId(m)].cachepath) == ARGS[2]
+if length(ARGS) == 6
+    id = Base.PkgId(Base.UUID(parse(UInt128, ARGS[4], base=16)), ARGS[5])
+    @assert realpath(Base.pkgorigins[id].cachepath) == ARGS[6]
+end
 `;
 
-async function capture({ exe, code, name, cache, digest, ordinal, flags, noise = 0, coverage = false }) {
+async function capture({ exe, code, name, cache, digest, ordinal, flags, noise = 0, coverage = false, dependencyArgs, host }) {
   const args = [exe, '--startup-file=no', '--pkgimages=existing', '--compiled-modules=strict',
     '--compile=no', ...(coverage ? ['--code-coverage=user'] : []),
     ...(coverage === 2 ? ['--code-coverage-mode=count'] : []),
-    '-e', restore, '--', name, cache, String(noise)];
+    '-e', restore, '--', name, cache, String(noise), ...dependencyArgs];
   const env = { PWD: process.cwd(), JULIA_PKG_OFFLINE: 'true', JULIA_PKG_SERVER: 'http://127.0.0.1:9' };
   for (const key of ['JULIA_DEPOT_PATH', 'JULIA_LOAD_PATH', 'HOME', 'TMPDIR'])
     if (process.env[key]) env[key] = process.env[key];
   for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'])
     env[key] = env[key.toUpperCase()] = key === 'no_proxy' ? '127.0.0.1,localhost' : env.JULIA_PKG_SERVER;
   const julia = juliaHost({ fail(error) { throw error; } });
-  const session = instantiate(code, { args, env, processes: false, installCode: false, hostExtra: julia.imports });
+  const session = host.instantiate(code, { args, env, processes: false, installCode: false, hostExtra: julia.imports });
   try {
     const live = session.instance.exports;
     const kib = key => Number(process.execArgv.findLast(a => a.startsWith('--' + key + '='))?.split('=')[1] ?? 984);
@@ -69,12 +76,6 @@ async function capture({ exe, code, name, cache, digest, ordinal, flags, noise =
   }
 }
 
-export const leafProfile = {
-  ji: { cacheFlags: 34, coverage: 0, syntax: 0 }, codeFlags: 162,
-  codegen: ['debug-info-0', 'no-instrumentation', 'prefer-specsig', 'runtime-O2'],
-  preferenceProfile: 'default', syntaxEdition: { major: 1, minor: 13 },
-};
-
 export function helper(name, signature) {
   const type = c => ({ i: 0x7f, j: 0x7e })[c];
   return { kind: 'function', name, params: [...signature.slice(1)].map(type),
@@ -93,7 +94,7 @@ function encodeRecipe(r, runtime, header) {
   const chunk = { ...header, ...runtime.target, slots, imports, step, stepOut,
     template: Buffer.from(r.template, 'hex'), data: { align: r.align, bytes: Buffer.from(r.data, 'hex') },
     fixups: r.fixups.map(f => ({ ...f, addend: BigInt(f.addend), width: runtime.target.pointerBits })),
-    roots: [{ kind: root.CI_FRAME_CELL, ordinal }],
+    roots: r.roots,
     entries: [{ ordinal, spec, invoke, returnAbi, invokeApi, witness }],
   };
   checkChunkRuntime(chunk, runtime);
@@ -101,11 +102,12 @@ function encodeRecipe(r, runtime, header) {
   return encodeChunk(chunk);
 }
 
-export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal = 0, noise = 0 }) {
+export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal = 0, noise = 0, dependency,
+  host = { instantiate, readFileSync, realpathSync } }) {
   const runtime = decodeRecord('runtime', runtimeRecord);
   const request = decodeRecord('request', requestRecord);
   const expectedRuntime = hash(runtimeRecord), expectedRequest = hash(requestRecord);
-  const code = readFileSync(exe + '.wasm'), ji = readFileSync(cache);
+  const code = host.readFileSync(exe + '.wasm'), ji = host.readFileSync(cache);
   check(runtime.variant === 'jit' && !runtime.split && isDeepStrictEqual(blob(code), runtime.code) &&
     request.runtime === expectedRuntime, 'expected matching monolithic JIT release');
   const { providers, required, preferences, flags } = readJiHeader(ji, runtime);
@@ -115,14 +117,23 @@ export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal =
   'expected one matching provider');
   check(isDeepStrictEqual(flags, request.profile.ji), 'request does not describe the selected cache');
   check(Number.isInteger(ordinal) && ordinal >= 0 && ordinal <= limits.ordinals, 'invalid CI ordinal');
-  check(required.every(id => runtime.systemModules.some(system => isDeepStrictEqual(system, id))),
-    'leaf emission requires boot-supplied dependencies');
+  const dependencyArgs = [];
+  const requirements = required.map(id => {
+    if (runtime.systemModules.some(system => isDeepStrictEqual(system, id))) return { id, cache: null };
+    check(dependency && !dependencyArgs.length, 'expected a single dependency');
+    dependencyArgs.push(id.uuid, id.name, host.realpathSync(dependency.cache));
+    return { id, cache: { manifest: hash(dependency.manifestRecord), ji: blob(dependency.ji) } };
+  });
+  const depDigest = await verifiedDependency({ runtime, request,
+    manifest: { runtime: expectedRuntime, required: requirements } }, runtimeRecord, dependency);
+  if (depDigest) check(hash(host.readFileSync(dependency.cache)) === depDigest, 'wrong dependency cache');
   const coverage = flags.coverage;
   const selected = isDeepStrictEqual(request.profile, leafProfile) && !preferences.length;
   const digest = hash(ji);
-  const result = await capture({ exe, code, name: primary.name, cache: realpathSync(cache),
-    digest, ordinal, noise, coverage, flags: selected ? request.profile.codeFlags : -1 });
-  check(result.uuid === primary.uuid && result.buildId === primary.buildId && hash(readFileSync(cache)) === digest,
+  const result = await capture({ exe, code, name: primary.name, cache: host.realpathSync(cache),
+    digest, ordinal, noise, coverage, dependencyArgs, host, flags: selected ? request.profile.codeFlags : -1 });
+  if (depDigest) check(hash(host.readFileSync(dependency.cache)) === depDigest, 'changed dependency cache');
+  check(result.uuid === primary.uuid && result.buildId === primary.buildId && hash(host.readFileSync(cache)) === digest,
     'changed provider or cache');
   check(result.triple === runtime.triple && hash(result.layout + '\n') === runtime.layout &&
     runtime.cpu === 'generic' && runtime.eh === 'exnref' && runtime.sjlj &&
@@ -153,7 +164,7 @@ export async function emit({ exe, cache, runtimeRecord, requestRecord, ordinal =
     chunks.push(bytes);
   }
   const manifest = { runtime: expectedRuntime, request: expectedRequest, target: runtime.target,
-    profile: request.profile, providers, required: required.map(id => ({ id, cache: null })),
+    profile: request.profile, providers, required: requirements,
     preferences: hash(preferences), ji: blob(ji), chunks: chunks.map(blob), omissions };
   const manifestRecord = encodeRecord('manifest', manifest);
   const expectedManifest = hash(manifestRecord);

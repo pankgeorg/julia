@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import { CarrierCache } from './web-carriers.mjs';
+import { PackageImageCache } from './pkgimage-web-cache.mjs';
 
 // Page side of web-worker.mjs. Guest fsync returns before IndexedDB commits.
 // Await flush() for durability. Both flush() and clear() reject if any
@@ -99,6 +100,8 @@ export function browserStorage({ packaging, cacheName, onError = console.error }
     exportTar: (index = 0) => call('exportTar', index),
     cacheBytes: async () => cache ? cache.bytes(packaging) : 0,
     clearCache: async () => cache ? cache.clear() : false,
+    packageCacheUsage: runtime => new PackageImageCache(runtime).usage(),
+    clearPackageCache: runtime => new PackageImageCache(runtime).clear(),
     estimate: async () => navigator.storage?.estimate?.() ?? null,
     async downloadHome(filename, index = 0) {
       const blob = new Blob([await call('exportTar', index)], { type: 'application/x-tar' });

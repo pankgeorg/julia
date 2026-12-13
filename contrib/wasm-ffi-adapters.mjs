@@ -17,7 +17,23 @@
 // Types are written as the result and then the parameters, with v (none),
 // i (i32), j (i64), f (f32) and d (f64). The output defines `jl_ffi_adapters`,
 // whose layout src/runtime_ccall.c reads.
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+
+// A relocatable image can exceed readFileSync's 2 GiB limit.
+function readObject(file) {
+    const fd = openSync(file, 'r');
+    try {
+        const bytes = Buffer.allocUnsafe(fstatSync(fd).size);
+        for (let at = 0; at < bytes.length;) {
+            const count = readSync(fd, bytes, at, Math.min(bytes.length - at, 16 * 1024 * 1024), null);
+            if (!count) throw new Error(`unexpected end of file: ${file}`);
+            at += count;
+        }
+        return bytes;
+    } finally {
+        closeSync(fd);
+    }
+}
 
 const LETTER = { 0x7f: 'i', 0x7e: 'j', 0x7d: 'f', 0x7c: 'd' };
 // relocation types followed by an addend (tool-conventions, Linking.md)
@@ -144,7 +160,7 @@ if (files.length === 0 || !(nslots > 0)) {
 const found = { calls: new Set(), callbacks: new Set() };
 let nobjects = 0;
 for (const file of files) {
-    const bytes = readFileSync(file);
+    const bytes = readObject(file);
     const objects = Buffer.from(bytes.subarray(0, 8)).toString() === '!<arch>\n' ? [...archiveMembers(bytes)] : [bytes];
     for (const object of objects) {
         if (!isWasm(object)) continue;

@@ -95,12 +95,14 @@ static const jl_static_symbol_t jl_static_exported_data_symbols[] = {
 // in '?', since whether it is variadic is not known. A function's `pointers`,
 // NULL where its C declaration is not known, has a letter for each of the
 // signature's: 'p' where the C declaration has a pointer, '-' elsewhere. The
-// descriptor is absent from a module linked without it.
+// descriptor is absent from a module linked without it. Public aliases for
+// isolated symbols participate only in library-qualified lookup.
 typedef struct {
     const char *name;
     void *address;
     const char *signature;
     const char *pointers;
+    int qualified_only;
 } jl_linked_symbol_t;
 typedef struct {
     const char *const *names;
@@ -222,7 +224,7 @@ static const char *jl_public_function_signature(const char *name, void *address)
         size_t nlibs = jl_nlinked_libraries();
         for (size_t i = 0; i < nlibs; i++) {
             const jl_linked_symbol_t *sym = jl_find_linked_symbol(&jl_linked_libraries.libraries[i], internal);
-            if (sym != NULL && sym->address == address && sym->signature != NULL)
+            if (sym != NULL && !sym->qualified_only && sym->address == address && sym->signature != NULL)
                 return sym->signature;
         }
     }
@@ -269,7 +271,7 @@ int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info
     size_t nlibs = jl_nlinked_libraries();
     for (size_t i = 0; i < nlibs; i++) {
         const jl_linked_symbol_t *sym = jl_find_linked_symbol(&jl_linked_libraries.libraries[i], name);
-        if (sym != NULL)
+        if (sym != NULL && !sym->qualified_only)
             return jl_linked_symbol_info(sym, info);
     }
     return 0;

@@ -92,6 +92,7 @@
 #include "julia_assert.h"
 #include "passes.h"
 #if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include "wasm-bfloat.h"
 #include "wasm-loop-poll.h"
 #include "wasm-setjmp.h"
 #endif
@@ -685,6 +686,7 @@ static void buildWasmPipeline(ModulePassManager &MPM, PassBuilder *PB, Optimizat
 #endif
     buildCleanupPipeline(MPM, PB, O, options);
 #if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    MPM.addPass(WasmBFloatABIPass());
     // Last, so that no later pass makes a value live across a setjmp (wasm-setjmp.cpp).
     MPM.addPass(createModuleToFunctionPassAdaptor(WasmSetjmpValuesPass()));
 #endif

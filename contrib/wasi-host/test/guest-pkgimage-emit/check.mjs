@@ -57,7 +57,9 @@ if (mode === 'noise') {
     [reference.ELEMENT_BASE, encoding.SLEB, 0, 0n], [reference.ROOT_CELL, encoding.ULEB, 0, 0n],
   ]);
   assert.equal(chunk.data.bytes.length, 0);
-  assert.deepEqual(chunk.imports.filter(i => i.kind === binding.FUNCTION).map(i => i.symbol).sort(), [0, 1, 2, 3, 4]);
+  const names = chunk.imports.filter(i => i.kind === binding.FUNCTION).map(i => runtime.symbols[i.symbol].name);
+  assert.deepEqual(names.sort(), ['__multi3', 'ijl_box_int' + runtime.target.pointerBits,
+    'ijl_get_pgcstack', 'jl_wasm_safepoint_poll', 'jl_wasm_stack_check']);
   for (const kind of [binding.STACK, binding.TABLE, binding.MEMORY])
     assert.ok(chunk.imports.some(i => i.kind === kind));
   for (const first of [41n, 123456n]) {

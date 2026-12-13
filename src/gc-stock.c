@@ -49,10 +49,12 @@ uv_cond_t gc_threads_cond;
 // Mutex used to coordinate entry of GC threads in the mark loop
 uv_mutex_t gc_queue_observer_lock;
 
+#ifndef _OS_WASI_
 // Number of threads sweeping
 _Atomic(int) gc_n_threads_sweeping_pools;
 // Temporary for the `ptls->gc_tls.page_metadata_allocd` used during parallel sweeping (padded to avoid false sharing)
 _Atomic(jl_gc_padded_page_stack_t *) gc_allocd_scratch;
+#endif
 
 // Number of GC threads that may run concurrent sweeping (0 or 1)
 int jl_n_sweepthreads;
@@ -508,11 +510,16 @@ STATIC_INLINE void clear_weak_ref(jl_ptls_t ptls, jl_weakref_t *wr, int remember
 static void clear_weak_refs(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
 #ifdef _OS_WASI_
-    small_arraylist_t *refs = &ptls->gc_tls_common.heap.weak_refs;
-    for (size_t i = 0; i < refs->len; i++) {
-        jl_weakref_t *wr = (jl_weakref_t*)refs->items[i];
-        if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
-            clear_weak_ref(ptls, wr, jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED);
+    for (int tid = 0; tid < gc_n_threads; tid++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[tid];
+        if (ptls2 == NULL)
+            continue;
+        small_arraylist_t *refs = &ptls2->gc_tls_common.heap.weak_refs;
+        for (size_t i = 0; i < refs->len; i++) {
+            jl_weakref_t *wr = (jl_weakref_t*)refs->items[i];
+            if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
+                clear_weak_ref(ptls2, wr, jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED);
+        }
     }
     for (size_t i = 0; i < image_remset.len; i++) {
         jl_value_t *obj = (jl_value_t*)image_remset.items[i];
@@ -554,14 +561,19 @@ STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
 static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 {
 #ifdef _OS_WASI_
-    small_arraylist_t *refs = &gc_all_tls_states[0]->gc_tls_common.heap.weak_refs;
-    size_t len = 0;
-    for (size_t i = 0; i < refs->len; i++) {
-        void *wr = refs->items[i];
-        if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
-            refs->items[len++] = wr;
+    for (int tid = 0; tid < gc_n_threads; tid++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[tid];
+        if (ptls2 == NULL)
+            continue;
+        small_arraylist_t *refs = &ptls2->gc_tls_common.heap.weak_refs;
+        size_t len = 0;
+        for (size_t i = 0; i < refs->len; i++) {
+            void *wr = refs->items[i];
+            if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
+                refs->items[len++] = wr;
+        }
+        refs->len = len;
     }
-    refs->len = len;
 #else
     assert(gc_n_threads != 0);
     // Outside of full collections, old WeakRefs stay alive with an old value
@@ -1576,6 +1588,7 @@ static void gc_pool_sync_nfree(jl_gc_pagemeta_t *pg, jl_taggedvalue_t *last) JL_
     pg->nfree = nfree;
 }
 
+#ifndef _OS_WASI_
 // pre-scan pages to check whether there are enough pages so that's worth parallelizing
 // also sweeps pages that don't need to be linearly scanned
 static int gc_sweep_prescan(jl_ptls_t ptls, jl_gc_padded_page_stack_t *new_gc_allocd_scratch) JL_NOTSAFEPOINT
@@ -1733,6 +1746,7 @@ static void gc_sweep_pool_parallel(jl_ptls_t ptls) JL_NOTSAFEPOINT
     }
     jl_atomic_fetch_add(&gc_n_threads_sweeping_pools, -1);
 }
+#endif
 
 // Number of lazily freed pages to keep mapped, set by each sweep for the
 // following call to gc_free_pages (which may run on the concurrent sweep thread)
@@ -1816,23 +1830,37 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     {
         // the actual sweeping
 #ifdef _OS_WASI_
-        assert(n_threads == 1);
-        jl_gc_padded_page_stack_t scratch = {0};
-        jl_gc_padded_page_stack_t *new_gc_allocd_scratch = &scratch;
+        gc_reset_fragmentation_data_for_size_classes();
+        gc_page_profiler_serializer_t serializer = gc_page_serializer_create();
+        for (int t_i = 0; t_i < n_threads; t_i++) {
+            jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+            if (ptls2 == NULL)
+                continue;
+            jl_gc_page_stack_t *dest = &ptls2->wasi_swept_pages;
+            assert(jl_atomic_load_relaxed(&dest->bottom) == NULL);
+            jl_gc_pagemeta_t *pg;
+            while ((pg = pop_lf_back_nosync(&ptls2->gc_tls.page_metadata_allocd)) != NULL)
+                gc_sweep_pool_page(&serializer, dest, pg);
+            ptls2->gc_tls.page_metadata_allocd = *dest;
+            jl_atomic_store_relaxed(&dest->bottom, NULL);
+        }
+        gc_page_serializer_destroy(&serializer);
 #else
         jl_gc_padded_page_stack_t *new_gc_allocd_scratch = (jl_gc_padded_page_stack_t *) calloc_s(n_threads * sizeof(jl_gc_padded_page_stack_t));
-#endif
         jl_ptls_t ptls = jl_current_task->ptls;
         gc_reset_fragmentation_data_for_size_classes();
         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
         gc_sweep_pool_parallel(ptls);
         gc_sweep_wait_for_all_pages();
+#endif
 
         // reset half-pages pointers
         for (int t_i = 0; t_i < n_threads; t_i++) {
             jl_ptls_t ptls2 = gc_all_tls_states[t_i];
             if (ptls2 != NULL) {
+#ifndef _OS_WASI_
                 ptls2->gc_tls.page_metadata_allocd = new_gc_allocd_scratch[t_i].stack;
+#endif
                 for (int i = 0; i < JL_GC_N_POOLS; i++) {
                     jl_gc_pool_t *p = &ptls2->gc_tls.heap.norm_pools[i];
                     p->newpages = NULL;
@@ -4259,6 +4287,9 @@ void gc_mark_queue_all_roots(jl_ptls_t ptls, jl_gc_markqueue_t *mq)
 // Per-thread initialization
 void jl_init_thread_heap(jl_ptls_t ptls)
 {
+#ifdef _OS_WASI_
+    jl_atomic_store_relaxed(&ptls->wasi_swept_pages.bottom, NULL);
+#endif
     jl_thread_heap_common_t *common_heap = &ptls->gc_tls_common.heap;
     jl_thread_heap_t *heap = &ptls->gc_tls.heap;
     jl_gc_pool_t *p = heap->norm_pools;
@@ -4353,10 +4384,12 @@ STATIC_INLINE int may_mark(void) JL_NOTSAFEPOINT
     return (jl_atomic_load(&gc_n_threads_marking) > 0);
 }
 
+#ifndef _OS_WASI_
 STATIC_INLINE int may_sweep(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
     return (jl_atomic_load(&ptls->gc_tls.gc_sweeps_requested) > 0);
 }
+#endif
 
 STATIC_INLINE int may_sweep_per_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
@@ -4386,7 +4419,11 @@ void jl_parallel_gc_threadfun(void *arg)
 
     while (1) {
         uv_mutex_lock(&gc_threads_lock);
+#ifdef _OS_WASI_
+        while (!may_mark() && !may_sweep_per_thread(ptls)) {
+#else
         while (!may_mark() && !may_sweep(ptls) && !may_sweep_per_thread(ptls)) {
+#endif
             uv_cond_wait(&gc_threads_cond, &gc_threads_lock);
         }
         uv_mutex_unlock(&gc_threads_lock);
@@ -4397,11 +4434,13 @@ void jl_parallel_gc_threadfun(void *arg)
             sweep_per_thread_loop();
             jl_atomic_fetch_add(&ptls->gc_tls.gc_per_thread_sweep_requested, -1);
         }
+#ifndef _OS_WASI_
         if (may_sweep(ptls)) {
             assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_PARALLEL_COLLECTOR_THREAD);
             gc_sweep_pool_parallel(ptls);
             jl_atomic_fetch_add(&ptls->gc_tls.gc_sweeps_requested, -1);
         }
+#endif
     }
 }
 

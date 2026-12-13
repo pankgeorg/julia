@@ -12040,8 +12040,7 @@ extern "C" JL_DLLEXPORT_CODEGEN jl_value_t *jl_get_libllvm_impl(void) JL_NOTSAFE
         return jl_nothing;
     return (jl_value_t*) jl_symbol(path8);
 #elif defined(_OS_WASI_)
-    // LLVM is linked into the module: there is no library file.
-    return jl_nothing;
+    return jl_linked_library_open("libLLVM") ? (jl_value_t*)jl_symbol("libLLVM") : jl_nothing;
 #else
     Dl_info dli;
     if (!dladdr((void*)LLVMContextCreate, &dli))

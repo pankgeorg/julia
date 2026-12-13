@@ -41,14 +41,22 @@ async function readMarker(response) {
 }
 
 export async function compileImage(request, url, manifestRequest, verify, signal,
-  fetchAsset = globalThis.fetch, digest = browserDigest) {
+  fetchAsset = globalThis.fetch, digest = browserDigest, identify = false) {
   const sha256 = async (bytes) => hex(new Uint8Array(await digest(bytes)));
   const response = await checkedResponse(request, url);
   const marker = await readMarker(response);
   if (marker === null) {
-    const module = await WebAssembly.compileStreaming(response);
+    const identity = identify ? (async () => {
+      try {
+        const bytes = await response.clone().arrayBuffer();
+        return { bootIdentity: { length: bytes.byteLength, sha256: await sha256(bytes) } };
+      } catch (error) {
+        return { bootIdentityError: new Error(`cannot identify boot module: ${error?.message ?? error}`, { cause: error }) };
+      }
+    })() : { bootIdentity: null };
+    const [module, boot] = await Promise.all([WebAssembly.compileStreaming(response), identity]);
     if (imageMarker(module) !== null) throw new Error('split image marker must be the first Wasm section');
-    return { module };
+    return { module, ...boot };
   }
   let preloaded;
   const manifestReady = manifestRequest.then(async (manifest) => {

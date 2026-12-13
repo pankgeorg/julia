@@ -416,6 +416,7 @@ if [[ $group == julia ]]; then
   check "Julia: interpreted floating-point multiply-add" \
     julia_script 0 "" --compile=no "$HERE/interpreted-fmuladd.jl"
   check "Julia: static LAPACK and sparse libraries" julia_script 0 "" "$HERE/static-linalg.jl"
+  check "Julia: linked LLVM C API" julia_script 0 "" "$HERE/static-llvm.jl"
   check "Julia: LAPACK workspace for empty inputs" julia_script 0 "" "$HERE/lapack-empty-workspace.jl"
   check "Julia: loopback downloads set only options libcurl knows" python3 "$HERE/downloads.py" "$INSTALL/bin/julia"
 fi

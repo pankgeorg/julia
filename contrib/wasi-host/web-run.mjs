@@ -31,12 +31,13 @@
 import { ExitStatus, environmentBytes } from './kernel.mjs';
 import { juliaHost, isStackExhaustion } from './julia.mjs';
 import { memoryIs64, link, deliverInterrupts } from './instance.mjs';
-import { imageMarker } from './image-data.mjs';
+import { hex, imageMarker } from './image-data.mjs';
 import { compileImage, fetchImageManifest } from './image-data-web.mjs';
 import { MemFS, addTar } from './memfs.mjs';
 import { mountPersistent } from './idbfs.mjs';
 import { webSystem } from './web.mjs';
 import { measureEngineStack } from './engine-stack.mjs';
+import { packageDepot, readPackageBundle } from './pkgimage-web.mjs';
 
 // The engine_stack values the runtime uses; it ignores others (src/wasm-host.h).
 export const ENGINE_STACK_MIN = 64 * 1024;
@@ -104,7 +105,7 @@ export function compileModule(url) {
 
 const splitImages = new WeakMap();
 
-export async function loadImage(url, { verify = true, signal, fetchAsset = globalThis.fetch, digest } = {}) {
+export async function loadImage(url, { verify = true, signal, fetchAsset = globalThis.fetch, digest, identify = false } = {}) {
   const moduleURL = new URL(url, globalThis.location?.href);
   const abort = new AbortController();
   const loading = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
@@ -113,12 +114,12 @@ export async function loadImage(url, { verify = true, signal, fetchAsset = globa
   let imageData;
   try {
     const [image, is64] = await Promise.all([
-      compileImage(fetchAsset(moduleURL, { signal: loading }), moduleURL, manifest, verify, loading, fetchAsset, digest),
+      compileImage(fetchAsset(moduleURL, { signal: loading }), moduleURL, manifest, verify, loading, fetchAsset, digest, identify),
       urlIs64(moduleURL, loading, fetchAsset),
     ]);
     ({ imageData } = image);
     if (imageData) splitImages.set(image.module, imageData);
-    return { module: image.module, is64 };
+    return { module: image.module, is64, bootIdentity: image.bootIdentity, bootIdentityError: image.bootIdentityError };
   } finally {
     if (!imageData) abort.abort();
   }
@@ -133,7 +134,7 @@ export async function loadImage(url, { verify = true, signal, fetchAsset = globa
 // stop(code), engineStack (engineStackHint's result)}; `done` resolves to the
 // exit status once the module has ended and its output was handed on.
 export async function start({ module, is64, sys, args, env, preopens = [{ host: '/', guest: '/' }],
-  moduleName = null, processes = true, installCode = true, engineStack = null, onMemory }) {
+  moduleName = null, processes = true, installCode = true, engineStack = null, onMemory, packageImage, signal }) {
   let finished = false;
   let done;
   const result = new Promise((resolve) => { done = resolve; });
@@ -159,11 +160,16 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
   let instance;
   let imageData;
   try {
+    signal?.throwIfAborted();
     if (!processes || sys.canSpawn === false) {
       env = ['JULIA_WASI_NO_SPAWN=1', ...environmentBytes(env).filter(
         (entry) => !entry.startsWith('JULIA_WASI_NO_SPAWN='))];
     }
-    linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, installCode,
+    // The package image ABI uses the runtime's SjLj tag even if a particular leaf never throws.
+    if (packageImage && !WebAssembly.Module.exports(module).some(
+      ({ name, kind }) => name === '__c_longjmp' && kind === 'tag'))
+      packageImage = undefined;
+    linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, installCode, packageImage,
       hostExtra: julia.imports });
     const image = splitImages.get(module);
     if (!image && imageMarker(module) !== null) throw new Error('compiled split image must come from loadImage()');
@@ -176,6 +182,7 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
     if (typeof instance.exports._start !== 'function') throw new Error('the module exports no _start function');
     julia.attach(instance, module, linked.moduleName);
     if (engineStack !== null) instance.exports.engine_stack(is64 ? BigInt(engineStack.bytes) : engineStack.bytes);
+    signal?.throwIfAborted();
   } catch (e) {
     julia.dispose();
     linked?.dispose();
@@ -202,11 +209,15 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // ({cols, rows} or null), pid, engineStack (bytes; measured if absent), installCode (default true),
 // downloadProxy (optional map of upstream origins to same-origin HTTP(S) prefixes),
 // downloadOrigin (optional HTTP(S) origin for guest downloads, without redirects),
+// packageBundle ({base, runtime, manifest}; see pkgimage-web.md),
 // verifyImage (default true), persist: [{path, name, ...}] (directories kept
 // in IndexedDB stores: idbfs.mjs mountPersistent's options, mounted before
 // `dirs` and `files` are made)}. For atomic publication from TMPDIR, use
 // {path: '/home/user', name: 'home', temporary: '/tmp'} with TMPDIR=/tmp.
 // This second root shares the device and quota but stores no names.
+// With both roots, seed: {path, name} on a mount installs the files under
+// an absolute path into a child of the mount on first use. The original
+// path becomes a symlink. Change name to seed a different version.
 // `out(fd, u8)` receives output (u8 is only valid during the call).
 // Returns {run, sys, fs, times,
 // bundleBytes, engineStack, persist} once the module has started; times are
@@ -218,15 +229,20 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
 // Without a `pid`, a module with a persistent mount gets one
 // that differs from the previous session's on that store, so that the pid
 // files that session left behind name a process that no longer exists.
-export async function boot(config, out, { fetchAsset = globalThis.fetch, digest, onMemory } = {}) {
+export async function boot(config, out, { fetchAsset = globalThis.fetch, digest, onMemory, signal } = {}) {
   const t0 = performance.now();
   const times = {};
   const mark = (what) => { times[what] = Math.round(performance.now() - t0); };
   const fs = new MemFS({ uid: 0, gid: 0 });
   const abort = new AbortController();
+  const loading = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
   const persist = [];
   try {
-    const loaded = loadImage(config.module, { verify: config.verifyImage, signal: abort.signal, fetchAsset, digest });
+    loading.throwIfAborted();
+    const env = environmentBytes(config.env ?? {});
+    const depot = env.find(entry => entry.startsWith('JULIA_DEPOT_PATH='))?.slice('JULIA_DEPOT_PATH='.length);
+    const identify = Boolean(config.packageBundle && depot !== '');
+    const loaded = loadImage(config.module, { verify: config.verifyImage, signal: loading, fetchAsset, digest, identify });
     loaded.catch(() => {});
     if (config.persist?.length && typeof document !== 'undefined') navigator.storage?.persist?.().catch(() => {});
     let dev = 2;
@@ -237,7 +253,7 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
     }
     let bundleBytes = 0;
     await Promise.all((config.bundles ?? []).map(async ({ url, at }) => {
-      const r = await fetchAsset(url);
+      const r = await fetchAsset(url, { signal: loading });
       if (!r.ok) throw new Error(`${url}: ${r.status}`);
       const tar = new Uint8Array(await r.arrayBuffer());
       bundleBytes += tar.length;
@@ -246,22 +262,71 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
       mark(`unpacked ${files} files from ${url}`);
     }));
     for (const d of config.dirs ?? []) if (!fs.seedConflict(d)) fs.mkdirSync(d, { recursive: true });
-    for (const { path, text, url } of config.files ?? []) {
-      const bytes = url === undefined ? new TextEncoder().encode(text)
-        : new Uint8Array(await (await fetchAsset(url)).arrayBuffer());
-      fs.addFile(path, bytes);
+    const readFile = async ({ text, url }) => url === undefined ? new TextEncoder().encode(text)
+      : new Uint8Array(await (await fetchAsset(url, { signal: loading })).arrayBuffer());
+    let files = config.files ?? [];
+    for (const { path: home, temporary, seed } of config.persist ?? []) {
+      if (!seed) continue;
+      const { path, name } = seed;
+      if (!temporary || !name || name.includes('/') || name === '.' || name === '..' ||
+          !path.startsWith('/') || path.endsWith('/') || path.split('/').includes('..'))
+        throw new TypeError('expected a temporary mount, a seed directory and a storage name');
+      const target = `${home}/${name}`;
+      const members = files.filter(f => f.path.startsWith(path + '/'));
+      if (!members.length) throw new Error(`no files to seed at ${path}`);
+      files = files.filter(f => !f.path.startsWith(path + '/'));
+      fs.mkdirSync(path.slice(0, path.lastIndexOf('/')) || '/', { recursive: true });
+      fs.symlinkSync(target, path);
+      if (fs.walk(target, false, 'seed', { rejectSymlinks: true }).node) {
+        if (!fs.statSync(target).isDirectory()) throw new Error(`expected directory at ${target}`);
+        continue;
+      }
+      // Only a complete tree may be visible on the next boot.
+      const start = performance.now();
+      const staging = `${temporary}/${name}`;
+      fs.mkdirSync(staging);
+      for (const f of members) {
+        const suffix = f.path.slice(path.length);
+        if (suffix.split('/').includes('..')) throw new TypeError('invalid seed member');
+        fs.addFile(staging + suffix, await readFile(f));
+      }
+      fs.renameSync(staging, target);
+      times[`seeded ${members.length} files at ${path}`] = Math.round(performance.now() - start);
     }
-    for (const path of config.readOnly ?? []) fs.protect(path);
+    for (const file of files) {
+      fs.addFile(file.path, await readFile(file));
+    }
     const image = await loaded;
     mark('compiled');
+    let activeEnv = env;
+    let packageImage;
+    if (identify) {
+      try {
+        if (image.bootIdentityError) throw image.bootIdentityError;
+        if (!image.bootIdentity) throw new Error('no boot module identity');
+        const bundle = await readPackageBundle(config.packageBundle, {
+          boot: image.bootIdentity, signal: loading, fetchAsset,
+          digest: digest && (async bytes => hex(new Uint8Array(await digest(bytes)))),
+        });
+        bundle.mount(fs);
+        activeEnv = [`JULIA_DEPOT_PATH=${depot ?? '~/.julia:'}:${packageDepot}`,
+          ...env.filter(entry => !entry.startsWith('JULIA_DEPOT_PATH='))];
+        packageImage = bundle.lookup;
+        mark('mounted package bundle');
+      } catch (error) {
+        loading.throwIfAborted();
+        out(2, new TextEncoder().encode(`host: package bundle skipped: ${error?.message ?? error}\n`));
+      }
+    }
+    for (const path of config.readOnly ?? []) fs.protect(path);
     const session = persist.find((m) => m.persistent)?.session;
     const sys = webSystem({
       downloadProxy: config.downloadProxy, downloadOrigin: config.downloadOrigin,
       fs, terminal: config.terminal ?? null, pid: config.pid ?? (session ? 100 + (session % 1000000) : 1),
       stdout: (u8) => out(1, u8), stderr: (u8) => out(2, u8),
     });
-    const run = await start({ ...image, sys, args: config.args, env: config.env ?? {},
-      installCode: config.installCode, engineStack: config.engineStack ?? null, onMemory });
+    const run = await start({ ...image, sys, args: config.args, env: activeEnv, packageImage,
+      installCode: config.installCode, engineStack: config.engineStack ?? null, onMemory, signal: loading });
     times.instantiated = Math.round(run.instantiated - t0);
     const split = splitImages.get(image.module);
     if (split) times[`placed ${split.count} image data chunks`] = times.instantiated;
