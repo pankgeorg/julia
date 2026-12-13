@@ -7,11 +7,7 @@ ifneq ($(USE_BINARYBUILDER_LLVM), 1)
 LLVM_GIT_URL:=https://github.com/JuliaLang/llvm-project.git
 LLVM_TAR_URL=https://api.github.com/repos/JuliaLang/llvm-project/tarball/$1
 ifeq ($(OS),WASI)
-LLVM_WASI_SRCCACHE := $(SRCCACHE)/llvm-wasi
-$(eval $(call dir_target,$(LLVM_WASI_SRCCACHE)))
-$(eval $(subst $$(BUILDDIR)/,$$(BUILDDIR)/llvm-wasi/, \
-  $(subst $$(SRCCACHE),$$(LLVM_WASI_SRCCACHE), \
-    $(call git-external,llvm,LLVM,CMakeLists.txt,,$(LLVM_WASI_SRCCACHE)))))
+$(eval $(call wasi-source,llvm,LLVM,$(SRCCACHE),cmake libc third-party llvm ':!llvm/test'))
 else
 $(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE)))
 endif
@@ -23,7 +19,6 @@ endif
 # to succeed. We could guard this by a uname check, but it's harmless elsewhere,
 # so let's not incur the additional overhead.
 ifeq ($(OS),WASI)
-$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
 LLVM_BUILDDIR := $(BUILDDIR)/llvm-wasi/$(LLVM_SRC_DIR)
 else
 $(SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
@@ -41,11 +36,9 @@ LLVM_WASI_INSTALLED_TARGET := $(patsubst build_%,%,$(filter build_wasm%-wasip1,\
 ifneq ($(filter-out $(XC_HOST),$(LLVM_WASI_INSTALLED_TARGET)),)
 $(error LLVM in $(build_prefix) was installed for $(LLVM_WASI_INSTALLED_TARGET). Requested $(XC_HOST). Use a separate build prefix)
 endif
-LLVM_WASI_SOURCE := $(LLVM_BUILDDIR)/wasi-source
+LLVM_WASI_SOURCE := $(SRCCACHE)/$(LLVM_SRC_DIR)
 LLVM_WASI_TOOLCHAIN := $(SRCDIR)/tools/wasi-toolchain.cmake
 LLVM_WASI_NOTICE_TOOL := $(JULIAHOME)/contrib/wasi-notices/receipt.py
-LLVM_WASI_PATCHES := $(addprefix $(SRCDIR)/patches/llvm-wasi-, \
-	endian.patch signals.patch program.patch unix-support.patch jobserver-locks.patch bitstream-positions.patch)
 LLVM_WASI_CPPFLAGS = $(CPPFLAGS) $(filter -D_WASI_EMULATED_%,$(JCPPFLAGS_COMMON))
 LLVM_WASI_CMAKE := \
 	-DCMAKE_TOOLCHAIN_FILE="$(LLVM_WASI_TOOLCHAIN)" -DWASI_SYSROOT="$(WASI_SYSROOT)" \
@@ -70,20 +63,7 @@ LLVM_WASI_CMAKE := \
 	-DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
 	-DLLVM_INCLUDE_DOCS=OFF -DLLVM_INCLUDE_RUNTIMES=OFF
 
-# Only the build-local source tree receives the WASI patches.
-$(LLVM_WASI_SOURCE)/source-patched: $(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted \
-		$(SRCDIR)/llvm.mk $(LLVM_WASI_PATCHES)
-	rm -rf "$(LLVM_WASI_SOURCE)"
-	mkdir -p "$(LLVM_WASI_SOURCE)/llvm"
-	cp -a $(addprefix "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/",cmake libc third-party) "$(LLVM_WASI_SOURCE)"
-	set -e; for entry in "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/llvm/"*; do \
-		case "$${entry##*/}" in test) continue;; esac; \
-		cp -a "$$entry" "$(LLVM_WASI_SOURCE)/llvm"; \
-	done
-	set -e; for p in $(LLVM_WASI_PATCHES); do patch -d "$(LLVM_WASI_SOURCE)" -p1 -f < "$$p"; done
-	echo 1 > $@
-
-$(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured: $(LLVM_WASI_SOURCE)/source-patched \
+$(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured: $(LLVM_WASI_SOURCE)/source-extracted \
 		$(JULIAHOME)/Make.inc $(SRCDIR)/llvm.version $(SRCDIR)/tools/common.mk \
 		$(LLVM_WASI_TOOLCHAIN) $(SRCDIR)/tools/Platform/WASI.cmake
 	@tblgen=$$(command -v "$(LLVM_HOST_TABLEGEN)") && version_output=$$("$$tblgen" --version 2>&1) || \
@@ -113,13 +93,9 @@ LLVM_WASI_INSTALL = \
 	install -m 644 $(addprefix $1/lib/lib,$(addsuffix .a,$(LLVM_WASI_LIBS))) "$2$$(build_libdir)" && \
 	sh "$(LLVM_WASI_CHECK)" "$2$$(build_includedir)" "$2$$(build_libdir)" \
 		$(LLVM_VER) $(ARCH)-unknown-wasip1 $(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS) && \
-	{ revision="$(LLVM_WASI_VC_REVISION)"; \
-	  if test -e "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/.git"; then \
-	    revision=$$$$(git -C "$(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)" rev-parse HEAD); \
-	  fi; \
-	  $$(WASI_PYTHON) "$(LLVM_WASI_NOTICE_TOOL)" "$2$$(build_libdir)/.wasi-llvm-notices.json" \
-		"$(LLVM_SHA1) $$$$revision" "$2$$(build_libdir)" \
-		$(addprefix "$2$$(build_libdir)/lib",$(addsuffix .a,$(LLVM_WASI_LIBS))); }
+	$$(WASI_PYTHON) "$(LLVM_WASI_NOTICE_TOOL)" "$2$$(build_libdir)/.wasi-llvm-notices.json" \
+		"$(LLVM_SHA1) $(LLVM_WASI_SHA1)" "$2$$(build_libdir)" \
+		$(addprefix "$2$$(build_libdir)/lib",$(addsuffix .a,$(LLVM_WASI_LIBS)))
 
 $(eval $(call staged-install,llvm,$(LLVM_WASI_BUILD),LLVM_WASI_INSTALL,,,))
 $(build_staging)/$(LLVM_WASI_BUILD).tar: $(LLVM_WASI_CHECK) $(LLVM_WASI_NOTICE_TOOL) $(SRCDIR)/llvm.mk
@@ -129,7 +105,7 @@ clean-llvm:
 distclean-llvm: clean-llvm
 
 get-llvm: $(LLVM_SRC_FILE)
-extract-llvm: $(LLVM_WASI_SRCCACHE)/$(LLVM_SRC_DIR)/source-extracted
+extract-llvm: $(LLVM_WASI_SOURCE)/source-extracted
 configure-llvm: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-configured
 compile-llvm: $(BUILDDIR)/$(LLVM_WASI_BUILD)/build-compiled
 fastcheck-llvm:

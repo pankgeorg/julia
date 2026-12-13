@@ -51,17 +51,13 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
               JuliaSyntaxHighlighting LinearAlgebra
 
 ifeq ($(OS),WASI)
-wasi_stdlib_patch_Distributed := distributed-wasi-test-package-import.patch
-wasi_stdlib_patch_Downloads := downloads-curl-ssh.patch downloads-wasi-http.patch
-wasi_stdlib_patch_LinearAlgebra := linearalgebra-hseqr-lengths.patch linearalgebra-syr-length.patch
-wasi_stdlib_patch_NetworkOptions := networkoptions-wasi-roots-test.patch
-wasi_stdlib_patch_Pkg := pkg-wasi.patch pkg-registry-listing.patch
-
-.PHONY: install-wasi-patched-stdlibs
-install-wasi-patched-stdlibs: $(foreach module,$(STDLIBS_EXT),$(if $(wasi_stdlib_patch_$(module)),install-$(module)))
+include $(JULIAHOME)/deps/tools/wasi-source.mk
+include $(addprefix $(SRCDIR)/,$(addsuffix .version,$(STDLIBS_EXT)))
+.PHONY: install-wasi-stdlibs
+install-wasi-stdlibs: $(foreach module,$(STDLIBS_EXT),$(if $($(call upper,$(module))_WASI_SHA1),install-$(module)))
 endif
 
-$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z),$(if $(and $(filter WASI,$(OS)),$(wasi_stdlib_patch_$(module))),$(addprefix $(SRCDIR)/patches/,$(wasi_stdlib_patch_$(module)))))))
+$(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z))))
 
 ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
 $(error ERROR duplicated STDLIBS in list)

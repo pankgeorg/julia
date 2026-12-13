@@ -2,3 +2,8 @@ NETWORKOPTIONS_BRANCH = master
 NETWORKOPTIONS_SHA1 = 7034c55dbf52ee959cabd63bcbe656df658f5bda
 NETWORKOPTIONS_GIT_URL := https://github.com/JuliaLang/NetworkOptions.jl.git
 NETWORKOPTIONS_TAR_URL = https://api.github.com/repos/JuliaLang/NetworkOptions.jl/tarball/$1
+
+ifeq ($(OS),WASI)
+NETWORKOPTIONS_WASI_SHA1 := 45f7a2ddbdcd3ed2282253975f30b75cc78b2883
+NETWORKOPTIONS_WASI_GIT_URL := https://github.com/pankgeorg/NetworkOptions.jl.git
+endif

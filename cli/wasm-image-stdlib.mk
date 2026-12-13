@@ -81,7 +81,7 @@ $(eval $(call wasi_image_stage,5,$(wasi_full_dir),$(call wasi_stage_module,4),$(
 
 .PHONY: wasm-image-stage5-stdlib-links
 wasm-image-stage5-stdlib-links:
-	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/stdlib install-wasi-patched-stdlibs
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/stdlib install-wasi-stdlibs
 
 .PHONY: wasm-image-preflight-graph wasm-image-emit-graph wasm-image-emit-staged-graph wasm-image-publish-graph \
 	wasm-image-graph wasm-image-manifest-graph check-wasm-image-graph

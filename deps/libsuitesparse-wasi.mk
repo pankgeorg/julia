@@ -55,8 +55,9 @@ $(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/source-extracted: $(SRCCACHE)/$(LIBSUITESP
 checksum-libsuitesparse: $(SRCCACHE)/$(LIBSUITESPARSE_SRC_DIR).tar.gz
 	$(JLCHECKSUM) $<
 
-$(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/source-patched: $(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/source-extracted
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/libsuitesparse-wasi-blas-lengths.patch
+$(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/source-patched: $(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/source-extracted | \
+		$(WASI_RECIPES)/SuiteSparse/patches/libsuitesparse-wasi-blas-lengths.patch
+	cd $(dir $@) && patch -p1 -f < $(WASI_RECIPES)/SuiteSparse/patches/libsuitesparse-wasi-blas-lengths.patch
 	echo 1 > $@
 
 $(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/build-configured: $(BUILDDIR)/$(LIBSUITESPARSE_SRC_DIR)/source-patched \

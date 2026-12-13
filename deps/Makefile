@@ -211,6 +211,21 @@ endif
 endif
 
 ifeq ($(OS),WASI)
+include $(SRCDIR)/tools/wasi-source.mk
+include $(SRCDIR)/wasi-jll-recipes.version
+ifneq ($(strip $(WASI_JLL_DIR)),)
+WASI_RECIPES := $(abspath $(WASI_JLL_DIR))/recipes
+else
+$(eval $(call wasi-source,wasi-jll-recipes,JLL_RECIPES,$(SRCCACHE),recipes))
+WASI_RECIPES := $(SRCCACHE)/$(JLL_RECIPES_SRC_DIR)/recipes
+$(WASI_RECIPES)/%.patch: | $(SRCCACHE)/$(JLL_RECIPES_SRC_DIR)/source-extracted
+	test -f "$@"
+get-wasi-jll-recipes: $(JLL_RECIPES_SRC_FILE)
+extract-wasi-jll-recipes: $(SRCCACHE)/$(JLL_RECIPES_SRC_DIR)/source-extracted
+.PHONY: get-wasi-jll-recipes extract-wasi-jll-recipes
+get getall: get-wasi-jll-recipes
+distcleanall: distclean-wasi-jll-recipes
+endif
 # A static WebAssembly module: no shared libraries to patch or locate, no compiler
 # support libraries but the sysroot's. WASI preview 1 gives C
 # no sockets or child processes (libuv reaches them through its host interface), so
