@@ -8,6 +8,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { hash } from '../pkgimage-emit.mjs';
+import { replayBinding, requireReplay } from '../pkgimage-builder/replay-evidence.mjs';
 import { decodeRecord } from '../pkgimage-format.mjs';
 import { fixedHex, limits, MiB, uint } from '../pkgimage-wire.mjs';
 import { indexLimit } from './index.mjs';
@@ -16,6 +17,7 @@ const blobLimit = 4 * MiB;
 const bundleLimit = 16 * MiB;
 const maxObjects = 4096;
 const temporary = /^\.stage-[0-9a-f-]{36}$/;
+const indexName = /^[0-9a-f]{64}-[0-9a-f]{64}$/;
 
 function boundedRead(path, limit) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -71,7 +73,7 @@ function install(directory, name, bytes, immutable) {
   }
 }
 
-function collect(runtime, request, { receipt, dir }) {
+function collect(runtime, request, manifest, load) {
   const objects = new Map();
   let total = 0;
   function get({ sha256, length }, limit = blobLimit) {
@@ -81,21 +83,18 @@ function collect(runtime, request, { receipt, dir }) {
     if (!bytes) {
       total += length;
       if (total > bundleLimit) throw Error('graph bundle too large');
-      bytes = readBlob(join(dir, 'blobs', sha256), sha256, length);
+      bytes = load(sha256, length);
       objects.set(sha256, bytes);
     }
     assert.equal(bytes.length, length);
     return bytes;
   }
 
-  assert.equal(receipt.image.expectedRuntime, runtime);
-  assert.equal(receipt.image.expectedRequest, request);
-  const manifest = receipt.bundle;
   const bundle = JSON.parse(get(manifest, limits.metadata));
   assert.equal(bundle.runtime.sha256, runtime);
   assert.equal(bundle.request.sha256, request);
-  assert.equal(bundle.image.sha256, receipt.image.expectedManifest);
   get(bundle.runtime, limits.metadata);
+  const { recipe } = decodeRecord('request', get(bundle.request, limits.metadata));
 
   function add(entry) {
     get(entry.request, limits.metadata);
@@ -105,30 +104,32 @@ function collect(runtime, request, { receipt, dir }) {
     get(image.ji);
     for (const chunk of image.chunks) get(chunk);
     for (const source of entry.sources) get(source);
-    return image;
+    return { ...image, expectedManifest: entry.image.sha256 };
   }
   const image = add(bundle);
   assert(image.chunks.length > 0);
   const dependencies = image.required.filter(dep => dep.cache);
   assert.equal(bundle.version, dependencies.length ? 2 : 1);
   assert.equal(dependencies.length, bundle.dependency ? 1 : 0);
+  let child;
   if (bundle.dependency) {
     assert.equal(bundle.dependency.image.sha256, dependencies[0].cache.manifest);
-    const child = add(bundle.dependency);
+    child = add(bundle.dependency);
     assert.deepEqual(child.ji, dependencies[0].cache.ji);
     assert.deepEqual(child.providers, [dependencies[0].id]);
     assert(!child.required.some(dep => dep.cache));
   }
-  return { manifest, objects };
+  return { objects, recipe, image, child };
 }
 
 export function objectStore(directory, signing, { byteLimit = 128 * MiB } = {}) {
   uint(byteLimit, 128 * MiB, 1);
   const blobs = join(directory, 'sha256');
   const indices = join(directory, 'index');
+  const generations = join(directory, 'generations');
   const sizes = new Map();
   let used = 0;
-  for (const path of [blobs, indices]) {
+  for (const path of [blobs, indices, generations]) {
     mkdirSync(path, { recursive: true, mode: 0o700 });
     for (const name of readdirSync(path)) {
       if (temporary.test(name)) unlinkSync(join(path, name));
@@ -143,19 +144,43 @@ export function objectStore(directory, signing, { byteLimit = 128 * MiB } = {}) 
   if (used > byteLimit || sizes.size > maxObjects) throw Error('object store quota exceeded');
   syncDirectory(directory);
 
-  function current(runtime, request) {
-    fixedHex(runtime, 32);
-    fixedHex(request, 32);
+  function readIndex(directory, name) {
     let bytes;
     try {
-      bytes = boundedRead(join(indices, runtime + '-' + request), indexLimit);
+      bytes = boundedRead(join(directory, name), indexLimit);
     } catch (error) {
       if (error.code === 'ENOENT') return;
       throw error;
     }
     const record = JSON.parse(bytes);
-    if (record.runtime !== runtime || record.request !== request || !signing.authenticate(record))
+    if (record.runtime + '-' + record.request !== name || !signing.authenticate(record))
       throw Error('invalid stored index signature');
+    return record;
+  }
+
+  const generationNames = new Set(readdirSync(generations));
+  for (const name of readdirSync(indices)) {
+    if (!generationNames.has(name)) throw Error('missing trusted generation');
+  }
+  for (const name of generationNames) {
+    if (!indexName.test(name)) throw Error('invalid generation file name');
+    const floor = readIndex(generations, name);
+    const active = readIndex(indices, name);
+    if (active && (active.generation > floor.generation ||
+        (active.generation === floor.generation && active.signature !== floor.signature)))
+      throw Error('index disagrees with trusted generation');
+    collect(floor.runtime, floor.request, floor.manifest,
+      (digest, length) => readBlob(join(blobs, digest), digest, length));
+    if (active?.signature !== floor.signature)
+      install(indices, name, JSON.stringify(floor), false);
+  }
+  syncDirectory(indices);
+
+  function current(runtime, request) {
+    const name = fixedHex(runtime, 32) + '-' + fixedHex(request, 32);
+    const floor = readIndex(generations, name);
+    const record = readIndex(indices, name);
+    if (record?.signature !== floor?.signature) throw Error('index disagrees with trusted generation');
     return record;
   }
 
@@ -168,10 +193,16 @@ export function objectStore(directory, signing, { byteLimit = 128 * MiB } = {}) 
       fixedHex(digest, 32);
       if (sizes.has(digest)) return readBlob(join(blobs, digest), digest, sizes.get(digest));
     },
-    publish(runtime, request, result, { advance = false } = {}) {
+    publish(runtime, request, { receipt, dir }, { advance = false } = {}) {
       const previous = current(runtime, request);
+      assert.equal(receipt.image.expectedRuntime, runtime);
+      assert.equal(receipt.image.expectedRequest, request);
+      const manifest = receipt.bundle;
+      const { objects, recipe, image, child } = collect(runtime, request, manifest,
+        (digest, length) => readBlob(join(dir, 'blobs', digest), digest, length));
+      assert.equal(image.expectedManifest, receipt.image.expectedManifest);
+      requireReplay(receipt.replay, replayBinding(recipe, manifest, image, child));
       if (previous && !advance) return signing.issue(previous);
-      const { manifest, objects } = collect(runtime, request, result);
       const missing = [];
       let added = 0;
       for (const [digest, bytes] of objects) {
@@ -192,7 +223,11 @@ export function objectStore(directory, signing, { byteLimit = 128 * MiB } = {}) 
       if (previous?.manifest.sha256 === manifest.sha256) return signing.issue(previous);
 
       const record = signing.issue({ runtime, request, generation: (previous?.generation ?? 0) + 1, manifest });
-      install(indices, runtime + '-' + request, JSON.stringify(record), false);
+      const name = runtime + '-' + request;
+      const bytes = JSON.stringify(record);
+      install(generations, name, bytes, false);
+      syncDirectory(generations);
+      install(indices, name, bytes, false);
       syncDirectory(indices);
       return record;
     },

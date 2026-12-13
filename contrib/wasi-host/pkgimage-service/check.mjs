@@ -87,6 +87,36 @@ const store = objectStore(objects, signing);
 const service = packageImageService({ release, queue, store, maxJobs: 1, startBurst: 1, startWindow: 120 });
 const prebuilt = await service.prewarm(original);
 assert.deepEqual(queue.stats, { builds: [], hits: 2, joined: 0 });
+const receiptDir = join(scratch, 'workers', initialKey);
+const receiptFile = join(receiptDir, 'receipt.json');
+const receiptBytes = read(receiptFile);
+const { replay, ...withoutReplay } = JSON.parse(receiptBytes);
+const otherReplay = JSON.parse(read(join(scratch, 'alternate', initialKey, 'receipt.json'))).replay;
+assert.notDeepEqual(replay.binding.bundle, otherReplay.binding.bundle);
+assert.notDeepEqual(replay.binding.child, otherReplay.binding.child);
+const unsigned = objectStore(join(scratch, 'unsigned'), {
+  ...signing, issue() { assert.fail('signer called without matching replay'); },
+});
+const rejected = packageImageService({ release, queue, store: unsigned });
+try {
+  for (const receipt of [
+    withoutReplay,
+    { ...withoutReplay, replay: otherReplay },
+    { ...withoutReplay, replay: { ...replay, binding: { ...replay.binding, child: otherReplay.binding.child } } },
+    { ...withoutReplay, replay: { ...replay, binding: { ...replay.binding, recipe: '0'.repeat(64) } } },
+  ]) {
+    writeFileSync(receiptFile, JSON.stringify(receipt));
+    await assert.rejects(rejected.prewarm(original), /missing or mismatched clean replay evidence/);
+    assert.throws(() => unsigned.publish(runtime, initialKey, { receipt, dir: receiptDir }),
+      /missing or mismatched clean replay evidence/);
+    assert.equal(unsigned.index(runtime, initialKey), undefined);
+    assert.equal(unsigned.read(receipt.bundle.sha256), undefined);
+  }
+} finally {
+  writeFileSync(receiptFile, receiptBytes);
+}
+assert.deepEqual(queue.stats.builds, []);
+console.log('missing replay and mismatched bundle, child or recipe rejected before signing or publication');
 const upstream = await service.listen(0);
 const listing = '/registry/23338594-aafe-5451-b93e-139f81909106/' + 'a'.repeat(40) + '\n';
 const digestType = 'public, max-age=31536000, immutable';
@@ -302,12 +332,39 @@ try {
   const restartStage = join(objects, 'index', '.stage-00000000-0000-0000-0000-000000000000');
   writeFileSync(restartStage, 'partial');
   await service.close();
-  const reopened = objectStore(objects, signing);
-  assert.throws(() => read(restartStage), { code: 'ENOENT' });
+  const copied = join(scratch, 'copied-objects');
+  cpSync(objects, copied, { recursive: true });
+  const selected = runtime + '-' + initialKey;
+  const copiedIndex = join(copied, 'index', selected);
+  await verifyIndex(prior, initialKey, 1);
+  writeFileSync(copiedIndex, JSON.stringify(prior));
+  const child = replacement.receipt.dependency.ji.sha256;
+  const childPath = join(copied, 'sha256', child);
+  const childBytes = nowBlobs.get(child);
+  assert(childBytes);
+  rmSync(childPath);
+  assert.throws(() => objectStore(copied, signing), { code: 'ENOENT' });
+  writeFileSync(childPath, Buffer.alloc(childBytes.length));
+  assert.throws(() => objectStore(copied, signing), /corrupt object/);
+  writeFileSync(childPath, childBytes);
+  const reopened = objectStore(copied, signing);
+  assert.throws(() => read(join(copied, 'index', '.stage-00000000-0000-0000-0000-000000000000')),
+    { code: 'ENOENT' });
+  assert.deepEqual(JSON.parse(read(copiedIndex)), promoted);
   assert.deepEqual((await verifyIndex(reopened.index(runtime, initialKey), initialKey, 2)).manifest, after.manifest);
   assert.deepEqual(reopened.read(prior.manifest.sha256), priorBytes);
+  rmSync(copiedIndex);
+  objectStore(copied, signing);
+  assert.deepEqual(JSON.parse(read(copiedIndex)), promoted);
+  const legacy = join(scratch, 'legacy-objects');
+  mkdirSync(join(legacy, 'index'), { recursive: true });
+  writeFileSync(join(legacy, 'index', selected), JSON.stringify(prior));
+  assert.throws(() => objectStore(legacy, signing), /missing trusted generation/);
+  objectStore(objects, signing);
+  assert.throws(() => read(restartStage), { code: 'ENOENT' });
   console.log('generations', prior.generation, prior.manifest.sha256, '->', after.generation, after.manifest.sha256,
-    'old closure retained, corrupt candidate and over-quota publication rejected, restart verified');
+    'old closure retained; corrupt candidate and over-quota publication rejected');
+  console.log('restart: missing or corrupt child and legacy pointer rejected; stale and missing pointers recovered at generation 2');
 
   const failingQueue = local('timeout', { timeout: 1000 });
   const errors = [];

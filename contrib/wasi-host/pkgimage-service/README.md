@@ -26,8 +26,12 @@ openssl genpkey -algorithm ED25519 -out "$KEY"
 ```
 
 `publish` verifies and reuses a complete S1 receipt or builds and replays the
-requested graph. To replace a graph generation with independently prepared
-bytes, stop the listener and use `publish` with that independent builder store
+requested graph. The signer requires the builder's clean replay evidence for
+the exact bundle, child artifacts and recipe. Missing or mismatched evidence
+fails publication. Prepare fresh receipts with the current builder in a new
+worker store and copy only from trusted operator-owned stores. To replace a
+graph generation with independently prepared bytes, stop the listener and
+use `publish` with that independent builder store
 and the existing object store and key. Restart `serve` afterward. The command
 prints the selected signed index. Repeating publication with the same bundle
 preserves the generation. The demand route advances an absent entry to
@@ -108,18 +112,27 @@ client pin selection and rollback policy.
 
 The publisher checks the S1 result and reads only objects referenced by the
 graph. Store files become visible at their digest by exclusive link.
-It syncs all blobs before atomically replacing the signed index file and
-syncs that directory too. An in-flight reader may keep using the old bundle
-by digest. A restart authenticates persisted pointers before issuing fresh
-expiry. Use the same key on restart. The worker's sandbox mounts and
-environment come from S1. The coordinator holds the signing key and uses
-it for index envelopes.
+It syncs all blobs, saves and syncs the latest signed generation under
+`generations/`, then atomically replaces and syncs the active pointer under
+`index/`. An in-flight reader may keep using the old bundle by digest.
+
+On restart the service authenticates the saved generation and verifies the
+complete active closure. It repairs a missing or older signed pointer from
+the trusted generation. A missing or corrupt active blob prevents startup.
+Retain the latest `generations/` and corresponding blobs and use the same key
+when restoring a store. Restoring an older copy of the trusted generation
+files also restores the older floor. Prewarm stores created before replay
+evidence and generation records in a fresh object store.
+
+The worker's sandbox mounts and environment come from S1. The coordinator
+holds the signing key and uses it for index envelopes.
 
 ## Protocol fixture
 
 Run `check.mjs PREFIX S1_RESUME SCRATCH [VECTORS]` under Node 24 in the same
-resource scope and offline guard. Use new scratch, with `S1_RESUME` the
-builder's staged release, catalog and checked receipts. The test copies
+resource scope and offline guard. Use new scratch, with `S1_RESUME` containing
+the matching builder's staged `release.json`, `catalog.json` (from
+`cli.mjs catalog`) and `check/` (from the builder's `check.mjs`). The test copies
 the two prebuilt generations and builds a cold leaf in the S1 sandbox.
 The optional vectors directory receives a good, expired and wrong-key
 envelope and public verification metadata. Use `verifyAt` from
