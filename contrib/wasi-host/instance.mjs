@@ -94,6 +94,7 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
   let uv = null;
   const dispose = () => {
     kernel.closeAll();
+    packageImage?.dispose?.();
     uv?.dispose();
     sys.dispose();
   };
@@ -108,7 +109,11 @@ export function link(module, { is64, sys, args, env, moduleName = null, hostExtr
     uv = uvHost({ mem, kernel, sys, is64, processes, env });
     if (installCode && packageImage) {
       const io = uv.imports.io;
-      uv.imports.io = (op, ...args) => op === 47 ? packageImage(mem, ...args) : io(op, ...args);
+      uv.imports.io = (op, ...args) => {
+        if (op === 47) return packageImage(mem, ...args);
+        if ((op & 0x7fffffff) === 48 && packageImage.io) return packageImage.io(kernel, mem, ...args);
+        return io(op, ...args);
+      };
     }
     const host = { ...uv.imports };
     if (installCode && WebAssembly.Module.exports(module).some(
