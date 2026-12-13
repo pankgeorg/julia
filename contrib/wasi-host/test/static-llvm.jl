@@ -58,10 +58,19 @@ end
 @noinline bfloat_bits(x::Core.BFloat16) =
     Base.llvmcall("ret bfloat %0", Core.BFloat16, Tuple{Core.BFloat16}, x)
 
+@noinline function bfloat_choose(flag::Bool, a::Core.BFloat16, b::Core.BFloat16)
+    x = flag ? a : b
+    Base.llvmcall("ret bfloat %0", Core.BFloat16, Tuple{Core.BFloat16}, x)
+end
+
 if ccall(:jl_get_LLVM_VERSION, UInt32, ()) != 0
     @testset "BFloat16 call boundaries" begin
         for bits in (0x0001, 0x8000, 0x3f80, 0x7f81)
-            @test reinterpret(UInt16, bfloat_bits(reinterpret(Core.BFloat16, bits))) == bits
+            a = reinterpret(Core.BFloat16, bits)
+            b = reinterpret(Core.BFloat16, ~bits)
+            @test reinterpret(UInt16, bfloat_bits(a)) == bits
+            @test reinterpret(UInt16, bfloat_choose(true, a, b)) == bits
+            @test reinterpret(UInt16, bfloat_choose(false, a, b)) == ~bits
         end
     end
 end
