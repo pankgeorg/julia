@@ -30,7 +30,8 @@ elseif mode in ("concurrent", "changed", "race")
             project = dirname(Base.active_project())
             write(joinpath(project, "Manifest.toml"), read(joinpath(project, "replacement")))
         elseif mode == "race"
-            @lock Base.require_lock Base.require(id)
+            Base.require(Base.identify_package("WorldDep"))
+            Base.require(id)
         else
             Base.require(id)
         end
