@@ -268,8 +268,12 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
       mark(`unpacked ${files} files from ${url}`);
     }));
     for (const d of config.dirs ?? []) if (!fs.seedConflict(d)) fs.mkdirSync(d, { recursive: true });
-    const readFile = async ({ text, url }) => url === undefined ? new TextEncoder().encode(text)
-      : new Uint8Array(await (await fetchAsset(url, { signal: loading })).arrayBuffer());
+    const readFile = async ({ path, text, url }) => {
+      if (url === undefined) return new TextEncoder().encode(text);
+      const r = await fetchAsset(url, { signal: loading });
+      if (!r.ok) throw new Error(`${path}: ${url}: ${r.status}`);
+      return new Uint8Array(await r.arrayBuffer());
+    };
     let files = config.files ?? [];
     for (const { path: home, temporary, seed } of config.persist ?? []) {
       if (!seed) continue;
