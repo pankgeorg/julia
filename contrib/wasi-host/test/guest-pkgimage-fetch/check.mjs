@@ -41,7 +41,7 @@ const proxy = createServer(async (req, res) => {
   const index = req.url.startsWith(route + 'index/');
   const event = { url: req.url, method: req.method };
   events.push(event);
-  if (index && ['concurrent', 'changed', 'timeout'].includes(mode)) await sleep(600);
+  if (index && ['concurrent', 'changed', 'timeout', 'race'].includes(mode)) await sleep(600);
   if (res.destroyed) return;
   if (index && mode === 'rollback') {
     res.writeHead(200, { 'content-type': indexType });
@@ -183,6 +183,7 @@ try {
   assert.equal(service.stats.submitted, 2);
   assert.equal(service.stats.failed, 0);
   await guest('concurrent', original, 'code');
+  await guest('race', original, 'source');
   await guest('changed', original, 'source');
   await guest('timeout', original, 'source', { timeout: 150 });
   await guest('incompatible', original, 'source');

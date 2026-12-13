@@ -22,13 +22,15 @@ if mode == "incompatible"
 elseif mode == "warmup"
     @assert Base.warmup_pkgimage(id)
     @assert !haskey(Base.loaded_modules, id)
-elseif mode in ("concurrent", "changed")
+elseif mode in ("concurrent", "changed", "race")
     task = @async begin
         sleep(0.05)
         @assert !islocked(Base.require_lock) && !haskey(Base.package_locks, id)
         if mode == "changed"
             project = dirname(Base.active_project())
             write(joinpath(project, "Manifest.toml"), read(joinpath(project, "replacement")))
+        elseif mode == "race"
+            @lock Base.require_lock Base.require(id)
         else
             Base.require(id)
         end
@@ -42,9 +44,9 @@ else
     using WorldPkg
 end
 const elapsed = time_ns() - started
-if mode in ("concurrent", "changed")
+if mode in ("concurrent", "changed", "race")
     result = fetch(task)
-    mode == "concurrent" && @assert result === WorldPkg
+    mode != "changed" && @assert result === WorldPkg
 end
 const target = name == "PCLeaf" ? PCLeaf.sumsq : WorldPkg.caller
 const origin = Base.pkgorigins[id].cachepath
