@@ -3,18 +3,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync as read, writeFileSync as write, globSync, mkdirSync } from 'node:fs';
 import { decodeChunk, encodeRecord, readJiHeader } from '../../pkgimage-format.mjs';
-import { emit, hash, helper, leafProfile } from '../../pkgimage-emit.mjs';
+import { emit, hash, leafProfile } from '../../pkgimage-emit.mjs';
+import { symbols } from '../guest-pkgimage-emit/symbols.mjs';
 
 const exe = process.argv[2];
 const input = name => JSON.parse(read(name + '.json'));
 const { release } = input('WorldPkg');
-const bits = release.target.pointerBits;
-const word = bits === 64 ? 'j' : 'i';
-release.symbols = [
-  helper('__multi3', 'v' + word + 'jjjj'), helper('ijl_box_int' + bits, word + word),
-  helper('ijl_get_pgcstack', word), helper('ijl_invoke', word.repeat(3) + 'i' + word),
-  helper('jl_wasm_safepoint_poll', 'v' + word), helper('jl_wasm_stack_check', 'v'),
-];
+release.symbols = symbols(release.target.pointerBits);
 const runtimeRecord = encodeRecord('runtime', release);
 const runtime = hash(runtimeRecord);
 write('runtime.bin', runtimeRecord);
