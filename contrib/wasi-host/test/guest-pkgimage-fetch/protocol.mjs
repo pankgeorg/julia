@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Kernel, Memory } from '../../kernel.mjs';
 import { demandImages, fetchImage, verifyIndex } from '../../pkgimage-fetch.mjs';
 import { nodeImageStore } from '../../pkgimage-fetch-node.mjs';
+import { blob } from '../../pkgimage-emit.mjs';
 import { indexType } from '../../pkgimage-index.mjs';
 import { dashed } from '../../pkgimage-builder/sources.mjs';
 import { registry } from '../../pkgimage-registry.mjs';
@@ -48,6 +49,8 @@ export async function protocol(directory, config, boot, index, signing) {
   };
   await assert.rejects(image(mutate(bytes => bytes.slice(0, -1))), /short/);
   await assert.rejects(image(mutate(bytes => { bytes[0] ^= 1; return bytes; })), /wrong package image blob/);
+  await assert.rejects(image(url => url.pathname.includes('/index/') ? signed(index) :
+    new Response('<html>', { headers: { 'content-type': 'text/html' } })), /wrong media type/);
   await assert.rejects(image(mutate(bytes => bytes), true), /no complete local bundle/);
   const save = store.storage.publish;
   store.storage.publish = (cache, pin, assets) => {
@@ -65,7 +68,20 @@ export async function protocol(directory, config, boot, index, signing) {
   await image(undefined, true);
   store.storage.delete(index.manifest.sha256);
   await assert.rejects(image(undefined, true), /no complete local bundle/);
+  const wrong = Buffer.from(JSON.stringify({ version: 1, runtime: { sha256: index.runtime },
+    request: { sha256: 'f'.repeat(64) } }));
+  const changed = { ...index, manifest: blob(wrong) };
+  await assert.rejects(image(() => signed(signing.issue(changed))), /generation conflict/);
+  const higher = signing.issue({ ...changed, generation: index.generation + 1 });
+  await assert.rejects(image(url => url.pathname.includes('/index/') ? signed(higher) :
+    new Response(wrong, { headers: { 'content-type': 'application/octet-stream' } })), /wrong bundle graph/);
   store.close();
+  const reopened = nodeImageStore(directory);
+  try {
+    await assert.rejects(fetchImage(config, input, false, { ...reopened, boot, fetchAsset: () => signed(index) },
+      controller.signal), /generation rollback/);
+  } finally { reopened.close(); }
+  console.log('PASS equal generation conflict, wrong signed graph, durable floor after incomplete download');
   console.log('PASS index identity, expiry, signature, HTML, size, truncation, corruption, torn transaction and offline recheck');
 
   const kernel = new Kernel();
