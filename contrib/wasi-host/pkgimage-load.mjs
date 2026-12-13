@@ -1,6 +1,6 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-import { readJiHeader, verifyPair, verifyPairSync } from './pkgimage-format.mjs';
+import { readJiHeader, verifyDependency, verifyPair, verifyPairSync } from './pkgimage-format.mjs';
 import { Writer, hex, requireImage, unhex, utf8 } from './pkgimage-wire.mjs';
 
 export const leafProfile = {
@@ -47,22 +47,49 @@ function project(runtime, m, chunks) {
 // The caller authenticates the running module and pins R, K and the manifest.
 // All input views must be immutable through verification.
 export async function packageImage(input) {
-  return lookupFor(input, await verifyPair({ ...input, liveProfile: leafProfile }));
+  const pair = await verifyPair({ ...input, liveProfile: leafProfile });
+  const dependency = await verifiedDependency(pair, input.runtimeRecord, input.dependency);
+  return lookupFor(input, pair, dependency);
 }
 
 export function packageImageSync(input, hash) {
   return lookupFor(input, verifyPairSync({ ...input, liveProfile: leafProfile }, hash));
 }
 
-function lookupFor(input, { runtime, request, manifest }) {
-  requireImage(runtime.variant === 'jit' && request.graph.length === 1 && manifest.providers.length === 1 &&
-    manifest.required.every(dep => dep.cache === null), 'DEPENDENCY', 'expected a system-only leaf');
+export async function verifiedDependency(parent, runtimeRecord, dependency) {
+  const { manifest, request, runtime } = parent;
+  const index = manifest.required.findIndex(dep => dep.cache !== null);
+  if (index < 0 && !dependency) return null;
+  requireImage(dependency && index >= 0 && manifest.required.filter(dep => dep.cache).length === 1,
+    'DEPENDENCY', 'expected one verified dependency');
+  const dep = manifest.required[index];
+  const root = request.graph.find(node => node.uuid === request.package);
+  requireImage(root.deps.length === 1 && root.deps[0] === dep.id.uuid,
+    'DEPENDENCY', 'expected a direct dependency');
+  const { manifestRecord, requestRecord, ji, chunks } = dependency;
+  const child = await verifyDependency(parent, index, manifestRecord, requestRecord);
+  const pair = await verifyPair({ runtimeRecord, manifestRecord, requestRecord, ji, chunks,
+    expectedRuntime: manifest.runtime, expectedRequest: child.request,
+    expectedManifest: dep.cache.manifest, liveProfile: leafProfile });
+  requireImage(child.providers.length === 1 && pair.request.graph.length === 1 &&
+    child.required.every(req => req.cache === null) && !readJiHeader(ji, runtime).preferences.length,
+    'DEPENDENCY', 'unsupported dependency closure');
+  return child.ji.sha256;
+}
+
+function lookupFor(input, { runtime, request, manifest }, dependency = null) {
+  requireImage(runtime.variant === 'jit' && manifest.providers.length === 1 &&
+    (dependency || (request.graph.length === 1 && manifest.required.every(dep => dep.cache === null))),
+    'DEPENDENCY', 'expected a verified closure');
   requireImage(!readJiHeader(input.ji, runtime).preferences.length, 'FLAGS', 'unsupported preference inputs');
   requireImage(input.chunks.length > 0, 'LENGTH', 'no saved code');
   const bytes = project(runtime, manifest, input.chunks);
+  const restored = new WeakSet();
   return function lookup(mem, key, keySize, dest, capacity, token) {
-    if (token !== 0n || Number(keySize) !== 32 || hex(mem.bytes(key, 32)) !== manifest.ji.sha256)
-      return 0;
+    if (token !== 0n || Number(keySize) !== 32) return 0;
+    const digest = hex(mem.bytes(key, 32));
+    if (digest === dependency && Number(capacity) === 0) restored.add(mem);
+    if (digest !== manifest.ji.sha256 || (dependency && !restored.has(mem))) return 0;
     if (Number(capacity) === 0) return bytes.length;
     if (Number(capacity) !== bytes.length) return 0;
     mem.bytes(dest, bytes.length).set(bytes);
