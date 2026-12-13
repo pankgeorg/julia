@@ -1,10 +1,12 @@
 # Pinned package images on the web
 
-A browser worker can boot with a pinned package bundle. It uses the WASI
+A browser worker or page can boot with a pinned package bundle. It uses the WASI
 package image installer and the same binary records as the Node loader.
-Version 1 accepts one system-only leaf for a compiler-enabled monolithic
-runtime. The .ji stays a standalone cache. Julia checks its freshness,
-preferences and compatibility and makes the final cache and code selection.
+Version 1 accepts one system-only leaf. Version 2 accepts one parent and
+one direct dependency with only system requirements. Both formats target
+the same compiler-enabled monolith used by the producer. The .ji stays a
+standalone cache. Julia checks its freshness, preferences and compatibility
+and makes the final cache and code selection.
 Use `--pkgimages=existing` and leave compiled modules enabled to use the
 saved code.
 
@@ -14,6 +16,7 @@ blob directory with a trailing slash, `runtime` to the SHA-256 of the N5
 runtime descriptor and `manifest` to the pinned bundle reference. A reference
 is a record with `length` in decoded bytes and `sha256` in lowercase hex.
 Keep the pin in the boot distribution or another authenticated source.
+The pin authorizes executable code sharing the guest's memory and table.
 
 ```js
 config.packageBundle = {
@@ -34,6 +37,14 @@ Serve each blob at `base + sha256` with HTTP 200 and
 | `image` | Reference to N5 `manifest.bin`. This record binds the .ji and the ordered chunks by length and hash. |
 | `ji` | Relative depot path of the original .ji, including its package and filename under `compiled/vMAJOR.MINOR/`. |
 | `sources` | An array of blob references with an additional `path` field, one per regular file under `packages/PackageName/treeSlug/`. |
+
+For version 2, add a `dependency` object with its own `request`, `image`,
+`ji` and `sources` in the same format. Both entries share the top-level
+`runtime` and the bundle and depot size limits. The parent manifest must
+bind the child's manifest, build ID and cache bytes. Verification covers
+the complete pair of entries before either becomes visible. Only the
+parent gets code from this lookup, after Julia restores the child's exact
+cache in the same instance.
 
 The embedder hashes the bytes used to compile the runtime. The reader checks
 the bundle pin before decoding JSON, checks lengths and digests before using
@@ -79,3 +90,12 @@ directory. Set `NODE` to Node 24, `PLAYWRIGHT` to playwright-core's
 `index.mjs`, and `BROWSER` to Chromium. The fixture emits a pair with the
 N5 producer, consumes it in Node, and boots it in two fresh browser workers.
 Its service worker keeps the test shell available during offline reload.
+
+For the integrated gate, run `test/guest-pkgimage-browser/check.sh` with
+the compiler-enabled prefix, matching build directory, lean prefix and a
+fresh directory. Set `NODE` to Node 24 and `BROWSER` to Chromium. To replay
+the same generation in Firefox, change to the output directory, set
+`BROWSER` to Firefox and run `test/guest-pkgimage-browser/browser.sh` from
+the source tree with the two prefixes. The loopback server uses a fresh
+profile. The warm worker forbids package downloads and still loads the
+runtime and standard library from the server.

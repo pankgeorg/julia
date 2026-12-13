@@ -165,6 +165,10 @@ export async function start({ module, is64, sys, args, env, preopens = [{ host: 
       env = ['JULIA_WASI_NO_SPAWN=1', ...environmentBytes(env).filter(
         (entry) => !entry.startsWith('JULIA_WASI_NO_SPAWN='))];
     }
+    // The package image ABI uses the runtime's SjLj tag even if a particular leaf never throws.
+    if (packageImage && !WebAssembly.Module.exports(module).some(
+      ({ name, kind }) => name === '__c_longjmp' && kind === 'tag'))
+      packageImage = undefined;
     linked = link(module, { is64, sys, args, env, moduleName, preopens, processes, installCode, packageImage,
       hostExtra: julia.imports });
     const image = splitImages.get(module);

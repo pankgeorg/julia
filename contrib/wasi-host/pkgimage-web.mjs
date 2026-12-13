@@ -37,51 +37,61 @@ async function readBundle(pin, expectedRuntime, boot, read, digest, signal) {
   }
 
   const bundle = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await get(pin, limits.metadata)));
-  requireImage(bundle?.version === 1 && Array.isArray(bundle.sources) &&
-    bundle.sources.length > 0 && bundle.sources.length <= limits.list, 'SCHEMA', 'invalid package bundle');
+  requireImage(bundle?.version === 1 || (bundle?.version === 2 && bundle.dependency),
+    'SCHEMA', 'invalid package bundle');
   requireImage(bundle.runtime?.sha256 === expectedRuntime, 'RUNTIME', 'wrong package bundle runtime');
   const runtimeRecord = await get(bundle.runtime, limits.metadata);
   const runtime = decodeRecord('runtime', runtimeRecord);
   requireImage(!runtime.split && runtime.code.length === boot?.length && runtime.code.sha256 === boot.sha256,
     'RUNTIME', 'wrong boot module');
-  const manifestRecord = await get(bundle.image, limits.metadata);
-  const manifest = decodeRecord('manifest', manifestRecord);
-  requireImage(manifest.request === bundle.request?.sha256 && manifest.runtime === expectedRuntime,
-    'REQUEST', 'package bundle records disagree');
-
-  const jiPath = bundle.ji;
-  const provider = manifest.providers[0]?.name;
-  requireImage(typeof jiPath === 'string' && !/[^A-Za-z0-9_./]/.test(jiPath) &&
-    /^compiled\/v[0-9]+\.[0-9]+\/[A-Za-z0-9_]+\/[A-Za-z0-9]+_[A-Za-z0-9][A-Za-z0-9_]*\.ji$/.test(jiPath) &&
-    jiPath.split('/')[2] === provider, 'PATH', 'invalid package cache path');
   const dirs = new Set();
   const files = new Map();
-  let projected = manifest.ji.length;
-  for (const source of bundle.sources) {
-    const path = source?.path;
-    requireImage(typeof path === 'string' && path.length <= limits.string &&
-      path.startsWith('packages/' + provider + '/') && path.split('/').length >= 4 &&
-      path.split('/').every(part => part && !/[^A-Za-z0-9_.+-]/.test(part) && part !== '.' && part !== '..') &&
-      !files.has(path) && !dirs.has(path), 'PATH', 'invalid or duplicate package source path');
-    for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) {
-      const dir = path.slice(0, at);
-      requireImage(!files.has(dir), 'PATH', 'package source path is already a file');
-      dirs.add(dir);
+  let projected = 0;
+  async function pair(entry) {
+    const manifestRecord = await get(entry.image, limits.metadata);
+    const manifest = decodeRecord('manifest', manifestRecord);
+    requireImage(manifest.request === entry.request?.sha256 && manifest.runtime === expectedRuntime,
+      'REQUEST', 'package bundle records disagree');
+
+    const jiPath = entry.ji;
+    const provider = manifest.providers[0]?.name;
+    requireImage(typeof jiPath === 'string' && !/[^A-Za-z0-9_./]/.test(jiPath) &&
+      /^compiled\/v[0-9]+\.[0-9]+\/[A-Za-z0-9_]+\/[A-Za-z0-9]+_[A-Za-z0-9][A-Za-z0-9_]*\.ji$/.test(jiPath) &&
+      jiPath.split('/')[2] === provider, 'PATH', 'invalid package cache path');
+    requireImage(!files.has(jiPath), 'PATH', 'duplicate package cache path');
+    projected += manifest.ji.length;
+    requireImage(Array.isArray(entry.sources) && entry.sources.length > 0 && entry.sources.length <= limits.list,
+      'SCHEMA', 'invalid package sources');
+    for (const source of entry.sources) {
+      const path = source?.path;
+      requireImage(typeof path === 'string' && path.length <= limits.string &&
+        path.startsWith('packages/' + provider + '/') && path.split('/').length >= 4 &&
+        path.split('/').every(part => part && !/[^A-Za-z0-9_.+-]/.test(part) && part !== '.' && part !== '..') &&
+        !files.has(path) && !dirs.has(path), 'PATH', 'invalid or duplicate package source path');
+      for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) {
+        const dir = path.slice(0, at);
+        requireImage(!files.has(dir), 'PATH', 'package source path is already a file');
+        dirs.add(dir);
+      }
+      const bytes = await get(source, packageBundleLimit, 0);
+      projected += bytes.length;
+      requireImage(projected <= packageBundleLimit, 'LIMIT', 'package depot too large');
+      files.set(path, bytes);
     }
-    const bytes = await get(source, packageBundleLimit, 0);
-    projected += bytes.length;
-    requireImage(projected <= packageBundleLimit, 'LIMIT', 'package depot too large');
-    files.set(path, bytes);
+
+    const requestRecord = await get(entry.request, limits.metadata);
+    const ji = await get(manifest.ji, limits.ji);
+    const chunks = [];
+    for (const ref of manifest.chunks) chunks.push(await get(ref, limits.chunk));
+    files.set(jiPath, ji);
+    return { requestRecord, manifestRecord, ji, chunks };
   }
 
-  const requestRecord = await get(bundle.request, limits.metadata);
-  const ji = await get(manifest.ji, limits.ji);
-  const chunks = [];
-  for (const ref of manifest.chunks) chunks.push(await get(ref, limits.chunk));
-  const lookup = await packageImage({ runtimeRecord, requestRecord, manifestRecord, ji, chunks, digest,
+  const parent = await pair(bundle);
+  const dependency = bundle.version === 2 ? await pair(bundle.dependency) : undefined;
+  const lookup = await packageImage({ runtimeRecord, ...parent, dependency, digest,
     expectedRuntime, expectedRequest: bundle.request.sha256, expectedManifest: bundle.image.sha256 });
   signal?.throwIfAborted();
-  files.set(jiPath, ji);
   return { assets, files, lookup };
 }
 
