@@ -211,6 +211,7 @@ endif
 endif
 
 ifeq ($(OS),WASI)
+include $(SRCDIR)/tools/wasi-source.mk
 WASI_JLL_DIR ?= $(JULIAHOME)/../jll
 WASI_RECIPES := $(abspath $(WASI_JLL_DIR))/recipes
 # A static WebAssembly module: no shared libraries to patch or locate, no compiler

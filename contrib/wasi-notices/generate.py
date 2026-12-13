@@ -19,7 +19,6 @@ from receipt import digest, read_receipt
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent.parent
 JULIA = "https://github.com/JuliaLang/julia"
-LLVM = "https://github.com/JuliaLang/llvm-project"
 LLVM_LICENSE = "Apache-2.0 WITH LLVM-exception; legacy terms as stated in the upstream text"
 LIBRARIES = {
     # archive stem: dependency receipt, display name, license, source, notices in the source tree
@@ -123,7 +122,10 @@ def notice_pin(file, key, expected):
 
 
 def llvm_pin():
-    return notice_pin("llvm", "LLVM_WASI_VC_REVISION", "998dcd33d849921c6d45fba9ae02d89401bc51b3")
+    return notice_pin("llvm", "LLVM_WASI_SHA1", "998dcd33d849921c6d45fba9ae02d89401bc51b3")
+
+
+LLVM = pinned("llvm", "LLVM_WASI_GIT_URL").removesuffix(".git")
 
 
 def license_files(root):
@@ -205,15 +207,17 @@ def pinned_sdk(notices, name, paths, triple, revision):
     pins = {"32": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
             "64": "33983baf671eaa50da2ec0f7c9e9eeceb1f089b1"}
     if name in WASI_LIBC:
-        pin = notice_pin("wasi-sdk", f"WASI_LIBC{width}_REV", pins[width])
+        key = "WASI_LIBC32_REV" if width == "32" else "WASI_LIBC64_WASI_SHA1"
+        pin = notice_pin("wasi-sdk", key, pins[width])
         if revision != pin:
             raise ValueError(f"unrecognised wasi-libc source revision {revision}; set WASI_NOTICE_MANIFEST")
-        repo = "WebAssembly" if width == "32" else "trcrsired"
+        repo = ("https://github.com/WebAssembly/wasi-libc" if width == "32"
+                else pinned("wasi-sdk", "WASI_LIBC64_WASI_GIT_URL").removesuffix(".git"))
         files = ["wasi-libc-" + n + ".txt" for n in
                  ("LICENSE", "LICENSE-APACHE", "LICENSE-APACHE-LLVM", "LICENSE-MIT",
                   "fts_musl-fts_COPYING", "libc-bottom-half_cloudlibc_LICENSE")]
         files += [f"musl-wasm{width}.txt", "dlmalloc.txt", "CC0-1.0.txt"]
-        location = f"https://github.com/{repo}/wasi-libc/tree/{pin}"
+        location = f"{repo}/tree/{pin}"
         if width == "64":
             location += f" (setjmp runtime from WebAssembly/wasi-libc at {notice_pin('wasi-sdk', 'WASI_LIBC32_REV', pins['32'])})"
         add(notices, "wasi-libc", pin, "Apache-2.0, LLVM exception, MIT, BSD-2-Clause, BSD-3-Clause and CC0-1.0",
@@ -263,6 +267,8 @@ def linked_notices(notices, args, extra):
             if stem in LIBRARIES:
                 receipt, component, terms, source, files = LIBRARIES[stem]
                 version, texts = read_source_notices(args, receipt, files.split())
+                if stem == "uv":
+                    source = pinned("libuv", "LIBUV_WASI_GIT_URL").removesuffix(".git")
                 if stem == "git2":
                     texts += text_files(HERE / "licenses", ["sha1dc.txt"])
                     xdiff = ["deps/xdiff/xdiffi.c", "deps/xdiff/xmerge.c"]
@@ -338,31 +344,33 @@ def verify_files(root, reference, paths, julia_dir, covered):
             covered.add(path.relative_to(julia_dir))
 
 
-def stdlib_paths(args, path, pin):
+def stdlib_paths(args, path, pin, wasi=False):
     stamp = args.build_prefix / "manifest" / path.parent.name / path.name
     installed = stamp.read_text().split()[0]
     reference = (args.build_prefix / "share/julia" / path).resolve()
     if reference.name != installed:
         raise ValueError(f"standard-library receipt for {path} does not match {reference}")
     base = f"{path.name}-{pin}"
-    if installed in (base, base + "-patched"):
+    if installed == base and wasi:
+        locations = (SOURCE / "stdlib/srccache", args.cache)
+        repo = next((root / (base + ".git") for root in locations if (root / (base + ".git")).is_dir()), None)
+        if repo is None:
+            raise ValueError(f"missing repository for bundled standard library: {base}")
+        listing = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", pin], cwd=repo)
+        allowed = {Path(p.decode()) for p in listing.split(b"\0") if p}
+    elif installed == base:
         filename = base + ".tar.gz"
         locations = (SOURCE / "stdlib/srccache", args.cache)
         archive = next((root / filename for root in locations if (root / filename).is_file()), None)
         if archive is None:
             raise ValueError(f"missing source archive for bundled standard library: {filename}")
         allowed = archive_paths(archive)
-    elif installed in (path.name, path.name + "-patched"):
+    elif installed == path.name:
         listing = subprocess.check_output(
             ["git", "ls-tree", "-r", "--name-only", "-z", pin], cwd=reference.with_name(path.name))
         allowed = {Path(p.decode()) for p in listing.split(b"\0") if p}
     else:
         raise ValueError(f"unknown source for bundled standard library: {installed}")
-    if installed.endswith("-patched"):
-        patches = reference.with_suffix(".patches").read_text().splitlines()
-        for name in patches:
-            patch = SOURCE / "stdlib/patches" / Path(name).name
-            allowed.update(Path(p) for p in re.findall(r"(?m)^\+\+\+ b/([^\t\n]+)", patch.read_text()))
     allowed.update((Path("source-extracted"), Path("build-compiled")))
     return reference, allowed
 
@@ -381,10 +389,13 @@ def project_notice(notices, args, package, covered):
     if pin.is_file() and path.parts[0] == "stdlib":
         variables = read_make(pin)
         prefix = name.upper()
+        wasi = prefix + "_WASI_SHA1" in variables
+        if wasi:
+            prefix += "_WASI"
         source = variables[prefix + "_GIT_URL"].strip()
         commit = variables[prefix + "_SHA1"].strip()
         version += " (" + commit + ")"
-        root, allowed = stdlib_paths(args, path, commit)
+        root, allowed = stdlib_paths(args, path, commit, wasi)
         if not any(len(f.parts) == 1 for f in texts):
             raise ValueError(f"no licence for external standard library: {path}")
     elif (root := SOURCE / ("stdlib" if path.parts[0] == "stdlib" else "") / name).joinpath("Project.toml").is_file():

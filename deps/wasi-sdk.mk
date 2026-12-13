@@ -2,63 +2,60 @@ include $(SRCDIR)/wasi-sdk.version
 
 WASI_SDK_SRCCACHE ?= $(BUILDROOT)/deps/wasi-sdk/srccache
 WASI_LIBC32_ARCHIVE := $(WASI_SDK_SRCCACHE)/wasi-libc32-$(WASI_LIBC32_REV).tar.gz
-WASI_LIBC64_ARCHIVE := $(WASI_SDK_SRCCACHE)/wasi-libc64-$(WASI_LIBC64_REV).tar.gz
+ifeq ($(ARCH),wasm64)
+$(eval $(call wasi-source,wasi-libc64,WASI_LIBC64,$(WASI_SDK_BUILDDIR)))
+endif
 $(eval $(call dir_target,$(WASI_SDK_SRCCACHE)))
 
 $(WASI_LIBC32_ARCHIVE): | $(WASI_SDK_SRCCACHE)
 	$(JLDOWNLOAD) $@ https://codeload.github.com/WebAssembly/wasi-libc/tar.gz/$(WASI_LIBC32_REV)
 
-$(WASI_LIBC64_ARCHIVE): | $(WASI_SDK_SRCCACHE)
-	$(JLDOWNLOAD) $@ https://codeload.github.com/trcrsired/wasi-libc/tar.gz/$(WASI_LIBC64_REV)
-
-WASI_LIBC_ARCHIVE := $(WASI_LIBC$(patsubst wasm%-wasip1,%,$(XC_HOST))_ARCHIVE)
+ifeq ($(ARCH),wasm64)
+WASI_LIBC_SOURCE := $(WASI_SDK_BUILDDIR)/$(WASI_LIBC64_SRC_DIR)
+WASI_LIBC_INPUT := $(WASI_LIBC64_SRC_FILE)
+WASI_LIBC_REV := $(WASI_LIBC64_WASI_SHA1)
+else
 WASI_LIBC_SOURCE := $(WASI_SDK_BUILDDIR)/libc-source
-WASI_SDK_LLVM := $(WASI_SDK_SRCCACHE)/llvm-runtimes-$(LLVM_WASI_VC_REVISION)
+WASI_LIBC_INPUT := $(WASI_LIBC32_ARCHIVE)
+WASI_LIBC_REV := $(WASI_LIBC32_REV)
+$(WASI_LIBC_SOURCE)/source-extracted: $(WASI_LIBC_INPUT) $(SRCDIR)/wasi-sdk.version $(SRCDIR)/wasi-sdk.mk
+	$(JLCHECKSUM) "$<"
+	rm -rf "$(WASI_LIBC_SOURCE)"
+	mkdir -p "$(WASI_LIBC_SOURCE)"
+	$(TAR) -xf "$<" --strip-components=1 -C "$(WASI_LIBC_SOURCE)"
+	echo 1 > "$@"
+endif
+WASI_SDK_LLVM := $(WASI_SDK_SRCCACHE)/llvm-runtimes-$(LLVM_WASI_SHA1)
 WASI_SDK_RUNTIMES := $(WASI_SDK_BUILDDIR)/llvm-runtimes
-WASI_SDK_LOCALE_PATCH := $(SRCDIR)/patches/wasi-libcxx-locale.patch
 WASI_SDK_STAGE := $(WASI_SDK_BUILDDIR)/stage
 WASI_SDK_STAGE_RESOURCE := $(WASI_SDK_STAGE)/lib/clang-resource
 WASI_SDK_STAGE_BUILTINS := $(WASI_SDK_STAGE_RESOURCE)/lib/$(ARCH)-unknown-wasip1/libclang_rt.builtins.a
 WASI_SDK_NOTICE_TOOL := $(JULIAHOME)/contrib/wasi-notices/receipt.py
 WASI_SDK_JOBS ?= 4
-WASI_SDK_PATCH := patch -p1 -f --fuzz=0 --no-backup-if-mismatch
-
-ifeq ($(ARCH),wasm64)
-WASI_LIBC_PATCHES := $(addprefix $(SRCDIR)/patches/wasi-libc64-,setjmp-rt.patch int64-constants.patch)
-endif
 
 $(WASI_SDK_LLVM)/source-fetched: $(SRCDIR)/llvm.version | $(WASI_SDK_SRCCACHE)
 	rm -rf "$(WASI_SDK_LLVM).tmp"
 	git init -q "$(WASI_SDK_LLVM).tmp"
-	git -C "$(WASI_SDK_LLVM).tmp" remote add origin "$(LLVM_GIT_URL)"
+	git -C "$(WASI_SDK_LLVM).tmp" remote add origin "$(LLVM_WASI_GIT_URL)"
 	git -C "$(WASI_SDK_LLVM).tmp" config remote.origin.promisor true
 	git -C "$(WASI_SDK_LLVM).tmp" config remote.origin.partialclonefilter blob:none
 	git -C "$(WASI_SDK_LLVM).tmp" sparse-checkout set --no-cone \
 		/compiler-rt/lib/builtins/ /libcxx/ /libcxxabi/ /libunwind/ /libc/ /runtimes/ /cmake/ \
 		/llvm/cmake/ /llvm/utils/llvm-lit/ /third-party/ \
 		'!/libcxx/test/' '!/libcxxabi/test/' '!/libunwind/test/' '!/libc/test/' '!/third-party/benchmark/'
-	GIT_NO_LAZY_FETCH=1 git -C "$(WASI_SDK_LLVM).tmp" cat-file -e "$(LLVM_WASI_VC_REVISION)^{commit}" || \
-		git -C "$(WASI_SDK_LLVM).tmp" fetch --depth 1 --filter=blob:none origin "$(LLVM_WASI_VC_REVISION)"
-	git -C "$(WASI_SDK_LLVM).tmp" checkout -q --detach "$(LLVM_WASI_VC_REVISION)"
+	GIT_NO_LAZY_FETCH=1 git -C "$(WASI_SDK_LLVM).tmp" cat-file -e "$(LLVM_WASI_SHA1)^{commit}" || \
+		git -C "$(WASI_SDK_LLVM).tmp" fetch --no-tags --depth 1 --filter=blob:none origin "$(LLVM_WASI_SHA1)"
+	git -C "$(WASI_SDK_LLVM).tmp" checkout -q --detach "$(LLVM_WASI_SHA1)"
 	rm -rf "$(WASI_SDK_LLVM)"
 	mv "$(WASI_SDK_LLVM).tmp" "$(WASI_SDK_LLVM)"
 	echo 1 > "$@"
 
-$(WASI_LIBC_SOURCE)/source-patched: $(WASI_LIBC_ARCHIVE) $(WASI_LIBC_PATCHES) $(SRCDIR)/wasi-sdk.version $(SRCDIR)/wasi-sdk.mk
-	$(JLCHECKSUM) "$<"
-	rm -rf "$(WASI_LIBC_SOURCE)"
-	mkdir -p "$(WASI_LIBC_SOURCE)"
-	$(TAR) -xf "$<" --strip-components=1 -C "$(WASI_LIBC_SOURCE)"
-	set -e; for patch in $(WASI_LIBC_PATCHES); do $(WASI_SDK_PATCH) -d "$(WASI_LIBC_SOURCE)" < "$$patch"; done
-	echo 1 > "$@"
-
-$(WASI_SDK_RUNTIMES)/source-patched: $(WASI_SDK_LLVM)/source-fetched $(WASI_SDK_LOCALE_PATCH) $(SRCDIR)/wasi-sdk.mk
+$(WASI_SDK_RUNTIMES)/source-extracted: $(WASI_SDK_LLVM)/source-fetched $(SRCDIR)/wasi-sdk.mk
 	rm -rf "$(WASI_SDK_RUNTIMES)"
 	mkdir -p "$(WASI_SDK_RUNTIMES)/llvm/utils"
 	cp -R $(addprefix "$(WASI_SDK_LLVM)/",libcxx libcxxabi libunwind libc runtimes cmake third-party) "$(WASI_SDK_RUNTIMES)"
 	cp -R "$(WASI_SDK_LLVM)/llvm/cmake" "$(WASI_SDK_RUNTIMES)/llvm"
 	cp -R "$(WASI_SDK_LLVM)/llvm/utils/llvm-lit" "$(WASI_SDK_RUNTIMES)/llvm/utils"
-	$(WASI_SDK_PATCH) -d "$(WASI_SDK_RUNTIMES)" < "$(WASI_SDK_LOCALE_PATCH)"
 	echo 1 > "$@"
 
 WASI_SDK_NM := $(WASI_TOOLCHAIN_PREFIX)llvm-nm
@@ -80,7 +77,7 @@ WASI_SDK_RUNTIME_FLAGS := $(WASI_SDK_PREFIX_MAP) -resource-dir=$(WASI_SDK_STAGE_
 	-ffile-prefix-map=$(WASI_SDK_RUNTIMES)=.
 WASI_SDK_CXX_FLAGS := $(WASI_SDK_RUNTIME_FLAGS) $(WASI_EH_FLAGS) -fwasm-exceptions
 
-$(WASI_SDK_BUILDDIR)/build-compiled: $(WASI_LIBC_SOURCE)/source-patched $(WASI_SDK_RUNTIMES)/source-patched \
+$(WASI_SDK_BUILDDIR)/build-compiled: $(WASI_LIBC_SOURCE)/source-extracted $(WASI_SDK_RUNTIMES)/source-extracted \
 		$(SRCDIR)/wasi-sdk.mk $(WASI_SDK_TOOLCHAIN) $(WASI_SDK_BUILTINS_MK) $(WASI_SDK_RUNTIMES_CACHE) \
 		$(SRCDIR)/tools/Platform/WASI.cmake $(JULIAHOME)/Make.inc \
 		$(WASI_SDK_NOTICE_TOOL) \
@@ -105,7 +102,7 @@ else
 endif
 	mkdir -p "$(dir $(WASI_SDK_STAGE_BUILTINS))"
 	$(WASI_PYTHON) "$(WASI_SDK_NOTICE_TOOL)" "$(WASI_SDK_STAGE)/.wasi-libc-notices.json" \
-		"$(WASI_LIBC$(patsubst wasm%-wasip1,%,$(XC_HOST))_REV)" "$(WASI_SDK_STAGE)" \
+		"$(WASI_LIBC_REV)" "$(WASI_SDK_STAGE)" \
 		"$(WASI_SDK_STAGE)/lib/$(XC_HOST)/"*.a "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/"crt*.o
 	ln -s "$(WASI_SDK_CLANG_RESOURCE_DIR)/include" "$(WASI_SDK_STAGE_RESOURCE)/include"
 	builtins="$$($(WASI_CC) --target=$(XC_HOST) --sysroot="$(WASI_SDK_STAGE)" -print-libgcc-file-name)"; \
@@ -118,7 +115,7 @@ endif
 				source="$(WASI_SDK_LLVM)/compiler-rt/lib/builtins" \
 				build="$(WASI_SDK_LIBC_BUILD)/builtins" archive="$(WASI_SDK_STAGE_BUILTINS)" && \
 			$(WASI_PYTHON) "$(WASI_SDK_NOTICE_TOOL)" "$(WASI_SDK_STAGE)/.compiler-rt-notices.json" \
-				"$(LLVM_WASI_VC_REVISION)" "$(WASI_SDK_STAGE)" "$(WASI_SDK_STAGE_BUILTINS)"; \
+				"$(LLVM_WASI_SHA1)" "$(WASI_SDK_STAGE)" "$(WASI_SDK_STAGE_BUILTINS)"; \
 		fi
 	$(CMAKE) -S "$(WASI_SDK_RUNTIMES)/runtimes" -B "$(WASI_SDK_CXX_BUILD)" -G Ninja \
 		-C "$(WASI_SDK_RUNTIMES_CACHE)" -DCMAKE_TOOLCHAIN_FILE="$(WASI_SDK_TOOLCHAIN)" \
@@ -141,7 +138,7 @@ endif
 	cp "$(WASI_SDK_CXX_INSTALL)/lib/$(XC_HOST)/"*.a "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/"
 	$(AR) qcsL "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++abi.a" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libunwind.a"
 	$(WASI_PYTHON) "$(WASI_SDK_NOTICE_TOOL)" "$(WASI_SDK_STAGE)/.cxx-notices.json" \
-		"$(LLVM_WASI_VC_REVISION)" "$(WASI_SDK_STAGE)" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++.a" \
+		"$(LLVM_WASI_SHA1)" "$(WASI_SDK_STAGE)" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++.a" \
 		"$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libc++abi.a" "$(WASI_SDK_STAGE)/lib/$(XC_HOST)/libunwind.a"
 	echo 1 > "$@"
 
@@ -152,8 +149,8 @@ $(WASI_SDK_STAMP): $(WASI_SDK_BUILDDIR)/build-compiled
 	mv "$(WASI_SYSROOT).tmp" "$(WASI_SYSROOT)"
 	echo 1 > "$@"
 
-get-wasi-sdk: $(WASI_LIBC_ARCHIVE) $(WASI_SDK_LLVM)/source-fetched
-extract-wasi-sdk configure-wasi-sdk: $(WASI_LIBC_SOURCE)/source-patched $(WASI_SDK_RUNTIMES)/source-patched
+get-wasi-sdk: $(WASI_LIBC_INPUT) $(WASI_SDK_LLVM)/source-fetched
+extract-wasi-sdk configure-wasi-sdk: $(WASI_LIBC_SOURCE)/source-extracted $(WASI_SDK_RUNTIMES)/source-extracted
 compile-wasi-sdk: $(WASI_SDK_BUILDDIR)/build-compiled
 install-wasi-sdk stage-wasi-sdk: $(WASI_SDK_STAMP)
 version-check-wasi-sdk:
@@ -171,8 +168,8 @@ uninstall-wasi-sdk:
 clean-wasi-sdk: uninstall-wasi-sdk
 	rm -rf "$(WASI_SDK_BUILDDIR)"
 
-distclean-wasi-sdk: clean-wasi-sdk
-	rm -rf "$(WASI_LIBC_ARCHIVE)" "$(WASI_SDK_LLVM)"
+distclean-wasi-sdk: clean-wasi-sdk $(if $(filter wasm64,$(ARCH)),distclean-wasi-libc64)
+	rm -rf $(if $(filter wasm32,$(ARCH)),"$(WASI_LIBC32_ARCHIVE)") "$(WASI_SDK_LLVM)"
 
 # Start target compiler probes only after the SDK is installed.
 $(LIBUV_BUILDDIR)/build-configured \

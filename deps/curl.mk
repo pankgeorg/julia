@@ -2,7 +2,7 @@
 include $(SRCDIR)/curl.version
 
 ifeq ($(OS),WASI)
-# Sockets and name lookup come from libuv's WASI port (deps/patches/libuv-wasi-posix.patch).
+# Sockets and name lookup come from libuv's WASI port.
 CURL_WASI_TLS ?= openssl
 $(BUILDDIR)/curl-$(CURL_VER)/build-configured: | $(build_prefix)/manifest/libuv $(build_prefix)/manifest/zlib
 ifeq ($(CURL_WASI_TLS),openssl)
