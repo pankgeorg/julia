@@ -153,6 +153,7 @@ async function browser(current) {
     env: { ...env, HOME: '/home', TMPDIR: '/tmp', JULIA_DEPOT_PATH: '/depot', JULIA_LOAD_PATH: '/project:@stdlib' },
   } }));
   await run(process.execPath, [join(here, '../web/serve.mjs'), '--browser=' + process.env.BROWSER,
+    '--timeout=120', '--browser-flag=--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
     '--profile=' + join(out, 'profile'), '--isolate', '--map=h=' + host, '--file=/config.json=' + file,
     '--file=/jit.wasm=' + exe + '.wasm', '--file=/stdlib.tar=' + join(out, 'stdlib.tar'),
     '--handler=' + join(here, 'proxy.mjs'), '/h/test/guest-pkgimage-fetch/check.html'],
