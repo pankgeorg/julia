@@ -11,7 +11,7 @@ import { ExitStatus } from './kernel.mjs';
 import {
   decodeRecord, encodeChunk, encodeRecord, limits, readJiHeader, verifyPair,
 } from './pkgimage-format.mjs';
-import { checkChunkRuntime, root } from './pkgimage-chunk.mjs';
+import { checkChunkRuntime } from './pkgimage-chunk.mjs';
 import { leafProfile } from './pkgimage-load.mjs';
 
 export { leafProfile };
@@ -90,7 +90,7 @@ function encodeRecipe(r, runtime, header) {
   const chunk = { ...header, ...runtime.target, slots, imports, step, stepOut,
     template: Buffer.from(r.template, 'hex'), data: { align: r.align, bytes: Buffer.from(r.data, 'hex') },
     fixups: r.fixups.map(f => ({ ...f, addend: BigInt(f.addend), width: runtime.target.pointerBits })),
-    roots: [{ kind: root.CI_FRAME_CELL, ordinal }],
+    roots: r.roots,
     entries: [{ ordinal, spec, invoke, returnAbi, invokeApi, witness }],
   };
   checkChunkRuntime(chunk, runtime);

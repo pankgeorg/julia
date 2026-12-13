@@ -42,6 +42,9 @@ jl_wasm_pkg_status_t jl_wasm_pkg_lookup(jl_wasm_pkg_t *pkg, const jl_wasm_pkg_ke
                                        jl_code_instance_t **out JL_OUT_ROOTED_BY_ARG(0)) JL_CANSAFEPOINT;
 jl_wasm_pkg_status_t jl_wasm_pkg_frame(jl_wasm_pkg_t *pkg, const jl_wasm_pkg_key_t *key,
                                       jl_value_t *root) JL_CANSAFEPOINT;
+enum { JL_WASM_METHOD_LITERAL = 2, JL_WASM_EDGE_MI, JL_WASM_EDGE_FUNCTION };
+jl_value_t *jl_wasm_pkg_root(jl_code_instance_t *ci JL_PROPAGATES_ROOT, unsigned kind,
+                             uint32_t index, size_t world) JL_NOTSAFEPOINT;
 // Signatures use the static symbol table encoding, result first.
 int jl_wasm_pkg_entry_abi(const jl_wasm_pkg_key_t *key, const char *spec, const char *invoke) JL_NOTSAFEPOINT;
 uintptr_t jl_wasm_pkg_helper(const char *name, const char *signature) JL_NOTSAFEPOINT;

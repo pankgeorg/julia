@@ -30,7 +30,12 @@ struct Template {
         std::string signature;
     };
 
-    std::string frame;
+    struct Root {
+        unsigned kind;
+        uint32_t index;
+        std::string symbol;
+    };
+    llvm::SmallVector<Root, 4> roots;
     llvm::SmallVector<uint8_t, 0> module, data;
     llvm::SmallVector<Fixup, 8> fixups;
     llvm::SmallVector<Import, 8> imports;

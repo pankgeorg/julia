@@ -41,9 +41,53 @@ static bool scalar(jl_value_t *v, size_t world)
     return v && (jl_is_long(v) || jl_is_bool(v));
 }
 
-// Only integer and boolean operations can reach lowering. In particular no
-// foreigncall, llvmcall, pointer conversion, callback or out-of-line callee.
-const char *check_source(jl_code_info_t *src, size_t world)
+static uint32_t root_index(jl_code_instance_t *ci, jl_value_t *v, unsigned kind, size_t world)
+{
+    auto *m = jl_get_ci_mi(ci)->def.method;
+    auto *edges = jl_atomic_load_acquire(&ci->edges);
+    size_t n = kind == JL_WASM_METHOD_LITERAL ? (m->roots ? jl_array_nrows(m->roots) : 0) : jl_svec_len(edges);
+    if (!v || n > 65536)
+        return 0;
+    uint32_t found = 0;
+    for (uint32_t i = 1; i <= n; i++) {
+        if (kind == JL_WASM_METHOD_LITERAL && jl_array_ptr_ref(m->roots, i - 1) != v)
+            continue;
+        if (jl_wasm_pkg_root(ci, kind, i, world) == v) {
+            if (found)
+                return 0;
+            found = i;
+        }
+    }
+    return found;
+}
+
+bool package_root(Capture &capture, jl_code_instance_t *ci, jl_value_t *v, StringRef name, size_t world)
+{
+    auto &roots = capture.recipe.roots;
+    if (roots.size() >= 4096 || name.empty())
+        return false;
+    if (v == (jl_value_t*)ci) {
+        roots.push_back({1, capture.key.ordinal, name.str()});
+        return true;
+    }
+    for (unsigned kind = JL_WASM_METHOD_LITERAL; kind <= JL_WASM_EDGE_FUNCTION; kind++) {
+        if (auto index = root_index(ci, v, kind, world)) {
+            roots.push_back({kind, index, name.str()});
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t package_edge(jl_code_instance_t *ci, jl_code_instance_t *target, size_t world)
+{
+    auto index = root_index(ci, target->def, JL_WASM_EDGE_MI, world);
+    if (!index || jl_svecref(jl_atomic_load_acquire(&ci->edges), index - 1) != (jl_value_t*)target)
+        return 0;
+    return index;
+}
+
+const char *check_source(jl_code_instance_t *ci, jl_code_info_t *src, size_t world)
 {
     for (size_t i = 0; i < jl_array_nrows(src->code); i++) {
         jl_value_t *v = jl_array_ptr_ref(src->code, i);
@@ -57,11 +101,29 @@ const char *check_source(jl_code_info_t *src, size_t world)
         }
         else if (jl_is_expr(v)) {
             auto *e = (jl_expr_t*)v;
-            if (e->head == jl_invoke_sym)
-                return "EDGE";
+            if (e->head == jl_invoke_sym) {
+                if (jl_expr_nargs(e) != 3 || !jl_is_code_instance(jl_exprarg(e, 0)))
+                    return "EDGE";
+                auto *target = (jl_code_instance_t*)jl_exprarg(e, 0);
+                auto index = package_edge(ci, target, world);
+                auto *function = literal(jl_exprarg(e, 1), world);
+                if (!index || !scalar(jl_exprarg(e, 2), world) ||
+                    function != jl_wasm_pkg_root(ci, JL_WASM_EDGE_FUNCTION, index, world))
+                    return "EDGE";
+                continue;
+            }
             if (e->head != jl_call_sym || !jl_expr_nargs(e))
                 return "UNSUPPORTED";
             auto *fn = literal(jl_exprarg(e, 0), world);
+            if (fn == BUILTIN(getfield) && jl_expr_nargs(e) == 3) {
+                auto *v = literal(jl_exprarg(e, 1), world);
+                auto *field = literal(jl_exprarg(e, 2), world);
+                if (!root_index(ci, v, JL_WASM_METHOD_LITERAL, world) ||
+                    (field != jl_svecref(jl_field_names((jl_datatype_t*)jl_typeof(v)), 0) &&
+                     !(field && jl_is_long(field) && jl_unbox_long(field) == 1)))
+                    return "ROOT";
+                continue;
+            }
             if (fn != BUILTIN(is)) {
                 if (!fn || !jl_is_intrinsic(fn))
                     return "UNSUPPORTED";
@@ -142,8 +204,9 @@ const char *produce(Capture &capture)
     for (auto &item : r.imports)
         if (!item.kind && !jl_wasm_pkg_helper(item.name.c_str(), item.signature.c_str()))
             return "UNSUPPORTED";
-    if (llvm::none_of(r.fixups, [](const auto &f) { return f.target == Template::RootCell; }))
-        return "ROOT";
+    for (size_t i = 0; i < r.roots.size(); i++)
+        if (llvm::none_of(r.fixups, [i](const auto &f) { return f.target == Template::RootCell && f.index == i; }))
+            return "ROOT";
     if (auto reason = identity(jl_wasm_pkg_frame(capture.pkg, &key, (jl_value_t*)ci)))
         return reason;
     if (world != jl_get_world_counter())
@@ -170,6 +233,12 @@ void write_recipe(raw_ostream &os, const Capture &capture)
         if (!item.kind)
             os << R"(,"name":")" << item.name << R"(","signature":")" << item.signature << '"';
         os << '}';
+    }
+    os << R"(],"roots":[)";
+    for (auto [i, root] : enumerate(r.roots)) {
+        if (i)
+            os << ',';
+        os << R"({"kind":)" << root.kind << R"(,"ordinal":)" << root.index << '}';
     }
     os << R"(],"fixups":[)";
     for (auto [i, f] : enumerate(r.fixups)) {
