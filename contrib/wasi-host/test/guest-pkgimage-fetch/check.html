@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Demand package images</title>
+<script type="module">
+const post = (url, body) => fetch(url, { method: 'POST', body });
+try {
+  const inputs = await (await fetch('/config.json')).json();
+  for (const mode of ['hit', 'rollback', 'offline']) {
+    const guest = new Worker('./guest.mjs', { type: 'module' });
+    try {
+      const result = await new Promise((resolve, reject) => {
+        guest.onerror = event => reject(Error(event.message));
+        guest.onmessage = ({ data }) => data.error ? reject(Error(data.error)) : resolve(data);
+        guest.postMessage({ ...inputs, mode });
+      });
+      await post('/log', JSON.stringify(result));
+    } finally { guest.terminate(); }
+  }
+  await post('/done', JSON.stringify({ code: 0 }));
+} catch (error) {
+  await post('/log', String(error) + '\n' + error.stack);
+  await post('/done', JSON.stringify({ code: 1 }));
+}
+</script>

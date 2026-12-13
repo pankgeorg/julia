@@ -99,3 +99,5 @@ the same generation in Firefox, change to the output directory, set
 the source tree with the two prefixes. The loopback server uses a fresh
 profile. The warm worker forbids package downloads and still loads the
 runtime and standard library from the server.
+
+See [demand package images](pkgimage-fetch.md) for opt-in loopback lookup on first require.
