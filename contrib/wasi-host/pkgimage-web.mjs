@@ -18,7 +18,7 @@ async function verifiedBytes(response, ref, digest, signal) {
   return bytes;
 }
 
-async function readBundle(pin, expectedRuntime, boot, read, digest, signal) {
+async function readBundle(pin, expectedRuntime, boot, read, digest, signal, request) {
   const assets = new Map();
   let total = 0;
   async function get(ref, limit, min) {
@@ -40,6 +40,7 @@ async function readBundle(pin, expectedRuntime, boot, read, digest, signal) {
   requireImage(bundle?.version === 1 || (bundle?.version === 2 && bundle.dependency),
     'SCHEMA', 'invalid package bundle');
   requireImage(bundle.runtime?.sha256 === expectedRuntime, 'RUNTIME', 'wrong package bundle runtime');
+  requireImage(request === undefined || bundle.request?.sha256 === request, 'REQUEST', 'wrong bundle graph');
   const runtimeRecord = await get(bundle.runtime, limits.metadata);
   const runtime = decodeRecord('runtime', runtimeRecord);
   requireImage(!runtime.split && runtime.code.length === boot?.length && runtime.code.sha256 === boot.sha256,
@@ -95,57 +96,74 @@ async function readBundle(pin, expectedRuntime, boot, read, digest, signal) {
   return { assets, files, lookup };
 }
 
-export async function readPackageBundle({ base, runtime, manifest }, {
-  boot, signal, digest = sha256, fetchAsset = globalThis.fetch,
+export async function readPackageBundle({ base, runtime, manifest, request }, {
+  boot, signal, digest = sha256, fetchAsset = globalThis.fetch, storage, offline = false,
 } = {}) {
-  const url = new URL(base, globalThis.location.href);
-  requireImage(url.origin === globalThis.location.origin && /^https?:$/.test(url.protocol) &&
-    url.pathname.endsWith('/') && !url.search && !url.hash && !url.username && !url.password,
-    'URL', 'expected a same-origin package blob directory');
+  const url = new URL(base, globalThis.location?.href);
+  requireImage((globalThis.location ? url.origin === globalThis.location.origin : url.hostname === '127.0.0.1') &&
+    /^https?:$/.test(url.protocol) && url.pathname.endsWith('/') && !url.search && !url.hash &&
+    !url.username && !url.password, 'URL', 'expected a same-origin package blob directory');
   const pin = byteRef(manifest, limits.metadata);
-  const storage = new PackageImageCache(runtime, url.origin);
-  return storage.use(signal, async cache => {
-    const receipt = storage.receipt(pin.sha256);
-    let verified;
-    let stored = false;
-    if (cache) {
-      try {
-        const ready = await cache.match(receipt);
-        if (ready) {
-          await ready.body?.cancel();
-          verified = await readBundle(pin, runtime, boot, ref => cache.match(storage.blob(ref.sha256)), digest, signal);
-          stored = true;
-        }
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (error?.code === 'RUNTIME') throw error;
-        try { await cache.delete(receipt); } catch {}
+  storage ??= new PackageImageCache(runtime, url.origin);
+  const receipt = storage.receipt(pin.sha256);
+  const verify = read => readBundle(pin, runtime, boot, read, digest, signal, request);
+  async function cached(cache) {
+    if (!cache) return;
+    try {
+      const ready = await cache.match(receipt);
+      if (ready) {
+        await ready.body?.cancel();
+        const hit = await verify(ref => cache.match(storage.blob(ref.sha256)));
+        await storage.publish(cache, pin.sha256, hit.assets, signal, true);
+        return hit;
       }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error?.code === 'RUNTIME') throw error;
+      try { await cache.delete(receipt); } catch {}
     }
-    if (!verified) {
-      verified = await readBundle(pin, runtime, boot, async ref => {
-        const response = await fetchAsset(new URL(ref.sha256, url), {
-          signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
-        });
-        const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
-        if (response.status !== 200 || type !== 'application/octet-stream') {
-          response.body?.cancel().catch(() => {});
-          throw new Error(`package image blob ${ref.sha256}: HTTP ${response.status} or wrong media type`);
-        }
-        return response;
-      }, digest, signal);
-    }
-    if (cache) await storage.publish(cache, pin.sha256, verified.assets, signal, stored);
-    const { files, lookup } = verified;
-    return Object.freeze({
-      lookup,
-      mount(fs) {
-        signal?.throwIfAborted();
-        if (fs.walk(packageDepot, false, 'package depot').node) throw new Error(`package depot already exists at ${packageDepot}`);
-        const copies = Array.from(files, ([path, bytes]) => [path, bytes.slice()]);
-        for (const [path, bytes] of copies) fs.addFile(packageDepot + '/' + path, bytes);
-        fs.protect(packageDepot);
-      },
+  }
+
+  async function download() {
+    requireImage(!offline, 'OFFLINE', 'no complete local bundle');
+    return verify(async ref => {
+      const response = await fetchAsset(new URL(ref.sha256, url), {
+        signal, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      });
+      const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+      if (response.status !== 200 || type !== 'application/octet-stream') {
+        response.body?.cancel().catch(() => {});
+        throw new Error(`package image blob ${ref.sha256}: HTTP ${response.status} or wrong media type`);
+      }
+      return response;
     });
+  }
+
+  let verified = await storage.use(signal, async cache => {
+    const hit = await cached(cache);
+    if (hit || request !== undefined) return hit;
+    const pinned = await download();
+    if (cache) await storage.publish(cache, pin.sha256, pinned.assets, signal, false);
+    return pinned;
+  });
+  if (!verified) {
+    verified = await download();
+    await storage.use(signal, cache => cache && storage.publish(cache, pin.sha256, verified.assets, signal, false));
+  }
+  const { files, lookup } = verified;
+  return Object.freeze({
+    lookup,
+    caches() {
+      signal?.throwIfAborted();
+      return Array.from(files).filter(([path]) => path.startsWith('compiled/'))
+        .map(([path, bytes]) => [path, bytes.slice()]);
+    },
+    mount(fs) {
+      signal?.throwIfAborted();
+      if (fs.walk(packageDepot, false, 'package depot').node) throw new Error(`package depot already exists at ${packageDepot}`);
+      const copies = Array.from(files, ([path, bytes]) => [path, bytes.slice()]);
+      for (const [path, bytes] of copies) fs.addFile(packageDepot + '/' + path, bytes);
+      fs.protect(packageDepot);
+    },
   });
 }

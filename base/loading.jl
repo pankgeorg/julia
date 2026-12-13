@@ -2520,6 +2520,12 @@ end
 # returns the set of modules restored if the cache load succeeded
 @constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
     assert_havelock(require_lock)
+    if Sys.KERNEL === :WASI
+        image = get(task_local_storage(), :wasm_package_image, nothing)
+        if image !== nothing && image[1] == pkg
+            DEPOT_PATH = [DEPOT_PATH; image[2]]
+        end
+    end
     newdeps = PkgId[]
     try_build_ids = UInt128[build_id]
     if build_id == UInt128(0)
@@ -3075,6 +3081,14 @@ function __require(into::Module, mod::Symbol)
     LOADING_CACHE[] = LoadingCache()
     try
         uuidkey_env = identify_package_env(into, String(mod))
+        if Sys.KERNEL === :WASI && uuidkey_env !== nothing && table === nothing && !_track_dependencies[]
+            depot = wasm_image_fetch(uuidkey_env...)
+            resolved = identify_package_env(into, String(mod))
+            if depot !== nothing && resolved == uuidkey_env
+                return wasm_require_image(resolved..., depot)
+            end
+            uuidkey_env = resolved
+        end
         # Core.println("require($(PkgId(into)), $mod) -> $uuidkey_env")
         if uuidkey_env === nothing
             where = PkgId(into)
@@ -3179,6 +3193,10 @@ function __require(uuidkey::PkgId)
     set_cache = loading_cache() === nothing
     set_cache && (LOADING_CACHE[] = LoadingCache())
     try
+        if Sys.KERNEL === :WASI
+            depot = wasm_image_fetch(uuidkey, active_project())
+            depot === nothing || return wasm_require_image(uuidkey, nothing, depot)
+        end
         return _require_prelocked(uuidkey)
     finally
         set_cache && (LOADING_CACHE[] = nothing)
@@ -5520,4 +5538,8 @@ function precompile(@nospecialize(argt::Type), m::Method)
     atype, sparams = typeintersect_env(argt, m.sig)
     mi = Base.Compiler.specialize_method(m, atype, sparams)
     return precompile(mi)
+end
+
+if Sys.KERNEL === :WASI
+    include("wasipkgimages.jl")
 end

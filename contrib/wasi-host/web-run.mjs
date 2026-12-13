@@ -247,7 +247,7 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
     loading.throwIfAborted();
     const env = environmentBytes(config.env ?? {});
     const depot = env.find(entry => entry.startsWith('JULIA_DEPOT_PATH='))?.slice('JULIA_DEPOT_PATH='.length);
-    const identify = Boolean(config.packageBundle && depot !== '');
+    const identify = Boolean((config.packageBundle || config.packageService) && depot !== '');
     const loaded = loadImage(config.module, { verify: config.verifyImage, signal: loading, fetchAsset, digest, identify });
     loaded.catch(() => {});
     if (config.persist?.length && typeof document !== 'undefined') navigator.storage?.persist?.().catch(() => {});
@@ -306,7 +306,17 @@ export async function boot(config, out, { fetchAsset = globalThis.fetch, digest,
     mark('compiled');
     let activeEnv = env;
     let packageImage;
-    if (identify) {
+    if (identify && !config.packageBundle) {
+      try {
+        if (image.bootIdentityError) throw image.bootIdentityError;
+        if (!image.bootIdentity) throw new Error('no boot module identity');
+        const { webDemand } = await import('./pkgimage-fetch-web.mjs');
+        packageImage = webDemand(config.packageService, fs, { boot: image.bootIdentity, signal, fetchAsset });
+      } catch (error) {
+        loading.throwIfAborted();
+        out(2, new TextEncoder().encode(`host: package service skipped: ${error.message}\n`));
+      }
+    } else if (identify) {
       try {
         if (image.bootIdentityError) throw image.bootIdentityError;
         if (!image.bootIdentity) throw new Error('no boot module identity');

@@ -112,3 +112,5 @@ The on-disk format and the installer's io operation 41 are unchanged.
 Run `test/guest-pkgimage-node/check.sh PREFIX BUILD NEW_DIRECTORY` for the
 single-package example. It creates release inputs, moves the depot, measures
 fresh consumers and checks fallback paths.
+
+See [demand package images](pkgimage-fetch.md) for opt-in loopback lookup on first require.
