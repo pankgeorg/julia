@@ -54,3 +54,14 @@ core_call(x::Int32) = Core.Intrinsics.llvmcall("ret i32 %0", Int32, Tuple{Int32}
         @test handle === nothing
     end
 end
+
+@noinline bfloat_bits(x::Core.BFloat16) =
+    Base.llvmcall("ret bfloat %0", Core.BFloat16, Tuple{Core.BFloat16}, x)
+
+if ccall(:jl_get_LLVM_VERSION, UInt32, ()) != 0
+    @testset "BFloat16 call boundaries" begin
+        for bits in (0x0001, 0x8000, 0x3f80, 0x7f81)
+            @test reinterpret(UInt16, bfloat_bits(reinterpret(Core.BFloat16, bits))) == bits
+        end
+    end
+end

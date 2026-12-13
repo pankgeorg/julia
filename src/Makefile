@@ -664,7 +664,7 @@ $(BUILDDIR)/toplevel.o $(BUILDDIR)/toplevel.dbg.obj $(BUILDDIR)/toplevel.static.
 $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BUILDDIR)/ircode.static.dbg.obj: $(SRCDIR)/serialize.h $(SRCDIR)/common_symbols1.inc $(SRCDIR)/common_symbols2.inc
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
 ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
-$(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-loop-poll.h $(SRCDIR)/wasm-setjmp.h
+$(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-bfloat.h $(SRCDIR)/wasm-loop-poll.h $(SRCDIR)/wasm-setjmp.h
 $(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h jitlayers.h aotcompile.h wasm-limits.h)
 $(BUILDDIR)/wasm-jit-tier.static.o $(BUILDDIR)/wasm-jit-tier.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h)
 $(BUILDDIR)/wasm-frames.static.o $(BUILDDIR)/wasm-frames.static.dbg.obj: $(SRCDIR)/aotcompile.h
@@ -877,7 +877,7 @@ $(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o): $(BUILDDIR)/%.image.o: $(SRCDIR)/%.cpp $(
 		$(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h llvm-runtime-layout.h objcache.h) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
 $(BUILDDIR)/jitlayers.image.o: $(addprefix $(SRCDIR)/,julia-task-dispatcher.h processor.h)
-$(BUILDDIR)/pipeline.image.o: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc wasm-loop-poll.h wasm-setjmp.h)
+$(BUILDDIR)/pipeline.image.o: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc wasm-bfloat.h wasm-loop-poll.h wasm-setjmp.h)
 $(BUILDDIR)/aotcompile.image.o: $(addprefix $(SRCDIR)/,aotcompile.h serialize.h processor.h wasm-limits.h)
 ifneq ($(USE_SYSTEM_LMDB),1)
 $(build_bindir)/julia-image$(EXE): $(LIBLMDB)
