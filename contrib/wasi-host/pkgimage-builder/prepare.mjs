@@ -3,12 +3,13 @@
 import { writeFileSync, readFileSync, globSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { worker } from './process.mjs';
+import { recover, worker } from './process.mjs';
 import { directory, inputs } from './inputs.mjs';
 import { registry } from './registry.mjs';
 import { releaseFor } from './release.mjs';
 
 const [prefix, build, scratch] = process.argv.slice(2).map(p => resolve(p));
+recover(scratch);
 const exe = prefix + '/bin/julia';
 const root = registry.find(p => p.name === 'WorldDep');
 const job = inputs({ graph: [{ ...root, deps: [], weakDeps: [], extensions: [] }], root, key: 'prepare' });

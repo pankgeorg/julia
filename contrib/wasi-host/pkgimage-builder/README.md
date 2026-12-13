@@ -1,7 +1,8 @@
 # Offline WASI package image builder
 
-Run from this directory in a matching source checkout on Linux with Node 24, Python 3,
-/usr/bin/ldd, /usr/bin/bwrap with unprivileged user namespaces and a trusted compiler-enabled monolithic WASI build. Use an operator-owned
+Run from this directory in a matching source checkout on Linux with Node 24,
+Python 3, /usr/bin/ldd, /usr/bin/bwrap with unprivileged user namespaces
+and a trusted compiler-enabled monolithic WASI build. Use an operator-owned
 private scratch directory outside the installation and the source tree.
 Keep it separate from downloads, writable guest depots and signing keys.
 Use one coordinator per store. The queue is in-process.
@@ -21,6 +22,7 @@ release=$STORE/release.json
 job=$("$NODE" -p 'JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1])).presets.original)' "$STORE/catalog.json")
 "$NODE" cli.mjs demand "$PREFIX" "$release" "$STORE" "$job"
 "$NODE" check-sandbox.mjs "$PREFIX" "$STORE/probe"
+"$NODE" check-recovery.mjs "$PREFIX" "$release" "$STORE/recovery"
 "$NODE" check.mjs "$PREFIX" "$release" "$STORE/check"
 ```
 
@@ -65,6 +67,12 @@ no subprocesses and a fixed environment. The coordinator limits each
 worker to 120 seconds and 4 MiB of returned bytes by default. Each
 in-memory filesystem has the same cumulative growth budget. Use an outer
 CPU and memory scope for the processes, including Wasm and engine memory.
+
+Bubblewrap uses --die-with-parent. Worker and publication directories
+use separate random names containing the request key and coordinator PID.
+On startup, a coordinator removes abandoned stages whose PID no longer
+exists. PID reuse may postpone cleanup. Only a fresh publication stage
+can be renamed into place. Resubmit interrupted jobs after restart.
 
 Each completed key directory contains `receipt.json` and `blobs/<sha256>`.
 The private receipt is the local authority for reuse. Every hit rechecks

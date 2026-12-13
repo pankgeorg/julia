@@ -1,12 +1,29 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { serialize, deserialize } from 'node:v8';
 import { sandbox } from './sandbox.mjs';
 
-export async function worker({ scratch, wasm, timeout = 120000, bytes = 4 << 20 }, job) {
-  const cwd = mkdtempSync(join(scratch, 'work-'));
+export function stage(scratch, key) {
+  return mkdtempSync(join(scratch, `.stage-${key}-${process.pid}-`));
+}
+
+export function recover(scratch) {
+  for (const name of readdirSync(scratch)) {
+    const match = /^\.stage-(?:prepare|[0-9a-f]{64})-([1-9][0-9]{0,6})-[A-Za-z0-9]{6}$/.exec(name);
+    if (!match) continue;
+    try {
+      process.kill(Number(match[1]), 0);
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+      rmSync(join(scratch, name), { recursive: true, force: true });
+    }
+  }
+}
+
+export async function worker({ scratch, key = 'prepare', wasm, timeout = 120000, bytes = 4 << 20 }, job) {
+  const cwd = stage(scratch, key);
   try {
     const input = serialize({ ...job, bytes });
     return await new Promise((resolve, reject) => {

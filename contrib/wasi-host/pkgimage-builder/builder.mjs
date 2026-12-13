@@ -1,14 +1,14 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync as read, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync as read, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { blob, hash, leafProfile } from '../pkgimage-emit.mjs';
 import { decodeRecord, readJiHeader, verifyPair } from '../pkgimage-format.mjs';
 import { verifiedDependency } from '../pkgimage-load.mjs';
 import { resolve as graphFor } from './graph.mjs';
 import { inputs } from './inputs.mjs';
-import { worker } from './process.mjs';
+import { recover, stage, worker } from './process.mjs';
 import { releaseFor } from './release.mjs';
 
 function describe(job, pair, child) {
@@ -49,13 +49,13 @@ async function validate(job, pair) {
   assert.equal(pair.chunks.length, { WorldDep: 0, PCLeaf: 1, WorldPkg: 3 }[job.root.name]);
 }
 
-function publish(dir, result) {
-  const temp = mkdtempSync(dir + '.tmp-');
+function publish(scratch, key, result) {
+  const temp = stage(scratch, key);
   try {
     mkdirSync(join(temp, 'blobs'));
     for (const [digest, bytes] of result.blobs) writeFileSync(join(temp, 'blobs', digest), bytes);
     writeFileSync(join(temp, 'receipt.json'), JSON.stringify(result.receipt, null, 2) + '\n');
-    renameSync(temp, dir);
+    renameSync(temp, result.dir);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -91,6 +91,7 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
   const options = { scratch: resolve(scratch), wasm: resolve(prefix, 'bin/julia.wasm'), timeout, bytes };
   assert.deepEqual(blob(read(options.wasm)), decodeRecord('runtime', release.runtimeRecord).code, 'wrong boot');
   mkdirSync(options.scratch, { recursive: true, mode: 0o700 });
+  recover(options.scratch);
   const pending = new Map();
   const stats = { builds: [], hits: 0, joined: 0 };
   let tail = Promise.resolve();
@@ -115,14 +116,14 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
     }
     if (stats.builds.length === 64) stats.builds.shift();
     stats.builds.push(root.name);
-    const pair = await worker(options, { ...job, mode: 'produce' });
+    const pair = await worker({ ...options, key }, { ...job, mode: 'produce' });
     await validate(job, pair);
-    const replay = await worker(options, { ...job, mode: 'replay', pair });
+    const replay = await worker({ ...options, key }, { ...job, mode: 'replay', pair });
     const output = describe(job, pair, child);
     const receipt = { image: pair.receipt, bundle: output.pin, dependency: child?.receipt.image,
       sourceTriggers: job.triggers, replay };
     const result = { ...output, receipt, pair, dir, requestRecord: job.requestRecord };
-    publish(dir, result);
+    publish(options.scratch, key, result);
     return result;
   }
 
