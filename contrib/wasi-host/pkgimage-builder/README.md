@@ -23,6 +23,7 @@ job=$("$NODE" -p 'JSON.stringify(JSON.parse(require("node:fs").readFileSync(proc
 "$NODE" cli.mjs demand "$PREFIX" "$release" "$STORE" "$job"
 "$NODE" check-sandbox.mjs "$PREFIX" "$STORE/probe"
 "$NODE" check-recovery.mjs "$PREFIX" "$release" "$STORE/recovery"
+"$NODE" check-recipe.mjs "$PREFIX" "$release" "$STORE/recipe"
 "$NODE" check.mjs "$PREFIX" "$release" "$STORE/check"
 ```
 
@@ -48,6 +49,13 @@ Its key is SHA-256 of the existing binary request record. The registry
 pins the Git tree, the same tree hashed recursively with SHA-256, the
 entry point digest and the reviewed dependency and extension declarations.
 Only regular non-executable files are supported.
+
+The recipe covers the Node version, stdlib metadata and sorted relative
+paths and SHA-256 digests of the coordinator, preparation and sandbox
+inputs. Keep the checkout immutable for the life of a coordinator. Restart
+it and refresh the public catalog when changing code. Add worker imports
+to workerFiles in sandbox.mjs, which also includes them in the recipe.
+Add coordinator-only dependencies to recipeFiles in release.mjs.
 
 Preparation, production and replay run Node in separate bubblewrap
 sandboxes. The launcher mounts only the Node executable and its shared

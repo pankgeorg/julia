@@ -9,7 +9,7 @@ import { verifiedDependency } from '../pkgimage-load.mjs';
 import { resolve as graphFor } from './graph.mjs';
 import { inputs } from './inputs.mjs';
 import { recover, stage, worker } from './process.mjs';
-import { releaseFor } from './release.mjs';
+import { recipeFor, releaseFor } from './release.mjs';
 
 function describe(job, pair, child) {
   const blobs = new Map(child?.blobs);
@@ -96,6 +96,10 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
   const stats = { builds: [], hits: 0, joined: 0 };
   let tail = Promise.resolve();
 
+  function checkRecipe() {
+    if (recipeFor(release.stdlib) !== release.recipe) throw Error('builder changed, restart coordinator');
+  }
+
   async function build(resolved) {
     const { root, graph, key } = resolved;
     const job = inputs(resolved, release.runtimeRecord);
@@ -108,6 +112,7 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
       child = await build(plan({ runtime: release.runtime, profile: 'default', package: uuid, packages: [{ uuid, tree }] }));
       job.dependency = { ...child.pair, requestRecord: child.requestRecord, path: child.entry.ji };
     }
+    checkRecipe();
     const dir = join(options.scratch, key);
     if (existsSync(dir)) {
       const result = await reuse(dir, job, child);
@@ -123,11 +128,13 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
     const receipt = { image: pair.receipt, bundle: output.pin, dependency: child?.receipt.image,
       sourceTriggers: job.triggers, replay };
     const result = { ...output, receipt, pair, dir, requestRecord: job.requestRecord };
+    checkRecipe();
     publish(options.scratch, key, result);
     return result;
   }
 
   function plan(input) {
+    checkRecipe();
     const resolved = graphFor(release, input);
     return { ...resolved, key: hash(resolved.requestRecord) };
   }

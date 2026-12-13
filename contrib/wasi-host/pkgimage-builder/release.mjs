@@ -5,17 +5,26 @@ import { join } from 'node:path';
 import { encodeRecord } from '../pkgimage-format.mjs';
 import { hash } from '../pkgimage-emit.mjs';
 import { symbols } from '../test/guest-pkgimage-emit/symbols.mjs';
+import { workerFiles } from './sandbox.mjs';
+
+export const recipeFiles = [
+  ...workerFiles,
+  'pkgimage-builder/builder.mjs', 'pkgimage-builder/cli.mjs', 'pkgimage-builder/graph.mjs',
+  'pkgimage-builder/inputs.mjs', 'pkgimage-builder/prepare.mjs', 'pkgimage-builder/process.mjs',
+  'pkgimage-builder/registry.mjs', 'pkgimage-builder/release.mjs',
+  'test/guest-pkgimage-emit/symbols.mjs', 'test/guest-pkgimage-emit/inputs.py', '../wasm-split-data.py',
+].sort();
+
+export function recipeFor(stdlib) {
+  const scripts = recipeFiles.map(file => [file, hash(read(join(import.meta.dirname, '..', file)))]);
+  return hash(JSON.stringify(['WASI package image builder v2', process.version, stdlib, scripts]));
+}
 
 export function releaseFor(file) {
   const { release, request, stdlib } = JSON.parse(read(file));
   release.symbols = symbols(release.target.pointerBits);
   if (release.variant !== 'jit' || release.split) throw Error('unsupported boot');
   const runtimeRecord = encodeRecord('runtime', release);
-  const files = ['builder.mjs', 'cache.jl', 'worker.mjs', 'sources.mjs', 'inputs.mjs', 'graph.mjs', 'process.mjs', 'replay.jl',
-    '../pkgimage-emit.mjs', '../pkgimage-format.mjs', '../pkgimage-load.mjs',
-    '../test/guest-pkgimage-browser/witness.mjs'];
-  const scripts = files.map(file => [file, hash(read(join(import.meta.dirname, file)))]);
-  const recipe = hash(JSON.stringify(['WASI package image builder v1', stdlib, scripts]));
   const { compiler, llvm } = request;
-  return { stdlib, runtimeRecord, runtime: hash(runtimeRecord), compiler, llvm, recipe };
+  return { stdlib, runtimeRecord, runtime: hash(runtimeRecord), compiler, llvm, recipe: recipeFor(stdlib) };
 }
