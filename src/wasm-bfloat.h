@@ -88,6 +88,9 @@ struct WasmBFloatABIPass : llvm::PassInfoMixin<WasmBFloatABIPass> {
         }
         Type *result = call.getType();
         call.mutateFunctionType(ft);
+        // A musttail result goes straight to the matching Swift return, also lowered to i16.
+        if (call.isMustTailCall())
+            return;
         if (result->isBFloatTy() && !call.use_empty()) {
             if (auto *invoke = dyn_cast<InvokeInst>(&call))
                 SplitEdge(invoke->getParent(), invoke->getNormalDest());
