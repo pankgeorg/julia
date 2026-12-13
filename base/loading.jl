@@ -3213,7 +3213,7 @@ if Sys.KERNEL === :WASI
     end
 
     sysimage_dependencies_match(mod::Module) =
-        !haskey(_sysimage_requirements, mod) || sysimage_dependencies_match(mod, IdSet{Module}())
+        !haskey(_sysimage_requirements, mod) || @lock require_lock sysimage_dependencies_match(mod, IdSet{Module}())
 end
 
 function _require_prelocked(uuidkey::PkgId, env=nothing)
@@ -4005,6 +4005,8 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
     cmd = addenv(cmd, "OPENBLAS_NUM_THREADS" => 1, "JULIA_NUM_THREADS" => 1,
                  # don't let the worker outlive us if we get killed
                  "JULIA_EXIT_WITH_PARENT_PID" => Int(getpid()))
+    # a WASI worker cannot watch its parent, so it must not see the request, inherited or ours
+    Sys.KERNEL === :WASI && (cmd = addenv(cmd, "JULIA_EXIT_WITH_PARENT_PID" => nothing))
     # Only request per-package timing reports when explicitly asked for (e.g. by
     # precompilepkgs), so that the marker lines don't leak into normal load logs.
     report_timing && (cmd = addenv(cmd, "JULIA_PRECOMP_REPORT_TIMING" => 1))
