@@ -10,6 +10,7 @@ import { resolve as graphFor } from './graph.mjs';
 import { inputs } from './inputs.mjs';
 import { recover, stage, worker } from './process.mjs';
 import { recipeFor, releaseFor } from './release.mjs';
+import { replayBinding, requireReplay } from './replay-evidence.mjs';
 
 function describe(job, pair, child) {
   const blobs = new Map(child?.blobs);
@@ -61,7 +62,7 @@ function publish(scratch, key, result) {
   }
 }
 
-async function reuse(dir, job, child) {
+async function reuse(dir, job, child, recipe) {
   const receipt = JSON.parse(read(join(dir, 'receipt.json')));
   const get = digest => {
     if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) throw Error('invalid blob');
@@ -78,6 +79,7 @@ async function reuse(dir, job, child) {
   assert.deepEqual(receipt.bundle, result.pin);
   assert.deepEqual(receipt.dependency, child?.receipt.image);
   assert.deepEqual(receipt.sourceTriggers, job.triggers);
+  requireReplay(receipt.replay, replayBinding(recipe, result.pin, pair.receipt, child?.receipt.image));
   for (const digest of result.blobs.keys()) get(digest);
   return { ...result, receipt, pair };
 }
@@ -115,7 +117,7 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
     checkRecipe();
     const dir = join(options.scratch, key);
     if (existsSync(dir)) {
-      const result = await reuse(dir, job, child);
+      const result = await reuse(dir, job, child, release.recipe);
       stats.hits++;
       return { ...result, dir, requestRecord: job.requestRecord };
     }
@@ -123,10 +125,13 @@ export function builder({ prefix, releaseFile, scratch, timeout, bytes }) {
     stats.builds.push(root.name);
     const pair = await worker({ ...options, key }, { ...job, mode: 'produce' });
     await validate(job, pair);
-    const replay = await worker({ ...options, key }, { ...job, mode: 'replay', pair });
     const output = describe(job, pair, child);
-    const receipt = { image: pair.receipt, bundle: output.pin, dependency: child?.receipt.image,
-      sourceTriggers: job.triggers, replay };
+    const dependency = child?.receipt.image;
+    const binding = replayBinding(release.recipe, output.pin, pair.receipt, dependency);
+    const witness = await worker({ ...options, key }, { ...job, mode: 'replay', pair });
+    const replay = { binding, witness };
+    requireReplay(replay, binding);
+    const receipt = { image: pair.receipt, bundle: output.pin, dependency, sourceTriggers: job.triggers, replay };
     const result = { ...output, receipt, pair, dir, requestRecord: job.requestRecord };
     checkRecipe();
     publish(options.scratch, key, result);

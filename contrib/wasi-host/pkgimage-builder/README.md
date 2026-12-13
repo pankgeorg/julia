@@ -84,8 +84,13 @@ can be renamed into place. Resubmit interrupted jobs after restart.
 
 Each completed key directory contains `receipt.json` and `blobs/<sha256>`.
 The private receipt is the local authority for reuse. Every hit rechecks
-sources, records, closure and blobs. New directories appear by rename only
-after replay. A successful child remains independently reusable if a parent
+sources, records, closure and blobs. The coordinator records `receipt.replay`
+only after clean sandboxed replay succeeds. Its versioned binding identifies
+the recipe, exact bundle pin, and the root and child image manifest, data and
+companion references. Hits with absent or mismatched evidence fail the job.
+Generate fresh receipts with the current builder in a new private store.
+Preserve the trust boundary when copying receipts from operator-owned stores.
+New directories appear by rename only after replay. A successful child remains independently reusable if a parent
 fails. A rebuilt leaf with another tree gets another key. To regenerate
 the same keys independently, use another private store. Never replace one
 member of a published graph.
