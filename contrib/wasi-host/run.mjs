@@ -21,6 +21,7 @@
 //   --signal-exit-grace-ms=N  allow N milliseconds for fatal signal cleanup and output
 //   --image-sources=FILE hash the newline-separated guest paths listed in FILE
 //   --pkgimage=SHA256:CACHE.ji  pin the local package image receipt for this cache
+//   --pkgimage-service=FILE  trusted loopback package image configuration (unrestricted host)
 //   --trace              log each call of that module to standard error
 //
 // With no explicit preopens the module is trusted: it sees the
@@ -211,7 +212,7 @@ function guestText(s) {
 
 async function main(argv) {
   let moduleName = null;
-  let packageOption = null;
+  let packageOption = null, serviceFile = null;
   let trace = false;
   let argv0 = null;
   let inherited = [];
@@ -230,6 +231,7 @@ async function main(argv) {
     const a = argv.shift();
     if (a === '--') break;
     if (a.startsWith('--pkgimage=')) packageOption = a.slice('--pkgimage='.length);
+    else if (a.startsWith('--pkgimage-service=')) serviceFile = a.slice('--pkgimage-service='.length);
     else if (a === '--allow-processes') allowProcesses = true;
     else if (a === '--host-env') hostEnv = true;
     else if (a.startsWith('--env=')) vars.push(a.slice('--env='.length));
@@ -392,6 +394,17 @@ async function main(argv) {
       packageImage = localPackageLookup(localPackageImages(bytes), packageOption, error => {
         if (trace) process.stderr.write(`[host] package image skipped: ${error.message}\n`);
       });
+    }
+    if (serviceFile && trusted && !packageOption && !imageData && !reproducibleSeed) {
+      const report = error => {
+        if (trace) process.stderr.write(`[host] package image skipped: ${error.message}\n`);
+      };
+      try {
+        const { nodeDemand } = await import('./pkgimage-fetch-node.mjs');
+        packageImage = nodeDemand(JSON.parse(readFileSync(serviceFile, 'utf8')), bytes, { report });
+      } catch (error) {
+        report(error);
+      }
     }
     instantiated = true;
     inst = instantiate(bytes, {

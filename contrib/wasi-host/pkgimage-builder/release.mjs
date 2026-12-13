@@ -9,6 +9,7 @@ import { workerFiles } from './sandbox.mjs';
 
 export const recipeFiles = [
   ...workerFiles,
+  'pkgimage-graph.mjs', 'pkgimage-registry.mjs',
   'pkgimage-builder/builder.mjs', 'pkgimage-builder/cli.mjs', 'pkgimage-builder/graph.mjs',
   'pkgimage-builder/inputs.mjs', 'pkgimage-builder/prepare.mjs', 'pkgimage-builder/process.mjs',
   'pkgimage-builder/registry.mjs', 'pkgimage-builder/release.mjs', 'pkgimage-builder/replay-evidence.mjs',
