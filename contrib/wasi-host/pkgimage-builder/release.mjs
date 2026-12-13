@@ -11,7 +11,7 @@ export const recipeFiles = [
   ...workerFiles,
   'pkgimage-builder/builder.mjs', 'pkgimage-builder/cli.mjs', 'pkgimage-builder/graph.mjs',
   'pkgimage-builder/inputs.mjs', 'pkgimage-builder/prepare.mjs', 'pkgimage-builder/process.mjs',
-  'pkgimage-builder/registry.mjs', 'pkgimage-builder/release.mjs',
+  'pkgimage-builder/registry.mjs', 'pkgimage-builder/release.mjs', 'pkgimage-builder/replay-evidence.mjs',
   'test/guest-pkgimage-emit/symbols.mjs', 'test/guest-pkgimage-emit/inputs.py', '../wasm-split-data.py',
 ].sort();
 
