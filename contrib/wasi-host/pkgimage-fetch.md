@@ -71,11 +71,13 @@ tree, version and source digest per package in dependency order, root
 last. The synchronous result is the descriptor plus two. It becomes readable
 through the regular event queue. Command 2 takes the little-endian u32
 descriptor and returns a UTF-8 session depot path, with byte count plus two.
+A result of two means wait for readability once more and repeat command 2.
 One is reserved by libuv. Nonpositive results are misses. Closing the last
 descriptor cancels pending work. No guest memory view survives suspension.
 
-After unlocking and waiting, Base resolves again before collecting the
-projection. The private read-only directory supplies only the verified
+Base releases the loading lock at each wait and resolves again before
+collecting the projection. A direct load can borrow a cache from another
+task, so revalidation runs uncached. The private read-only directory supplies only the verified
 standalone caches during this task's candidate search. No global depot or
 project changes are needed. The companion follows the restored bytes on
 io(47). Neither io(47) nor the installer on io(41) performs network I/O.
@@ -89,6 +91,14 @@ single transaction. A higher floor survives failed or interrupted transfers.
 Offline use requires a still-valid signed index and a complete receipt.
 Every reuse checks the closure, boot, K, lengths and digests. A different
 manifest at the same generation is rejected.
+
+Collection rechecks the persisted floor under writer exclusion through
+projection. Node uses an immediate SQLite transaction. On the web, writers
+and collectors take the same Web Lock per R and K. The second descriptor
+wait covers lock acquisition and the IndexedDB read within the remaining
+request budget. Collection, timeout or descriptor close releases the lock.
+No floor lock covers a download. Use matching host versions for all clients
+sharing an origin.
 
 Keep the state directory or browser origin data trusted and preserve the
 latest floors on restore. Clearing browser package blobs leaves the floors.

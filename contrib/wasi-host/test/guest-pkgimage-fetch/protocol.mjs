@@ -9,8 +9,7 @@ import { demandImages, fetchImage, verifyIndex } from '../../pkgimage-fetch.mjs'
 import { nodeImageStore } from '../../pkgimage-fetch-node.mjs';
 import { blob } from '../../pkgimage-emit.mjs';
 import { indexType } from '../../pkgimage-index.mjs';
-import { dashed } from '../../pkgimage-builder/sources.mjs';
-import { registry } from '../../pkgimage-registry.mjs';
+import { readyRace, requestBytes } from './ready.mjs';
 
 export async function vectors(directory) {
   const json = name => JSON.parse(read(join(directory, name + '.json')));
@@ -87,11 +86,7 @@ export async function protocol(directory, config, boot, index, signing) {
   const kernel = new Kernel();
   const memory = new WebAssembly.Memory({ initial: 1 });
   const mem = new Memory(false, () => memory);
-  const fields = input.packages.toReversed().flatMap(({ uuid, tree }) => {
-    const p = registry.find(p => p.uuid === uuid && p.tree === tree);
-    return [p.name, dashed(p.uuid), tree, p.version, p.source];
-  });
-  const request = Buffer.concat([Buffer.from([1, 1, 0]), Buffer.from(fields.join('\0') + '\0')]);
+  const request = requestBytes(input);
   mem.bytes(0, request.length).set(request);
   let count = 0, aborted = false;
   const lookup = demandImages({ ...config, timeout: 5000 }, {
@@ -112,4 +107,20 @@ export async function protocol(directory, config, boot, index, signing) {
   kernel.close(b);
   assert(aborted);
   console.log('PASS shared flight cancellation');
+}
+
+export async function readyNode(directory, config, boot, old, higher) {
+  const stores = [];
+  let mounts = 0;
+  try {
+    await readyRace(config.catalog.presets.original, old, higher, options => {
+      const store = nodeImageStore(directory);
+      stores.push(store);
+      return demandImages(config, { ...store, ...options, boot, mount() { ++mounts; return '/test'; } });
+    });
+    assert.equal(mounts, 0);
+    console.log('PASS ready descriptor rejected after concurrent floor advance');
+  } finally {
+    for (const store of stores) store.close();
+  }
 }

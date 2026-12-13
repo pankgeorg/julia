@@ -32,8 +32,27 @@ function transaction(name, index) {
   });
 }
 
+const floorLock = name => 'julia-wasi-package-image-floor:' + name;
+
+const state = {
+  read: transaction,
+  save(name, index, signal) {
+    return navigator.locks.request(floorLock(name), { signal }, () => transaction(name, index));
+  },
+  acquire(name, index, signal) {
+    return new Promise((resolve, reject) => {
+      navigator.locks.request(floorLock(name), { signal }, async () => {
+        advance(await transaction(name), index);
+        signal.throwIfAborted();
+        // Keep writers excluded until the synchronous projection or descriptor close.
+        await new Promise(release => resolve(release));
+      }).catch(reject);
+    });
+  },
+};
+
 export function webDemand(config, fs, options) {
-  return demandImages(config, { ...options, state: { read: transaction, save: transaction },
+  return demandImages(config, { ...options, state,
     mount(caches, digest) {
       const path = '/wasi-package-' + digest;
       if (fs.walk(path, false, 'package depot').node) throw Error('package depot already occupied');

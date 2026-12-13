@@ -16,7 +16,7 @@ import { decodeChunk, decodeRecord } from '../../pkgimage-format.mjs';
 import { indexType, signer } from '../../pkgimage-service/index.mjs';
 import { packageImageService, route } from '../../pkgimage-service/service.mjs';
 import { objectStore } from '../../pkgimage-service/store.mjs';
-import { protocol, vectors } from './protocol.mjs';
+import { protocol, readyNode, vectors } from './protocol.mjs';
 
 const [prefix, out, vectorDir] = process.argv.slice(2);
 const here = import.meta.dirname;
@@ -160,7 +160,7 @@ async function browser(current) {
     b.kind === 0 && runtime.symbols[b.symbol].name === 'ijl_box_int' + runtime.target.pointerBits));
   assert(boxes.every(i => i >= 0));
   const file = join(out, 'browser.json');
-  write(file, JSON.stringify({ boxes, old, config: { module: '/jit.wasm', packageService: config,
+  write(file, JSON.stringify({ boxes, old, current, boot: runtime.code, config: { module: '/jit.wasm', packageService: config,
     bundles: [{ url: '/stdlib.tar', at: '/' }], files, dirs: ['/home', '/tmp'],
     args: ['julia', '--startup-file=no', '--compile=no', '--compiled-modules=existing',
       '--pkgimages=existing', '/test/guest-pkgimage-fetch/probe.jl'],
@@ -199,6 +199,7 @@ try {
   assert.equal(next.generation, 2);
   console.log('generation 2', next.request, next.manifest);
   old = signing.issue(old);
+  await readyNode(join(out, 'ready'), config, runtime.code, old, next);
   await guest('higher', original, 'code', {}, 'persist');
   await guest('rollback', original, 'source', {}, 'persist');
   assert(old.expires > Date.now() / 1000);

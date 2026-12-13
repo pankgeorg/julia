@@ -2,9 +2,20 @@
 <meta charset="utf-8">
 <title>Demand package images</title>
 <script type="module">
+import { MemFS } from '../../memfs.mjs';
+import { webDemand } from '../../pkgimage-fetch-web.mjs';
+import { readyRace } from './ready.mjs';
+
 const post = (url, body) => fetch(url, { method: 'POST', body });
 try {
   const inputs = await (await fetch('/config.json')).json();
+  const { config: { packageService }, old, current, boot } = inputs;
+  const fs = new MemFS();
+  await readyRace(packageService.catalog.presets.original, old, current,
+    options => webDemand(packageService, fs, { ...options, boot }));
+  if (fs.walk('/wasi-package-' + old.manifest.sha256, false, 'package depot').node)
+    throw Error('mounted below the persisted floor');
+  await post('/log', 'PASS browser ready descriptor rejected after concurrent floor advance');
   for (const mode of ['hit', 'rollback', 'offline']) {
     const guest = new Worker('./guest.mjs', { type: 'module' });
     try {

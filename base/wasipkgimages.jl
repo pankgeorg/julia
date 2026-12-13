@@ -111,22 +111,27 @@ function wasm_image_fetch(pkg, project)
         handle >= 2 || return
         fd = RawFD(handle - 2)
         try
-            # A direct require may have borrowed a cache owned by another task. Re-resolve uncached.
-            LOADING_CACHE[] = nothing
-            unlock(require_lock)
-            try
-                invokelatest(wait, fd; readable=true)
-            finally
-                lock(require_lock)
-                LOADING_CACHE[] = nothing
-                empty!(TOML_CACHE.d)
-            end
-            before == invokelatest(wasm_image_snapshot, pkg, project) || return
             reply = Vector{UInt8}(undef, 4096)
             req = IOBuffer()
             write(req, UInt8(1), UInt8(2), htol(reinterpret(UInt32, fd)))
-            size = wasm_image_io(take!(req), reply) - 2
-            0 < size <= length(reply) && return String(resize!(reply, size))
+            collect_req = take!(req)
+            for attempt in 1:2
+                # A direct require may have borrowed a cache owned by another task. Re-resolve uncached.
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+                try
+                    invokelatest(wait, fd; readable=true)
+                finally
+                    lock(require_lock)
+                    LOADING_CACHE[] = nothing
+                    empty!(TOML_CACHE.d)
+                end
+                before == invokelatest(wasm_image_snapshot, pkg, project) || return
+                size = wasm_image_io(collect_req, reply) - 2
+                size == 0 && continue
+                0 < size <= length(reply) && return String(resize!(reply, size))
+                return
+            end
         finally
             ccall(:close, Cint, (Cint,), fd)
         end

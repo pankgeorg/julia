@@ -122,13 +122,13 @@ export async function fetchImage(config, input, offline, { boot, storage, state,
   if (!index) throw Error('no local package index');
   await verifyIndex(index, config.publicKeySpki, runtime, key, config.minimumGeneration);
   signal.throwIfAborted();
-  if (!offline) await state.save(name, index);
+  if (!offline) await state.save(name, index, signal);
   const bundle = await readPackageBundle({ base: new URL('sha256/', base), runtime, request: key,
     manifest: index.manifest }, { boot, signal, storage, offline, fetchAsset });
   advance(await state.read(name), index);
   signal.throwIfAborted();
   if (index.expires <= now()) throw Error('expired during transfer');
-  return { bundle, index };
+  return { bundle, index, name };
 }
 
 class Pending extends Desc {
@@ -138,8 +138,27 @@ class Pending extends Desc {
     this.canWrite = false;
     job.users++;
   }
-  poll() { return this.job.done ? POLL.IN : 0; }
+  poll() { return this.job.done && !this.checking ? POLL.IN : 0; }
+  reserve(kernel, promise, signal, report) {
+    this.checking = true;
+    const finish = release => {
+      if (!this.checking) return release?.();
+      this.checking = false;
+      this.unlock = release;
+      kernel.notify();
+    };
+    signal.addEventListener('abort', () => {
+      this.unlock?.();
+      this.unlock = null;
+      finish();
+    }, { once: true });
+    promise.then(finish, error => {
+      finish();
+      if (!signal.aborted) report?.(error);
+    });
+  }
   release() {
+    this.controller?.abort();
     if (--this.job.users === 0) this.job.close();
   }
 }
@@ -166,7 +185,7 @@ export function demandImages(config, options) {
       kernel.notify();
     }
     const cancel = () => finish(null);
-    job = { users: 0, done: false, close() {
+    job = { users: 0, done: false, deadline: performance.now() + timeout, close() {
       jobs.delete(id);
       if (!job.done) controller.abort();
     } };
@@ -179,9 +198,34 @@ export function demandImages(config, options) {
     return kernel.alloc(new Pending(job)) + 2;
   }
 
-  function collect(pending, mem, dest, capacity) {
-    if (!(pending instanceof Pending) || !pending.job.done || !pending.job.result || signal?.aborted) return 0;
-    const { bundle, index } = pending.job.result;
+  function collect(kernel, pending, mem, dest, capacity) {
+    if (!(pending instanceof Pending) || !pending.poll() || !pending.job.result || signal?.aborted) return 0;
+    const { bundle, index, name } = pending.job.result;
+    const remaining = Math.ceil(pending.job.deadline - performance.now());
+    if (remaining <= 0) return 0;
+    if (!pending.controller) {
+      pending.controller = new AbortController();
+      const signals = [pending.controller.signal, AbortSignal.timeout(remaining)];
+      if (signal) signals.push(signal);
+      const guard = AbortSignal.any(signals);
+      const acquired = options.state.acquire(name, index, guard);
+      if (acquired instanceof Promise) {
+        pending.reserve(kernel, acquired, guard, report);
+        return 2;
+      }
+      pending.unlock = acquired;
+    }
+    const unlock = pending.unlock;
+    if (!unlock) return 0;
+    pending.unlock = null;
+    try {
+      return project(bundle, index, mem, dest, capacity);
+    } finally {
+      unlock();
+    }
+  }
+
+  function project(bundle, index, mem, dest, capacity) {
     if (index.expires <= now()) return 0;
     const old = mounted.get(index.request);
     if (old) advance(old.index, index);
@@ -214,7 +258,7 @@ export function demandImages(config, options) {
         return submit(kernel, publicRequest(config.catalog, bytes.subarray(3)), offline);
       }
       if (bytes[1] === 2 && bytes.length === 6)
-        return collect(kernel.get(new DataView(bytes.buffer, bytes.byteOffset).getUint32(2, true)), mem, dest, capacity);
+        return collect(kernel, kernel.get(new DataView(bytes.buffer, bytes.byteOffset).getUint32(2, true)), mem, dest, capacity);
     } catch (error) {
       report?.(error);
     }

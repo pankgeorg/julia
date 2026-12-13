@@ -29,6 +29,17 @@ export function nodeImageStore(directory) {
   }
   const state = {
     read,
+    acquire(name, index) {
+      db.exec('BEGIN IMMEDIATE');
+      const release = () => db.exec('ROLLBACK');
+      try {
+        advance(read(name), index);
+        return release;
+      } catch (error) {
+        release();
+        throw error;
+      }
+    },
     save(name, index) {
       transaction(() => {
         const record = advance(read(name), index);
