@@ -1,6 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import { hex } from './image-data.mjs';
+import { packageCachePrefix } from './pkgimage-web-cache.mjs';
 
 export async function fetchPackaging(url) {
   const response = await fetch(url);
@@ -10,6 +11,7 @@ export async function fetchPackaging(url) {
 
 export class CarrierCache {
   constructor(packaging, name) {
+    if (String(name).startsWith(packageCachePrefix)) throw new TypeError('reserved package image cache name');
     this.base = new URL('./', packaging);
     this.name = name;
   }

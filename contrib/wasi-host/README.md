@@ -83,6 +83,9 @@ without an active worker.
   package's cached carriers. `await store.clearCache()` deletes the
   configured cache. For a reset and reload, flush a writable home and
   stop its worker first so a starting worker cannot reopen the cache.
+- `await store.packageCacheUsage(runtime)` and
+  `await store.clearPackageCache(runtime)` manage the separate
+  [pinned package image cache](pkgimage-web.md) for a runtime digest.
 - `await store.flush()` waits for durable writes. Guest `fsync` only
   schedules a write. `await store.clear()` clears every configured
   home and waits for the commits. Stop the worker and reload after

@@ -404,9 +404,9 @@ export function recordDigest(kind, value) { return sha256(encodeRecord(kind, val
 
 // The guest's restore callback cannot suspend. Both drivers run the same
 // checks in the same order, yielding only the bounded bytes to hash.
-async function verify(checks) {
+async function verify(checks, hash = sha256) {
   let step = checks.next();
-  while (!step.done) step = checks.next(await sha256(step.value));
+  while (!step.done) step = checks.next(await hash(step.value));
   return step.value;
 }
 
@@ -581,8 +581,8 @@ function* checkDataPair({ runtimeRecord, requestRecord, manifestRecord, expected
   return { runtime: r, request: k, manifest: m };
 }
 
-export function verifyPair(input) {
-  return verify(checkPair(input));
+export function verifyPair({ digest, ...input }) {
+  return verify(checkPair(input), digest);
 }
 
 function* checkPair({ liveProfile, chunks, ...data }) {
