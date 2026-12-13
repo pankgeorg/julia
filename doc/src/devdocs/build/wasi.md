@@ -18,6 +18,10 @@ libraries need those libraries linked into the module. See
 
 ## Prerequisites
 
+* Check out the WASI JLL recipes alongside the source tree as `jll`, or
+  set `WASI_JLL_DIR` to that checkout in `Make.user`. The source builds of
+  GMP, libgit2, OpenBLAS and SuiteSparse read their WASI patches from
+  `recipes/<Name>/patches/` there.
 * Install the native C and C++ build tools from the [general build
   instructions](build.md#required-build-tools-and-external-libraries),
   including Git, GNU Make 4.3 or later and CMake 3.23 or later for SuiteSparse.

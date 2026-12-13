@@ -49,23 +49,24 @@ $(OPENBLAS_WASI_RENAMES): $(BUILDDIR)/$(BLASTRAMPOLINE_SRC_DIR)/source-extracted
 endif
 
 OPENBLAS_WASI_PATCHES := openblas-winexit openblas-cancellation openblas-default-allocator openblas-wasi openblas-sgelsd-prints
-$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted
-	cd $(dir $@) && $(foreach p,$(OPENBLAS_WASI_PATCHES),patch -p1 -f < $(SRCDIR)/patches/$p.patch &&) true
+$(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/source-extracted | \
+		$(addprefix $(WASI_RECIPES)/OpenBLAS/patches/,$(addsuffix .patch,$(OPENBLAS_WASI_PATCHES)))
+	cd $(dir $@) && $(foreach p,$(OPENBLAS_WASI_PATCHES),patch -p1 -f < $(WASI_RECIPES)/OpenBLAS/patches/$p.patch &&) true
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-workspace-patched: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/patches-applied | \
-		$(SRCDIR)/patches/openblas-wasi-lapack-empty-workspace.patch
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/openblas-wasi-lapack-empty-workspace.patch
+		$(WASI_RECIPES)/OpenBLAS/patches/openblas-wasi-lapack-empty-workspace.patch
+	cd $(dir $@) && patch -p1 -f < $(WASI_RECIPES)/OpenBLAS/patches/openblas-wasi-lapack-empty-workspace.patch
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-siblings-patched: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-workspace-patched | \
-		$(SRCDIR)/patches/openblas-wasi-lapack-empty-siblings.patch
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/openblas-wasi-lapack-empty-siblings.patch
+		$(WASI_RECIPES)/OpenBLAS/patches/openblas-wasi-lapack-empty-siblings.patch
+	cd $(dir $@) && patch -p1 -f < $(WASI_RECIPES)/OpenBLAS/patches/openblas-wasi-lapack-empty-siblings.patch
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-workspace-roundup-patched: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-empty-siblings-patched | \
-		$(SRCDIR)/patches/openblas-wasi-lapack-workspace-roundup.patch
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/openblas-wasi-lapack-workspace-roundup.patch
+		$(WASI_RECIPES)/OpenBLAS/patches/openblas-wasi-lapack-workspace-roundup.patch
+	cd $(dir $@) && patch -p1 -f < $(WASI_RECIPES)/OpenBLAS/patches/openblas-wasi-lapack-workspace-roundup.patch
 	echo 1 > $@
 
 $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/build-configured: $(BUILDDIR)/$(OPENBLAS_SRC_DIR)/lapack-workspace-roundup-patched \

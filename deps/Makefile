@@ -211,6 +211,8 @@ endif
 endif
 
 ifeq ($(OS),WASI)
+WASI_JLL_DIR ?= $(JULIAHOME)/../jll
+WASI_RECIPES := $(abspath $(WASI_JLL_DIR))/recipes
 # A static WebAssembly module: no shared libraries to patch or locate, no compiler
 # support libraries but the sysroot's. WASI preview 1 gives C
 # no sockets or child processes (libuv reaches them through its host interface), so
