@@ -6,6 +6,9 @@ The package still has to pass Julia's ordinary cache selection, dependency,
 preference and freshness checks. Its standalone cache remains usable without
 the companion. The loader leaves cache ordering and cache creation to Julia.
 
+For an offline queue restricted to reviewed fixture coordinates, see the
+[package image builder](pkgimage-builder/README.md) in the source checkout.
+
 ## Building the pair
 
 Run the target Julia with `--pkgimages=no --compiled-modules=yes` to create
