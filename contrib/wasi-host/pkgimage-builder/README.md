@@ -1,7 +1,7 @@
 # Offline WASI package image builder
 
-Run from this directory in a matching source checkout with Node 24, Python 3
-and a trusted compiler-enabled monolithic WASI build. Use an operator-owned
+Run from this directory in a matching source checkout on Linux with Node 24, Python 3,
+/usr/bin/ldd, /usr/bin/bwrap with unprivileged user namespaces and a trusted compiler-enabled monolithic WASI build. Use an operator-owned
 private scratch directory outside the installation and the source tree.
 Keep it separate from downloads, writable guest depots and signing keys.
 Use one coordinator per store. The queue is in-process.
@@ -20,6 +20,7 @@ release=$STORE/release.json
 "$NODE" cli.mjs prewarm "$PREFIX" "$release" "$STORE" original original changed
 job=$("$NODE" -p 'JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1])).presets.original)' "$STORE/catalog.json")
 "$NODE" cli.mjs demand "$PREFIX" "$release" "$STORE" "$job"
+"$NODE" check-sandbox.mjs "$PREFIX" "$STORE/probe"
 "$NODE" check.mjs "$PREFIX" "$release" "$STORE/check"
 ```
 
@@ -45,6 +46,15 @@ Its key is SHA-256 of the existing binary request record. The registry
 pins the Git tree, the same tree hashed recursively with SHA-256, the
 entry point digest and the reviewed dependency and extension declarations.
 Only regular non-executable files are supported.
+
+Preparation, production and replay run Node in separate bubblewrap
+sandboxes. The launcher mounts only the Node executable and its shared
+libraries, the boot file and the listed worker inputs read-only. Each
+launch gets its own network and PID namespaces, a private staging
+directory and a fresh 4 MiB /tmp. Node permissions additionally deny
+filesystem writes and child processes. Isolation failure stops the job.
+The sandbox check grants its probe extra Node file permissions to test
+the underlying mounts and attempts to reach a host loopback listener.
 
 A fresh worker generates a standalone incremental cache and captures
 companion chunks in a new instance. A separate process restores the pair
