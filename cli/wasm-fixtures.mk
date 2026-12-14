@@ -81,7 +81,7 @@ $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags
 	$(if $(wasi_codegen),-isystem $(WASI_LLVM_INCDIR),-DJL_NO_LLVM)
 $(fixture_dir)/obj/jit-methods.o: fixture_flags += -DCHECK_RUNTIME_CODEGEN
 # The baseline headers rebuild the lean main against another tree for comparison.
-$(fixture_dir)/obj/jit-lean.o: fixture_cflags := -I$(JULIAHOME)/src $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
+$(fixture_dir)/obj/jit-lean.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
 
 fixture_jit_cxxflags := $(JCPPFLAGS) $(JCXXFLAGS) $(CXXFLAGS) $(JL_CXXFLAGS) \
 	$(addprefix -I,$(BUILDROOT)/src $(wasi_src) $(wasi_src)/support $(wasi_src)/flisp $(build_includedir) $(WASI_LLVM_INCDIR)) \
