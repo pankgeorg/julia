@@ -211,7 +211,14 @@ endif
 endif
 
 ifeq ($(OS),WASI)
-include $(SRCDIR)/tools/wasi-source.mk
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+ifeq ($(strip $(WASI_HOST_DIR)),)
+.PHONY: get-wasi-host extract-wasi-host
+get-wasi-host: $(HOST_SRC_FILE)
+extract-wasi-host: check-wasi-host
+get getall: get-wasi-host
+distcleanall: distclean-wasi-host
+endif
 include $(SRCDIR)/wasi-jll-recipes.version
 ifneq ($(strip $(WASI_JLL_DIR)),)
 WASI_RECIPES := $(abspath $(WASI_JLL_DIR))/recipes

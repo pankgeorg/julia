@@ -2,7 +2,7 @@
 
 # The runner receives host options, a module and Julia's arguments, from base/.
 ifeq ($(origin WASI_RUNNER),undefined)
-WASI_RUNNER = $(JULIAHOME)/contrib/wasi-host/launcher.sh --node $(WASI_NODE) $(JULIAHOME)/contrib/wasi-host/run.mjs
+WASI_RUNNER = $(wasi_host_dir)/launcher.sh --node $(WASI_NODE) $(wasi_host_dir)/run.mjs
 WASI_RUNNER_DEPENDENCIES ?= $(shell command -v "$(WASI_NODE)" 2>/dev/null)
 endif
 
@@ -23,7 +23,7 @@ endif
 wasi_image_rules := $(SRCDIR)/wasm-image.mk
 wasi_stage_helper := $(wasi_contrib)/wasm-image-stage.py
 wasi_stage_run := $(WASI_PYTHON) $(wasi_stage_helper)
-wasi_host_sources := $(wildcard $(wasi_contrib)/wasi-host/*.mjs)
+wasi_host_sources := $(wasi_host_input) $(addprefix $(wasi_host_dir)/,launcher.sh node-inputs $(file <$(wasi_host_dir)/node-inputs))
 wasi_runner_exe := $(shell command -v "$(firstword $(WASI_RUNNER))" 2>/dev/null)
 # Files a custom WASI_RUNNER reads beyond its first word, such as a script given to an interpreter.
 WASI_RUNNER_DEPENDENCIES ?=
@@ -70,7 +70,7 @@ $2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_st
 		$(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) $(WASI_RUNNER_DEPENDENCIES) \
 		$2/guest-config $2/sources.list \
 		$(if $(wildcard $2/.image),$(if $(filter 2,$(words $(wildcard $2/stage.a $2/stage.ji))),,wasm-link-config-force)) \
-		| $2/logs/$(ARCH)
+		| check-wasi-host $2/logs/$(ARCH)
 	$(wasi_stage_run) guest "$2" "$2/logs/$(ARCH)/guest.log" $(wasi_stage_$1_source_dirs) \
 		$(call wasi_stage_guest,$1,$2,$3,$4)
 

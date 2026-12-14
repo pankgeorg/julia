@@ -203,13 +203,34 @@ relative to the executable directory. `make install` checks those relative
 paths. Set `prefix` and `DESTDIR` to place the installation. The installation
 can be moved as a whole.
 
-The WASI install writes `share/julia/THIRD-PARTY-NOTICES.txt`. It reads the
+The JavaScript host is pinned in `deps/wasi-host.version`. The build fetches
+that Git snapshot into the source cache and checks its interface version
+against `cli/wasm-host.json`. Set `WASI_HOST_DIR` to an absolute checkout
+to work locally. Use `WASI_HOST_GIT_URL` and `WASI_NOTICES_GIT_URL` for
+mirrors of the pinned repositories. The host pins the notice collector and
+renderer in `notices.version`. Use `WASI_NOTICES_DIR` for a local copy.
+
+The WASI install saves licence files and a link receipt under
+`share/wasi-licenses`. The collector reads the
 command's link configuration, resolves the compiler driver's implicit inputs,
 and includes notices for the archives, installed standard libraries and bundled
 artifacts. It checks installed files against the Julia sources, generated Base
 files, standard-library receipts and source archives, and artifact tree hashes.
 Keep the dependency sources, archives and build receipts until installation
-finishes.
+finishes. To prepare a distribution, use the host checkout or the
+extracted host directory in the same source cache. For example, with
+the default cache and the pinned host, run
+
+```sh
+sha=$(awk '/^HOST_WASI_SHA1 / {print $3}' "$src/deps/wasi-host.version")
+host="$src/deps/srccache/wasi-host-$sha"
+make -C "$host" distribution JULIA_SOURCE="$src" prefix="$prefix"
+```
+
+This writes `THIRD-PARTY-NOTICES.txt`, `.html` and `.json` in
+`share/julia`. Text and HTML stand alone. Ship the licence directory
+alongside the machine-readable manifest. For a nondefault cache pass
+`SRCCACHE` to both makes. For a staged install pass the same `DESTDIR`.
 
 The in-tree SDK and LLVM recipes record archive hashes and source revisions.
 Provide notices for an external SDK, LLVM from `WASI_LLVM_PREFIX`, compiler-rt
@@ -219,7 +240,8 @@ per component. Each table needs `name`, `version`, `license`, `source`, and
 `texts`. Use `inputs` for linked object and archive paths and `bundled` for
 individual installed paths relative to `share/julia`. Input and full licence
 text paths resolve relative to the manifest. An input may appear in multiple
-component tables.
+component tables. Use an SPDX expression in `license` and include
+`commit` or `sha256` if neither the version nor the URL gives a full commit.
 When supplying a custom image, add an entry for its object to record any
 additional components baked into it. A manifest-linked image's relocated
 input is `cli/wasm-release/image.o` in the build directory (use `wasm-debug`
@@ -772,7 +794,7 @@ macro accepts, applies `min` to its methods and those of its submodules.
 `JULIA_WASM_TIER_THRESHOLD`, `_LOOPS`, `_MAX_STATEMENTS`, `_BUDGET_MS`,
 `_BUDGET_SHARE`, `_RETRIES`, `_MIN_STACK`, `_MAX_COUNTERS`, `_IMAGE` and `_TRACE` adjust
 the automatic policy. They are described in `src/wasm-jit-tier.h`.
-`contrib/wasi-host/test/guest-jit-tier/check-jit-tier.sh` checks these
+`host/test/guest-jit-tier/check-jit-tier.sh` checks these
 policies; it takes the width and inputs as the drivers below do.
 
 The command built without codegen also defaults to `--compile=yes`. Calls
@@ -781,7 +803,7 @@ without inferring them for execution. Explicit requests for inference still
 run the inference engine.
 
 The `guest-jit-link/check-jit-link.sh`, `guest-jit-worlds/check-jit-worlds.sh`
-and `guest-jit-ffi/check-jit-ffi.sh` drivers under `contrib/wasi-host/test/`
+and `guest-jit-ffi/check-jit-ffi.sh` drivers under `host/test/`
 take the width and use `WASI_JULIA_INPUTS` to locate the configured
 runtime-codegen build. Set `WASI_JIT_OUTPUT` to the fixture output directory.
 The linker driver always runs its standalone controls. Clang compiles the
@@ -834,7 +856,7 @@ or looks up `node` on `PATH`) or the Node loader directly.
 
 ```sh
 NODE="$node" "$prefix/bin/julia" -e 'println(1+1)'
-"$node" "$src/contrib/wasi-host/run.mjs" --argv0="$prefix/bin/julia" \
+"$node" "$prefix/share/wasi-host/run.mjs" --argv0="$prefix/bin/julia" \
     "$prefix/bin/julia.wasm" -e 'println(1+1)'
 ```
 
@@ -896,14 +918,14 @@ roots also require UTF-8. Node can omit recursive events for names that
 are not UTF-8. A recursive event delivered without a filename reports a
 filename encoding error.
 
-For a browser, serve the module and `contrib/wasi-host/` over HTTP with
+For a browser, serve the module and `share/wasi-host/` over HTTP with
 `application/wasm` for the module. Use a browser with the same WebAssembly
 features listed above. Import `boot` from `web-run.mjs` in a page or
 dedicated worker. Call `boot(config, out)` with the module URL, Julia arguments
 (including `argv[0]`), and a tar of the installed `share/julia` tree as a bundle.
 Create the tar with `tar --format=gnu --owner=0 --group=0 -cf julia-share.tar -C "$prefix" share/julia`
 and unpack it at `/julia` in the guest by setting `at` on the bundle entry.
-See the `config` object in `contrib/wasi-host/test/web/cases/e-1plus1.json`.
+See the `config` object in `host/test/web/cases/e-1plus1.json`.
 
 To serve a local smoke-test page from the split installation, copy the
 installed module and host files and mount the standard-library bundle.
@@ -1048,7 +1070,11 @@ reports an error if their guest names are `/julia` or below it. Use
 environment entries passed with `--env`. `--host-env` applies to ordinary
 runs only.
 
-`contrib/wasi-host/test/run-checks.sh` builds and runs Node host and libuv
+The host checkout's `TESTS.md` indexes individual checks. Set
+`JULIA_SOURCE="$src"` and `INSTALL="$prefix"` in the environment and
+run `"$host/check" contract` to check the interface against the installed
+module, or `"$host/check" list` to find another driver. The
+`host/test/run-checks.sh` script builds and runs Node host and libuv
 fixtures using Bash and `timeout`. The signal group also uses `setsid`.
 It takes an output directory, an optional `--width 32|64`, and
 at most one selection. Without a selection it runs the default host
@@ -1079,9 +1105,9 @@ build64=/path/to/build-wasm64
 work=/path/to/host-checks
 
 NODE="$node" RUNTIME_BUILD32="$build32" RUNTIME_BUILD64="$build64" \
-    bash "$src/contrib/wasi-host/test/run-checks.sh" --fs "$work"
+    bash "$host/test/run-checks.sh" --fs "$work"
 NODE="$node" INSTALL="$prefix" \
-    bash "$src/contrib/wasi-host/test/run-checks.sh" --julia "$work/installed"
+    bash "$host/test/run-checks.sh" --julia "$work/installed"
 ```
 
 To smoke-test installed release images on Linux without a build directory, run the
@@ -1092,7 +1118,7 @@ linked from a different commit than the one baked into the image, set
 to use the baked commit as the release revision.
 
 ```sh
-"$src/contrib/wasi-host/test/smoke.sh" --node "$node" --prefix "$prefix" \
+"$host/test/smoke.sh" --node "$node" --prefix "$prefix" \
     --revision "$link_revision" \
     --jit-prefix "$jit_prefix" --split-prefix "$split_prefix" \
     --browser "chromium=$chromium,firefox=$firefox" --out "$work/smoke"
@@ -1127,7 +1153,7 @@ link an empty image ABI object and initialize Julia in Core-only mode.
 The browser fixture builder uses the same Make targets.
 
 ```sh
-NODE="$node" bash "$src/contrib/wasi-host/test/web/build-fixtures.sh" \
+NODE="$node" bash "$host/test/web/build-fixtures.sh" \
     64 "$build64" "$work/web-stage" "$work/web-modules"
 ```
 
@@ -1136,19 +1162,19 @@ to the path of a Chromium or Firefox executable and run the standalone probe.
 It checks the engine in a page and in a worker.
 
 ```sh
-web_tests="$src/contrib/wasi-host/test/web"
+web_tests="$host/test/web"
 browser_work=/path/to/browser-checks
 "$node" "$web_tests/serve.mjs" --browser="$browser" \
     --profile="$browser_work/profile" --map=t="$web_tests" --timeout=45 /t/probe.html
 ```
 
-`contrib/wasi-host/test/web/run-web-checks.sh --case CASE worker` runs one
+`host/test/web/run-web-checks.sh --case CASE worker` runs one
 browser fixture in a worker. It uses Bash, GNU `tar`, `pgrep`, Python 3, Node
 for the local server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
 `NODE` and `WORK`. The standard suite uses `INSTALL` for the installed Julia
 command and standard libraries, `FIXTURES64` for the output of the
 `build-fixtures.sh` command above, and `LOOP64` for the module that
-`contrib/wasi-host/test/loop-poll/check.sh` links from the seed of an IR-only
+`host/test/loop-poll/check.sh` links from the seed of an IR-only
 build at wasm64. A single case uses only its own inputs. The
 `WEB_EXTENDED=1` run also takes the wasm32 output of `build-fixtures.sh` as
 `FIXTURES32`. Set `JIT_INSTALL` to the installation prefix of the compiler

@@ -19,6 +19,9 @@ LOADER_LIBPATHS := -L$(build_private_libdir) $(LOADER_LIBPATHS)
 else ifeq ($(OS),Linux)
 LOADER_CFLAGS += -DGLIBCXX_LEAST_VERSION_SYMBOL=\"$(shell echo "$(CSL_NEXT_GLIBCXX_VERSION)" | cut -d'|' -f1 | sed 's/\\//g')\"
 else ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+$(SRCCACHE):
+	mkdir -p "$@"
 # The loader is part of a hosted program, the WASI command, whose start file calls
 # main by the C library's convention; the runtime's preprocessor flags select the
 # C library's emulated signals, memory mapping, clocks and process ids.
@@ -102,9 +105,10 @@ ifneq (,$(filter wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling check-w
 include $(SRCDIR)/wasm-fixtures.mk
 endif
 .PHONY: check-wasm-locals
-check-wasm-locals:
+check-wasm-locals: check-wasi-host
+	JULIA_SOURCE="$(JULIAHOME)" \
 	CC="$(CC)" NM="$(WASI_TOOLCHAIN_PREFIX)llvm-nm" AR="$(WASI_TOOLCHAIN_PREFIX)llvm-ar" PYTHON="$(WASI_PYTHON)" \
-		$(JULIAHOME)/contrib/wasi-host/test/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
+		$(wasi_host_dir)/test/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
 else
 release debug :  % : julia-% libjulia-%
 endif
