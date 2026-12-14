@@ -210,6 +210,13 @@ to work locally. Use `WASI_HOST_GIT_URL` and `WASI_NOTICES_GIT_URL` for
 mirrors of the pinned repositories. The host pins the notice collector and
 renderer in `notices.version`. Use `WASI_NOTICES_DIR` for a local copy.
 
+Set `WASI_JULIA_SOURCE_URL` (default `https://github.com/JuliaLang/julia`)
+and `WASI_HOST_SOURCE_URL` (default the host pin repository) to the canonical
+repositories for the checkouts being installed. Fetch mirrors do not change
+these values. The receipt labels both revisions as local by default. Set
+`WASI_JULIA_PUBLISHED=1` or `WASI_HOST_PUBLISHED=1` only after verifying that
+the corresponding repository serves the exact commit used for the build.
+
 The WASI install saves licence files and a link receipt under
 `share/wasi-licenses`. The collector reads the
 command's link configuration, resolves the compiler driver's implicit inputs,

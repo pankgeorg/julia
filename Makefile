@@ -392,6 +392,8 @@ endef
 
 .PHONY: install
 ifeq ($(OS),WASI)
+WASI_JULIA_SOURCE_URL ?= https://github.com/JuliaLang/julia
+WASI_HOST_SOURCE_URL ?= $(HOST_WASI_SOURCE_URL)
 ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
@@ -422,7 +424,9 @@ endif
 		$(if $(WASI_NOTICES_DIR),WASI_NOTICES_DIR="$(abspath $(WASI_NOTICES_DIR))") \
 		RECEIPT_ARGS=$(call shell_escape,--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) \
 		--revision $(or $(shell git -C "$(JULIAHOME)" rev-parse HEAD 2>/dev/null),$(JULIA_COMMIT)) \
-		--host-url $(HOST_WASI_SOURCE_URL) --host-revision $(if $(WASI_HOST_DIR),$(or $(shell git -C "$(wasi_host_dir)" rev-parse HEAD 2>/dev/null),local),$(HOST_WASI_SHA1)) \
+		--julia-url $(call shell_escape,$(WASI_JULIA_SOURCE_URL)) $(if $(filter 1,$(WASI_JULIA_PUBLISHED)),--julia-published) \
+		--host-url $(call shell_escape,$(WASI_HOST_SOURCE_URL)) $(if $(filter 1,$(WASI_HOST_PUBLISHED)),--host-published) \
+		--host-revision $(if $(WASI_HOST_DIR),$(or $(shell git -C "$(wasi_host_dir)" rev-parse HEAD 2>/dev/null),local),$(HOST_WASI_SHA1)) \
 		--cache $(SRCCACHE) --build-libdir $(build_libdir) --build-prefix $(build_prefix) \
 		$(if $(WASI_LLVM_PREFIX),,--built-llvm) \
 		$(if $(filter 0,$(USE_SYSTEM_WASI_SDK)),--sdk-root $(call shell_escape,$(WASI_SYSROOT))) \
