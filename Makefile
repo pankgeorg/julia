@@ -423,6 +423,7 @@ endif
 		$(if $(WASI_NOTICES_GIT_URL),WASI_NOTICES_GIT_URL="$(WASI_NOTICES_GIT_URL)") \
 		$(if $(WASI_NOTICES_DIR),WASI_NOTICES_DIR="$(abspath $(WASI_NOTICES_DIR))") \
 		RECEIPT_ARGS=$(call shell_escape,--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) \
+		--binary $(call shell_escape,$(call rel_path,$(prefix),$(bindir)/julia.wasm)) \
 		--revision $(or $(shell git -C "$(JULIAHOME)" rev-parse HEAD 2>/dev/null),$(JULIA_COMMIT)) \
 		--julia-url $(call shell_escape,$(WASI_JULIA_SOURCE_URL)) $(if $(filter 1,$(WASI_JULIA_PUBLISHED)),--julia-published) \
 		--host-url $(call shell_escape,$(WASI_HOST_SOURCE_URL)) $(if $(filter 1,$(WASI_HOST_PUBLISHED)),--host-published) \
