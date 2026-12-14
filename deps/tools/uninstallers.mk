@@ -15,6 +15,10 @@ uninstall-$1:
 else ifneq ($$(UNINST_HOW_$1),)
 UNINST_WHO_$1 := $$(firstword $$(MANIFEST_$1))
 UNINST_WHERE_$1 := $$(wordlist 3,99,$$(MANIFEST_$1))
+ifeq ($$(OS):$$(UNINST_HOW_$1),WASI:symlink-uninstaller)
+# A copied build must uninstall symlinks from its own staging directory.
+UNINST_WHERE_$1 := $$(wordlist 3,99,$$(UNINSTALL_$1))
+endif
 $$(eval $$(call $$(UNINST_HOW_$1),$1,$$(UNINST_WHO_$1),$$(UNINST_WHERE_$1)))
 else
 uninstall-$1:

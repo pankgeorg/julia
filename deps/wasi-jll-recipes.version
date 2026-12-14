@@ -1,0 +1,3 @@
+JLL_RECIPES_WASI_BRANCH := main
+JLL_RECIPES_WASI_SHA1 := a304bfe2ba3701f1e8c9504ad25ad21e8b5e3a62
+JLL_RECIPES_WASI_GIT_URL := https://github.com/pankgeorg/wasi-jll-recipes.git
