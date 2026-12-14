@@ -490,6 +490,32 @@ override OS := WINNT
 else ifneq (,$(findstring emscripten,$(XC_HOST)))
 override OS := emscripten
 override CROSS_COMPILE:=
+else ifneq (,$(filter wasm32-wasip1 wasm64-wasip1,$(XC_HOST)))
+# WebAssembly with the WASI preview 1 system interface. Clang and LLVM's binary
+# utilities are taken from WASI_TOOLCHAIN_BINDIR (or PATH), the C library from
+# WASI_SYSROOT (or the compiler's default sysroot). Everything is linked
+# statically into one module.
+override OS := WASI
+override CROSS_COMPILE:=
+override DISABLE_LIBUNWIND := 1
+# The C library's libm: openlibm has no WASI port.
+USE_SYSTEM_LIBM := 1
+WASI_TOOLCHAIN_PREFIX := $(if $(WASI_TOOLCHAIN_BINDIR),$(WASI_TOOLCHAIN_BINDIR)/)
+# CC and CXX name the Clang driver only; the target flags are added below whatever
+# the origin. A CC or CXX inherited from the environment names the build machine's
+# compiler and is ignored; one set in Make.user or on the command line is used.
+WASI_CC := $(if $(filter-out default environment,$(origin CC)),$(CC),$(WASI_TOOLCHAIN_PREFIX)clang)
+WASI_CXX := $(if $(filter-out default environment,$(origin CXX)),$(CXX),$(WASI_TOOLCHAIN_PREFIX)clang++)
+ifneq (,$(filter command override,$(origin CC)))
+override CC := $(WASI_CC)
+else
+CC := $(WASI_CC)
+endif
+ifneq (,$(filter command override,$(origin CXX)))
+override CXX := $(WASI_CXX)
+else
+CXX := $(WASI_CXX)
+endif
 else
 ifeq (,$(OS))
 $(error "unknown XC_HOST variable set, please set OS")
@@ -526,6 +552,9 @@ endif
 ifeq ($(OS), WINNT)
 fPIC :=
 EXE := .exe
+else ifeq ($(OS), WASI)
+fPIC :=
+EXE :=
 else
 fPIC := -fPIC
 EXE :=
@@ -544,7 +573,104 @@ USE_PERF_JITEVENTS ?= 0
 USE_INTEL_JITEVENTS ?= 0
 endif # OS Linux
 
+ifeq ($(OS), WASI)
+# The default command runs code from the image and the interpreter.
+# JULIACODEGEN=LLVM without runtime code generation builds the IR producer.
+JULIACODEGEN ?= none
+JULIACODEGEN_JIT ?= 0
+WASM_RUNTIME_CODEGEN ?= 0
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+override JULIACODEGEN := LLVM
+override JULIACODEGEN_JIT := 0
+override LLVM_WASI_CODEGEN := 1
+override USE_LLVM := 1
+endif
+USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
+override USE_BINARYBUILDER_LLVM := 0
+# Node runs the link-time FFI generators and the WASI launcher.
+WASI_NODE ?= node
+# The linked-library descriptor generator requires Python 3.8 or newer.
+WASI_PYTHON ?= python3
+wasi_default_image_tool := $(if $(filter undefined,$(origin WASI_JULIA_IMAGE)),1)
+# Build the native tool with `make julia-image` in a separate build directory.
+WASI_JULIA_IMAGE ?= julia-image
+# Supply one already-relocated image object, or a julia-image manifest to verify and relocate its members.
+WASI_IMAGE_OBJECTS ?=
+WASI_IMAGE_MANIFEST ?=
+ifneq ($(word 2,$(WASI_IMAGE_OBJECTS)),)
+wasi_image_error := WASI_IMAGE_OBJECTS requires one relocated image object. Supply image members via WASI_IMAGE_MANIFEST.
+else ifneq ($(and $(strip $(WASI_IMAGE_MANIFEST)),$(strip $(WASI_IMAGE_OBJECTS))),)
+wasi_image_error := Specify either WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifneq ($(and $(strip $(WASI_IMAGE_PRODUCER)),$(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS))),)
+wasi_image_error := WASI_IMAGE_PRODUCER cannot be combined with WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
+ifneq ($(and $(filter none_0 LLVM_1,$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)),\
+	$(or $(filter wasm64-wasip1,$(XC_HOST)),$(strip $(WASI_IMAGE_PRODUCER)))),)
+wasi_image_stages := 1
+endif
+ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)_$(XC_HOST),none_0_wasm64-wasip1)
+wasi_image_error := The compiler-free WASI command link requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+else ifeq ($(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN),none_0)
+wasi_image_error := The compiler-free WASI command for $(XC_HOST) requires an image. Build one with make julia-wasm-image, then set WASI_IMAGE_MANIFEST to the manifest it names, or set WASI_IMAGE_OBJECTS.
+else ifeq ($(WASM_RUNTIME_CODEGEN),1)
+wasi_image_error := The runtime-codegen WASI command requires an image. Set WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS.
+endif
+endif
+# Linear memory sizes in bytes. An empty initial size lets wasm-ld size it
+# from the image, static data and stack reservation.
+WASI_STACK_SIZE ?= 16777216
+WASI_INITIAL_MEMORY ?=
+WASI_MAX_MEMORY ?= $(if $(filter wasm64,$(ARCH)),17179869184,4294967296)
+WASI_EXPORTS ?= __stack_pointer
+LLVM_WASI_LIBS := LLVMBitWriter LLVMLinker LLVMTransformUtils LLVMAnalysis LLVMProfileData \
+	LLVMFrontendHLSL LLVMSymbolize LLVMDebugInfoPDB LLVMDebugInfoBTF LLVMDebugInfoGSYM \
+	LLVMDebugInfoDWARF LLVMDebugInfoMSF LLVMDebugInfoCodeView LLVMObject LLVMIRReader \
+	LLVMMCParser LLVMTextAPI LLVMBitReader LLVMAsmParser LLVMMC LLVMCore LLVMDebugInfoDWARFLowLevel \
+	LLVMBinaryFormat LLVMRemarks LLVMTargetParser LLVMBitstreamReader LLVMSupport LLVMDemangle
+LLVM_WASI_CODEGEN ?= 0
+ifeq ($(LLVM_WASI_CODEGEN),1)
+LLVM_WASI_TARGETS := WebAssembly
+LLVM_WASI_LIBS += LLVMPasses LLVMWebAssemblyCodeGen LLVMWebAssemblyDesc LLVMWebAssemblyInfo \
+	LLVMWebAssemblyUtils LLVMTarget LLVMCodeGen LLVMCodeGenTypes LLVMSelectionDAG LLVMGlobalISel \
+	LLVMMIRParser LLVMAsmPrinter LLVMAggressiveInstCombine LLVMInstCombine LLVMScalarOpts LLVMipo \
+	LLVMVectorize LLVMInstrumentation LLVMIRPrinter LLVMObjCARCOpts LLVMCoroutines LLVMCFGuard \
+	LLVMHipStdPar LLVMFrontendOpenMP LLVMFrontendOffloading LLVMFrontendOpenACC LLVMFrontendAtomic \
+	LLVMFrontendDriver LLVMFrontendDirective LLVMCGData LLVMObjectYAML LLVMSandboxIR
+LLVM_WASI_LIBS := $(sort $(LLVM_WASI_LIBS))
+endif
+LLVM_WASI_CHECK := $(JULIAHOME)/deps/tools/check-wasi-llvm.sh
+WASI_LLVM_INCDIR = $(if $(wasi_llvm_safe_prefix),$(wasi_llvm_safe_prefix)/include,$(build_includedir))
+WASI_LLVM_LIBDIR = $(if $(wasi_llvm_safe_prefix),$(wasi_llvm_safe_prefix)/lib,$(build_libdir))
+ifeq ($(USE_LLVM),1)
+ifneq ($(strip $(WASI_LLVM_PREFIX)),)
+include $(JULIAHOME)/deps/llvm.version
+WASI_LLVM_PREFIX_CHECK := .check-wasi-llvm-prefix
+# Only paths that are safe for Make and the shell can become build inputs.
+wasi_llvm_make_path = $(shell sh $(call shell_escape,$(LLVM_WASI_CHECK)) --make-path \
+	$(call shell_escape,$(WASI_LLVM_PREFIX)))
+.PHONY: $(WASI_LLVM_PREFIX_CHECK)
+$(WASI_LLVM_PREFIX_CHECK):
+	@sh $(call shell_escape,$(LLVM_WASI_CHECK)) --prefix $(call shell_escape,$(WASI_LLVM_PREFIX)) \
+		$(USE_SYSTEM_LLVM) $(LLVM_VER) $(patsubst %-wasip1,%-unknown-wasip1,$(XC_HOST)) \
+		$(LLVM_WASI_CODEGEN) $(LLVM_WASI_LIBS)
+endif
+endif
+override USE_CROSS_FLISP := 1
+# Host tools use their own configuration and share the target build's jobserver.
+host_make_unset := CC CXX CPP FC F77 F90 AR AS LD NM RANLIB STRIP OBJCOPY OBJDUMP READELF DLLTOOL WINDRES \
+	CPPFLAGS CFLAGS CXXFLAGS FFLAGS FCFLAGS ASFLAGS LDFLAGS CXXLDFLAGS LDLIBS LIBS \
+	JL_CPPFLAGS JL_CFLAGS JL_CXXFLAGS JL_LDFLAGS JLDFLAGS JLIBLDFLAGS \
+	CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX \
+	PKG_CONFIG PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH \
+	WASI_SYSROOT WASI_TOOLCHAIN_BINDIR MAKEOVERRIDES GNUMAKEFLAGS
+host_make = env $(addprefix -u ,$(host_make_unset)) \
+	$(strip $(foreach v,$(filter-out $(host_make_unset),$(.VARIABLES)),\
+		$(if $(filter command,$(origin $(v))),-u $(call shell_escape,$(v))))) \
+	$(addprefix -u ,$(filter USE_BINARYBUILDER USE_BINARYBUILDER_%,$(.VARIABLES))) \
+	MAKEFLAGS="$${MAKEFLAGS%% -- *}" $(MAKE)
+else
 JULIACODEGEN := LLVM
+endif
 
 # flag for disabling assertions
 ifeq ($(FORCE_ASSERTIONS), 1)
@@ -576,6 +702,14 @@ USEGCC := 0
 else
 USECLANG := 0
 USEGCC := 1
+endif
+ifeq ($(OS), WASI)
+ifneq ($(USECLANG),1)
+$(error "WASI targets need Clang; CC=$(CC) is not Clang")
+endif
+ifeq (,$(findstring clang,$(shell $(CXX) --version 2>/dev/null)))
+$(error "WASI targets need Clang; CXX=$(CXX) is not Clang")
+endif
 endif
 
 FC := $(CROSS_COMPILE)gfortran
@@ -694,6 +828,57 @@ LD := $(CROSS_COMPILE)ld
 RANLIB := $(CROSS_COMPILE)ranlib
 OBJCOPY := $(CROSS_COMPILE)objcopy
 READELF := $(CROSS_COMPILE)readelf
+
+ifeq ($(OS), WASI)
+# Every object uses the standard encoding of WebAssembly exception handling and
+# lowers setjmp/longjmp onto it, so that C, C++ and generated code unwind alike.
+# No C or C++ call becomes a tail call: LLVM's wasm sibling-call lowering can pass a by-value argument from the caller's released frame.
+USE_SYSTEM_WASI_SDK ?= 1
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+WASI_SDK_BUILDDIR := $(BUILDROOT)/deps/wasi-sdk/$(XC_HOST)
+override WASI_SYSROOT := $(WASI_SDK_BUILDDIR)/sysroot
+WASI_SDK_STAMP := $(WASI_SYSROOT)/.complete
+WASI_RESOURCE_DIR := $(WASI_SYSROOT)/lib/clang-resource
+endif
+WASI_EH_FLAGS := -mexception-handling -mtail-call -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
+	-fno-optimize-sibling-calls
+WASI_IMAGE_ROOT := /julia
+WASI_IMAGE_SOURCE_ROOT := $(WASI_IMAGE_ROOT)/share/julia
+WASI_VIRTUAL_SYSROOT := $(WASI_IMAGE_ROOT)/sdk/sysroot
+WASI_VIRTUAL_RESOURCE_DIR := $(WASI_IMAGE_ROOT)/sdk/clang-resource
+wasi_file_prefix_map = $(if $(strip $1),-ffile-prefix-map=$(patsubst %/,%,$1)=$2)
+wasi_clang_resource_dir := $(or $(WASI_RESOURCE_DIR),$(shell $(WASI_CC) -print-resource-dir 2>/dev/null))
+wasi_clang_sysroot := $(or $(WASI_SYSROOT),$(patsubst %/lib/$(XC_HOST)/libc.a,%, \
+	$(filter /%/lib/$(XC_HOST)/libc.a,$(shell $(WASI_CC) --target=$(XC_HOST) -print-file-name=libc.a 2>/dev/null))))
+wasi_toolchain_bindir := $(or $(WASI_TOOLCHAIN_BINDIR), \
+	$(dir $(shell command -v $(call shell_escape,$(firstword $(WASI_CC))))))
+WASI_PREFIX_MAP := -ffile-prefix-map=$(JULIAHOME)=$(WASI_IMAGE_SOURCE_ROOT) \
+	-ffile-prefix-map=$(BUILDROOT)=$(WASI_IMAGE_ROOT)/build \
+	$(call wasi_file_prefix_map,$(abspath $(SRCCACHE)),$(WASI_IMAGE_ROOT)/deps/src) \
+	$(call wasi_file_prefix_map,$(wasi_toolchain_bindir),$(WASI_IMAGE_ROOT)/sdk/bin) \
+	$(call wasi_file_prefix_map,$(wasi_clang_sysroot),$(WASI_VIRTUAL_SYSROOT)) \
+	$(call wasi_file_prefix_map,$(wasi_clang_resource_dir),$(WASI_VIRTUAL_RESOURCE_DIR)) \
+	$(call wasi_file_prefix_map,$(if $(WASI_LLVM_PREFIX_CHECK),$(wasi_llvm_make_path)),$(WASI_IMAGE_ROOT)/llvm)
+WASI_TARGET_FLAGS := --target=$(XC_HOST) $(if $(WASI_SYSROOT),--sysroot=$(WASI_SYSROOT)) \
+	$(if $(WASI_RESOURCE_DIR),-resource-dir=$(WASI_RESOURCE_DIR) )$(WASI_EH_FLAGS) $(WASI_PREFIX_MAP)
+ifneq (,$(filter command override,$(origin CC)))
+override CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
+else
+CC := $(WASI_CC) $(WASI_TARGET_FLAGS)
+endif
+ifneq (,$(filter command override,$(origin CXX)))
+override CXX := $(WASI_CXX) $(WASI_TARGET_FLAGS)
+else
+CXX := $(WASI_CXX) $(WASI_TARGET_FLAGS)
+endif
+FC :=
+AR := $(WASI_TOOLCHAIN_PREFIX)llvm-ar
+AS := $(CC) -c
+LD := $(WASI_TOOLCHAIN_PREFIX)wasm-ld
+RANLIB := $(WASI_TOOLCHAIN_PREFIX)llvm-ranlib
+OBJCOPY := $(WASI_TOOLCHAIN_PREFIX)llvm-objcopy
+READELF := $(WASI_TOOLCHAIN_PREFIX)llvm-readobj
+endif
 
 CPP_STDOUT = $(CPP) -P
 
@@ -1288,6 +1473,14 @@ OPENBLAS_DYNAMIC_ARCH:=1
 BINARY:=64
 endif
 
+ifeq ($(OS),WASI)
+ifeq ($(ARCH),wasm32)
+BINARY:=32
+else ifeq ($(ARCH),wasm64)
+BINARY:=64
+endif
+endif
+
 # Set MARCH-specific flags
 ifneq ($(MARCH),)
 CC += -march=$(MARCH)
@@ -1531,6 +1724,11 @@ else
   UTF8PROC_INC := $(build_includedir)
 endif
 
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
+libuv_headers = $(1)/uv.h $(wildcard $(1)/uv/*.h)
+FLISP_DEP_HEADERS = $(call libuv_headers,$(LIBUV_INC)) $(UTF8PROC_INC)/utf8proc.h
+endif
+
 LIBTARGET_PARSING := $(build_libdir)/libtarget_parsing.a
 
 # We need python for things like BB triplet recognition.  We don't really care
@@ -1551,7 +1749,9 @@ endif
 
 # BinaryBuilder options.  We default to "on" for all the projects listed in BB_PROJECTS,
 # but only if contrib/normalize_triplet.py works for our requested triplet.
-ifeq ($(shell $(call invoke_python,$(JULIAHOME)/contrib/normalize_triplet.py) $(or $(XC_HOST),$(XC_HOST),$(BUILD_MACHINE)) >/dev/null 2>/dev/null; echo $$?),0)
+ifeq ($(OS),WASI)
+USE_BINARYBUILDER ?= 0
+else ifeq ($(shell $(call invoke_python,$(JULIAHOME)/contrib/normalize_triplet.py) $(or $(XC_HOST),$(XC_HOST),$(BUILD_MACHINE)) >/dev/null 2>/dev/null; echo $$?),0)
 USE_BINARYBUILDER ?= 1
 else
 ifneq ($(shell $(call invoke_python,$(JULIAHOME)/contrib/normalize_triplet.py) x86_64-linux-gnu),x86_64-linux-gnu)
@@ -1561,7 +1761,11 @@ USE_BINARYBUILDER ?= 0
 endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
+ifeq ($(OS),WASI)
+FC_VERSION := $(if $(filter-out -%,$(FC)),$(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3))
+else
 FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+endif
 FC_OR_CC_VERSION := $(FC_VERSION)
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
@@ -1650,9 +1854,12 @@ endif
 # Goals that only download or repackage sources never run the fortran compiler and are exempt.
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
+# WASI needs no Fortran compiler: its OpenBLAS uses LAPACK's C translation, and SuiteSparse uses no Fortran.
+ifneq ($(OS),WASI)
 ifeq ($(FC_VERSION),)
 ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
 $(error "Attempting to build OpenBLAS or SuiteSparse without a functioning fortran compiler!")
+endif
 endif
 endif
 endif
@@ -1685,7 +1892,7 @@ endif
 dsymutil = $(DSYMUTIL) -o $(or $(2),$(1).dSYM) $(1) && rm -rf $(or $(2),$(1).dSYM)/Contents/Resources/Relocations
 
 # shared library runtime paths
-ifneq (,$(filter $(OS),WINNT emscripten))
+ifneq (,$(filter $(OS),WINNT emscripten WASI))
   RPATH :=
   RPATH_ORIGIN :=
   RPATH_ESCAPED_ORIGIN :=
@@ -1767,6 +1974,16 @@ JLIBLDFLAGS += -Wl,-Bsymbolic-functions
 OSLIBS += -Wl,--no-as-needed -lpthread -lm -lc++abi -lc
 OSLIBS += -Wl,--whole-archive -lcompiler_rt -Wl,--no-whole-archive
 OSLIBS += -Wl,--export-dynamic,--as-needed,--version-script=$(BUILDROOT)/src/julia.expmap
+endif
+
+ifeq ($(OS), WASI)
+# WASI preview 1 has no signals, memory mapping, process clocks or process ids; the
+# C library emulates the parts the runtime uses.
+JCPPFLAGS_COMMON += -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
+JLDFLAGS += -Wl,-z,stack-size=$(WASI_STACK_SIZE)
+wasi_wrap_response := $(JULIAHOME)/contrib/wasi-link-flags.rsp
+JLDFLAGS += -Wl,@$(wasi_wrap_response)
+OSLIBS += -lsetjmp -lwasi-emulated-signal -lwasi-emulated-mman -lwasi-emulated-process-clocks -lwasi-emulated-getpid
 endif
 
 ifeq ($(OS), Darwin)
