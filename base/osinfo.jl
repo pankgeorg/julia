@@ -29,7 +29,7 @@ See documentation in [Handling Operating System Variation](@ref).
 function isunix(os::Symbol)
     if iswindows(os)
         return false
-    elseif islinux(os) || isbsd(os)
+    elseif islinux(os) || isbsd(os) || os === :WASI
         return true
     elseif os === :Emscripten
         # Emscripten implements the POSIX ABI and provides traditional
