@@ -19,9 +19,6 @@ LOADER_LIBPATHS := -L$(build_private_libdir) $(LOADER_LIBPATHS)
 else ifeq ($(OS),Linux)
 LOADER_CFLAGS += -DGLIBCXX_LEAST_VERSION_SYMBOL=\"$(shell echo "$(CSL_NEXT_GLIBCXX_VERSION)" | cut -d'|' -f1 | sed 's/\\//g')\"
 else ifeq ($(OS),WASI)
-include $(JULIAHOME)/deps/tools/wasi-host.mk
-$(SRCCACHE):
-	mkdir -p "$@"
 # The loader is part of a hosted program, the WASI command, whose start file calls
 # main by the C library's convention; the runtime's preprocessor flags select the
 # C library's emulated signals, memory mapping, clocks and process ids.
@@ -89,6 +86,9 @@ endif
 default: release
 all: release debug
 ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+$(SRCCACHE):
+	mkdir -p "$@"
 release julia-release: $(EXE_OBJS)
 debug julia-debug: $(EXE_DOBJS)
 wasi_image_goals := wasm-seed% check-wasm-seed% wasm-lowered% wasm-kernel% wasm-compiler% wasm-base% \
