@@ -177,6 +177,7 @@ $(BUILDDIR)/pcre2-$(PCRE_VER)/build-configured \
 $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled \
 $(BUILDDIR)/gmp-$(GMP_VER)/build-configured \
 $(BUILDDIR)/mpfr-$(MPFR_VER)/build-configured \
+$(BUILDDIR)/$(LIBPICOSAT_SRC_DIR)/build-compiled \
 $(UTF8PROC_BUILDDIR)/build-compiled \
 $(BUILDDIR)/$(ZLIB_SRC_DIR)/build-configured \
 $(BUILDDIR)/$(ZSTD_SRC_DIR)/build-configured \
