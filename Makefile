@@ -160,6 +160,7 @@ include $(JULIAHOME)/deps/tools/wasi-host.mk
 $(SRCCACHE):
 	mkdir -p "$@"
 .PHONY: julia-wasm-build julia-wasm wasi-image-error
+julia-debug julia-release: | check-wasi-host
 ifneq ($(WASI_LLVM_PREFIX_CHECK),)
 julia-deps: | $(WASI_LLVM_PREFIX_CHECK)
 endif
@@ -394,7 +395,7 @@ ifeq ($(OS),WASI)
 ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
-install: check-wasi-host julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
+install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
 	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.json \
