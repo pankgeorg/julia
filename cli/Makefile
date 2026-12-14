@@ -86,6 +86,9 @@ endif
 default: release
 all: release debug
 ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+$(SRCCACHE):
+	mkdir -p "$@"
 release julia-release: $(EXE_OBJS)
 debug julia-debug: $(EXE_DOBJS)
 wasi_image_goals := wasm-seed% check-wasm-seed% wasm-lowered% wasm-kernel% wasm-compiler% wasm-base% \
@@ -102,9 +105,10 @@ ifneq (,$(filter wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling check-w
 include $(SRCDIR)/wasm-fixtures.mk
 endif
 .PHONY: check-wasm-locals
-check-wasm-locals:
+check-wasm-locals: check-wasi-host
+	JULIA_SOURCE="$(JULIAHOME)" \
 	CC="$(CC)" NM="$(WASI_TOOLCHAIN_PREFIX)llvm-nm" AR="$(WASI_TOOLCHAIN_PREFIX)llvm-ar" PYTHON="$(WASI_PYTHON)" \
-		$(JULIAHOME)/contrib/wasi-host/test/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
+		$(wasi_host_dir)/test/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
 else
 release debug :  % : julia-% libjulia-%
 endif

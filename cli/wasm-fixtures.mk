@@ -2,7 +2,7 @@
 
 WASI_FIXTURE_DIR ?= $(abspath $(BUILDDIR)/wasm-fixtures-$(WASI_MODE))
 fixture_dir := $(abspath $(WASI_FIXTURE_DIR))
-fixture_host := $(wasi_contrib)/wasi-host
+fixture_host := $(wasi_host_dir)
 fixture_src := $(fixture_host)/test
 fixture_rules := $(SRCDIR)/wasm-fixtures.mk $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc
 
@@ -17,7 +17,7 @@ fixture_uv := $(or $(SRCCACHE),$(JULIAHOME)/deps/srccache)/libuv-$(LIBUV_WASI_SH
 fixture_uv_host := $(fixture_uv)/src/unix/wasi-host.h
 fixture_host_module := $(shell sed -n 's/^#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' $(JULIAHOME)/src/wasm-host.h)
 fixture_uv_flags := -I$(dir $(fixture_uv_host)) -DUV_WASI_HOST_MODULE=\"$(fixture_host_module)\"
-fixture_cflags := $(LOADER_CFLAGS) $(CFLAGS) $(JL_CFLAGS) -O2
+fixture_cflags := -I$(JULIAHOME)/src $(LOADER_CFLAGS) $(CFLAGS) $(JL_CFLAGS) -O2
 fixture_julia_flags := -Wno-nullability-completeness -DJL_LIBRARY_STATIC -DJL_DISABLE_LIBUNWIND
 fixture_inputs := $(build_includedir)/uv.h
 fixture_libuv := $(call wasi_archives,uv)
@@ -262,7 +262,7 @@ check-wasm-sockets: wasm-fixture-sockets-core
 .PHONY: check-wasm-setjmp-values
 check-wasm-setjmp-values:
 	WIDTH=$(BINARY) LLVM_CONFIG="$(wasi_toolchain_bindir)/llvm-config" FILECHECK="$(wasi_toolchain_bindir)/FileCheck" \
-		CXX="$(HOSTCXX)" "$(fixture_src)/setjmp-values/check.sh" - "$(fixture_dir)/setjmp-values"
+		JULIA_SOURCE="$(JULIAHOME)" CXX="$(HOSTCXX)" "$(fixture_src)/setjmp-values/check.sh" - "$(fixture_dir)/setjmp-values"
 
 check-wasm-gc-ceiling: wasm-fixture-gc-ceiling
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(fixture_host)/run.mjs" "$(fixture_dir)/gc-ceiling.wasm"
@@ -271,3 +271,5 @@ check-wasm-gc-ceiling: wasm-fixture-gc-ceiling
 	cd "$(JULIAHOME)/base" && "$(WASI_NODE)" "$(fixture_host)/run.mjs" "$(fixture_dir)/gc-ceiling.wasm" emergency
 	cd "$(JULIAHOME)/base" && { "$(WASI_NODE)" "$(fixture_host)/run.mjs" "$(fixture_dir)/gc-ceiling.wasm" emergency-fatal 2>&1 || true; } | \
 		grep -q "fatal: exception stack reserve exhausted"
+
+$(fixture_goals) check-wasm-setjmp-values check-wasm-gc-ceiling check-wasm-sockets: | check-wasi-host

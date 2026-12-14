@@ -208,7 +208,7 @@ wasi_libc_headers := assert.h ctype.h dirent.h dlfcn.h errno.h fcntl.h inttypes.
 	sys/stat.h sys/statvfs.h sys/time.h sys/types.h sys/uio.h sys/wait.h
 wasi_headers_LLVM := llvm-c/Core.h llvm-c/IRReader.h llvm-c/Analysis.h llvm-c/BitReader.h llvm-c/BitWriter.h
 wasi_flags_LLVM = -I$(WASI_LLVM_INCDIR)
-wasi_headers_uv := uv.h $(wasi_contrib)/wasi-host/uv-io.h
+wasi_headers_uv := uv.h $(wasi_contrib)/wasm-image/uv-io.h
 wasi_headers_utf8proc := utf8proc.h
 wasi_headers_gmp := stdio.h gmp.h
 wasi_headers_mpfr := stdint.h stdio.h mpfr.h

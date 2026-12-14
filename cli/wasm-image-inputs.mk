@@ -35,7 +35,7 @@ endif
 # Image settings (WASI_IMAGE_*) reach the stages; the image inputs and paths are the producer's own.
 wasi_producer_image_vars = $(filter-out WASI_IMAGE_MANIFEST WASI_IMAGE_OBJECTS WASI_IMAGE_PRODUCER WASI_IMAGE_STAGE_DIR \
 	WASI_IMAGE_ROOT WASI_IMAGE_SOURCE_ROOT,$(filter WASI_IMAGE_%,$(.VARIABLES)))
-wasi_producer_vars = $(sort $(wasi_producer_build_vars) WASI_RUNNER WASI_RUNNER_DEPENDENCIES \
+wasi_producer_vars = $(sort $(wasi_producer_build_vars) SRCCACHE WASI_HOST_DIR WASI_HOST_GIT_URL HOST_WASI_GIT_URL WASI_RUNNER WASI_RUNNER_DEPENDENCIES \
 	WASI_IMAGE_FEATURES WASI_IMAGE_OPTLEVEL WASI_IMAGE_GUEST_FLAGS WASI_IMAGE_RUNNER_FLAGS $(wasi_producer_image_vars) VERBOSE)
 # Dependency Makefiles get their configured compiler and flags before environment defaults.
 wasi_target_env_vars := CPPFLAGS CFLAGS CXXFLAGS LDFLAGS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH

@@ -89,6 +89,7 @@ def main():
     p.add_argument('--emitter', required=True, type=Path, help='the host julia-image')
     p.add_argument('--headers', required=True, type=Path, help='the built include/julia directory')
     p.add_argument('--contrib', required=True, type=Path)
+    p.add_argument('--host', required=True, type=Path)
     p.add_argument('--triple', required=True)
     p.add_argument('--arch', required=True)
     p.add_argument('--features', required=True)
@@ -188,7 +189,7 @@ def install(a, compiler, check_only=False):
     producer = need(a.producer / 'julia.wasm',
                     'the producer module (made by the image stages of a compiler-free wasm64 build)')
     need(a.headers / 'julia.h', 'the built headers')
-    project_tools = ('wasm-split-data.py', 'wasm-image-stage.py', 'wasi-host/launcher.sh',
+    project_tools = ('wasm-split-data.py', 'wasm-image-stage.py', a.host / 'launcher.sh',
                      'wasm-image/verify-project.jl')
     project_sources = ('base.jl', 'collector.jl', 'stdlib.jl', 'stdlib-full.txt', 'stdlib-precompile.jl',
                        f'frontend-roots-{a.arch}.txt', 'precompile-roots.jl', 'project.jl', 'prepare-project.jl')

@@ -156,7 +156,11 @@ julia-sysbase-release julia-sysbase-debug : julia-sysbase-% : julia-src-% $(TOP_
 
 .PHONY: julia-debug julia-release
 ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+$(SRCCACHE):
+	mkdir -p "$@"
 .PHONY: julia-wasm-build julia-wasm wasi-image-error
+julia-debug julia-release: | check-wasi-host
 ifneq ($(WASI_LLVM_PREFIX_CHECK),)
 julia-deps: | $(WASI_LLVM_PREFIX_CHECK)
 endif
@@ -388,13 +392,16 @@ endef
 
 .PHONY: install
 ifeq ($(OS),WASI)
+WASI_JULIA_SOURCE_URL ?= https://github.com/JuliaLang/julia
+WASI_HOST_SOURCE_URL ?= $(HOST_WASI_SOURCE_URL)
 ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
 install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
-	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt
+	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.json \
+		$(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.html $(DESTDIR)$(datarootdir)/wasi-licenses/link.json
 ifneq ($(strip $(WASI_IMAGE_DATA_SPLIT)),)
 	umask 022; $(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-split-data.py --chunk-size $(call shell_escape,$(WASI_IMAGE_DATA_SPLIT)) \
 		$(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
@@ -404,22 +411,28 @@ else
 		$(DESTDIR)$(bindir)/julia.wasm.debug.wasm
 endif
 	$(INSTALL_F) $(build_sysconfdir)/julia/startup.jl $(DESTDIR)$(sysconfdir)/julia/
-	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(JULIAHOME)/contrib/wasi-host/launcher.sh > $(DESTDIR)$(bindir)/julia
+	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(wasi_host_dir)/launcher.sh > $(DESTDIR)$(bindir)/julia
 	chmod 755 $(DESTDIR)$(bindir)/julia
-	$(INSTALL_F) $(JULIAHOME)/contrib/wasi-host/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
+	$(INSTALL_F) $(wasi_host_dir)/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
 	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
 	$(WASI_PYTHON) -c 'from shutil import copytree, ignore_patterns; import sys; copytree(*sys.argv[1:], dirs_exist_ok=True, ignore=ignore_patterns(".git"))' \
 		$(build_datarootdir)/julia $(DESTDIR)$(datarootdir)/julia
 	rm -f $(addprefix $(DESTDIR)$(datarootdir)/julia/base/,Makefile *.jl.d version_git_dirty)
-	$(WASI_PYTHON) -B $(JULIAHOME)/contrib/wasi-notices/generate.py \
-		--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) --revision $(JULIA_COMMIT) \
-		--julia-dir $(DESTDIR)$(datarootdir)/julia --host-dir $(DESTDIR)$(datarootdir)/wasi-host \
-		--cache $(or $(SRCCACHE),$(JULIAHOME)/deps/srccache) \
-		--build-libdir $(build_libdir) --build-prefix $(build_prefix) \
+	+$(MAKE) $(QUIET_MAKE) -C "$(wasi_host_dir)" install-receipt JULIA_SOURCE="$(JULIAHOME)" \
+		PYTHON="$(WASI_PYTHON)" SRCCACHE="$(SRCCACHE)" share="$(abspath $(DESTDIR)$(datarootdir))" \
+		$(if $(WASI_NOTICES_GIT_URL),WASI_NOTICES_GIT_URL="$(WASI_NOTICES_GIT_URL)") \
+		$(if $(WASI_NOTICES_DIR),WASI_NOTICES_DIR="$(abspath $(WASI_NOTICES_DIR))") \
+		RECEIPT_ARGS=$(call shell_escape,--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) \
+		--binary $(call shell_escape,$(call rel_path,$(prefix),$(bindir)/julia.wasm)) \
+		--revision $(or $(shell git -C "$(JULIAHOME)" rev-parse HEAD 2>/dev/null),$(JULIA_COMMIT)) \
+		--julia-url $(call shell_escape,$(WASI_JULIA_SOURCE_URL)) $(if $(filter 1,$(WASI_JULIA_PUBLISHED)),--julia-published) \
+		--host-url $(call shell_escape,$(WASI_HOST_SOURCE_URL)) $(if $(filter 1,$(WASI_HOST_PUBLISHED)),--host-published) \
+		--host-revision $(if $(WASI_HOST_DIR),$(or $(shell git -C "$(wasi_host_dir)" rev-parse HEAD 2>/dev/null),local),$(HOST_WASI_SHA1)) \
+		--cache $(SRCCACHE) --build-libdir $(build_libdir) --build-prefix $(build_prefix) \
 		$(if $(WASI_LLVM_PREFIX),,--built-llvm) \
 		$(if $(filter 0,$(USE_SYSTEM_WASI_SDK)),--sdk-root $(call shell_escape,$(WASI_SYSROOT))) \
 		$(if $(WASI_NOTICE_MANIFEST),--extra $(call shell_escape,$(abspath $(WASI_NOTICE_MANIFEST)))) \
-		$(if $(WASI_IMAGE_OBJECTS),--image $(call shell_escape,$(abspath $(WASI_IMAGE_OBJECTS))))
+		$(if $(WASI_IMAGE_OBJECTS),--image $(call shell_escape,$(abspath $(WASI_IMAGE_OBJECTS)))))
 endif
 # What compiling and linking a program for this target needs without the build directory: the
 # producer module of the stage before the standard libraries (the code generating runtime with that
@@ -440,7 +453,7 @@ install-wasm-app-tools: install
 		$(if $(WASI_IMAGE_COMPILER_BUILD),--compiler-work $(abspath $(WASI_IMAGE_COMPILER_BUILD))/cli/wasm-$(JULIA_BUILD_MODE)) \
 		--producer $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage4 \
 		--emitter "$$(command -v $(call shell_escape,$(wasi_managed_emitter)))" \
-		--headers $(build_includedir)/julia --contrib $(JULIAHOME)/contrib \
+		--headers $(build_includedir)/julia --contrib $(JULIAHOME)/contrib --host $(wasi_host_dir) \
 		--triple $(XC_HOST) --arch $(ARCH) --features $(call shell_escape,$(wasi_app_tools_features)) \
 		--optlevel $(or $(WASI_IMAGE_OPTLEVEL),2) --readobj $(WASI_TOOLCHAIN_PREFIX)llvm-readobj \
 		--destdir "$(DESTDIR)" --prefix $(abspath $(prefix)) --bindir $(call rel_path,$(prefix),$(bindir)) \

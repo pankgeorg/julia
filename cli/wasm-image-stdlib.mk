@@ -111,9 +111,9 @@ check-wasm-image-graph:
 		$(wasi_base_boot_runner) "$(wasi_full_command)" \
 		-e 'println(1+1)' > "$(wasi_full_logs)/println.stdout"; \
 		printf '2\n' | cmp - "$(wasi_full_logs)/println.stdout"; \
-		$(wasi_base_boot_runner) --env=JULIA_WASI_MEASURE_COMPILE_TIME=1 --env=JULIA_DEPOT_PATH= "$(wasi_full_command)" --startup-file=no -- "$(wasi_test_dir)/image-lean.jl"; \
+		$(wasi_base_boot_runner) --env=JULIA_WASI_MEASURE_COMPILE_TIME=1 --env=JULIA_DEPOT_PATH= "$(wasi_full_command)" --startup-file=no -- "$(wasi_collect_dir)/image-lean.jl"; \
 		$(wasi_base_boot_runner) "$(wasi_full_command)" --startup-file=no --compile=min -- \
-		"$(wasi_test_dir)/image-stdlib.jl" "$(wasi_stdlib_root)" "$(wasi_collect_dir)/$(wasi_base_roots)" \
+		"$(wasi_collect_dir)/image-stdlib.jl" "$(wasi_stdlib_root)" "$(wasi_collect_dir)/$(wasi_base_roots)" \
 		"$(wasi_stdlib_list)" "$(WASI_IMAGE_STDLIB_PROFILE)"; \
-		"$(WASI_NODE)" "$(wasi_test_dir)/seed-manifest.mjs" "$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_full_manifest)")
+		"$(WASI_NODE)" "$(wasi_collect_dir)/seed-manifest.mjs" "$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_full_manifest)")
 	cat "$(wasi_full_logs)/boot.log"

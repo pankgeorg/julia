@@ -118,7 +118,7 @@ GC, checks the restored caches and rejects invalid member sets.
 
 `WASI_RUNNER` is the command prefix for running a module and its Julia arguments.
 By default it uses `WASI_NODE` with
-`contrib/wasi-host/run.mjs` and 16 MiB engine and JSPI stacks. The seed recipe
+`run.mjs` from the pinned WASI host and 16 MiB engine and JSPI stacks. The seed recipe
 passes one Julia thread and explicit preopens for a temporary Base and Compiler
 source tree, the module directory and the candidate output directory. The guest
 sees these at fixed paths and starts in the staged `base` directory.

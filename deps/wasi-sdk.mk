@@ -30,7 +30,7 @@ WASI_SDK_RUNTIMES := $(WASI_SDK_BUILDDIR)/llvm-runtimes
 WASI_SDK_STAGE := $(WASI_SDK_BUILDDIR)/stage
 WASI_SDK_STAGE_RESOURCE := $(WASI_SDK_STAGE)/lib/clang-resource
 WASI_SDK_STAGE_BUILTINS := $(WASI_SDK_STAGE_RESOURCE)/lib/$(ARCH)-unknown-wasip1/libclang_rt.builtins.a
-WASI_SDK_NOTICE_TOOL := $(JULIAHOME)/contrib/wasi-notices/receipt.py
+WASI_SDK_NOTICE_TOOL := $(JULIAHOME)/deps/tools/wasi-receipt.py
 WASI_SDK_JOBS ?= 4
 
 $(WASI_SDK_LLVM)/source-fetched: $(SRCDIR)/llvm.version | $(WASI_SDK_SRCCACHE)
