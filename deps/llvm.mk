@@ -38,7 +38,7 @@ $(error LLVM in $(build_prefix) was installed for $(LLVM_WASI_INSTALLED_TARGET).
 endif
 LLVM_WASI_SOURCE := $(SRCCACHE)/$(LLVM_SRC_DIR)
 LLVM_WASI_TOOLCHAIN := $(SRCDIR)/tools/wasi-toolchain.cmake
-LLVM_WASI_NOTICE_TOOL := $(JULIAHOME)/contrib/wasi-notices/receipt.py
+LLVM_WASI_NOTICE_TOOL := $(JULIAHOME)/deps/tools/wasi-receipt.py
 LLVM_WASI_CPPFLAGS = $(CPPFLAGS) $(filter -D_WASI_EMULATED_%,$(JCPPFLAGS_COMMON))
 LLVM_WASI_CMAKE := \
 	-DCMAKE_TOOLCHAIN_FILE="$(LLVM_WASI_TOOLCHAIN)" -DWASI_SYSROOT="$(WASI_SYSROOT)" \

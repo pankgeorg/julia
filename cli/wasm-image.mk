@@ -158,10 +158,10 @@ wasm-seed-graph: $(call wasi_stage_module,0)
 check-wasm-seed-graph: $(wasi_seed_check_module)
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$(wasi_seed_dir)" "$(wasi_seed_logs)/boot.log" \
 		$(SHELL) -ec $(call shell_escape,$(wasi_seed_boot_runner) "$(wasi_seed_check_module)" \
-		--compile=min "$(wasi_contrib)/wasi-host/test/seed.jl"; \
+		--compile=min "$(wasi_contrib)/wasm-image/seed.jl"; \
 		JULIA_WASI_REPRODUCIBLE_SEED=1 $(wasi_seed_boot_runner) "$(wasi_seed_check_module)" \
-		--compile=min -- "$(wasi_contrib)/wasi-host/test/seed-arguments.jl" --output-wasm-seed --reproducible-image; \
-		"$(WASI_NODE)" "$(wasi_contrib)/wasi-host/test/seed-manifest.mjs" \
+		--compile=min -- "$(wasi_contrib)/wasm-image/seed-arguments.jl" --output-wasm-seed --reproducible-image; \
+		"$(WASI_NODE)" "$(wasi_contrib)/wasm-image/seed-manifest.mjs" \
 		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$(wasi_seed_manifest)")
 	cat "$(wasi_seed_logs)/boot.log"
 
@@ -230,16 +230,14 @@ endif
 $(eval $(call wasi_image_stage,4,$(call wasi_stage_dir,4),$(call wasi_stage_module,3),$(call wasi_stage_dir,3)/stage.ji))
 
 # The image fixture: a few methods of a program run in the seed producer, boxed or inferred
-# with the collector's functions (contrib/wasi-host/test/image-fixture.jl).
-wasi_test_dir := $(wasi_contrib)/wasi-host/test
-wasi_test_guest_dir := $(WASI_IMAGE_SOURCE_ROOT)/contrib/wasi-host/test
+# with the collector's functions (contrib/wasm-image/image-fixture.jl).
 wasi_fixture_dir := $(wasi_work)/fixture
-wasi_stage_fixture_program := $(wasi_test_dir)/image-fixture.jl
+wasi_stage_fixture_program := $(wasi_collect_dir)/image-fixture.jl
 wasi_stage_fixture_sources := $(wasi_collect_dir)/collector.jl
-wasi_stage_fixture_guest_program := $(wasi_test_guest_dir)/image-fixture.jl
-wasi_stage_fixture_guest_sources := $(wasi_test_guest_dir)/image-fixture.jl $(wasi_collect_guest_dir)/collector.jl
+wasi_stage_fixture_guest_program := $(wasi_collect_guest_dir)/image-fixture.jl
+wasi_stage_fixture_guest_sources := $(wasi_collect_guest_dir)/image-fixture.jl $(wasi_collect_guest_dir)/collector.jl
 wasi_stage_fixture_source_dirs := $(wasi_stage_0_source_dirs)
-wasi_stage_fixture_mounts := $(wasi_collect_mount) --image-dir="$(wasi_test_dir)::$(wasi_test_guest_dir)"
+wasi_stage_fixture_mounts := $(wasi_collect_mount)
 wasi_stage_fixture_runner_flags := $(WASI_IMAGE_RUNNER_FLAGS)
 wasi_stage_fixture_args := $(wasi_collect_guest_dir)/collector.jl
 $(eval $(call wasi_image_stage,fixture,$(wasi_fixture_dir),$(call wasi_stage_module,0),$(call wasi_stage_dir,0)/stage.ji))
@@ -258,11 +256,11 @@ $1/check/julia.wasm: $1/julia.wasm | $1/logs/$(ARCH)
 $2-graph: $1/check/julia.wasm
 	cd "$(JULIAHOME)/base" && $(wasi_stage_run) boot "$1" "$1/logs/$(ARCH)/boot.log" \
 		$(SHELL) -ec $(call shell_escape,$(or $5,$(wasi_seed_boot_runner)) "$1/check/julia.wasm" --compile=min -- $3; \
-		"$(WASI_NODE)" "$(wasi_test_dir)/seed-manifest.mjs" \
+		"$(WASI_NODE)" "$(wasi_collect_dir)/seed-manifest.mjs" \
 		"$(wasi_image_tool)" $(ARCH) "$(wasi_layout)" "$1/emitted/manifest.json"$(if $4,; $4))
 	cat "$1/logs/$(ARCH)/boot.log"
 endef
-wasi_stage_boot := "$(wasi_test_dir)/image-stage.jl"
+wasi_stage_boot := "$(wasi_collect_dir)/image-stage.jl"
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,1),check-wasm-lowered,$(wasi_stage_boot) lowered))
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,2),check-wasm-kernel,$(wasi_stage_boot) kernel))
 $(eval $(call wasi_stage_check,$(call wasi_stage_dir,3),check-wasm-compiler,$(wasi_stage_boot) compiler \
@@ -272,13 +270,13 @@ $(eval $(call wasi_stage_check,$(call wasi_stage_dir,3),check-wasm-compiler,$(wa
 # println(1+1) with the default options, and runs inference compiled (image-base.jl).
 wasi_base_dir := $(call wasi_stage_dir,4)
 wasi_base_boot_runner = $(wasi_seed_boot_runner) --argv0="$(abspath $(build_bindir))/julia"
-$(eval $(call wasi_stage_check,$(wasi_base_dir),check-wasm-base,"$(wasi_test_dir)/image-base.jl" \
+$(eval $(call wasi_stage_check,$(wasi_base_dir),check-wasm-base,"$(wasi_collect_dir)/image-base.jl" \
 	"$(abspath $(build_datarootdir))/julia/stdlib/v$(JULIA_MAJOR_VERSION).$(JULIA_MINOR_VERSION)" \
 	"$(wasi_collect_dir)/$(wasi_base_roots)", \
 	out=$$$$($(wasi_base_boot_runner) "$(wasi_base_dir)/check/julia.wasm" -e 'println(1+1)'); \
 	printf 'base boot: println(1+1) printed %s\n' "$$$$out"; test "$$$$out" = 2,$(wasi_base_boot_runner)))
-$(eval $(call wasi_stage_check,$(wasi_fixture_dir),check-wasm-image-fixture,"$(wasi_test_dir)/image-fixture-check.jl", \
-	$(WASI_PYTHON) "$(wasi_test_dir)/image-publish.py" "$(wasi_stage_helper)" "$(wasi_fixture_dir)" \
+$(eval $(call wasi_stage_check,$(wasi_fixture_dir),check-wasm-image-fixture,"$(wasi_collect_dir)/image-fixture-check.jl", \
+	$(WASI_PYTHON) "$(wasi_collect_dir)/image-publish.py" "$(wasi_stage_helper)" "$(wasi_fixture_dir)" \
 	"$(JULIAHOME)" "$(wasi_seed_compiler)" "$(wasi_image_tool)" "$(wasi_layout)" $(ARCH) \
 	"$(WASI_IMAGE_FEATURES)" $(WASI_IMAGE_OPTLEVEL)))
 
