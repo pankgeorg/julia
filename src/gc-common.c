@@ -37,12 +37,34 @@ jl_gc_callback_list_t *gc_cblist_notify_gc_pressure;
 static void jl_gc_register_callback(jl_gc_callback_list_t **list,
         jl_gc_cb_func_t func)
 {
+#ifdef _OS_WASI_
+    jl_gc_callback_list_t **head = list;
+#endif
     while (*list != NULL) {
         if ((*list)->func == func)
             return;
         list = &((*list)->next);
     }
+#ifdef _OS_WASI_
+    // Registration may be called before a Julia task exists.
+    jl_gc_callback_list_t *entry = (jl_gc_callback_list_t*)malloc(sizeof(*entry));
+    if (entry == NULL && jl_get_current_task() != NULL && !jl_atomic_load_relaxed(&jl_gc_running)) {
+        jl_gc_collect(JL_GC_FULL);
+        // A finalizer can have changed the callback list during collection.
+        list = head;
+        while (*list != NULL) {
+            if ((*list)->func == func)
+                return;
+            list = &((*list)->next);
+        }
+        entry = (jl_gc_callback_list_t*)malloc(sizeof(*entry));
+    }
+    if (entry == NULL)
+        jl_throw(jl_memory_exception);
+    *list = entry;
+#else
     *list = (jl_gc_callback_list_t *)malloc_s(sizeof(jl_gc_callback_list_t));
+#endif
     (*list)->next = NULL;
     (*list)->func = func;
 }
@@ -156,9 +178,15 @@ jl_mutex_t finalizers_lock;
 arraylist_t finalizer_list_marked;
 arraylist_t to_finalize;
 JL_DLLEXPORT _Atomic(int) jl_gc_have_pending_finalizers = 0;
+#ifdef _OS_WASI_
+size_t gc_wasi_running_finalizers;
+#endif
 
 void schedule_finalization(void *o, void *f) JL_NOTSAFEPOINT
 {
+#ifdef _OS_WASI_
+    assert(to_finalize.max - to_finalize.len >= 2);
+#endif
     arraylist_push(&to_finalize, o);
     arraylist_push(&to_finalize, f);
     // doesn't need release, since we'll keep checking (on the reader) until we see the work and
@@ -284,6 +312,38 @@ JL_DLLEXPORT void jl_gc_init_finalizer_rng_state(void)
 
 void run_finalizers(jl_task_t *ct, int finalizers_thread)
 {
+#ifdef _OS_WASI_
+    size_t start = gc_wasi_running_finalizers;
+    size_t end = to_finalize.len;
+    if (start == end)
+        return;
+
+    // The running prefix remains rooted in the original list. A nested GC may
+    // append pending pairs, but never changes the indices in the running prefix.
+    gc_wasi_running_finalizers = end;
+    jl_atomic_store_relaxed(&jl_gc_have_pending_finalizers, 0);
+    uint64_t save_rngState[JL_RNG_SIZE];
+    memcpy(save_rngState, ct->rngState, sizeof(save_rngState));
+    jl_rng_split(ct->rngState, finalizer_rngState);
+    int last_errno = errno;
+    int8_t was_in_finalizer = ct->ptls->in_finalizer;
+    uint8_t sticky = ct->sticky;
+    ct->ptls->in_finalizer = !finalizers_thread;
+    for (size_t i = end; i > start; i -= 2) {
+        run_finalizer(ct, to_finalize.items[i - 2], to_finalize.items[i - 1]);
+        to_finalize.items[i - 2] = NULL;
+        to_finalize.items[i - 1] = NULL;
+    }
+    ct->sticky = sticky;
+    ct->ptls->in_finalizer = was_in_finalizer;
+    size_t remaining = to_finalize.len - end;
+    memmove(to_finalize.items + start, to_finalize.items + end, remaining * sizeof(void*));
+    to_finalize.len = start + remaining;
+    gc_wasi_running_finalizers = start;
+    jl_atomic_store_relaxed(&jl_gc_have_pending_finalizers, remaining != 0);
+    memcpy(ct->rngState, save_rngState, sizeof(save_rngState));
+    errno = last_errno;
+#else
     // Racy fast path:
     // The race here should be OK since the race can only happen if
     // another thread is writing to it with the lock held. In such case,
@@ -326,6 +386,7 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     SetLastError(last_error);
 #endif
     errno = last_errno;
+#endif
 }
 
 JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
@@ -429,10 +490,34 @@ void jl_gc_run_all_finalizers(jl_task_t *ct)
     run_finalizers(ct, 1);
 }
 
+#ifdef _OS_WASI_
+static int reserve_finalizer_pair(arraylist_t *list) JL_NOTSAFEPOINT
+{
+    // At most all registered pairs can move to either collector list.
+    size_t registered = list->len + finalizer_list_marked.len + 2;
+    return arraylist_try_reserve(list, list->len + 2) &&
+        arraylist_try_reserve(&finalizer_list_marked, registered) &&
+        arraylist_try_reserve(&to_finalize, registered + to_finalize.len);
+}
+#endif
+
 void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
 {
     assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE);
     arraylist_t *a = &ptls->finalizers;
+#ifdef _OS_WASI_
+    if (__unlikely(!reserve_finalizer_pair(a))) {
+        jl_value_t *obj = gc_ptr_tag(v, GC_FIN_COBJ_TAG) ? NULL : (jl_value_t*)gc_ptr_clear_tag(v, GC_FIN_TAG_MASK);
+        jl_value_t *fun = gc_ptr_tag(v, GC_FIN_CFUNC_TAG) ? NULL : (jl_value_t*)f;
+        JL_GC_PUSH2(&obj, &fun);
+        jl_gc_collect(JL_GC_FULL);
+        if (!reserve_finalizer_pair(a))
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
+    a->items[a->len++] = v;
+    a->items[a->len++] = f;
+#else
     // This acquire load and the release store at the end are used to
     // synchronize with `finalize_object` on another thread. Apart from the GC,
     // which is blocked by entering a unsafe region, there might be only
@@ -455,6 +540,7 @@ void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
     items[oldlen] = v;
     items[oldlen + 1] = f;
     jl_atomic_store_release((_Atomic(size_t)*)&a->len, oldlen + 2);
+#endif
 }
 
 JL_DLLEXPORT void jl_gc_add_ptr_finalizer(jl_ptls_t ptls, jl_value_t *v, void *f) JL_NOTSAFEPOINT
@@ -485,6 +571,16 @@ JL_DLLEXPORT void jl_gc_add_finalizer(jl_value_t *v, jl_value_t *f)
     jl_gc_add_finalizer_th(ptls, v, f);
 }
 
+#ifdef _OS_WASI_
+static size_t count_finalizers(arraylist_t *list, jl_value_t *obj) JL_NOTSAFEPOINT
+{
+    size_t count = 0;
+    for (size_t i = 0; i < list->len; i += 2)
+        count += obj == gc_ptr_clear_tag(list->items[i], GC_FIN_TAG_MASK);
+    return count;
+}
+#endif
+
 JL_DLLEXPORT void jl_finalize_th(jl_task_t *ct, jl_value_t *o)
 {
     JL_LOCK_NOGC(&finalizers_lock);
@@ -493,6 +589,21 @@ JL_DLLEXPORT void jl_finalize_th(jl_task_t *ct, jl_value_t *o)
     // This list is also used as the GC frame when we are running the finalizers
     arraylist_t copied_list;
     arraylist_new(&copied_list, 0);
+#ifdef _OS_WASI_
+    size_t count = count_finalizers(&ct->ptls->finalizers, o) + count_finalizers(&finalizer_list_marked, o);
+    if (count != 0 && !arraylist_try_reserve(&copied_list, count * 2 + 2)) {
+        JL_UNLOCK_NOGC(&finalizers_lock);
+        JL_GC_PUSH1(&o);
+        jl_gc_collect(JL_GC_FULL);
+        JL_GC_POP();
+        JL_LOCK_NOGC(&finalizers_lock);
+        count = count_finalizers(&ct->ptls->finalizers, o) + count_finalizers(&finalizer_list_marked, o);
+        if (count != 0 && !arraylist_try_reserve(&copied_list, count * 2 + 2)) {
+            JL_UNLOCK_NOGC(&finalizers_lock);
+            jl_throw(jl_memory_exception);
+        }
+    }
+#endif
     // No need to check the to_finalize list since the user is apparently
     // still holding a reference to the object
     int gc_n_threads;
@@ -596,11 +707,22 @@ size_t jl_genericmemory_nbytes(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 }
 
 // tracking Memorys with malloc'd storage
+#ifdef _OS_WASI_
+int jl_gc_try_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags)
+{
+    small_arraylist_t *list = &ptls->gc_tls_common.heap.mallocarrays;
+    if (!small_arraylist_try_reserve(list, list->len + 1))
+        return 0;
+    list->items[list->len++] = (void*)((uintptr_t)m | (flags & GC_MALLOCD_FLAGS));
+    return 1;
+}
+#else
 void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags){
     // This is **NOT** a GC safe point.
     void *a = (void*)((uintptr_t)m | (flags & GC_MALLOCD_FLAGS));
     small_arraylist_push(&ptls->gc_tls_common.heap.mallocarrays, a);
 }
+#endif
 
 // =========================================================================== //
 // GC Debug

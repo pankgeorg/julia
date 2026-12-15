@@ -36,7 +36,14 @@ JL_EXTENSION typedef struct _bigval_t {
     struct _bigval_t *next;
     struct _bigval_t *prev;
     size_t sz;
-#ifdef _P64 // Add padding so that the value is 64-byte aligned
+#ifdef _OS_WASI_
+    struct _bigval_t *wasi_links[2];
+#ifdef _P64
+    void *_padding[2];
+#else
+    void *_padding[10];
+#endif
+#elif defined(_P64) // Add padding so that the value is 64-byte aligned
     // (8 pointers of 8 bytes each) - (4 other pointers in struct)
     void *_padding[8 - 4];
 #else
@@ -209,6 +216,9 @@ STATIC_INLINE int gc_is_tagged_immediate(const void *v) JL_NOTSAFEPOINT
 }
 extern arraylist_t finalizer_list_marked;
 extern arraylist_t to_finalize;
+#ifdef _OS_WASI_
+extern size_t gc_wasi_running_finalizers;
+#endif
 
 void schedule_finalization(void *o, void *f) JL_NOTSAFEPOINT;
 void run_finalizer(jl_task_t *ct, void *o, void *ff) JL_CANSAFEPOINT;
