@@ -168,16 +168,20 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): fixt
 # Without either, an image fixture links the manifest of a bootstrap stage of the IR-only build
 # WASI_JULIA_PRODUCER: the seed, or for jit-repl the library image. That build's stage goal builds
 # it. The producer defaults to this build if it is the IR-only one, else to its managed producer.
+# An image fixture links that manifest or the caller's image, never the image of a producer the
+# build shares (WASI_IMAGE_PRODUCER).
 WASI_JULIA_PRODUCER ?= $(if $(filter LLVM_0,$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)),$(BUILDROOT), \
 	$(BUILDROOT)/wasm-bootstrap/$(ARCH)/$(JULIA_BUILD_MODE)/producer)
 fixture_stage_manifest = $(abspath $(WASI_JULIA_PRODUCER))/cli/wasm-$(WASI_MODE)/stage$1/emitted/manifest.json
 fixture_stage_goal_0 := julia-wasm-seed
 fixture_stage_goal_5 := julia-wasm-image
 ifeq ($(strip $(WASI_IMAGE_MANIFEST) $(WASI_IMAGE_OBJECTS)),)
-fixture_stage_image = WASI_IMAGE_MANIFEST="$(call fixture_stage_manifest,$1)" WASI_IMAGE_OBJECTS=
+fixture_stage_image = WASI_IMAGE_MANIFEST="$(call fixture_stage_manifest,$1)" WASI_IMAGE_OBJECTS= WASI_IMAGE_PRODUCER=
 fixture_stage_check = @test -f "$(call fixture_stage_manifest,$2)" || { printf '%s\n' \
 	"$1 links $(call fixture_stage_manifest,$2), which make $(fixture_stage_goal_$2) builds." \
 	"Build it, or set WASI_JULIA_PRODUCER, WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS." >&2; exit 1; }
+else
+fixture_stage_image = WASI_IMAGE_PRODUCER=
 endif
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_image))): fixture_image_args = $(call fixture_stage_image,0)
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) embed-core)): $(fixture_dir)/obj/core-image.o
