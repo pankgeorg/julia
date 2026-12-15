@@ -158,14 +158,18 @@ end
     # Symlinks and unknown types fall through to the filesystem.
     if !Sys.iswindows()
         mktempdir() do dir
-            Libc.mkfifo(joinpath(dir, "fifo"))
-            symlink("fifo", joinpath(dir, "fifolink"))
+            if Sys.KERNEL !== :WASI
+                Libc.mkfifo(joinpath(dir, "fifo"))
+                symlink("fifo", joinpath(dir, "fifolink"))
+            end
             symlink("/dev/null", joinpath(dir, "nulllink"))
             entries = Dict(basename(e) => e for e in readdir(dir, DirEntry))
-            fifo = entries["fifo"]
-            @test isfifo(fifo) && !isfile(fifo) && !ischardev(fifo)
-            @test isfifo(DirEntry(dir, "fifo", F.UV_DIRENT_UNKNOWN))
-            @test islink(entries["fifolink"]) && isfifo(entries["fifolink"])
+            if Sys.KERNEL !== :WASI
+                fifo = entries["fifo"]
+                @test isfifo(fifo) && !isfile(fifo) && !ischardev(fifo)
+                @test isfifo(DirEntry(dir, "fifo", F.UV_DIRENT_UNKNOWN))
+                @test islink(entries["fifolink"]) && isfifo(entries["fifolink"])
+            end
             @test islink(entries["nulllink"]) && ischardev(entries["nulllink"])
             @test !isblockdev(entries["nulllink"]) && !issocket(entries["nulllink"])
         end
@@ -1786,9 +1790,11 @@ if !Sys.iswindows() || (Sys.windows_version() >= Sys.WINDOWS_VISTA_VER)
 else
     @test_throws ErrorException symlink(file, "ba\0d")
 end
-using Downloads: download
-@test_throws ArgumentError download("good", "ba\0d")
-@test_throws ArgumentError download("ba\0d", tempname())
+if Sys.KERNEL !== :WASI
+    using Downloads: download
+    @test_throws ArgumentError download("good", "ba\0d")
+    @test_throws ArgumentError download("ba\0d", tempname())
+end
 
 ###################
 #     walkdir     #
@@ -2262,7 +2268,7 @@ end
     end
 end
 
-if Sys.isunix()
+if Sys.isunix() && Sys.KERNEL !== :WASI
     @testset "mkfifo" begin
         mktempdir() do dir
             path = Libc.mkfifo(joinpath(dir, "fifo"))
@@ -2277,7 +2283,7 @@ if Sys.isunix()
             @test_throws SystemError Libc.mkfifo(existing_file)
         end
     end
-else
+elseif Sys.iswindows()
     @test_throws(
         "mkfifo: Operation not supported",
         Libc.mkfifo(joinpath(pwd(), "dummy_path")),
@@ -2454,6 +2460,20 @@ end
         path = joinpath(dir, "file")
         write(path, "data")
         fopen() = Base.Filesystem.open(path, Base.Filesystem.JL_O_RDWR)
+        if Sys.KERNEL === :WASI
+            f = fopen()
+            try
+                @test_throws SystemError("trylockfile", -Base.UV_ENOSYS) Base.Filesystem.trylockfile(f)
+                @test_throws SystemError("trylockfile", -Base.UV_ENOSYS) Base.Filesystem.trylockfile(f; shared=true)
+                @test_throws SystemError("unlockfile", -Base.UV_ENOSYS) Base.Filesystem.unlockfile(f)
+                @test read(path, String) == "data"
+            finally
+                close(f)
+            end
+            @test_throws ArgumentError Base.Filesystem.trylockfile(f)
+            return
+        end
+
         # whether a lock can be taken from another process
         other_process_locks() = readchomp(`$(Base.julia_cmd()) --startup-file=no -e '
             using Base.Filesystem: open, JL_O_RDWR, trylockfile, unlockfile

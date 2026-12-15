@@ -197,7 +197,12 @@ end
     prof = Allocs.fetch()
     Allocs.clear()
 
-    @test 3 <= length(prof.allocs) <= 10
+    if Sys.KERNEL === :WASI && ccall(:jl_get_LLVM_VERSION, UInt32, ()) == 0
+        # The interpreted loop allocates iteration state. Bound the buffer allocations.
+        @test 3 <= count(a -> a.type === Allocs.BufferType || a.type === Memory{Int}, prof.allocs) <= 10
+    else
+        @test 3 <= length(prof.allocs) <= 10
+    end
     @test length([a for a in prof.allocs if a.type === Allocs.BufferType]) == 1
     @test length([a for a in prof.allocs if a.type === Memory{Int}]) >= 2
 end
