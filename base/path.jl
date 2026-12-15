@@ -782,6 +782,7 @@ else # !Sys.iswindows()
 function homedir(username::AbstractString)
     current = _current_passwd()
     current !== nothing && username == current.username && return current.homedir
+    Sys.KERNEL === :WASI && return nothing
     # Thread-safe user lookup via getpwnam_r.
     # pwd_storage holds the struct passwd; 256 bytes is a generous upper bound
     # for all supported platforms (Linux x86-64: ~56 bytes, macOS arm64: ~80 bytes).
@@ -816,7 +817,7 @@ function contractuser(path::Union{String, SubString{String}})::String
     # Preserves the original path string after the matched prefix verbatim.
     home_st = stat(homedir())
     ispath(home_st) || return path
-    cache_uid = ccall(:getuid, Cuint, ())
+    cache_uid = @static Sys.KERNEL === :WASI ? nothing : ccall(:getuid, Cuint, ())
     cache_uname = nothing
     cache_home_st = nothing
     # Check the full path (home directory itself, no trailing separator)
@@ -834,6 +835,7 @@ function contractuser(path::Union{String, SubString{String}})::String
         if samefile(st, home_st)
             return "~" * rest
         end
+        Sys.KERNEL === :WASI && continue
         uid = st.uid
         if uid != cache_uid
             cache_uid = uid
@@ -879,6 +881,9 @@ function expanduser(path::Union{String, SubString{String}})::String
         if Sys.iswindows()
             sep = path[first(m)]
             home = replace(home, path_separator_re => sep)
+        end
+        if Sys.KERNEL === :WASI && home == "/"
+            return String(SubString(path, first(m)))
         end
         return home * SubString(path, first(m))
     end

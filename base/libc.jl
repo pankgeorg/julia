@@ -183,6 +183,8 @@ See also [`sleep`](@ref).
 """
 systemsleep
 
+const Ctime_t = Sys.KERNEL === :WASI ? Int64 : Int
+
 struct TimeVal
    sec::Int64
    usec::Int64
@@ -225,7 +227,7 @@ mutable struct TmStruct
         t = floor(t)
         tm = TmStruct()
         # TODO: add support for UTC via gmtime_r()
-        ccall(:localtime_r, Ptr{TmStruct}, (Ref{Int}, Ref{TmStruct}), t, tm)
+        ccall(:localtime_r, Ptr{TmStruct}, (Ref{Ctime_t}, Ref{TmStruct}), t, tm)
         return tm
     end
 end
@@ -304,7 +306,7 @@ function strptime(fmt::AbstractString, timestr::AbstractString)
         # if we didn't explicitly parse the weekday or year day, use mktime
         # to fill them in automatically.
         if shouldcallmktime(fmt)
-            ccall(:mktime, Int, (Ref{TmStruct},), tm)
+            ccall(:mktime, Ctime_t, (Ref{TmStruct},), tm)
         end
     end
     return tm
@@ -317,7 +319,7 @@ end
 
 Convert a `TmStruct` struct to a number of seconds since the epoch.
 """
-time(tm::TmStruct) = Float64(ccall(:mktime, Int, (Ref{TmStruct},), tm))
+time(tm::TmStruct) = Float64(ccall(:mktime, Ctime_t, (Ref{TmStruct},), tm))
 
 """
     time()::Float64
