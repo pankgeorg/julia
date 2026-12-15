@@ -13,13 +13,222 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
+#include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/MathExtras.h>
+#include <llvm/Support/SaveAndRestore.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include "llvm-codegen-shared.h"
 #include "julia_internal.h"
 #include "julia_assert.h"
 #include "llvm-pass-helpers.h"
+#include "passes.h"
+#include "runtime-layout.h"
 
 using namespace llvm;
+
+namespace {
+
+constexpr StringLiteral RuntimeLayoutFlag = "julia.runtime.layout";
+
+constexpr JuliaRuntimeLayout nativeRuntimeLayout() {
+#define LAYOUT_VALUE(name, value) value,
+    return {JL_RUNTIME_LAYOUT_FIELDS(LAYOUT_VALUE, sizeof(void*))};
+#undef LAYOUT_VALUE
+}
+
+constexpr uint32_t JuliaRuntimeLayout::*LayoutFields[] = {
+#define LAYOUT_FIELD(name, value) &JuliaRuntimeLayout::name,
+    JL_RUNTIME_LAYOUT_FIELDS(LAYOUT_FIELD, 0)
+#undef LAYOUT_FIELD
+};
+
+bool hasNativePointerSize(const Module &M) {
+    const auto &DL = M.getDataLayout();
+    return DL.isDefault() || DL.getPointerSize() == sizeof(void*);
+}
+
+uint32_t layoutInt(const MDNode &node, unsigned index) {
+    auto *value = mdconst::dyn_extract_or_null<ConstantInt>(node.getOperand(index));
+    if (!value || value->getBitWidth() != 32)
+        report_fatal_error("invalid Julia runtime layout integer");
+    return value->getZExtValue();
+}
+
+}
+
+// Standalone passes and nested pipelines may see a different module on this thread.
+static thread_local const Module *nativeModule = nullptr;
+
+void runJuliaNativePipeline(ModulePassManager &MPM, Module &M, ModuleAnalysisManager &AM)
+{
+    SaveAndRestore<const Module *> scope(nativeModule, &M);
+    MPM.run(M, AM);
+}
+
+JuliaRuntimeLayout getJuliaRuntimeLayout(const Module &M) {
+    if (&M == nativeModule || !M.getTargetTriple().isWasm())
+        return nativeRuntimeLayout();
+    auto *flag = M.getModuleFlag(RuntimeLayoutFlag);
+    if (!flag)
+        report_fatal_error("Julia runtime layout record is required for a cross-target module");
+    auto *node = dyn_cast<MDNode>(flag);
+    if (!node || node->getNumOperands() != 4 + std::size(LayoutFields) ||
+            layoutInt(*node, 0) != JL_RUNTIME_LAYOUT_VERSION)
+        report_fatal_error("unsupported Julia runtime layout record");
+    auto *triple = dyn_cast_or_null<MDString>(node->getOperand(1));
+    const auto &DL = M.getDataLayout();
+    unsigned wordSize = layoutInt(*node, 2);
+    if (!triple || Triple(triple->getString()) != M.getTargetTriple() ||
+            DL.isDefault() || wordSize != DL.getPointerSize() ||
+            (wordSize != 4 && wordSize != 8) ||
+            wordSize != (M.getTargetTriple().isArch64Bit() ? 8u : 4u))
+        report_fatal_error("Julia runtime layout disagrees with module target or pointer size");
+    for (unsigned AS = AddressSpace::FirstSpecial; AS <= AddressSpace::LastSpecial; ++AS) {
+        if (DL.getPointerSize(AS) != wordSize ||
+                DL.getIndexSize(AS) != DL.getIndexSize(0) ||
+                DL.getPointerABIAlignment(AS) != DL.getPointerABIAlignment(0))
+            report_fatal_error("Julia GC pointer geometry disagrees with the default address space");
+    }
+    JuliaRuntimeLayout layout;
+    unsigned index = 3;
+    for (auto field : LayoutFields)
+        layout.*field = layoutInt(*node, index++);
+    layout.pools = dyn_cast_or_null<MDNode>(node->getOperand(index));
+    if (!layout.pools || layout.pools->getNumOperands() == 0 ||
+            layout.tagSize != wordSize || layout.memorySize < wordSize ||
+            layout.memoryLength > layout.memorySize - wordSize ||
+            layout.memoryPointer > layout.memorySize - wordSize ||
+            layout.memoryInlineOffset < layout.memorySize ||
+            layout.memoryInlineOffset > layout.maxPoolPayload ||
+            !isPowerOf2_32(layout.heapAlignment) || !isPowerOf2_32(layout.gcStateAlignment) ||
+            layout.gcStateSafe > UINT8_MAX || layout.gcStateUnsafe > UINT8_MAX ||
+            (layout.oldMarked | layout.permNotRemset | layout.permOrMarked) != GC_PERM_BITS ||
+            !isPowerOf2_32(layout.maxAlign) || layout.primitive16Align > layout.maxAlign ||
+            layout.primitive8Align > layout.primitive16Align ||
+            layout.probeFieldOffset != alignTo(8, layout.primitive16Align) ||
+            layout.probeSize != alignTo(layout.probeFieldOffset + 16, layout.primitive16Align))
+        report_fatal_error("invalid Julia runtime layout");
+#ifdef WITH_THIRD_PARTY_HEAP
+    report_fatal_error("Julia runtime layout requires the stock collector");
+#endif
+    return layout;
+}
+
+void addJuliaRuntimeLayout(Module &M) {
+#ifdef WITH_THIRD_PARTY_HEAP
+    report_fatal_error("Julia runtime layout requires the stock collector");
+#else
+    auto &C = M.getContext();
+    auto integer = [&](uint32_t n) { return ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), n)); };
+#ifdef _CPU_WASM_
+    constexpr bool runtimeIsWasm = true;
+#else
+    constexpr bool runtimeIsWasm = false;
+#endif
+    if (!hasNativePointerSize(M) || (M.getTargetTriple().isWasm() && !runtimeIsWasm))
+        report_fatal_error("Julia cannot emit a runtime layout record for a different target");
+    auto layout = nativeRuntimeLayout();
+    if (M.getTargetTriple().isWasm())
+        layout.gcStateAlignment = alignof(decltype(jl_tls_states_t::gc_state));
+    SmallVector<Metadata *, 24> fields{
+        integer(JL_RUNTIME_LAYOUT_VERSION), MDString::get(C, M.getTargetTriple().str()), integer(sizeof(void*))
+    };
+    for (auto field : LayoutFields)
+        fields.push_back(integer(layout.*field));
+
+    // Store the upper payload bound, object size and PTLS offset of each reachable pool.
+    SmallVector<Metadata *, 64> pools;
+    for (unsigned payload = 0; payload <= layout.maxPoolPayload;) {
+        int objectSize;
+        int offset = jl_gc_classify_pools(payload, &objectSize);
+        if (offset < 0 || objectSize < int(payload + layout.tagSize))
+            report_fatal_error("invalid Julia GC pool classification");
+        unsigned upperBound = objectSize - layout.tagSize;
+        pools.push_back(MDNode::get(C, {integer(upperBound), integer(objectSize), integer(offset)}));
+        payload = upperBound + 1;
+    }
+    fields.push_back(MDNode::get(C, pools));
+    M.addModuleFlag(Module::Error, RuntimeLayoutFlag, MDNode::get(C, fields));
+    getJuliaRuntimeLayout(M);
+#endif
+}
+
+int JuliaRuntimeLayout::classifyPool(uint64_t payload, int &objectSize) const {
+    if (!pools)
+        return jl_gc_classify_pools(payload, &objectSize);
+    if (payload > maxPoolPayload)
+        return -1;
+    int offset = -1;
+    uint32_t nextPayload = 0;
+    for (const auto &operand : pools->operands()) {
+        auto *pool = dyn_cast_or_null<MDNode>(operand);
+        if (!pool || pool->getNumOperands() != 3)
+            report_fatal_error("invalid Julia GC pool record");
+        uint32_t upperBound = layoutInt(*pool, 0);
+        uint32_t size = layoutInt(*pool, 1);
+        uint32_t poolOffset = layoutInt(*pool, 2);
+        if (upperBound < nextPayload || upperBound > maxPoolPayload ||
+                size < tagSize || size - tagSize != upperBound ||
+                size > INT_MAX || poolOffset > INT_MAX)
+            report_fatal_error("invalid Julia GC pool bounds");
+        nextPayload = upperBound + 1;
+        if (offset < 0 && payload <= upperBound) {
+            objectSize = size;
+            offset = poolOffset;
+        }
+    }
+    if (nextPayload - 1 != maxPoolPayload)
+        report_fatal_error("incomplete Julia GC pool layout");
+    return offset;
+}
+
+
+uint64_t getJuliaRuntimeLayoutFingerprint(const Module &M)
+{
+    auto layout = getJuliaRuntimeLayout(M);
+    if (!layout.pools)
+        report_fatal_error("Julia WASI code requires a runtime layout record");
+
+    uint64_t hash = JL_RUNTIME_LAYOUT_HASH_INIT;
+    auto append = [&](uint32_t word) { hash = jl_hash_runtime_layout_word(hash, word); };
+    append(JL_RUNTIME_LAYOUT_VERSION);
+    append(M.getDataLayout().getPointerSize());
+    for (auto field : LayoutFields)
+        append(layout.*field);
+    int objectSize;
+    layout.classifyPool(0, objectSize);
+    for (const auto &operand : layout.pools->operands()) {
+        auto &pool = *cast<MDNode>(operand);
+        for (unsigned i = 0; i < 3; ++i)
+            append(layoutInt(pool, i));
+    }
+    return hash;
+}
+
+PreservedAnalyses CheckJuliaRuntimeLayoutPass::run(Module &M, ModuleAnalysisManager &)
+{
+    if (!M.getTargetTriple().isOSWASI())
+        return PreservedAnalyses::all();
+    uint64_t hash = getJuliaRuntimeLayoutFingerprint(M);
+
+    auto &C = M.getContext();
+    auto *voidTy = Type::getVoidTy(C);
+    auto *i64Ty = Type::getInt64Ty(C);
+    auto *init = Function::Create(FunctionType::get(voidTy, false), GlobalValue::InternalLinkage,
+                                  "jl_verify_image_runtime_layout", M);
+    auto check = M.getOrInsertFunction("jl_check_runtime_layout", voidTy, i64Ty);
+    auto profile = getJuliaWasmTargetProfile(M);
+    init->addFnAttr("target-cpu", profile.cpu);
+    init->addFnAttr("target-features", profile.features);
+    IRBuilder<> builder(BasicBlock::Create(C, "entry", init));
+    builder.CreateCall(check, ConstantInt::get(i64Ty, hash));
+    builder.CreateRetVoid();
+    // Validate every linked object before WASI starts the image.
+    appendToGlobalCtors(M, init, 0);
+    return PreservedAnalyses::none();
+}
+
 
 JuliaPassContext::JuliaPassContext()
     : T_prjlvalue(nullptr),
@@ -78,6 +287,23 @@ void JuliaPassContext::initAll(Module &M)
 
     // Construct derived types.
     T_prjlvalue = JuliaType::get_prjlvalue_ty(ctx);
+    if (&M == nativeModule) {
+        layout = nativeRuntimeLayout();
+        gcLayout = runtimeGCLayout;
+        return;
+    }
+    layout = getJuliaRuntimeLayout(M);
+    gcLayout = layout.isWasm() ? getJuliaGCLayout(M, layout) : runtimeGCLayout;
+}
+
+Value *JuliaPassContext::get_current_ptls_from_task(IRBuilder<> &builder, Value *task, MDNode *tbaa) const
+{
+    return ::get_current_ptls_from_task(builder, task, tbaa, gcLayout);
+}
+
+void JuliaPassContext::emit_gc_safepoint(IRBuilder<> &builder, Type *size, Value *ptls, MDNode *tbaa, bool final) const
+{
+    ::emit_gc_safepoint(builder, size, ptls, tbaa, final, gcLayout);
 }
 
 llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
@@ -108,6 +334,11 @@ std::optional<size_t> JuliaPassContext::getInlineMemorySize(const CallInst *call
     if (!alloc_memory_func || call->getCalledOperand() != alloc_memory_func)
         return std::nullopt;
     auto nbytes = dyn_cast<ConstantInt>(call->getArgOperand(1));
+    if (layout.isWasm()) {
+        if (!nbytes || nbytes->getZExtValue() > layout.maxPoolPayload - layout.memoryInlineOffset)
+            return std::nullopt;
+        return layout.memoryInlineOffset + nbytes->getZExtValue();
+    }
     if (!nbytes || !jl_genericmemory_data_inline(nbytes->getZExtValue()))
         return std::nullopt;
     return JL_GENERICMEMORY_INLINE_DATA_OFFSET + nbytes->getZExtValue();
@@ -378,4 +609,81 @@ namespace jl_well_known {
             return addGCAllocAttributes(func);
         });
 
+}
+
+// return how many Special pointers are in T (count > 0),
+// and if there is anything else in T (all == false)
+CountTrackedPointers::CountTrackedPointers(Type *T, bool ignore_loaded) {
+    if (isa<PointerType>(T)) {
+        if (isSpecialPtr(T)) {
+            if (ignore_loaded && T->getPointerAddressSpace() == AddressSpace::Loaded)
+                return;
+            count++;
+            if (T->getPointerAddressSpace() != AddressSpace::Tracked)
+                derived = true;
+        }
+    } else if (isa<StructType>(T) || isa<ArrayType>(T) || isa<VectorType>(T)) {
+        for (Type *ElT : T->subtypes()) {
+            auto sub = CountTrackedPointers(ElT, ignore_loaded);
+            count += sub.count;
+            all &= sub.all;
+            derived |= sub.derived;
+        }
+        if (isa<ArrayType>(T))
+            count *= cast<ArrayType>(T)->getNumElements();
+        else if (isa<VectorType>(T)) {
+            ElementCount EC = cast<VectorType>(T)->getElementCount();
+            count *= EC.getKnownMinValue();
+        }
+    }
+    if (count == 0)
+        all = false;
+}
+
+static unsigned getCompositeNumElements(Type *T) {
+    if (auto *ST = dyn_cast<StructType>(T))
+        return ST->getNumElements();
+    else if (auto *AT = dyn_cast<ArrayType>(T))
+        return AT->getNumElements();
+    else {
+        ElementCount EC = cast<VectorType>(T)->getElementCount();
+        return EC.getKnownMinValue();
+    }
+}
+
+// Walk through a Type, and record the element path to every tracked value inside
+static void TrackCompositeType(Type *T, SmallVector<unsigned, 0> &Idxs, SmallVector<SmallVector<unsigned, 0>, 0> &Numberings) {
+    if (isa<PointerType>(T)) {
+        if (isSpecialPtr(T))
+            Numberings.push_back(Idxs);
+    }
+    else if (isa<StructType>(T) || isa<ArrayType>(T) || isa<VectorType>(T)) {
+        unsigned Idx, NumEl = getCompositeNumElements(T);
+        for (Idx = 0; Idx < NumEl; Idx++) {
+            Idxs.push_back(Idx);
+            Type *ElT = GetElementPtrInst::getTypeAtIndex(T, Idx);
+            TrackCompositeType(ElT, Idxs, Numberings);
+            Idxs.pop_back();
+        }
+    }
+}
+
+SmallVector<SmallVector<unsigned, 0>, 0> TrackCompositeType(Type *T) {
+    SmallVector<unsigned, 0> Idxs;
+    SmallVector<SmallVector<unsigned, 0>, 0> Numberings;
+    TrackCompositeType(T, Idxs, Numberings);
+    return Numberings;
+}
+
+// True iff the triple guarantees FMA without needing multiversioning;
+// used by MultiVersioning to skip clone emission for have_fma callers.
+std::optional<bool> always_have_fma(Function &intr, const Triple &TT) JL_NOTSAFEPOINT
+{
+    if (TT.isAArch64()) {
+        StringRef typ = intr.getName().substr(strlen("julia.cpu.have_fma."));
+        if (typ == "f32" || typ == "f64")
+            return true;
+        // Half-precision FMA depends on the fullfp16 extension
+    }
+    return std::nullopt;
 }

@@ -91,6 +91,11 @@
 #include "jitlayers.h"
 #include "julia_assert.h"
 #include "passes.h"
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include "wasm-bfloat.h"
+#include "wasm-loop-poll.h"
+#include "wasm-setjmp.h"
+#endif
 
 #ifdef USE_TRACY
 #include "tracy/TracyC.h"
@@ -665,6 +670,44 @@ static void buildCleanupPipeline(ModulePassManager &MPM, PassBuilder *PB, Optimi
     MPM.addPass(AfterCleanupMarkerPass());
 }
 
+static void buildWasmPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM) JL_NOTSAFEPOINT {
+#ifdef _OS_WASI_
+    if (!options.runtime_emission)
+#endif
+    if (TM->getTargetTriple().isOSWASI())
+        MPM.addPass(CheckJuliaRuntimeLayoutPass());
+    MPM.addPass(BeforeOptimizationMarkerPass());
+    buildEarlySimplificationPipeline(MPM, PB, O, options);
+    if (options.always_inline)
+        MPM.addPass(AlwaysInlinerPass());
+    buildEarlyOptimizerPipeline(MPM, PB, O, options, TM);
+    {
+        FunctionPassManager FPM;
+        buildLoopOptimizerPipeline(FPM, PB, O, options);
+        buildScalarOptimizerPipeline(FPM, PB, O, options);
+        if (options.warn_missed_transformations)
+            FPM.addPass(WarnMissedTransformationsPass());
+        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
+    }
+    buildIntrinsicLoweringPipeline(MPM, PB, O, options);
+    if (getSpeedupLevel(O) >= 2) {
+        FunctionPassManager FPM;
+        buildVectorPipeline(FPM, PB, O, options);
+        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
+    }
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    // After the loops are final, at every optimization level (wasm-loop-poll.cpp).
+    MPM.addPass(createModuleToFunctionPassAdaptor(WasmLoopPollPass()));
+#endif
+    buildCleanupPipeline(MPM, PB, O, options);
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    MPM.addPass(WasmBFloatABIPass());
+    // Last, so that no later pass makes a value live across a setjmp (wasm-setjmp.cpp).
+    MPM.addPass(createModuleToFunctionPassAdaptor(WasmSetjmpValuesPass()));
+#endif
+    MPM.addPass(AfterOptimizationMarkerPass());
+}
+
 static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
     MPM.addPass(BeforeOptimizationMarkerPass());
     buildEarlySimplificationPipeline(MPM, PB, O, options);
@@ -781,7 +824,10 @@ PIC.addClassToPassName(decltype(CREATE_PASS)::name(), NAME);
 
     ModulePassManager createMPM(PassBuilder &PB, OptimizationLevel O, OptimizationOptions options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
         ModulePassManager MPM;
-        buildPipeline(MPM, &PB, O, options, TM);
+        if (options.lower_intrinsics && TM && TM->getTargetTriple().isWasm())
+            buildWasmPipeline(MPM, &PB, O, options, TM);
+        else
+            buildPipeline(MPM, &PB, O, options, TM);
         return MPM;
     }
 }
@@ -1028,7 +1074,10 @@ void NewPM::run(Module &M) {
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     ModulePassManager MPM = createMPM(PB, O, options, TM.get());
 #ifndef __clang_gcanalyzer__ /* the analyzer cannot prove we have not added instrumentation callbacks with safepoints */
-    MPM.run(M, MAM);
+    if (M.getTargetTriple().isWasm())
+        MPM.run(M, MAM);
+    else
+        runJuliaNativePipeline(MPM, M, MAM);
 #endif
 }
 
@@ -1185,6 +1234,44 @@ bool verifyLLVMIR(const Loop &L) JL_NOTSAFEPOINT {
 // NOTE: Instead of exporting all the constructors in passes.h we could
 // forward the callbacks to the respective passes. LLVM seems to prefer this,
 // and when we add the full pass builder having them directly will be helpful.
+namespace {
+
+// The plugin parser has no module. Select the backend when the pass receives one.
+class JuliaPluginPipeline : public RequiredPassInfoMixin<JuliaPluginPipeline> {
+    ModulePassManager nativePipeline;
+    OptimizationLevel level;
+    OptimizationOptions options;
+    PassInstrumentationCallbacks *PIC;
+
+public:
+    JuliaPluginPipeline(ModulePassManager pipeline, OptimizationLevel level,
+                        const OptimizationOptions &options, PassInstrumentationCallbacks *PIC)
+        : nativePipeline(std::move(pipeline)), level(level), options(options), PIC(PIC) {}
+
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
+        if (!M.getTargetTriple().isWasm()) {
+            runJuliaNativePipeline(nativePipeline, M, AM);
+            // The inner manager already invalidated analyses in this same cache.
+            return PreservedAnalyses::allInSet<AllAnalysesOn<Module>>();
+        }
+
+        auto profile = getJuliaWasmTargetProfile(M);
+        auto TM = createJuliaWasmTargetMachine(M, profile, getSpeedupLevel(level));
+        applyJuliaWasmTargetProfile(M, profile);
+        PassBuilder PB(TM.get(), PipelineTuningOptions(), std::nullopt, PIC);
+        AnalysisManagers analyses(*TM, PB, level);
+        auto pipeline = createMPM(PB, level, options, TM.get());
+        pipeline.run(M, analyses.MAM);
+        return PreservedAnalyses::none();
+    }
+
+    void printPipeline(raw_ostream &OS, function_ref<StringRef(StringRef)> mapClassName) {
+        nativePipeline.printPipeline(OS, mapClassName);
+    }
+};
+
+}
+
 static void registerCallbacks(PassBuilder &PB) JL_NOTSAFEPOINT {
     auto PIC = PB.getPassInstrumentationCallbacks();
     if (PIC) {
@@ -1213,7 +1300,7 @@ static void registerCallbacks(PassBuilder &PB) JL_NOTSAFEPOINT {
         });
 
     PB.registerPipelineParsingCallback(
-        [](StringRef Name, ModulePassManager &PM,
+        [PIC](StringRef Name, ModulePassManager &PM,
            ArrayRef<PassBuilder::PipelineElement> InnerPipeline) {
 #define MODULE_PASS(NAME, CREATE_PASS) if (Name == NAME) { PM.addPass(CREATE_PASS); return true; }
 #include "llvm-julia-passes.inc"
@@ -1249,7 +1336,7 @@ static void registerCallbacks(PassBuilder &PB) JL_NOTSAFEPOINT {
             if (julia_options) {
                 ModulePassManager pipeline;
                 buildPipeline(pipeline, nullptr, julia_options->first, julia_options->second);
-                PM.addPass(std::move(pipeline));
+                PM.addPass(JuliaPluginPipeline(std::move(pipeline), julia_options->first, julia_options->second, PIC));
                 return true;
             }
             return false;

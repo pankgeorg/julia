@@ -17,42 +17,6 @@ static bool isTrackedValue(Value *V) {
     return PT && PT->getAddressSpace() == AddressSpace::Tracked;
 }
 
-static bool isSpecialPtr(Type *Ty) {
-    PointerType *PTy = dyn_cast<PointerType>(Ty);
-    if (!PTy)
-        return false;
-    unsigned AS = PTy->getAddressSpace();
-    return AddressSpace::FirstSpecial <= AS && AS <= AddressSpace::LastSpecial;
-}
-
-// return how many Special pointers are in T (count > 0),
-// and if there is anything else in T (all == false)
-CountTrackedPointers::CountTrackedPointers(Type *T, bool ignore_loaded) {
-    if (isa<PointerType>(T)) {
-        if (isSpecialPtr(T)) {
-            if (ignore_loaded && T->getPointerAddressSpace() == AddressSpace::Loaded)
-                return;
-            count++;
-            if (T->getPointerAddressSpace() != AddressSpace::Tracked)
-                derived = true;
-        }
-    } else if (isa<StructType>(T) || isa<ArrayType>(T) || isa<VectorType>(T)) {
-        for (Type *ElT : T->subtypes()) {
-            auto sub = CountTrackedPointers(ElT, ignore_loaded);
-            count += sub.count;
-            all &= sub.all;
-            derived |= sub.derived;
-        }
-        if (isa<ArrayType>(T))
-            count *= cast<ArrayType>(T)->getNumElements();
-        else if (isa<VectorType>(T)) {
-            ElementCount EC = cast<VectorType>(T)->getElementCount();
-            count *= EC.getKnownMinValue();
-        }
-    }
-    if (count == 0)
-        all = false;
-}
 
 static bool hasLoadedTy(Type *T) {
     if (isa<PointerType>(T)) {
@@ -68,40 +32,7 @@ static bool hasLoadedTy(Type *T) {
 }
 
 
-static unsigned getCompositeNumElements(Type *T) {
-    if (auto *ST = dyn_cast<StructType>(T))
-        return ST->getNumElements();
-    else if (auto *AT = dyn_cast<ArrayType>(T))
-        return AT->getNumElements();
-    else {
-        ElementCount EC = cast<VectorType>(T)->getElementCount();
-        return EC.getKnownMinValue();
-    }
-}
 
-// Walk through a Type, and record the element path to every tracked value inside
-static void TrackCompositeType(Type *T, SmallVector<unsigned, 0> &Idxs, SmallVector<SmallVector<unsigned, 0>, 0> &Numberings) {
-    if (isa<PointerType>(T)) {
-        if (isSpecialPtr(T))
-            Numberings.push_back(Idxs);
-    }
-    else if (isa<StructType>(T) || isa<ArrayType>(T) || isa<VectorType>(T)) {
-        unsigned Idx, NumEl = getCompositeNumElements(T);
-        for (Idx = 0; Idx < NumEl; Idx++) {
-            Idxs.push_back(Idx);
-            Type *ElT = GetElementPtrInst::getTypeAtIndex(T, Idx);
-            TrackCompositeType(ElT, Idxs, Numberings);
-            Idxs.pop_back();
-        }
-    }
-}
-
-SmallVector<SmallVector<unsigned, 0>, 0> TrackCompositeType(Type *T) {
-    SmallVector<unsigned, 0> Idxs;
-    SmallVector<SmallVector<unsigned, 0>, 0> Numberings;
-    TrackCompositeType(T, Idxs, Numberings);
-    return Numberings;
-}
 
 
 // Walk through simple expressions until we hit something that requires root numbering
@@ -1176,8 +1107,46 @@ static SmallSetVector<AllocaInst *, 1> FindAllocaBases(Value *V) {
     return allocas;
 }
 
+static Constant *nullUndefinedWasmRoots(Constant *C)
+{
+    Type *Ty = C->getType();
+    if (!CountTrackedPointers(Ty).count || C->isNullValue())
+        return C;
+    if (isa<UndefValue>(C))
+        return Constant::getNullValue(Ty);
+    if (!isa<ConstantAggregate>(C))
+        return C;
+
+    SmallVector<Constant *, 8> elements;
+    bool changed = false;
+    for (Value *operand : C->operand_values()) {
+        auto *element = cast<Constant>(operand);
+        auto *rooted = nullUndefinedWasmRoots(element);
+        changed |= element != rooted;
+        elements.push_back(rooted);
+    }
+    if (!changed)
+        return C;
+    if (auto *ST = dyn_cast<StructType>(Ty))
+        return ConstantStruct::get(ST, elements);
+    if (auto *AT = dyn_cast<ArrayType>(Ty))
+        return ConstantArray::get(AT, elements);
+    return ConstantVector::get(elements);
+}
+
+static void lowerWasmPhiRoots(Function &F)
+{
+    for (auto &BB : F)
+        for (auto &phi : BB.phis())
+            for (Use &operand : phi.incoming_values())
+                if (auto *C = dyn_cast<Constant>(operand))
+                    operand.set(nullUndefinedWasmRoots(C));
+}
+
 State LateLowerGCFrame::LocalScan(Function &F) {
     State S(F);
+    if (isWasm)
+        lowerWasmPhiRoots(F);
     SmallVector<int, 8> PHINumbers;
     for (BasicBlock &BB : F) {
         BBState &BBS = S.BBStates[&BB];
@@ -2045,7 +2014,9 @@ Value *LateLowerGCFrame::LowerGCAllocMemory(CallInst *CI)
     IRBuilder<> builder(CI);
     builder.SetCurrentDebugLocation(CI->getDebugLoc());
     auto &ctx = CI->getContext();
-    auto T_size = CI->getModule()->getDataLayout().getIntPtrType(ctx);
+    const DataLayout &DL = CI->getModule()->getDataLayout();
+    auto T_size = DL.getIntPtrType(ctx);
+    auto ptrOffset = isWasm ? layout.memoryPointer : offsetof(jl_genericmemory_t, ptr);
     Type *T_int8 = Type::getInt8Ty(ctx);
     Value *nbytes = CI->getArgOperand(1);
     Value *tag = CI->getArgOperand(2);
@@ -2059,9 +2030,10 @@ Value *LateLowerGCFrame::LowerGCAllocMemory(CallInst *CI)
         newI->addDereferenceableRetAttr(*size);
         derived = builder.CreateAddrSpaceCast(newI, PointerType::get(ctx, AddressSpace::Derived));
         Value *objref = builder.CreateAddrSpaceCast(derived, PointerType::get(ctx, 0));
-        data = builder.CreateConstInBoundsGEP1_64(T_int8, objref, JL_GENERICMEMORY_INLINE_DATA_OFFSET);
-        Value *ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, derived, offsetof(jl_genericmemory_t, ptr));
-        builder.CreateAlignedStore(data, ptr_field, Align(sizeof(void*)));
+        data = builder.CreateConstInBoundsGEP1_64(T_int8, objref,
+                isWasm ? layout.memoryInlineOffset : JL_GENERICMEMORY_INLINE_DATA_OFFSET);
+        Value *ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, derived, ptrOffset);
+        builder.CreateAlignedStore(data, ptr_field, pointerAlign);
     }
     else {
         // the runtime initializes the data pointer, and the owner if the data is malloc'd
@@ -2070,27 +2042,29 @@ Value *LateLowerGCFrame::LowerGCAllocMemory(CallInst *CI)
         Value *untracked_tag = builder.CreateAddrSpaceCast(tag, PointerType::get(ctx, 0));
         newI = builder.CreateCall(allocFunc, {ptls, nbytes, untracked_tag});
         newI->setAttributes(allocFunc->getAttributes());
-        newI->addRetAttr(Attribute::getWithAlignment(ctx, Align(JL_HEAP_ALIGNMENT)));
-        newI->addDereferenceableRetAttr(sizeof(jl_genericmemory_t));
+        newI->addRetAttr(Attribute::getWithAlignment(ctx, Align(isWasm ? layout.heapAlignment : JL_HEAP_ALIGNMENT)));
+        newI->addDereferenceableRetAttr(isWasm ? layout.memorySize : sizeof(jl_genericmemory_t));
         newI->takeName(CI);
         derived = builder.CreateAddrSpaceCast(newI, PointerType::get(ctx, AddressSpace::Derived));
-        Value *ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, derived, offsetof(jl_genericmemory_t, ptr));
-        data = builder.CreateAlignedLoad(PointerType::get(ctx, 0), ptr_field, Align(sizeof(void*)));
+        Value *ptr_field = builder.CreateConstInBoundsGEP1_64(T_int8, derived, ptrOffset);
+        data = builder.CreateAlignedLoad(PointerType::get(ctx, 0), ptr_field, pointerAlign);
     }
     // LLVM may merge allocations of different types, which makes the zeroing flag a variable.
     auto czeroinit = dyn_cast<ConstantInt>(zeroinit);
     if (!(czeroinit && czeroinit->isZero()) && !(isa<ConstantInt>(nbytes) && cast<ConstantInt>(nbytes)->isZero())) {
         Value *zerobytes = czeroinit ? nbytes : builder.CreateSelect(zeroinit, nbytes, ConstantInt::get(T_size, 0));
-        builder.CreateMemSet(data, ConstantInt::get(T_int8, 0), zerobytes, Align(sizeof(void*)));
+        builder.CreateMemSet(data, ConstantInt::get(T_int8, 0), zerobytes, pointerAlign);
     }
-    Value *length_field = builder.CreateConstInBoundsGEP1_64(T_int8, derived, offsetof(jl_genericmemory_t, length));
-    builder.CreateAlignedStore(length, length_field, Align(sizeof(void*)));
+    Value *length_field = builder.CreateConstInBoundsGEP1_64(T_int8, derived,
+            isWasm ? layout.memoryLength : offsetof(jl_genericmemory_t, length));
+    builder.CreateAlignedStore(length, length_field, pointerAlign);
     return newI;
 }
 
 bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
     auto T_int32 = Type::getInt32Ty(F.getContext());
-    auto T_size = F.getParent()->getDataLayout().getIntPtrType(F.getContext());
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    auto T_size = DL.getIntPtrType(F.getContext());
     bool ChangesMade = false;
     // We create one alloca for all the jlcall frames that haven't been processed
     // yet. LLVM would merge them anyway later, so might as well save it a bit
@@ -2213,7 +2187,7 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                             Value *ptr = builder.CreateInBoundsGEP(
                                 Type::getInt8Ty(newI->getContext()), derived,
                                 ConstantInt::get(T_size, offset));
-                            builder.CreateAlignedStore(null_ptr, ptr, Align(sizeof(void*)));
+                            builder.CreateAlignedStore(null_ptr, ptr, pointerAlign);
                         }
                     }
                 }
@@ -2239,7 +2213,7 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                             Type::getInt8Ty(newI->getContext()), derived, offset_val);
                         builder.CreateMemSet(ptr,
                             ConstantInt::get(Type::getInt8Ty(newI->getContext()), 0),
-                            size_val, Align(sizeof(void*)));
+                            size_val, pointerAlign);
                     }
                 }
 
@@ -2258,7 +2232,7 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                 IRBuilder<> builder(CI);
                 builder.SetCurrentDebugLocation(CI->getDebugLoc());
                 auto tag = EmitLoadTag(builder, T_size, CI->getArgOperand(0), tbaa_tag);
-                auto masked = builder.CreateAnd(tag, ConstantInt::get(T_size, ~(uintptr_t)15));
+                auto masked = builder.CreateAnd(tag, ConstantInt::get(T_size, ~uint64_t(15)));
                 auto typ = builder.CreateAddrSpaceCast(builder.CreateIntToPtr(masked, JuliaType::get_pjlvalue_ty(masked->getContext())),
                                                        T_prjlvalue);
                 typ->takeName(CI);
@@ -2294,7 +2268,7 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                     // types anyway.
                     Builder.CreateAlignedStore(*arg_it,
                             Builder.CreateInBoundsGEP(T_prjlvalue, Frame, ConstantInt::get(T_int32, slot++)),
-                            Align(sizeof(void*)));
+                            pointerAlign);
                 }
                 ReplacementArgs.push_back(nframeargs == 0 ?
                     (llvm::Value*)ConstantPointerNull::get(T_pprjlvalue) :
@@ -2353,11 +2327,11 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                         Value *ptr_field = builder.CreateInBoundsGEP(
                             Type::getInt8Ty(CI->getContext()), derived, ptr_field_offset);
                         Value *data_ptr = builder.CreateAlignedLoad(
-                            PointerType::get(CI->getContext(), 0), ptr_field, Align(sizeof(void*)));
+                            PointerType::get(CI->getContext(), 0), ptr_field, pointerAlign);
                         // Zero the data region
                         builder.CreateMemSet(data_ptr,
                             ConstantInt::get(Type::getInt8Ty(CI->getContext()), 0),
-                            size_val, Align(sizeof(void*)));
+                            size_val, pointerAlign);
                         ChangesMade = true;
                     }
                 }
@@ -2380,15 +2354,17 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
                     // We dont use emit_state_set here because safepoints are unconditional for any code that reaches this
                     // We are basically guaranteed to go from gc_unsafe to gc_safe and back, and both transitions need a safepoint
                     // We also can't add any BBs here, so just avoiding the branches is good
-                    unsigned offset = offsetof(jl_tls_states_t, gc_state);
+                    unsigned offset = isWasm ? layout.tlsGCState : offsetof(jl_tls_states_t, gc_state);
+                    Align stateAlign(isWasm ? layout.gcStateAlignment : sizeof(void*));
                     Value *gc_state = builder.CreateConstInBoundsGEP1_32(Type::getInt8Ty(builder.getContext()), ptls, offset, "gc_state");
-                    LoadInst *last_gc_state = builder.CreateAlignedLoad(Type::getInt8Ty(builder.getContext()), gc_state, Align(sizeof(void*)));
+                    LoadInst *last_gc_state = builder.CreateAlignedLoad(Type::getInt8Ty(builder.getContext()), gc_state, stateAlign);
                     last_gc_state->setOrdering(AtomicOrdering::Monotonic);
-                    builder.CreateAlignedStore(builder.getInt8(JL_GC_STATE_SAFE), gc_state, Align(sizeof(void*)))->setOrdering(AtomicOrdering::Release);
+                    auto safe = builder.getInt8(isWasm ? layout.gcStateSafe : JL_GC_STATE_SAFE);
+                    builder.CreateAlignedStore(safe, gc_state, stateAlign)->setOrdering(AtomicOrdering::Release);
                     MDNode *tbaa = get_tbaa_const(builder.getContext());
                     emit_gc_safepoint(builder, T_size, ptls, tbaa, false);
                     builder.SetInsertPoint(CI->getNextNode());
-                    builder.CreateAlignedStore(last_gc_state, gc_state, Align(sizeof(void*)))->setOrdering(AtomicOrdering::Release);
+                    builder.CreateAlignedStore(last_gc_state, gc_state, stateAlign)->setOrdering(AtomicOrdering::Release);
                     emit_gc_safepoint(builder, T_size, ptls, tbaa, false);
                 }
                 if (CI->arg_size() == CI->getNumOperands()) {
@@ -2597,10 +2573,12 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
         // Replace Allocas
         unsigned AllocaSlot = 2; // first two words are metadata
         Align FrameAlign(16);
-        auto replace_alloca = [this, gcframe, &AllocaSlot, &FrameAlign, T_int32](AllocaInst *&AI) {
+        unsigned pointerSize = isWasm
+            ? F->getParent()->getDataLayout().getPointerSize(AddressSpace::Tracked) : sizeof(void*);
+        auto replace_alloca = [this, gcframe, &AllocaSlot, &FrameAlign, T_int32, pointerSize](AllocaInst *&AI) {
             // Preserve both the alloca's alignment and its offset within the frame.
             FrameAlign = std::max(FrameAlign, AI->getAlign());
-            unsigned align = AI->getAlign().value() / sizeof(void*); // TODO: use DataLayout pointer size
+            unsigned align = AI->getAlign().value() / pointerSize;
             if (align > 1)
                 AllocaSlot = LLT_ALIGN(AllocaSlot, align);
             Instruction *slotAddress = CallInst::Create(
@@ -2699,6 +2677,8 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
         return false;
 
     initAll(*F.getParent());
+    isWasm = layout.isWasm();
+    pointerAlign = isWasm ? F.getParent()->getDataLayout().getPointerABIAlignment(0) : Align(sizeof(void*));
     smallAllocFunc = getOrDeclare(jl_well_known::GCSmallAlloc);
     LLVM_DEBUG(dbgs() << "GC ROOT PLACEMENT: Processing function " << F.getName() << "\n");
 
