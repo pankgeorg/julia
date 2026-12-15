@@ -44,6 +44,7 @@ JL_DLLEXPORT void jl_set_ptls_rng(uint64_t new_seed) JL_NOTSAFEPOINT;
 // JL_TASK_SWITCH_ASM && JL_TASK_SWITCH_LIBUNWIND -- libunwind-based
 // JL_TASK_SWITCH_LIBUNWIND -- libunwind-based
 // JL_TASK_SWITCH_WINDOWS -- implementation for Windows
+// JL_TASK_SWITCH_WASM -- separate linear-memory stacks, engine stacks switched by the host
 
 #ifdef _OS_WINDOWS_
 #define JL_TASK_SWITCH_WINDOWS
@@ -65,6 +66,8 @@ typedef struct {
 #if (defined(_CPU_X86_64_) || defined(_CPU_X86_) || defined(_CPU_AARCH64_) ||  \
      defined(_CPU_ARM_) || defined(_CPU_PPC64_) || defined(_CPU_RISCV64_))
 #define JL_TASK_SWITCH_ASM
+#elif defined(_CPU_WASM_)
+#define JL_TASK_SWITCH_WASM
 #endif
 #if 0
 // very slow, but more debugging
@@ -72,7 +75,7 @@ typedef struct {
 //#define JL_TASK_SWITCH_LIBUNWIND
 //#elif defined(_OS_LINUX_)
 //#define JL_TASK_SWITCH_LIBUNWIND
-#elif !defined(JL_TASK_SWITCH_ASM)
+#elif !defined(JL_TASK_SWITCH_ASM) && !defined(JL_TASK_SWITCH_WASM)
 #define JL_TASK_SWITCH_LIBUNWIND // optimistically?
 #endif
 #endif
@@ -85,6 +88,14 @@ typedef unw_context_t _jl_ucontext_t;
 #pragma GCC visibility pop
 #elif defined(JL_TASK_SWITCH_ASM)
 typedef jl_stack_context_t _jl_ucontext_t;
+#elif defined(JL_TASK_SWITCH_WASM)
+// The engine's stack cannot be addressed from the module: a suspended task is
+// the execution it is suspended in (task.c). Its linear-memory stack pointer is
+// kept on that engine stack by the switch.
+typedef struct _jl_wasm_execution_t jl_wasm_execution_t;
+typedef struct {
+    jl_wasm_execution_t *execution;
+} _jl_ucontext_t;
 #endif
 
 #endif
@@ -209,6 +220,11 @@ typedef struct _jl_tls_states_t {
     // currently-held locks, to be released when an exception is thrown
     small_arraylist_t locks;
     size_t engine_nqueued;
+#if defined(JL_TASK_SWITCH_WASM)
+    // Lowest address the running task's linear stack may grow to; updated on
+    // every task switch.
+    char *stack_limit;
+#endif
 
     JULIA_DEBUG_SLEEPWAKE(
         uint64_t uv_run_enter;
@@ -223,6 +239,9 @@ typedef struct _jl_tls_states_t {
     uv_cond_t wake_signal;
     // nonzero while jl_task_get_next takes, waits on or holds sleep_lock
     _Atomic(int8_t) sleep_parked;
+#if defined(_OS_WASI_) && !defined(WITH_THIRD_PARTY_HEAP)
+    jl_gc_page_stack_t wasi_swept_pages;
+#endif
 #endif
 } jl_tls_states_t;
 
@@ -337,6 +356,11 @@ JL_DLLEXPORT void (jl_cpu_wake)(void);
 // Note that the sigint safepoint can also trigger GC, albeit less likely
 void jl_gc_safepoint_(jl_ptls_t tls);
 void jl_sigint_safepoint(jl_ptls_t tls);
+#elif defined(_OS_WASI_)
+// Linear memory has no protected pages to fault on: safepoints poll.
+JL_DLLEXPORT void jl_wasm_safepoint_poll(jl_ptls_t ptls);
+#define jl_gc_safepoint_(ptls) jl_wasm_safepoint_poll(ptls)
+#define jl_sigint_safepoint(ptls) jl_wasm_safepoint_poll(ptls)
 #else
 // gc safepoint and gc states
 // This triggers a SegFault when we are in GC

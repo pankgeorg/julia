@@ -33,7 +33,9 @@
 #endif
 #define JL_STATIC_ALIAS(name) \
     __asm__(".globl " JL_ASM_SYM(#name) "\n.set " JL_ASM_SYM(#name) ", " JL_ASM_SYM("i" #name));
-#if defined(JL_LIBRARY_EXPORTS_INTERNAL) && !defined(_OS_DARWIN_)
+// A wasm object cannot hold an equate to a symbol it does not define, so
+// there the public names are bound when the module is linked.
+#if defined(JL_LIBRARY_EXPORTS_INTERNAL) && !defined(_OS_DARWIN_) && !defined(_CPU_WASM_)
 #include "jl_exported_funcs.inc"
 JL_RUNTIME_EXPORTED_FUNCS(JL_STATIC_ALIAS)
 #endif
@@ -46,7 +48,9 @@ JL_RUNTIME_EXPORTED_FUNCS(JL_STATIC_ALIAS)
 #include "jloptions.h"
 
 #include <setjmp.h>
-#ifndef _OS_WINDOWS_
+#if defined(_OS_WASI_)
+    #define jl_jmp_buf jmp_buf
+#elif !defined(_OS_WINDOWS_)
     #define jl_jmp_buf sigjmp_buf
 #else
     #include "win32_ucontext.h"
@@ -1262,7 +1266,7 @@ struct _jl_gcframe_t {
 // The low two bits of nroots give the frame kind, the rest the number of roots.
 #define JL_GCFRAME_DIRECT    0 // slots hold object pointers (JL_GC_PUSHARGS, codegen)
 #define JL_GCFRAME_INDIRECT  1 // slots hold addresses of local variables (JL_GC_PUSH1..8)
-#define JL_GCFRAME_INTERP    2 // interpreter frame (JL_GC_PUSHFRAME)
+#define JL_GCFRAME_INTERP    2 // preceded by a word locating its code: an interpreter frame (JL_GC_PUSHFRAME), or a compiled frame on wasm (stackwalk.c)
 #define JL_GCFRAME_FINLIST   3 // finalizer list being run; entries may carry GC_FIN_* tags
 #define JL_GCFRAME_KIND_MASK ((size_t)3)
 
@@ -2491,6 +2495,10 @@ JL_DLLEXPORT void jl_init(void) JL_CANSAFEPOINT_ENTER;
 JL_DLLEXPORT void jl_init_with_image_file(const char *julia_bindir,
                                           const char *image_path) JL_CANSAFEPOINT_ENTER;
 JL_DLLEXPORT void jl_init_with_image_handle(void *handle) JL_CANSAFEPOINT_ENTER;
+#ifdef _OS_WASI_
+JL_DLLEXPORT int jl_wasi_image_entrypoint(int argc, char *argv[],
+                                          int (*entry)(int, char *[])) JL_CANSAFEPOINT_ENTER_LEAVE;
+#endif
 JL_DLLEXPORT const char *jl_get_default_sysimg_path(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_is_initialized(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_atexit_hook(int status) JL_CANSAFEPOINT_LEAVE; // also should be JL_NOTSAFEPOINT_ENTER
@@ -2710,7 +2718,9 @@ void (ijl_longjmp)(jmp_buf _Buf, int _Value);
 #define jl_setjmp(a,b) jl_setjmp(a)
 #define jl_longjmp(a,b) jl_longjmp(a,b)
 #endif
-#elif defined(_OS_EMSCRIPTEN_)
+#elif defined(_OS_EMSCRIPTEN_) || defined(_OS_WASI_)
+// wasm lowers only setjmp and longjmp, onto exception handling; there is no
+// signal mask to save
 #define jl_setjmp(a,b) setjmp(a)
 #define jl_longjmp(a,b) longjmp(a,b)
 #define jl_setjmp_f    setjmp
