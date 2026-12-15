@@ -332,6 +332,8 @@ public:
 private:
     Value *pgcstack;
     Function *smallAllocFunc;
+    bool isWasm;
+    Align pointerAlign;
 
     bool MaybeNoteDef(State &S, BBState &BBS, Value *Def,
                       SmallVector<int, 1> &&RefinedPtr = SmallVector<int, 1>());
@@ -393,6 +395,9 @@ private:
     Function *allocTypedFunc;
     Value *pgcstack;
     Type *T_size;
+    bool isWasm;
+    bool isWASI;
+    Align pointerAlign;
 
     // Lowers a `julia.new_gc_frame` intrinsic.
     void lowerNewGCFrame(CallInst *target, Function &F);
@@ -425,7 +430,7 @@ private:
 
 // These are used by LateLower and FinalLower
 
-// Size of T is assumed to be `sizeof(void*)`
+// The Julia GC tag occupies the pointer-sized word before the value.
 inline Value *EmitTagPtr(IRBuilder<> &builder, Type *T, Type *T_size, Value *V)
 {
     assert(T == T_size || isa<PointerType>(T));

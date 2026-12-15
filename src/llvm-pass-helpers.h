@@ -7,12 +7,14 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Value.h>
 #include "analyzer_annotations.h"
+#include "llvm-runtime-layout.h"
 
 struct JuliaPassContext;
 
@@ -46,6 +48,7 @@ struct JuliaPassContext {
 
     // Types derived from 'jl_value_t'.
     llvm::PointerType *T_prjlvalue;
+    JuliaRuntimeLayout layout;
 
     // TBAA metadata nodes.
     llvm::MDNode *tbaa_gcframe;
@@ -114,6 +117,9 @@ struct JuliaPassContext {
         return module->getContext();
     }
 
+    llvm::Value *get_current_ptls_from_task(llvm::IRBuilder<> &builder, llvm::Value *task, llvm::MDNode *tbaa) const;
+    void emit_gc_safepoint(llvm::IRBuilder<> &builder, llvm::Type *size, llvm::Value *ptls, llvm::MDNode *tbaa, bool final) const;
+
     // Gets a call to the `julia.get_pgcstack' intrinsic in the entry
     // point of the given function, if there exists such a call.
     // Otherwise, gets a function argument with the 'gcstack' attribute, if there exists such an argument.
@@ -138,6 +144,7 @@ struct JuliaPassContext {
     std::optional<size_t> getInlineMemorySize(const llvm::CallInst *call) const;
 
 private:
+    JuliaGCLayout gcLayout;
     llvm::Module *module;
 };
 
