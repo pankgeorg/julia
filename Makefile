@@ -133,6 +133,14 @@ julia-libllvmcalltest: julia-deps
 julia-src-release julia-src-debug : julia-src-% : julia-deps julia_flisp.boot.inc.phony julia-cli-%
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/src $*
 
+ifneq (,$(filter julia-image,$(MAKECMDGOALS)))
+ifeq ($(JULIACODEGEN)_$(XC_HOST),LLVM_)
+.PHONY: julia-image
+julia-image: julia-src-release
+	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/src julia-image
+endif
+endif
+
 .PHONY: julia-cli-release julia-cli-debug
 julia-cli-release julia-cli-debug: julia-cli-% : julia-deps
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli $*
@@ -147,8 +155,63 @@ julia-sysbase-release julia-sysbase-debug : julia-sysbase-% : julia-src-% $(TOP_
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT) -f sysimage.mk sysbase-$*
 
 .PHONY: julia-debug julia-release
+ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+$(SRCCACHE):
+	mkdir -p "$@"
+.PHONY: julia-wasm-build julia-wasm wasi-image-error
+julia-debug julia-release: | check-wasi-host
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+julia-deps: | $(WASI_LLVM_PREFIX_CHECK)
+endif
+wasi-image-error: | $(WASI_LLVM_PREFIX_CHECK)
+	@echo "$(wasi_image_error)" >&2; exit 1
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+julia-wasm: julia-$(JULIA_BUILD_MODE)
+julia-wasm-build: | $(WASI_LLVM_PREFIX_CHECK)
+	@echo "julia-wasm-build requires the IR-only WASI configuration" >&2; exit 1
+else ifeq ($(JULIACODEGEN),LLVM)
+julia-wasm-build: julia-$(JULIA_BUILD_MODE)
+julia-wasm:
+	@echo "julia-wasm requires a build directory with JULIACODEGEN=none" >&2; exit 1
+else
+# The managed producer builds it (cli/wasm-image-inputs.mk).
+julia-wasm-build: wasm-image-producer-goals
+julia-wasm: julia-$(JULIA_BUILD_MODE)
+endif
+ifeq ($(wasi_image_stages),1)
+# A library stage built with extra sources or roots is a variant in its own directory, which
+# the command does not link.
+ifneq ($(strip $(WASI_IMAGE_STDLIB_SOURCE) $(WASI_IMAGE_STDLIB_ROOTS)),)
+ifneq ($(if $(MAKECMDGOALS),$(filter default all release debug julia-release julia-debug julia-wasm install \
+		wasm-image-command,$(MAKECMDGOALS)),default),)
+$(error WASI_IMAGE_STDLIB_SOURCE and WASI_IMAGE_STDLIB_ROOTS select a variant of the library stage, \
+	which the command does not link. Unset them, or build the variant with make julia-wasm-image)
+endif
+endif
+# The image finds Base, the standard libraries and the startup file at the default places
+# relative to bin, which an installation must keep.
+ifneq ($(filter install install-wasm-app-tools,$(MAKECMDGOALS)),)
+ifneq ($(call normalize_path,$(datarootdir_rel)) $(call normalize_path,$(sysconfdir_rel)),../share ../etc)
+$(error The image built here needs datarootdir and sysconfdir at ../share and ../etc relative to \
+	bindir. Set prefix (and DESTDIR) only, or install an image from WASI_IMAGE_MANIFEST)
+endif
+endif
+# Installation copies the command's staged Base sources and standard libraries.
+julia-debug julia-release: julia-%: $(if $(strip $(WASI_IMAGE_PRODUCER)),, \
+	julia-src-% julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
+	+@$(MAKE) $(QUIET_MAKE) wasm-image-command JULIA_BUILD_MODE=$*
+else
+julia-debug julia-release: julia-%: $(if $(wasi_image_error),wasi-image-error,julia-src-%)
+	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/cli wasm-command WASI_MODE=$* \
+		WASI_IMAGE_OBJECTS="$(abspath $(WASI_IMAGE_OBJECTS))" WASI_IMAGE_MANIFEST="$(abspath $(WASI_IMAGE_MANIFEST))"
+endif
+include $(JULIAHOME)/cli/wasm-image.mk
+include $(JULIAHOME)/cli/wasm-image-inputs.mk
+else
 julia-debug julia-release : julia-% : julia-sysimg-% julia-src-% julia-symlink julia-libccalltest \
                                       julia-libccalllazyfoo julia-libccalllazybar julia-libllvmcalltest julia-base-cache
+endif
 
 .PHONY: stdlibs-cache-release stdlibs-cache-debug
 stdlibs-cache-release stdlibs-cache-debug : stdlibs-cache-% : julia-%
@@ -165,7 +228,11 @@ checkbounds-pkgimages: stdlibs-cache-checkbounds
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT) -f pkgimage.mk checkbounds-pkgimages JULIA_BUILD_MODE=$(JULIA_BUILD_MODE)
 
 .PHONY: debug release
+ifeq ($(OS),WASI)
+debug release: %: julia-%
+else
 debug release : % : julia-% stdlibs-cache-%
+endif
 
 .PHONY: docs
 docs: julia-sysimg-$(JULIA_BUILD_MODE) stdlibs-cache-$(JULIA_BUILD_MODE)
@@ -331,6 +398,79 @@ endef
 
 
 .PHONY: install
+ifeq ($(OS),WASI)
+WASI_JULIA_SOURCE_URL ?= https://github.com/JuliaLang/julia
+WASI_HOST_SOURCE_URL ?= $(HOST_WASI_SOURCE_URL)
+ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
+install: wasi-image-error
+else
+install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
+	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
+		$(DESTDIR)$(sysconfdir)/julia
+	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.json \
+		$(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.html $(DESTDIR)$(datarootdir)/wasi-licenses/link.json
+ifneq ($(strip $(WASI_IMAGE_DATA_SPLIT)),)
+	umask 022; $(WASI_PYTHON) $(JULIAHOME)/contrib/wasm-split-data.py --chunk-size $(call shell_escape,$(WASI_IMAGE_DATA_SPLIT)) \
+		$(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+else
+	$(INSTALL_F) $(build_bindir)/julia$(if $(filter debug,$(JULIA_BUILD_MODE)),-debug).wasm $(DESTDIR)$(bindir)/julia.wasm
+	rm -f $(DESTDIR)$(bindir)/julia.wasm.data.json $(DESTDIR)$(bindir)/julia.wasm.data.[0-9]*.bin \
+		$(DESTDIR)$(bindir)/julia.wasm.debug.wasm
+endif
+	$(INSTALL_F) $(build_sysconfdir)/julia/startup.jl $(DESTDIR)$(sysconfdir)/julia/
+	sed 's|\.\./share/wasi-host|$(call rel_path,$(bindir),$(datarootdir))/wasi-host|g' $(wasi_host_dir)/launcher.sh > $(DESTDIR)$(bindir)/julia
+	chmod 755 $(DESTDIR)$(bindir)/julia
+	$(INSTALL_F) $(wasi_host_dir)/*.mjs $(DESTDIR)$(datarootdir)/wasi-host/
+	cp -R -L $(JULIAHOME)/base/. $(DESTDIR)$(datarootdir)/julia/base/
+	$(WASI_PYTHON) -c 'from shutil import copytree, ignore_patterns; import sys; copytree(*sys.argv[1:], dirs_exist_ok=True, ignore=ignore_patterns(".git"))' \
+		$(build_datarootdir)/julia $(DESTDIR)$(datarootdir)/julia
+	rm -f $(addprefix $(DESTDIR)$(datarootdir)/julia/base/,Makefile *.jl.d version_git_dirty)
+	+$(MAKE) $(QUIET_MAKE) -C "$(wasi_host_dir)" install-receipt JULIA_SOURCE="$(JULIAHOME)" \
+		PYTHON="$(WASI_PYTHON)" SRCCACHE="$(SRCCACHE)" share="$(abspath $(DESTDIR)$(datarootdir))" \
+		$(if $(WASI_NOTICES_GIT_URL),WASI_NOTICES_GIT_URL="$(WASI_NOTICES_GIT_URL)") \
+		$(if $(WASI_NOTICES_DIR),WASI_NOTICES_DIR="$(abspath $(WASI_NOTICES_DIR))") \
+		RECEIPT_ARGS=$(call shell_escape,--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) --triple $(XC_HOST) \
+		--binary $(call shell_escape,$(call rel_path,$(prefix),$(bindir)/julia.wasm)) \
+		--revision $(or $(shell git -C "$(JULIAHOME)" rev-parse HEAD 2>/dev/null),$(JULIA_COMMIT)) \
+		--julia-url $(call shell_escape,$(WASI_JULIA_SOURCE_URL)) $(if $(filter 1,$(WASI_JULIA_PUBLISHED)),--julia-published) \
+		--host-url $(call shell_escape,$(WASI_HOST_SOURCE_URL)) $(if $(filter 1,$(WASI_HOST_PUBLISHED)),--host-published) \
+		--host-revision $(if $(WASI_HOST_DIR),$(or $(shell git -C "$(wasi_host_dir)" rev-parse HEAD 2>/dev/null),local),$(HOST_WASI_SHA1)) \
+		--cache $(SRCCACHE) --build-libdir $(build_libdir) --build-prefix $(build_prefix) \
+		$(if $(WASI_LLVM_PREFIX),,--built-llvm) \
+		$(if $(filter 0,$(USE_SYSTEM_WASI_SDK)),--sdk-root $(call shell_escape,$(WASI_SYSROOT))) \
+		$(if $(WASI_NOTICE_MANIFEST),--extra $(call shell_escape,$(abspath $(WASI_NOTICE_MANIFEST)))) \
+		$(if $(WASI_IMAGE_OBJECTS),--image $(call shell_escape,$(abspath $(WASI_IMAGE_OBJECTS)))))
+endif
+# What compiling and linking a program for this target needs without the build directory: the
+# producer module of the stage before the standard libraries (the code generating runtime with that
+# stage's heap and code), the host emitter with its libraries, the runtime and its libraries, the
+# target C runtime, C headers, the foreign-call tables and the link recipe (contrib/wasi-app-tools).
+# It is separate from install for its size. It uses stage 4 of a compiler-free wasm64 build.
+.PHONY: install-wasm-app-tools check-wasm-app-tools
+wasi_app_tools_features := $(if $(WASI_IMAGE_FEATURES),$(WASI_IMAGE_FEATURES),+exception-handling$(COMMA)+tail-call)
+ifneq ($(filter install-wasm-app-tools,$(MAKECMDGOALS)),)
+ifneq ($(wasi_image_stages)_$(JULIACODEGEN)_$(WASM_RUNTIME_CODEGEN)_$(XC_HOST),1_none_0_wasm64-wasip1)
+$(error install-wasm-app-tools installs the producer of the image stages, which only a compiler-free \
+	wasm64-wasip1 build without WASI_IMAGE_MANIFEST or WASI_IMAGE_OBJECTS makes)
+endif
+endif
+install-wasm-app-tools: install
+	$(WASI_PYTHON) $(JULIAHOME)/contrib/wasi-app-tools/install-app-tools.py \
+		--work $(BUILDROOT)/cli/wasm-$(JULIA_BUILD_MODE) \
+		$(if $(WASI_IMAGE_COMPILER_BUILD),--compiler-work $(abspath $(WASI_IMAGE_COMPILER_BUILD))/cli/wasm-$(JULIA_BUILD_MODE)) \
+		--producer $(wasi_producer)/cli/wasm-$(JULIA_BUILD_MODE)/stage4 \
+		--emitter "$$(command -v $(call shell_escape,$(wasi_managed_emitter)))" \
+		--headers $(build_includedir)/julia --contrib $(JULIAHOME)/contrib --host $(wasi_host_dir) \
+		--triple $(XC_HOST) --arch $(ARCH) --features $(call shell_escape,$(wasi_app_tools_features)) \
+		--optlevel $(or $(WASI_IMAGE_OPTLEVEL),2) --readobj $(WASI_TOOLCHAIN_PREFIX)llvm-readobj \
+		--destdir "$(DESTDIR)" --prefix $(abspath $(prefix)) --bindir $(call rel_path,$(prefix),$(bindir)) \
+		--libexecdir $(call rel_path,$(prefix),$(libexecdir)) --libdir $(call rel_path,$(prefix),$(libdir)) \
+		--includedir $(call rel_path,$(prefix),$(includedir)) --datarootdir $(call rel_path,$(prefix),$(datarootdir))
+
+# Builds and runs a trimmed program with the installed application tools only.
+check-wasm-app-tools:
+	$(JULIAHOME)/contrib/wasi-app-tools/check-app.sh $(abspath $(DESTDIR)$(prefix)) $(BUILDROOT)/wasm-app-tools-check
+else
 install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html
 	@$(MAKE) $(QUIET_MAKE) $(JULIA_BUILD_MODE)
 	@for subdir in $(bindir) $(datarootdir)/julia/stdlib/$(VERSDIR) $(docdir) $(man1dir) $(includedir)/julia $(libdir) $(private_libdir) $(sysconfdir) $(private_libexecdir); do \
@@ -660,6 +800,7 @@ endif
 
 ifeq ($(DARWIN_FRAMEWORK),1)
 	$(MAKE) -C $(JULIAHOME)/contrib/mac/framework frameworknoinstall
+endif
 endif
 
 distclean:
