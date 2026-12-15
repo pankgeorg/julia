@@ -42,6 +42,12 @@ if [[ -z $work ]]; then
 fi
 mkdir -p -- "$work"
 ffi=$wasi_share/ffi
+libraries=(julia libc "${wasi_c_packages[@]}")
+llvm_ir=()
+if (( ${#wasi_llvm[@]} )); then
+    libraries+=(LLVM)
+    llvm_ir=("$wasi_lib"/libLLVM{Core,IRReader,Analysis,BitReader,BitWriter}.a)
+fi
 
 "$wasi_share/link-wasm-image.sh" "$wasi_emitter" "$wasi_ld" "$wasi_arch" \
     "$wasi_share/runtime-layout.txt" "$manifest" "$work/image.o"
@@ -51,7 +57,7 @@ inputs=("${objects[@]}" "$work/image.o" -Wl,--whole-archive "${wasi_runtime[@]}"
 link=("${wasi_cxx[@]}" "${wasi_ldflags[@]}" "${flags[@]}" "-Wl,@$ffi/roots.rsp" "${inputs[@]}" "$work/adapters.o")
 
 "$wasi_node" "$wasi_share/wasm-ffi-adapters.mjs" "${objects[@]}" "$work/image.o" \
-    "${wasi_runtime[@]}" "${wasi_archives[@]}" "${wasi_c_sdk_archives[@]}" > "$work/adapters.c"
+    "${wasi_runtime[@]}" "${wasi_archives[@]}" "${llvm_ir[@]}" "${wasi_c_sdk_archives[@]}" > "$work/adapters.c"
 "${wasi_cc[@]}" "${wasi_generator_flags[@]}" -fno-builtin -c "$work/adapters.c" -o "$work/adapters.o"
 "${link[@]}" -Wl,--no-gc-sections,--emit-relocs,--strip-debug -o "$work/probe.wasm"
 
@@ -67,7 +73,7 @@ for l in libc "${wasi_c_packages[@]}"; do
     describe+=(--library-data "$(aliases "$l")" "$ffi/$l.data")
 done
 declarations=()
-for l in julia libc "${wasi_c_packages[@]}"; do
+for l in "${libraries[@]}"; do
     describe+=(--library "$(aliases "$l")" "$ffi/$l.functions")
     declarations+=("$ffi/$l.decl")
 done
