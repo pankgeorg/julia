@@ -166,6 +166,10 @@ JL_DLLEXPORT jl_value_t *jl_serialize_heap(jl_value_t *code, void *native_code, 
     opts.strip_ir = strip_ir;
     opts.strip_metadata = strip_metadata;
     opts.preserve_method_caches = preserve_method_caches;
+#ifdef _OS_WASI_
+    if (jl_wasm_seed)
+        opts.preserve_method_caches = 1;
+#endif
     opts.emit_split = split;
     opts.no_native = native_code && split && jl_options.incremental &&
                      jl_native_code_is_empty(native_code);
@@ -242,7 +246,12 @@ JL_DLLEXPORT void jl_write_image(jl_serialized_heap_t *heap, jl_value_t *udeps, 
         // It would be a waste to allocate a huge buffer only to write it all
         // immediately to the file.
         ios_bufmode(&f, bm_none);
+#ifdef _OS_WASI_
+        if (ios_write(&f, (const char *)heap->s->buf, (size_t)heap->s->size) != (size_t)heap->s->size)
+            jl_errorf("cannot write system image file \"%s\"", ji);
+#else
         ios_write(&f, (const char *)heap->s->buf, (size_t)heap->s->size);
+#endif
         ios_close(heap->s);
         free(heap->s);
         ios_bufmode(&f, bm_block);

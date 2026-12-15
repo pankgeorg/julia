@@ -32,6 +32,19 @@
 extern "C" {
 #endif
 
+#if defined(JL_TASK_SWITCH_WASM)
+// Linear frames that meter the engine frames of each level of the recursions:
+// subtype and the functions between two calls of it, intersect likewise, and
+// the self-recursive quick checks. An optimizing tier inlines callees into
+// these frames, so the values are measured (the largest over the tiers of V8
+// and SpiderMonkey, arm64) and an eighth added, not estimated.
+#define JL_WASM_SUBTYPE_ENGINE 1408
+#define JL_WASM_INTERSECT_ENGINE 1408
+#define JL_WASM_OBVIOUS_ENGINE 384
+// obviously_disjoint_, which V8's optimizing tier inlines into itself
+#define JL_WASM_DISJOINT_ENGINE 512
+#endif
+
 // stack of bits to keep track of which combination of Union components we are
 // looking at (0 for Union.a, 1 for Union.b). forall_exists_subtype and
 // exists_subtype loop over all combinations by updating a binary count in
@@ -841,6 +854,12 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_NOTSAFEPOINT
 // so a typevar admits only the values of its upper bound
 static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, int covariant) JL_NOTSAFEPOINT
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    // at the stack limit, "not obviously disjoint"
+    JL_WASM_ENGINE_FRAME_ONLY(JL_WASM_DISJOINT_ENGINE);
+    if (jl_wasm_stack_exhausted(jl_current_task->ptls))
+        return 0;
+#endif
     if (covariant) {
         while (jl_is_typevar(a))
             a = ((jl_tvar_t*)a)->ub;
@@ -2977,6 +2996,9 @@ static int typeeq_is_dangling_key(jl_value_t *t, jl_stenv_t *e, typeeq_varctx_t 
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_SUBTYPE_ENGINE);
+#endif
     if (jl_is_uniontype(x)) {
         if (obviously_egal(x, y))
             return 1;
@@ -3750,6 +3772,9 @@ static jl_value_t *find_var_body(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 // in the immediate caller--the caller must be conservative in handling the result
 static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *subtype)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_OBVIOUS_ENGINE);
+#endif
     if (x == y || y == (jl_value_t*)jl_any_type) {
         *subtype = 1;
         return 1;
@@ -6115,6 +6140,9 @@ static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int par
 
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_INTERSECT_ENGINE);
+#endif
     if (x == y) return y;
     if (jl_is_typevar(x)) {
         if (jl_is_typevar(y)) {

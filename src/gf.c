@@ -12,6 +12,9 @@
 #include <string.h>
 #include "julia.h"
 #include "julia_internal.h"
+#ifdef _OS_WASI_
+#include "wasm-pkgimage.h"
+#endif
 #ifndef _OS_WINDOWS_
 #include <unistd.h>
 #endif
@@ -449,6 +452,9 @@ jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_
     if (jl_typeinf_func == NULL)
         return NULL;
     jl_task_t *ct = jl_current_task;
+#if defined(JL_TASK_SWITCH_WASM)
+    jl_check_stack_limit(ct->ptls);
+#endif
     if (ct->reentrant_timing & 0b1000) {
         // We must avoid attempting to re-enter inference here
         assert(0 && "attempted to enter inference while writing out image");
@@ -595,9 +601,21 @@ JL_DLLEXPORT jl_value_t *jl_call_in_typeinf_world(jl_value_t **args, int nargs) 
     ct->world_age = jl_typeinf_world;
     int last_pure = ct->ptls->in_pure_callback;
     ct->ptls->in_pure_callback = 0;
+#ifdef _OS_WASI_
+    jl_wasm_pkg_t *pkg = jl_wasm_pkg_take(args, nargs);
+    JL_GC_PUSH1(&pkg);
+#endif
     jl_value_t *ret = jl_apply(args, nargs);
     ct->ptls->in_pure_callback = last_pure;
     ct->world_age = last_age;
+#ifdef _OS_WASI_
+    if (pkg && ret == jl_nothing && jl_wasm_pkg_hook) {
+        JL_GC_PUSH1(&ret);
+        jl_wasm_pkg_hook(pkg);
+        JL_GC_POP();
+    }
+    JL_GC_POP();
+#endif
     return ret;
 }
 
@@ -819,6 +837,16 @@ JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
     int hasinferred = jl_atomic_load_relaxed(&ci->inferred) != NULL;
     int hasinvoke = hasinferred && jl_atomic_load_relaxed(&ci->invoke) != NULL;
     size_t max_world = jl_atomic_load_relaxed(&ci->max_world);
+#ifdef _OS_WASI_
+    // copy_to_mi_cache installs its edge before its invoke pointer. Neither
+    // fallback may displace a specialization valid for a bounded world range.
+    jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+    if (jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call_addr ||
+        (!hasinferred && edges && jl_svec_len(edges) == 2 && jl_is_code_instance(jl_svecref(edges, 1)))) {
+        hasinvoke = 0;
+        max_world = 0;
+    }
+#endif
     jl_code_instance_t *next = jl_atomic_load_relaxed(&ci->next);
     while (oldci) {
         if (oldci == ci)
@@ -826,6 +854,10 @@ JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi,
         int old_hasinferred = jl_atomic_load_relaxed(&oldci->inferred) != NULL;
         int old_hasinvoke = old_hasinferred && jl_atomic_load_relaxed(&oldci->invoke) != NULL;
         size_t old_max_world = jl_atomic_load_relaxed(&oldci->max_world);
+#ifdef _OS_WASI_
+        if (old_hasinvoke && jl_atomic_load_relaxed(&oldci->invoke) == jl_fptr_interpret_call_addr)
+            old_hasinvoke = 0;
+#endif
         if (hasinvoke && !old_hasinvoke)
             break;
         if (hasinferred && !old_hasinferred)
@@ -3166,6 +3198,56 @@ void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world)
     free(env.prev);
 }
 
+#ifdef _OS_WASI_
+// For an image that compiles both the template of a method (its unspecialized
+// MethodInstance) and specializations of it: end the method-cache entries that send a
+// call of a compiled specialization's signature to the template, as adding code to the
+// JIT does (jl_add_codeinsts_to_jit), so that dispatch in the image finds the
+// specialization. A runtime without a JIT writes such images: it runs without compilation
+// (--compile=min), which records such entries (jl_compile_method_very_internal), and the
+// image's code is emitted from its bitcode elsewhere. `codeinfos` is the list of code
+// instances and sources collected for the image (Compiler.collect_and_infer_code); with
+// `external_linkage`, those from another image are not compiled into it (jl_create_native).
+void jl_drop_template_dispatch(jl_array_t *codeinfos, int external_linkage) JL_CANSAFEPOINT
+{
+    size_t i, n = jl_array_nrows(codeinfos);
+    htable_t templates;
+    htable_new(&templates, 0);
+    for (i = 0; i < n; i++) {
+        jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+        if (!jl_is_code_instance(item) || (external_linkage &&
+                (jl_atomic_load_relaxed(&((jl_code_instance_t*)item)->flags) & JL_CI_FLAGS_FROM_IMAGE)))
+            continue;
+        jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)item);
+        if (jl_is_method(mi->def.method) && mi == jl_atomic_load_relaxed(&mi->def.method->unspecialized))
+            ptrhash_put(&templates, mi, mi);
+    }
+    jl_array_t *pairs = NULL;
+    JL_GC_PUSH1(&pairs);
+    if (templates.size > 0) {
+        pairs = jl_alloc_vec_any(0);
+        for (i = 0; i < n; i++) {
+            jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+            if (!jl_is_code_instance(item) || (external_linkage &&
+                    (jl_atomic_load_relaxed(&((jl_code_instance_t*)item)->flags) & JL_CI_FLAGS_FROM_IMAGE)))
+                continue;
+            jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)item);
+            if (!jl_is_method(mi->def.method))
+                continue;
+            jl_method_instance_t *unspec = jl_atomic_load_relaxed(&mi->def.method->unspecialized);
+            if (unspec == NULL || unspec == mi || ptrhash_get(&templates, unspec) == HT_NOTFOUND)
+                continue;
+            jl_array_ptr_1d_push(pairs, (jl_value_t*)unspec);
+            jl_array_ptr_1d_push(pairs, mi->specTypes);
+        }
+        if (jl_array_nrows(pairs) > 0)
+            jl_method_table_invalidate_deferred(pairs, 0);
+    }
+    JL_GC_POP();
+    htable_free(&templates);
+}
+#endif
+
 struct disable_mt_env {
     jl_method_t *replaced;
     size_t max_world;
@@ -4343,6 +4425,30 @@ jl_code_instance_t *jl_method_compiled(jl_method_instance_t *mi, size_t world) J
     return codeinst;
 }
 
+#ifdef _OS_WASI_
+static int jl_wasi_has_compiled_code(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    jl_callptr_t invoke = jl_atomic_load_acquire(&ci->invoke);
+    return invoke != NULL && invoke != jl_fptr_interpret_call_addr && invoke != jl_fptr_wait_for_compiled_addr;
+}
+
+// the entry of `mi` valid in `world` that runs code compiled for it: not one run by the
+// interpreter or waiting for its code
+static jl_code_instance_t *jl_method_compiled_code(jl_method_instance_t *mi, size_t world) JL_NOTSAFEPOINT
+{
+    jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
+    for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
+        if (codeinst->owner != jl_nothing)
+            continue;
+        if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
+            if (jl_wasi_has_compiled_code(codeinst))
+                return codeinst;
+        }
+    }
+    return NULL;
+}
+#endif
+
 jl_mutex_t precomp_statement_out_lock;
 
 _Atomic(uint8_t) jl_force_trace_compile_timing_enabled = 0;
@@ -4515,6 +4621,30 @@ void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_c
         }
     }
 }
+
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+// Where a run-time compiler is linked (wasm-jit-tier.cpp): whether a method whose compile
+// setting is `option` starts in the interpreter.
+extern int jl_wasm_tier_interprets_first(int option) __attribute__((weak));
+JL_DLLIMPORT uint32_t jl_get_LLVM_VERSION(void);
+#endif
+
+#ifdef _OS_WASI_
+// Whether this command has no code generator. A command linked without libjulia-codegen
+// (JULIACODEGEN=none at link time) gets its weak fallbacks (codegen-stubs.c), whose LLVM
+// version is 0, even when this runtime was compiled for a build that has one.
+static int jl_wasi_without_codegen(void)
+{
+#ifdef JL_NO_CODEGEN
+    return 1;
+#else
+    static int without = -1;
+    if (without < 0)
+        without = jl_get_LLVM_VERSION() == 0;
+    return without;
+#endif
+}
+#endif
 
 JL_DLLEXPORT jl_method_instance_t *jl_normalize_to_compilable_mi(jl_method_instance_t *mi JL_PROPAGATES_ROOT) JL_CANSAFEPOINT;
 
@@ -4701,6 +4831,21 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (mod_setting == JL_OPTIONS_COMPILE_OFF ||
             mod_setting == JL_OPTIONS_COMPILE_MIN)
             compile_option = mod_setting;
+#if defined(_OS_WASI_)
+        if (jl_wasi_without_codegen()) {
+            // Calls can reuse image code or interpret the body without inferring an ABI.
+            if (compile_option != JL_OPTIONS_COMPILE_OFF &&
+                ((F && def->source != jl_nothing && (def->source || def->generator)) ||
+                 (def->is_for_opaque_closure && !def->source)))
+                compile_option = JL_OPTIONS_COMPILE_MIN;
+        }
+#ifndef JL_NO_CODEGEN
+        // a run-time compiler that tiers (wasm-jit-tier.cpp) runs an interpretable method
+        // in the interpreter first, which counts its entries
+        else if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(compile_option))
+            compile_option = JL_OPTIONS_COMPILE_MIN;
+#endif
+#endif
     }
 
     // if compilation is disabled or source is unavailable, try calling unspecialized version
@@ -4708,6 +4853,27 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         if (compile_option == JL_OPTIONS_COMPILE_OFF ||
             compile_option == JL_OPTIONS_COMPILE_MIN ||
             def->source == jl_nothing) {
+#ifdef _OS_WASI_
+            // the code compiled for the compilable specialization of this signature, if
+            // any, as inference finds it when compilation is enabled: an image written
+            // without a JIT holds compiled specializations whose dispatch entries were not
+            // recorded (jl_drop_template_dispatch)
+            jl_method_instance_t *cmi = jl_normalize_to_compilable_mi(mi);
+            if (cmi != mi) {
+                codeinst = jl_method_compiled_code(cmi, world);
+                if (codeinst) {
+                    if (need_copy_to_mi_cache(mi->sparam_vals, cmi, cause)) {
+                        codeinst = copy_to_mi_cache(mi, codeinst);
+                        mi2 = mi;
+                    }
+                    else {
+                        mi2 = cmi;
+                    }
+                    promote_cache_method(F, args, nargs, world, mi2, mi2->specTypes, cause);
+                    return codeinst;
+                }
+            }
+#endif
             // copy fptr from the template method definition, if present
             jl_method_instance_t *unspec = jl_atomic_load_relaxed(&def->unspecialized);
             if (unspec) {
@@ -5125,6 +5291,40 @@ JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tuplet
         jl_push_newly_inferred((jl_value_t*)mi);
     }
     else {
+#if defined(_OS_WASI_)
+        // An interpreter entry installed by a call does not answer a precompile request.
+        if (jl_is_method(mi->def.method) && !jl_method_is_macro(mi->def.method) &&
+            jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
+            jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN) {
+            int mod_setting = jl_get_module_compile(mi->def.method->module);
+            if (mod_setting != JL_OPTIONS_COMPILE_OFF && mod_setting != JL_OPTIONS_COMPILE_MIN) {
+#ifndef JL_NO_CODEGEN
+                if (jl_wasm_tier_interprets_first && jl_wasm_tier_interprets_first(jl_options.compile_enabled) &&
+                    !mi->def.method->is_for_opaque_closure &&
+                    mi != jl_atomic_load_relaxed(&mi->def.method->unspecialized)) {
+                    jl_code_instance_t *ci = jl_type_infer(mi, world, SOURCE_MODE_ABI);
+                    if (ci && jl_wasi_has_compiled_code(ci)) {
+                        if (jl_method_compiled(mi, world) != ci && jl_mi_cache_has_ci(mi, ci))
+                            jl_mi_cache_insert(mi, ci);
+                    }
+                    else if (ci) {
+                        JL_GC_PUSH1(&ci);
+                        jl_compile_codeinst(ci);
+                        JL_GC_POP();
+                    }
+                    return;
+                }
+#endif
+                if (jl_wasi_without_codegen()) {
+                    jl_code_instance_t *ci = jl_method_compiled(mi, world);
+                    if (ci && jl_atomic_load_relaxed(&ci->invoke) == jl_fptr_interpret_call) {
+                        (void)jl_type_infer(mi, world, SOURCE_MODE_ABI);
+                        return;
+                    }
+                }
+            }
+        }
+#endif
         // Otherwise (this branch), assuming we are at runtime (normal JIT) and
         // we should generate the native code immediately in preparation for use.
         (void)jl_compile_method_internal(mi, world);
@@ -5217,6 +5417,32 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
     return v;
 }
 
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+extern jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *, jl_value_t **, uint32_t,
+                                               jl_code_instance_t *) JL_CANSAFEPOINT __attribute__((weak));
+extern jl_value_t *jl_wasm_tier_boxed(jl_value_t *, jl_value_t **, uint32_t,
+                                      jl_code_instance_t *, int) JL_CANSAFEPOINT __attribute__((weak));
+
+// Only dispatch on a MethodInstance may substitute another entry. A call to a
+// CodeInstance's invoke pointer must run that entry even after promotion.
+STATIC_INLINE jl_value_t *jl_wasm_try_tier(jl_value_t *f, jl_value_t **args, uint32_t nargs,
+                                            jl_code_instance_t *ci, jl_callptr_t invoke) JL_CANSAFEPOINT
+{
+    if (invoke == jl_fptr_interpret_call && jl_wasm_tier_entry) {
+        jl_code_instance_t *compiled = jl_wasm_tier_entry(f, args, nargs, ci);
+        if (compiled) {
+            JL_GC_PUSH1(&compiled);
+            jl_value_t *result = jl_atomic_load_acquire(&compiled->invoke)(f, args, nargs, compiled);
+            JL_GC_POP();
+            return result;
+        }
+    }
+    else if ((invoke == jl_fptr_args || invoke == jl_fptr_sparam) &&
+             jl_wasm_tier_boxed && !jl_atomic_load_relaxed(&ci->inferred))
+        return jl_wasm_tier_boxed(f, args, nargs, ci, invoke == jl_fptr_sparam);
+    return NULL;
+}
+#endif
 // Kept out of line so that the frame of every dynamic call (`jl_apply_generic`) stays small
 static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world,
    enum internal_compilation_triggers cause) JL_CANSAFEPOINT
@@ -5234,6 +5460,11 @@ static NOINLINE jl_value_t *_jl_invoke_compile(jl_value_t *F, jl_value_t **args,
     if (jl_options.malloc_log)
         jl_gc_sync_total_bytes(last_alloc); // discard allocation count from compilation
     jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+    jl_value_t *result = jl_wasm_try_tier(F, args, nargs, codeinst, invoke);
+    if (result)
+        return verify_type(result);
+#endif
     jl_value_t *res = invoke(F, args, nargs, codeinst);
     return verify_type(res);
 }
@@ -5244,6 +5475,11 @@ STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t 
     jl_code_instance_t *codeinst = NULL;
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &codeinst);
     if (invoke) {
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+        jl_value_t *result = jl_wasm_try_tier(F, args, nargs, codeinst, invoke);
+        if (result)
+            return verify_type(result);
+#endif
         jl_value_t *res = invoke(F, args, nargs, codeinst);
         return verify_type(res);
     }
