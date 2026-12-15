@@ -122,7 +122,9 @@ Glossary
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
+#ifndef _OS_WASI_
 #include <sys/resource.h>
+#endif
 #endif
 
 #include "valgrind.h"
@@ -247,7 +249,7 @@ uintptr_t jl_sysimage_size = 0;
 uintptr_t jl_pkgimage_range_start = 0;
 uintptr_t jl_pkgimage_range_size = 0;
 
-#if defined(_P64) && !defined(_OS_WINDOWS_)
+#if defined(_P64) && !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 #define PKGIMAGE_RANGE_RESERVE ((uintptr_t)1 << 36)
 #define PKGIMAGE_RANGE_ALIGN ((uintptr_t)1 << 21) // huge page size
 static uv_once_t pkgimage_range_once = UV_ONCE_INIT;
@@ -275,7 +277,7 @@ static void pkgimage_range_init(void) JL_NOTSAFEPOINT
 // Where to map a package image of `size` bytes, or NULL to let the kernel choose.
 static char *pkgimage_range_alloc(size_t size) JL_NOTSAFEPOINT
 {
-#ifdef _P64
+#if defined(_P64) && !defined(_OS_WASI_)
     uv_once(&pkgimage_range_once, pkgimage_range_init);
     size = LLT_ALIGN(size, PKGIMAGE_RANGE_ALIGN);
     if (size > jl_pkgimage_range_size)
