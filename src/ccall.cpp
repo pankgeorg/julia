@@ -69,6 +69,7 @@ typedef struct {
     Value *jl_ptr;             // callable pointer expression result
 } native_sym_arg_t;
 
+
 // Find or create the GVs for the library and symbol lookup.
 // Return `runtime_lib` (whether the library name is a string) if it returns `lib`.
 // The `lib` and `sym` GV returned may not be in the current module.
@@ -384,6 +385,10 @@ public:
     // Likewise, whether the callee must extend an integer result of `nbits`.
     // Where it must, the caller reads the high bits without extending again.
     virtual bool callee_extends_return(unsigned nbits, const Triple &TT) const { return nbits <= 32; }
+#ifdef _CPU_WASM_
+    // Why a value of type `ty` cannot be passed or returned by value, or "".
+    virtual std::string by_value_error(jl_datatype_t *ty) const JL_CANSAFEPOINT { return ""; }
+#endif
 };
 
 // Determine if object of bitstype ty maps to a native x86 SIMD type (__m128, __m256, or __m512) in C
@@ -430,6 +435,9 @@ static bool is_vector_type(jl_datatype_t *dt) JL_CANSAFEPOINT
 #include "abi_win64.cpp"
 #include "abi_x86_64.cpp"
 #include "abi_x86.cpp"
+#ifdef _CPU_WASM_
+#include "abi_wasm.cpp"
+#endif
 
 #if defined ABI_LLVM
   typedef ABI_LLVMLayout DefaultAbiState;
@@ -453,6 +461,8 @@ static bool is_vector_type(jl_datatype_t *dt) JL_CANSAFEPOINT
   typedef ABI_RiscvLayout DefaultAbiState;
 #elif defined _CPU_PPC64_
   typedef ABI_PPC64leLayout DefaultAbiState;
+#elif defined _CPU_WASM_
+  typedef ABI_WasmLayout DefaultAbiState;
 #else
 #  pragma message("ccall is defaulting to llvm ABI, since no platform ABI has been defined for this CPU/OS combination")
   typedef ABI_LLVMLayout DefaultAbiState;
@@ -1290,6 +1300,39 @@ public:
             return FunctionType::get(sret ? getVoidTy(ctxt) : prt, fargt_sig, false);
     }
 
+#if defined(_CPU_WASM_)
+    // Whether code is generated for a target with the simd128 feature, which
+    // passes a vector of at most 128 bits as one value.
+    static bool jl_wasm_target_simd128() {
+        static const bool simd128 = [] {
+            StringRef features = jl_get_llvm_target(jl_options.cpu_target, true).cpu_features;
+            SmallVector<StringRef, 8> flags;
+            features.split(flags, ',', -1, false);
+            bool enabled = false;
+            for (StringRef flag : flags) {
+                if (flag == "+simd128")
+                    enabled = true;
+                else if (flag == "-simd128")
+                    enabled = false;
+            }
+            return enabled;
+        }();
+        return simd128;
+    }
+
+    // Unless the signature is already refused, refuses it if it lowers to more
+    // parameters than engines accept in a function type.
+    void check_wasm_limit(const char *what) {
+        if (!err_msg.empty() || !ctx->TargetTriple.isWasm())
+            return;
+        uint64_t nparams = jl_wasm_lowered_params(functype(lrt->getContext()), false, false, jl_wasm_target_simd128());
+        if (nparams > JL_WASM_MAX_FUNCTION_PARAMS)
+            err_msg = std::string(what) + " takes " + std::to_string(nparams) +
+                      " WebAssembly parameters, but WebAssembly engines accept at most " +
+                      std::to_string(JL_WASM_MAX_FUNCTION_PARAMS);
+    }
+
+#endif
     jl_cgval_t emit_a_ccall(
             jl_codectx_t &ctx,
             const native_sym_arg_t &symarg,
@@ -1309,6 +1352,9 @@ std::string generate_func_sig() JL_CANSAFEPOINT
     else
         abi.reset(new DefaultAbiState());
     sret = 0;
+#ifdef _CPU_WASM_
+    std::string err;
+#endif
     LLVMContext &LLVMCtx = lrt->getContext();
     if (type_is_ghost(lrt)) {
         prt = lrt = getVoidTy(LLVMCtx);
@@ -1319,6 +1365,12 @@ std::string generate_func_sig() JL_CANSAFEPOINT
             prt = lrt; // passed as pointer
             abi->use_sret(jl_voidpointer_type, LLVMCtx);
         }
+#ifdef _CPU_WASM_
+        else if (!(err = abi->by_value_error((jl_datatype_t*)rt)).empty()) {
+            return make_errmsg(cfunction ? "cfunction" : "ccall", 0, (" type " + std::string(jl_symbol_name(((jl_datatype_t*)rt)->name->name)) +
+                                          " cannot be returned by value: " + err).c_str());
+        }
+#endif
         else if (abi->use_sret((jl_datatype_t*)rt, LLVMCtx)) {
             AttrBuilder retattrs(LLVMCtx);
             if (!ctx->TargetTriple.isOSWindows()) {
@@ -1369,6 +1421,13 @@ std::string generate_func_sig() JL_CANSAFEPOINT
 
         // Whether or not LLVM wants us to emit a pointer to the data
         assert(t && "LLVM type should not be null");
+#ifdef _CPU_WASM_
+        if (!isboxed && !jl_is_cpointer_type(tti) &&
+                !(err = abi->by_value_error((jl_datatype_t*)tti)).empty()) {
+            return make_errmsg(cfunction ? "cfunction" : "ccall", i + 1, (" type " + std::string(jl_symbol_name(((jl_datatype_t*)tti)->name->name)) +
+                                              " cannot be passed by value: " + err).c_str());
+        }
+#endif
         if (nreqargs > 0 && i == nreqargs)
             abi->varargs = true;
         bool byRef = abi->needPassByRef((jl_datatype_t*)tti, ab, LLVMCtx, t);
@@ -1391,12 +1450,23 @@ std::string generate_func_sig() JL_CANSAFEPOINT
             // but we don't really want to expect the user to know that,
             // so attempt to do that coercion here
             if (!llvmcall && cc == CallingConv::C) {
+#ifdef _CPU_WASM_
+                // On WebAssembly a struct passed as its single element is not
+                // promoted: `va_arg` reads it at the element's own size.
+                bool promote = !ctx->TargetTriple.isWasm() || jl_is_primitivetype(tti);
+                if (promote && pat->isIntegerTy() && pat->getPrimitiveSizeInBits() < sizeof(int) * 8) {
+#else
                 if (pat->isIntegerTy() && pat->getPrimitiveSizeInBits() < sizeof(int) * 8) {
+#endif
                     pat = getInt32Ty(lrt->getContext());
                     promoted = true;
                 }
                 // Default argument promotion does not widen `_Float16` or `__bf16`.
+#ifdef _CPU_WASM_
+                if (promote && pat->isFloatTy())
+#else
                 if (pat->isFloatTy())
+#endif
                     pat = getDoubleTy(lrt->getContext());
             }
         }
@@ -1551,6 +1621,42 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
 }
 
 const int fc_args_start = 6;
+#ifdef _OS_WASI_
+
+static bool wasm_check_variadic_callee(jl_codectx_t &ctx, const native_sym_arg_t &symarg)
+{
+    if (!symarg.f_name || (symarg.f_lib_expr && !symarg.f_lib))
+        return true;
+    const char *name = symarg.f_lib;
+    if (name == JL_EXE_LIBNAME || name == JL_LIBJULIA_INTERNAL_DL_LIBNAME || name == JL_LIBJULIA_DL_LIBNAME)
+        name = NULL;
+    void *library = name ? jl_linked_library_open(name) : NULL;
+    jl_static_symbol_info_t info;
+    if ((!name || library) && jl_static_symbol_find(library, symarg.f_name, &info) &&
+            info.is_function && info.signature) {
+        StringRef sig(info.signature);
+        if (!sig.empty() && !sig.ends_with(".") && !sig.ends_with("?")) {
+            std::string msg = std::string("ccall: ") + symarg.f_name + " is declared variadic, but its linked definition is non-variadic";
+            ctx.builder.getContext().emitError(msg);
+            if (jl_generating_output())
+                exit(EXIT_FAILURE);
+            emit_error(ctx, msg);
+            return false;
+        }
+    }
+
+    // An indirect call has no symbol relocation for the linker to check.
+    // Preserve the library and symbol for the final module's FFI descriptor.
+    std::string target = name ? name : "";
+    target += '\0';
+    target += symarg.f_name;
+    target += '\0';
+    auto &C = ctx.builder.getContext();
+    jl_Module->getOrInsertNamedMetadata("wasm.custom_sections")->addOperand(
+            MDNode::get(C, {MDString::get(C, "julia.ccall.variadic"), MDString::get(C, target)}));
+    return true;
+}
+#endif
 
 // Expr(:foreigncall, pointer, rettype, (argtypes...), nreq, gc_safe, [cconv | (cconv, effects)], args..., roots...)
 static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
@@ -1581,6 +1687,12 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     std::tie(cc, llvmcall) = convert_cconv(cc_sym);
 
     interpret_foreignsymbol(ctx, symarg, args[1]);
+#ifdef _OS_WASI_
+    if (nreqargs && !llvmcall && ctx.emission_context.TargetTriple.isWasm() && !wasm_check_variadic_callee(ctx, symarg)) {
+        JL_GC_POP();
+        return jl_cgval_t();
+    }
+#endif
     const char *&f_name = symarg.f_name;
     const char *&f_lib = symarg.f_lib;
 
@@ -1633,6 +1745,37 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         ? (jl_unionall_t*)ctx.linfo->def.method->sig
         : NULL;
 
+#ifdef _CPU_WASM_
+    if (jl_wasm_julia_signature(rt, (jl_svec_t*)at)) {
+        if (llvmcall || gc_safe || nreqargs || !symarg.jl_ptr || nccallargs > JL_FFI_MAX_CALLBACK_ARGS) {
+            emit_error(ctx, "ccall: a signature containing Julia references requires a fixed Julia callback");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
+        auto ptr = ctx.types().T_ptr;
+        auto args = emit_static_roots(ctx, std::max<size_t>(1, nccallargs));
+        for (size_t i = 0; i < nccallargs; i++) {
+            Value *slot = ctx.builder.CreateConstGEP1_32(ctx.types().T_prjlvalue, args, i);
+            ctx.builder.CreateStore(boxed(ctx, argv[i]), slot);
+        }
+        Value *env = ConstantPointerNull::get(ptr);
+        Value *params = ConstantPointerNull::get(ctx.types().T_prjlvalue);
+        if (unionall && (ctx.spvals_ptr || jl_svec_len(ctx.linfo->sparam_vals))) {
+            env = literal_pointer_val(ctx, (jl_value_t*)unionall);
+            params = ctx.spvals_ptr ? ctx.spvals_ptr :
+                track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)ctx.linfo->sparam_vals));
+        }
+        auto call = jl_Module->getOrInsertFunction("jl_wasm_call_julia",
+                FunctionType::get(ctx.types().T_prjlvalue, {ptr, ptr, ptr, ptr, ptr, params->getType()}, false));
+        Value *result = ctx.builder.CreateCall(call,
+                {symarg.jl_ptr, literal_pointer_val(ctx, rt), literal_pointer_val(ctx, at), args, env, params},
+                {OperandBundleDef("jl_roots", gc_uses)});
+        jl_value_t *result_type = jl_is_abstract_ref_type(rt) || jl_has_free_typevars(rt) ?
+            (jl_value_t*)jl_any_type : rt;
+        JL_GC_POP();
+        return mark_julia_type(ctx, result, true, result_type);
+    }
+#endif
     if (jl_is_abstract_ref_type(rt)) {
         if (!verify_ref_type(ctx, jl_tparam0(rt), unionall, 0, "ccall")) {
             JL_GC_POP();
@@ -1964,12 +2107,21 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 not_deferred,
                 checkBB, contBB);
         ctx.builder.SetInsertPoint(checkBB);
+#ifdef _OS_WASI_
+        if (ctx.emission_context.TargetTriple.isOSWASI()) {
+            emit_wasi_safepoint(ctx.builder, get_current_ptls(ctx));
+        }
+        else {
+#endif
         auto signal_page_load = ctx.builder.CreateLoad(
                 ctx.types().T_size,
                 emit_ptrgep(ctx, get_current_signal_page_from_ptls(ctx.builder, get_current_ptls(ctx), ctx.tbaa().tbaa_const),
                     -sizeof(size_t)),
                 true);
         setName(ctx.emission_context, signal_page_load, "signal_page_load");
+#ifdef _OS_WASI_
+        }
+#endif
         ctx.builder.CreateBr(contBB);
         contBB->insertInto(ctx.f);
         ctx.builder.SetInsertPoint(contBB);
@@ -2092,6 +2244,10 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         }
     }
 
+#if defined(_CPU_WASM_)
+    sig.check_wasm_limit((std::string("ccall: the call to ") +
+                          (symarg.f_name ? symarg.f_name : "a function pointer")).c_str());
+#endif
     jl_cgval_t retval = sig.emit_a_ccall(
             ctx,
             symarg,
@@ -2103,6 +2259,286 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
 }
 
 static inline Constant *literal_static_pointer_val(const void *p, Type *T);
+
+#ifdef _OS_WASI_
+// The wasm value type a parameter or result of type `T` lowers to, as
+// interpreted ccall writes it (src/runtime_ccall.c), or 0 for one it does not
+// describe.
+static char wasm_value_letter(const DataLayout &DL, Type *T)
+{
+    if (T->isVoidTy())
+        return 'v';
+    if (T->isFloatTy())
+        return 'f';
+    if (T->isDoubleTy())
+        return 'd';
+    if (T->isPointerTy())
+        return DL.getPointerSizeInBits(T->getPointerAddressSpace()) == 64 ? 'j' : 'i';
+    if (T->isIntegerTy())
+        return T->getIntegerBitWidth() <= 32 ? 'i' : T->getIntegerBitWidth() == 64 ? 'j' : 0;
+    return 0;
+}
+
+// The letters a parameter of type `T` lowers to: one for a scalar, two i64 for
+// a 128-bit integer and, without simd128, one per element of a vector, which
+// the backend passes as its elements. Empty for a type with no wasm value type.
+static std::string wasm_param_letters(const DataLayout &DL, Type *T)
+{
+    if (T->isIntegerTy(128))
+        return "jj";
+    if (auto *VT = dyn_cast<FixedVectorType>(T)) {
+        char e = wasm_value_letter(DL, VT->getElementType());
+        if (function_sig_t::jl_wasm_target_simd128() || e == 0 || e == 'v')
+            return std::string();
+        return std::string(VT->getNumElements(), e);
+    }
+    char c = wasm_value_letter(DL, T);
+    return c == 0 || c == 'v' ? std::string() : std::string(1, c);
+}
+
+// The wasm type a call of `functype` has, in the letters of the descriptor
+// (static_exports.c): the result, then the parameters, then '.' if it is
+// variadic. A result of more than one wasm value is returned through a pointer
+// before the parameters. Empty if some type has no wasm value type here: such
+// a call is emitted as declared, unchecked.
+static std::string wasm_call_type(const DataLayout &DL, FunctionType *functype)
+{
+    const char ptr = DL.getPointerSizeInBits(0) == 64 ? 'j' : 'i';
+    Type *rt = functype->getReturnType();
+    std::string want;
+    if (rt->isVoidTy())
+        want = "v";
+    else if (jl_wasm_lowered_values(rt, function_sig_t::jl_wasm_target_simd128()) > 1)
+        want = {'v', ptr};
+    else if (auto *VT = dyn_cast<FixedVectorType>(rt))
+        want = VT->getNumElements() == 1 ? wasm_param_letters(DL, VT->getElementType()) : std::string();
+    else
+        want = wasm_param_letters(DL, rt);
+    if (want.empty())
+        return want;
+    for (Type *T : functype->params()) {
+        std::string p = wasm_param_letters(DL, T);
+        if (p.empty())
+            return p;
+        want += p;
+    }
+    if (functype->isVarArg())
+        want += '.';
+    return want;
+}
+
+// A declaration already verified against the producer can use its PLT.
+static bool wasm_ccall_needs_check(const native_sym_arg_t &symarg, StringRef want, std::string &err)
+{
+    if (want.empty())
+        return false;
+    if (symarg.f_name == NULL || (symarg.f_lib_expr != NULL && symarg.f_lib == NULL))
+        return true;
+    jl_static_symbol_info_t info;
+    bool found;
+    if (symarg.f_lib_expr == NULL) {
+        found = jl_static_symbol_find(NULL, symarg.f_name, &info);
+    }
+    else {
+        void *handle = jl_get_library_(symarg.f_lib, 0);
+        found = handle != NULL && jl_dlsym_info(handle, symarg.f_name, &info);
+    }
+    if (!found)
+        return true;
+    if (!info.is_function)
+        err = std::string("ccall: ") + symarg.f_name + " is data, not a function";
+    return info.signature != NULL && !jl_wasm_ccall_type_matches(info.signature, want.data());
+}
+
+// Cache the last two callees and their adapters (null for an exact match).
+static Value *emit_wasm_callee_check(jl_codectx_t &ctx, Value *callee, StringRef want,
+                                     StringRef kinds, const char *name)
+{
+    LLVMContext &C = ctx.builder.getContext();
+    Type *T = getPointerTy(C);
+    Align ptr_align = jl_Module->getDataLayout().getPointerABIAlignment(0);
+    auto slot = [&](const char *what) {
+        return new GlobalVariable(*jl_Module, T, false, GlobalVariable::InternalLinkage,
+                                  Constant::getNullValue(T), what);
+    };
+    GlobalVariable *checked[2] = {slot("ccall_checked"), slot("ccall_checked")};
+    GlobalVariable *adapters[2] = {slot("ccall_adapter"), slot("ccall_adapter")};
+    Value *last[2], *hit[2];
+    for (int k = 0; k < 2; k++) {
+        last[k] = ctx.builder.CreateAlignedLoad(T, checked[k], ptr_align);
+        hit[k] = ctx.builder.CreateICmpEQ(callee, last[k]);
+    }
+    Value *first = ctx.builder.CreateAlignedLoad(T, adapters[0], ptr_align);
+    Value *cached = ctx.builder.CreateSelect(hit[0], first,
+        ctx.builder.CreateAlignedLoad(T, adapters[1], ptr_align));
+    BasicBlock *entry = ctx.builder.GetInsertBlock();
+    BasicBlock *check = BasicBlock::Create(C, "ccall_check", ctx.f);
+    BasicBlock *done = BasicBlock::Create(C, "ccall_checked", ctx.f);
+    ctx.builder.CreateCondBr(ctx.builder.CreateOr(hit[0], hit[1]), done, check);
+    ctx.builder.SetInsertPoint(check);
+    FunctionCallee get_adapter = jl_Module->getOrInsertFunction("jl_wasm_ccall_adapter",
+        FunctionType::get(T, {T, T, T, T}, false));
+    Value *nameval = name ? stringConstPtr(ctx.emission_context, ctx.builder, name) : Constant::getNullValue(T);
+    Value *adapter = ctx.builder.CreateCall(get_adapter, {callee,
+        stringConstPtr(ctx.emission_context, ctx.builder, want),
+        stringConstPtr(ctx.emission_context, ctx.builder, kinds), nameval});
+    ctx.builder.CreateAlignedStore(last[0], checked[1], ptr_align);
+    ctx.builder.CreateAlignedStore(callee, checked[0], ptr_align);
+    ctx.builder.CreateAlignedStore(first, adapters[1], ptr_align);
+    ctx.builder.CreateAlignedStore(adapter, adapters[0], ptr_align);
+    ctx.builder.CreateBr(done);
+    ctx.builder.SetInsertPoint(done);
+    PHINode *phi = ctx.builder.CreatePHI(T, 2);
+    phi->addIncoming(cached, entry);
+    phi->addIncoming(adapter, check);
+    return phi;
+}
+
+static std::string wasm_ccall_kinds(const DataLayout &DL, const function_sig_t &sig,
+                                    FunctionType *FT, StringRef want)
+{
+    std::string kinds(want.size(), '-');
+    if (sig.rt == (jl_value_t*)jl_nothing_type || sig.rt == jl_bottom_type)
+        kinds[0] = 'd';
+    else if (FT->getReturnType()->isIntegerTy() && (want[0] == 'i' || want[0] == 'j') &&
+             jl_ffi_is_c_integer(sig.rt))
+        kinds[0] = 'i';
+    size_t pos = want[0] == 'v' && !FT->getReturnType()->isVoidTy() ? 2 : 1;
+    for (size_t i = 0; i < FT->getNumParams(); i++) {
+        Type *T = FT->getParamType(i);
+        size_t n = wasm_param_letters(DL, T).size();
+        if (i >= (size_t)sig.sret && n == 1 && T->isIntegerTy() &&
+            jl_ffi_is_c_integer(jl_svecref(sig.at, i - sig.sret)))
+            kinds[pos] = 'i';
+        pos += n;
+    }
+    return kinds;
+}
+
+// Slots hold the original C argument bits. Signed values narrower than
+// 32 bits sign-extend, while full i32 arguments keep only their low 32 bits.
+static Value *emit_wasm_adapted_call(jl_codectx_t &ctx, Value *adapter, Value *callee,
+    FunctionType *FT, const AttributeList &attrs, ArrayRef<Value*> args, StringRef want,
+    ArrayRef<OperandBundleDef> bundles)
+{
+    LLVMContext &C = ctx.builder.getContext();
+    const DataLayout &DL = jl_Module->getDataLayout();
+    Type *P = getPointerTy(C);
+    Type *I64 = Type::getInt64Ty(C);
+    Type *RT = FT->getReturnType();
+    auto *slots = emit_static_alloca(ctx, ArrayType::get(I64, want.size() - 1), Align(8));
+    auto push = [&](Value *v, unsigned pos, bool sign_extend = false) {
+        Type *T = v->getType();
+        if (T->isPointerTy()) {
+            v = emit_pointer_from_objref(ctx, v);
+            v = ctx.builder.CreatePtrToInt(v, DL.getIntPtrType(C));
+        }
+        else if (T->isFloatingPointTy()) {
+            v = ctx.builder.CreateBitCast(v, ctx.builder.getIntNTy(T->getPrimitiveSizeInBits()));
+        }
+        else if (sign_extend && T->getIntegerBitWidth() < 32) {
+            v = ctx.builder.CreateSExt(v, I64);
+        }
+        ctx.builder.CreateStore(ctx.builder.CreateZExtOrTrunc(v, I64),
+                                ctx.builder.CreateConstGEP1_32(I64, slots, pos));
+    };
+    unsigned pos = 0;
+    AllocaInst *retbuf = nullptr;
+    if (want[0] == 'v' && !RT->isVoidTy()) {
+        retbuf = emit_static_alloca(ctx, RT, DL.getABITypeAlign(RT));
+        push(retbuf, pos++);
+    }
+    for (unsigned i = 0; i < FT->getNumParams(); i++) {
+        Value *arg = args[i];
+        Type *T = arg->getType();
+        if (T->isIntegerTy(128)) {
+            push(arg, pos++);
+            push(ctx.builder.CreateLShr(arg, 64), pos++);
+        }
+        else if (auto *VT = dyn_cast<FixedVectorType>(T)) {
+            for (unsigned lane = 0; lane < VT->getNumElements(); lane++)
+                push(ctx.builder.CreateExtractElement(arg, lane), pos++);
+        }
+        else {
+            push(arg, pos++, attrs.hasParamAttr(i, Attribute::SExt));
+        }
+    }
+
+    // Only the adapter, callee and slot array are passed to the thunk. For a
+    // variadic call LLVM still lays out the original variable arguments.
+    Type *thunk_rt = retbuf ? getVoidTy(C) : RT;
+    auto *thunk = Function::Create(FunctionType::get(thunk_rt, {P, P, P}, FT->isVarArg()),
+        GlobalVariable::PrivateLinkage, "ccall_adapt", jl_Module);
+    jl_init_function(thunk, ctx.emission_context);
+    IRBuilder<> B(BasicBlock::Create(C, "entry", thunk));
+    Value *thunk_slots = thunk->getArg(2);
+    if (FT->isVarArg()) {
+        auto *va = B.CreateAlloca(P);
+        B.CreateIntrinsic(Intrinsic::vastart, {P}, {va});
+        Value *buf = B.CreatePtrToInt(B.CreateLoad(P, va), DL.getIntPtrType(C));
+        B.CreateStore(B.CreateZExtOrTrunc(buf, I64), B.CreateConstGEP1_32(I64, thunk_slots, pos++));
+        B.CreateIntrinsic(Intrinsic::vaend, {P}, {va});
+    }
+    assert(pos == want.size() - 1);
+    auto *adapt_ty = FunctionType::get(I64, {P, P}, false);
+    Value *ret = B.CreateCall(adapt_ty, thunk->getArg(0), {thunk->getArg(1), thunk_slots});
+    if (thunk_rt->isVoidTy()) {
+        B.CreateRetVoid();
+    }
+    else {
+        if (RT->isPointerTy()) {
+            ret = B.CreateIntToPtr(ret, P);
+            ret = B.CreateAddrSpaceCast(ret, RT);
+        }
+        else {
+            auto *VT = dyn_cast<FixedVectorType>(RT);
+            Type *T = VT ? VT->getElementType() : RT;
+            ret = B.CreateTruncOrBitCast(ret, B.getIntNTy(T->getPrimitiveSizeInBits()));
+            ret = B.CreateBitCast(ret, T);
+            if (VT)
+                ret = B.CreateInsertElement(PoisonValue::get(VT), ret, uint64_t(0));
+        }
+        B.CreateRet(ret);
+    }
+
+    SmallVector<Value*, 8> call_args{adapter, callee, slots};
+    unsigned fixed = FT->getNumParams();
+    call_args.append(args.begin() + fixed, args.end());
+    auto *call = ctx.builder.CreateCall(thunk, call_args, bundles);
+    for (unsigned i = fixed; i < args.size(); i++)
+        for (Attribute attr : attrs.getParamAttrs(i))
+            call->addParamAttr(i - fixed + 3, attr);
+    if (retbuf)
+        return ctx.builder.CreateLoad(RT, retbuf);
+    return call;
+}
+
+// Registers the C-callable wrapper `F` of a @cfunction with its wasm type the
+// first time this code makes its pointer, so that a call through the pointer is
+// checked as one of a linked function (jl_wasm_ccall_adapter).
+static void emit_wasm_register_function(jl_codectx_t &ctx, Function *F)
+{
+    std::string sig = wasm_call_type(jl_Module->getDataLayout(), F->getFunctionType());
+    if (sig.empty())
+        return;
+    LLVMContext &C = ctx.builder.getContext();
+    Type *T = getPointerTy(C);
+    Type *B = Type::getInt8Ty(C);
+    auto *done = new GlobalVariable(*jl_Module, B, false, GlobalVariable::InternalLinkage,
+                                    ConstantInt::get(B, 0), "cfunction_registered");
+    BasicBlock *reg = BasicBlock::Create(C, "cfunction_register", ctx.f);
+    BasicBlock *next = BasicBlock::Create(C, "cfunction_registered", ctx.f);
+    Value *flag = ctx.builder.CreateAlignedLoad(B, done, Align(1));
+    ctx.builder.CreateCondBr(ctx.builder.CreateIsNotNull(flag), next, reg);
+    ctx.builder.SetInsertPoint(reg);
+    FunctionCallee f = jl_Module->getOrInsertFunction("jl_wasm_register_function",
+        FunctionType::get(getVoidTy(C), {T, T}, false));
+    ctx.builder.CreateCall(f, {F, stringConstPtr(ctx.emission_context, ctx.builder, sig)});
+    ctx.builder.CreateAlignedStore(ConstantInt::get(B, 1), done, Align(1));
+    ctx.builder.CreateBr(next);
+    ctx.builder.SetInsertPoint(next);
+}
+#endif
 
 jl_cgval_t function_sig_t::emit_a_ccall(
         jl_codectx_t &ctx,
@@ -2197,6 +2633,12 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     // keep this close to the function call, so that the compiler can
     // optimize the global pointer load in the common case
     Value *llvmf;
+#ifdef _OS_WASI_
+    std::string wasm_type;
+    bool wasm_needs_check = false;
+    if (!llvmcall && ctx.emission_context.TargetTriple.isWasm())
+        wasm_type = wasm_call_type(jl_Module->getDataLayout(), functype);
+#endif
     if (llvmcall) {
         ++EmittedLLVMCalls;
         if (symarg.f_name == NULL) {
@@ -2250,6 +2692,24 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 emit_error(ctx, "llvmcall only supports intrinsic calls");
                 return jl_cgval_t();
             }
+#ifdef _OS_WASI_
+            // An image is verified before it is optimized, so an immediate operand must
+            // already be an integer or floating-point literal. Code compiled without
+            // inference passes a literal as a value loaded at run time; such a call
+            // throws when it runs instead.
+            Function *intrinsic = cast<Function>(llvmf);
+            if (ctx.emission_context.imaging_mode && intrinsic->isIntrinsic()) {
+                for (unsigned i = 0; i < intrinsic->arg_size() && i < argvals.size(); i++) {
+                    Value *v = argvals[i];
+                    if (intrinsic->hasParamAttribute(i, Attribute::ImmArg) &&
+                        !isa<ConstantInt>(v) && !isa<ConstantFP>(v)) {
+                        emit_error(ctx, "llvmcall: argument " + std::to_string(i + 1 - sret) + " of " +
+                                   f_name.str() + " must be a constant");
+                        return jl_cgval_t();
+                    }
+                }
+            }
+#endif
         }
     }
     else if (symarg.jl_ptr != NULL) {
@@ -2270,13 +2730,34 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
     else {
         ++DeferredCCallLookups;
+#ifdef _OS_WASI_
+        std::string err;
+        wasm_needs_check = wasm_ccall_needs_check(symarg, wasm_type, err);
+        if (!err.empty()) {
+            emit_error(ctx, err);
+            return jl_cgval_t();
+        }
+        const native_sym_arg_t &wasm_symarg = symarg;
+        if (wasm_needs_check)
+            llvmf = runtime_sym_lookup(ctx, symarg, ctx.f);
+        else
+#else
+        const native_sym_arg_t &wasm_symarg = symarg;
+#endif
         // vararg requires musttail,
         // but musttail is incompatible with noreturn.
         if (functype->isVarArg())
             llvmf = runtime_sym_lookup(ctx, symarg, ctx.f);
         else
-            llvmf = emit_plt(ctx, functype, attributes, cc, symarg);
+            llvmf = emit_plt(ctx, functype, attributes, cc, wasm_symarg);
     }
+#ifdef _OS_WASI_
+    Value *wasm_adapter = nullptr;
+    if (!wasm_type.empty() && (wasm_needs_check || symarg.jl_ptr != NULL)) {
+        auto kinds = wasm_ccall_kinds(jl_Module->getDataLayout(), *this, functype, wasm_type);
+        wasm_adapter = emit_wasm_callee_check(ctx, llvmf, wasm_type, kinds, symarg.f_name);
+    }
+#endif
 
     // Potentially we could add gc_uses to `gc-transition`, instead of emitting them separately as jl_roots
     SmallVector<OperandBundleDef, 2> bundles;
@@ -2284,6 +2765,22 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         bundles.push_back(OperandBundleDef("jl_roots", gc_uses));
     if (gc_safe)
         bundles.push_back(OperandBundleDef("gc-transition", get_current_ptls(ctx)));
+#ifdef _OS_WASI_
+    BasicBlock *wasm_call_join = nullptr, *adapted_block = nullptr;
+    Value *adapted_result = nullptr;
+    if (wasm_adapter != nullptr) {
+        LLVMContext &C = ctx.builder.getContext();
+        BasicBlock *declared = BasicBlock::Create(C, "ccall_declared", ctx.f);
+        adapted_block = BasicBlock::Create(C, "ccall_adapted", ctx.f);
+        wasm_call_join = BasicBlock::Create(C, "ccall_done", ctx.f);
+        ctx.builder.CreateCondBr(ctx.builder.CreateIsNull(wasm_adapter), declared, adapted_block);
+        ctx.builder.SetInsertPoint(adapted_block);
+        adapted_result = emit_wasm_adapted_call(ctx, wasm_adapter, llvmf, functype,
+            attributes, argvals, wasm_type, bundles);
+        ctx.builder.CreateBr(wasm_call_join);
+        ctx.builder.SetInsertPoint(declared);
+    }
+#endif
     // the actual call
     CallInst *ret = ctx.builder.CreateCall(functype, llvmf,
             argvals,
@@ -2292,8 +2789,25 @@ jl_cgval_t function_sig_t::emit_a_ccall(
 
     if (cc != CallingConv::C)
         ((CallInst*)ret)->setCallingConv(cc);
+#ifdef _OS_WASI_
+    Value *wasm_result = ret;
+    if (wasm_call_join != nullptr) {
+        BasicBlock *declared = ctx.builder.GetInsertBlock();
+        ctx.builder.CreateBr(wasm_call_join);
+        ctx.builder.SetInsertPoint(wasm_call_join);
+        if (!sret && !functype->getReturnType()->isVoidTy()) {
+            PHINode *phi = ctx.builder.CreatePHI(functype->getReturnType(), 2);
+            phi->addIncoming(ret, declared);
+            phi->addIncoming(adapted_result, adapted_block);
+            wasm_result = phi;
+        }
+    }
+    if (!sret)
+        result = wasm_result;
+#else
     if (!sret)
         result = ret; // no need to update sretty here because we know !sret
+#endif
     if (0) { // Enable this to turn on SSPREQ (-fstack-protector) on the function containing this ccall
         ctx.f->addFnAttr(Attribute::StackProtectReq);
     }
