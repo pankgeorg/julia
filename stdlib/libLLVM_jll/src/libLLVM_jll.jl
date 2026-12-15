@@ -3,10 +3,13 @@
 ## dummy stub for https://github.com/JuliaBinaryWrappers/libLLVM_jll.jl
 
 baremodule libLLVM_jll
-using Base, Libdl, Zlib_jll, Zstd_jll
+using Base, Libdl
+if Sys.KERNEL !== :WASI
+    using Zlib_jll, Zstd_jll
 
-if !Sys.isapple()
-    using CompilerSupportLibraries_jll
+    if !Sys.isapple()
+        using CompilerSupportLibraries_jll
+    end
 end
 
 export libLLVM
@@ -19,7 +22,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libLLVM_path::String = ""
-const libLLVM = LazyLibrary(
+const libLLVM = Sys.KERNEL === :WASI ? LazyLibrary("libLLVM") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("$(Base.libllvm_name).dll")
     elseif Sys.isapple()
@@ -37,6 +40,7 @@ const libLLVM = LazyLibrary(
 )
 
 function eager_mode()
+    Sys.KERNEL === :WASI && return dlopen(libLLVM)
     @static if @isdefined CompilerSupportLibraries_jll
         CompilerSupportLibraries_jll.eager_mode()
     end
@@ -44,13 +48,19 @@ function eager_mode()
     # Zstd_jll.eager_mode() # Not lazy yet
     dlopen(libLLVM)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libLLVM"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libLLVM is not linked into this WASI image"
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessor
 get_libLLVM_path() = libLLVM_path
 
 function __init__()
     global libLLVM_path = string(libLLVM.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libLLVM_path)
     push!(LIBPATH_list, LIBPATH[])

@@ -5,7 +5,17 @@
 baremodule LibUV_jll
 using Base, Libdl
 
-# NOTE: This file is currently empty, as we link libuv statically for now.
-is_available() = true
+if Sys.KERNEL === :WASI
+    export libuv
+    const libuv = LazyLibrary("libuv")
+    get_libuv_path() = libuv.path
+    eager_mode() = dlopen(libuv)
+end
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libuv"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libuv is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 end  # module LibUV_jll
