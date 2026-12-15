@@ -323,18 +323,23 @@ make_termios() = zeros(UInt8, termios_size)
 @enum TCSETATTR_FLAGS TCSANOW=0 TCSADRAIN=1 TCSAFLUSH=2
 
 function tcgetattr(fd::RawFD, termios)
+    Sys.KERNEL === :WASI && uv_error("tcgetattr", UV_ENOSYS)
     ret = ccall(:tcgetattr, Cint, (Cint, Ptr{Cvoid}), fd, termios)
     if ret != 0
         throw(IOError("tcgetattr failed", ret))
     end
 end
 function tcsetattr(fd::RawFD, termios, mode::TCSETATTR_FLAGS = TCSADRAIN)
+    Sys.KERNEL === :WASI && uv_error("tcsetattr", UV_ENOSYS)
     ret = ccall(:tcsetattr, Cint, (Cint, Cint, Ptr{Cvoid}), fd, Cint(mode), termios)
     if ret != 0
         throw(IOError("tcsetattr failed", ret))
     end
 end
-cfmakeraw(termios) = ccall(:cfmakeraw, Cvoid, (Ptr{Cvoid},), termios)
+function cfmakeraw(termios)
+    Sys.KERNEL === :WASI && uv_error("cfmakeraw", UV_ENOSYS)
+    ccall(:cfmakeraw, Cvoid, (Ptr{Cvoid},), termios)
+end
 
 function with_raw_tty(f::Function, input::TTY)
     input === stdin || throw(ArgumentError("with_raw_tty only works for stdin"))
@@ -343,6 +348,15 @@ function with_raw_tty(f::Function, input::TTY)
     # If we're on windows, we do nothing, as we have access to `_getch()` quite easily
     @static if Sys.iswindows()
         return f()
+    elseif Sys.KERNEL === :WASI
+        old_mode = ccall(:uv_tty_get_mode, Cint, (Ptr{Cvoid},), input.handle)
+        uv_error("with_raw_tty", old_mode)
+        uv_error("with_raw_tty", ccall(:jl_tty_set_mode, Cint, (Ptr{Cvoid}, Cint), input.handle, 1))
+        try
+            return f()
+        finally
+            uv_error("with_raw_tty", ccall(:uv_tty_set_mode, Cint, (Ptr{Cvoid}, Cint), input.handle, old_mode))
+        end
     end
 
     # Get the current terminal mode
