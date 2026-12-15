@@ -13,6 +13,7 @@
 #include <llvm/Support/ModRef.h>
 
 #include "julia.h"
+#include "llvm-runtime-layout.h"
 
 enum AddressSpace {
     Generic = 0,
@@ -114,6 +115,15 @@ static inline llvm::AttributeList getWriteBarrierAttributes(llvm::LLVMContext &C
     ParentAttrs.addAttribute(Attribute::ReadOnly);
     return AttributeList::get(C, AttributeSet::get(C, FnAttrs), AttributeSet(),
                              {AttributeSet::get(C, ParentAttrs)});
+}
+
+static inline bool isSpecialPtr(llvm::Type *Ty)
+{
+    auto *PTy = llvm::dyn_cast<llvm::PointerType>(Ty);
+    if (!PTy)
+        return false;
+    unsigned AS = PTy->getAddressSpace();
+    return AddressSpace::FirstSpecial <= AS && AS <= AddressSpace::LastSpecial;
 }
 
 // return how many Tracked pointers are in T (count > 0),
@@ -263,40 +273,61 @@ static inline bool isConstGV(llvm::GlobalVariable *gv)
     return gv->isConstant() || gv->getMetadata("julia.constgv");
 }
 
-// Get PTLS through current task.
-static inline llvm::Value *get_current_task_from_pgcstack(llvm::IRBuilder<> &builder, llvm::Value *pgcstack)
+// Direct code generation runs in the target runtime. Host passes use the module ABI.
+static constexpr JuliaGCLayout runtimeGCLayout = {
+    offsetof(jl_task_t, gcstack), offsetof(jl_task_t, ptls),
+    offsetof(jl_tls_states_t, safepoint), offsetof(jl_tls_states_t, gc_state),
+    JL_GC_STATE_SAFE, JL_GC_STATE_UNSAFE, llvm::Align::Constant<sizeof(void*)>(),
+#ifdef _CPU_WASM_
+    llvm::Align::Of<decltype(jl_tls_states_t::gc_state)>(),
+#else
+    llvm::Align::Constant<sizeof(void*)>(),
+#endif
+#ifdef _OS_WASI_
+    true
+#else
+    false
+#endif
+};
+
+static inline JuliaGCLayout getJuliaGCLayout(const llvm::Module &M, const JuliaRuntimeLayout &layout)
 {
-    using namespace llvm;
-    auto i8 = builder.getInt8Ty();
-    const int pgcstack_offset = offsetof(jl_task_t, gcstack);
-    return builder.CreateConstInBoundsGEP1_32(i8, pgcstack, -pgcstack_offset, "current_task");
+    return {layout.taskGCStack, layout.taskPTLS, layout.tlsSafepoint, layout.tlsGCState,
+            layout.gcStateSafe, layout.gcStateUnsafe,
+            layout.isWasm() ? M.getDataLayout().getPointerABIAlignment(0) : llvm::Align(sizeof(void*)),
+            llvm::Align(layout.gcStateAlignment), M.getTargetTriple().isOSWASI()};
+}
+
+static inline llvm::Value *get_current_task_from_pgcstack(llvm::IRBuilder<> &builder, llvm::Value *pgcstack,
+                                                         const JuliaGCLayout &gc = runtimeGCLayout)
+{
+    return builder.CreateConstInBoundsGEP1_32(builder.getInt8Ty(), pgcstack, -gc.taskGCStack, "current_task");
 }
 
 // Get PTLS through current task.
-static inline llvm::Value *get_current_ptls_from_task(llvm::IRBuilder<> &builder, llvm::Value *current_task, llvm::MDNode *tbaa)
+static inline llvm::Value *get_current_ptls_from_task(llvm::IRBuilder<> &builder, llvm::Value *current_task,
+                                                     llvm::MDNode *tbaa, const JuliaGCLayout &gc = runtimeGCLayout)
 {
     using namespace llvm;
     auto i8 = builder.getInt8Ty();
     auto T_ptr = builder.getPtrTy();
-    const int ptls_offset = offsetof(jl_task_t, ptls);
-    llvm::Value *pptls = builder.CreateConstInBoundsGEP1_32(i8, current_task, ptls_offset, "ptls_field");
-    LoadInst *ptls_load = builder.CreateAlignedLoad(T_ptr, pptls, Align(sizeof(void *)), "ptls_load");
+    llvm::Value *pptls = builder.CreateConstInBoundsGEP1_32(i8, current_task, gc.taskPTLS, "ptls_field");
+    LoadInst *ptls_load = builder.CreateAlignedLoad(T_ptr, pptls, gc.pointerAlign, "ptls_load");
     // Note: Corresponding store (`t->ptls = ptls`) happens in `ctx_switch` of tasks.c.
     tbaa_decorate(tbaa, ptls_load);
     return ptls_load;
 }
 
 // Get signal page through current task.
-static inline llvm::Value *get_current_signal_page_from_ptls(llvm::IRBuilder<> &builder, llvm::Value *ptls, llvm::MDNode *tbaa)
+static inline llvm::Value *get_current_signal_page_from_ptls(llvm::IRBuilder<> &builder, llvm::Value *ptls,
+                                                            llvm::MDNode *tbaa, const JuliaGCLayout &gc = runtimeGCLayout)
 {
     using namespace llvm;
     // return builder.CreateCall(prepare_call(reuse_signal_page_func));
     auto T_ptr = builder.getPtrTy();
     auto i8 = builder.getInt8Ty();
-    int nthfield = offsetof(jl_tls_states_t, safepoint);
-    llvm::Value *psafepoint = builder.CreateConstInBoundsGEP1_32(i8, ptls, nthfield, "safepoint_addr");
-    LoadInst *ptls_load = builder.CreateAlignedLoad(
-            T_ptr, psafepoint, Align(sizeof(void *)), "safepoint");
+    llvm::Value *psafepoint = builder.CreateConstInBoundsGEP1_32(i8, ptls, gc.tlsSafepoint, "safepoint_addr");
+    LoadInst *ptls_load = builder.CreateAlignedLoad(T_ptr, psafepoint, gc.pointerAlign, "safepoint");
     ptls_load->setOrdering(AtomicOrdering::Monotonic);
     tbaa_decorate(tbaa, ptls_load);
     return ptls_load;
@@ -308,10 +339,31 @@ static inline void emit_signal_fence(llvm::IRBuilder<> &builder)
     builder.CreateFence(AtomicOrdering::SequentiallyConsistent, SyncScope::SingleThread);
 }
 
-static inline void emit_gc_safepoint(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::MDNode *tbaa, bool final = false)
+static inline void emit_wasi_safepoint(llvm::IRBuilder<> &builder, llvm::Value *ptls)
 {
     using namespace llvm;
-    llvm::Value *signal_page = get_current_signal_page_from_ptls(builder, ptls, tbaa);
+    auto *M = builder.GetInsertBlock()->getModule();
+    auto *FT = FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false);
+    builder.CreateCall(M->getOrInsertFunction("jl_wasm_safepoint_poll", FT), {ptls});
+}
+
+static inline void emit_gc_safepoint(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::MDNode *tbaa,
+                                     bool final = false, const JuliaGCLayout &gc = runtimeGCLayout)
+{
+    using namespace llvm;
+    if (gc.isWASI) {
+        emit_signal_fence(builder);
+        if (final)
+            emit_wasi_safepoint(builder, ptls);
+        else {
+            auto *M = builder.GetInsertBlock()->getModule();
+            auto *FT = FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false);
+            builder.CreateCall(M->getOrInsertFunction("julia.safepoint", FT), {ptls});
+        }
+        emit_signal_fence(builder);
+        return;
+    }
+    llvm::Value *signal_page = get_current_signal_page_from_ptls(builder, ptls, tbaa, gc);
     emit_signal_fence(builder);
     Module *M = builder.GetInsertBlock()->getModule();
     LLVMContext &C = builder.getContext();
@@ -331,17 +383,17 @@ static inline void emit_gc_safepoint(llvm::IRBuilder<> &builder, llvm::Type *T_s
     emit_signal_fence(builder);
 }
 
-static inline llvm::Value *emit_gc_state_set(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::Value *state, llvm::Value *old_state, bool final)
+static inline llvm::Value *emit_gc_state_set(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::Value *state,
+                                             llvm::Value *old_state, bool final, const JuliaGCLayout &gc)
 {
     using namespace llvm;
     Type *T_int8 = state->getType();
-    unsigned offset = offsetof(jl_tls_states_t, gc_state);
-    Value *gc_state = builder.CreateConstInBoundsGEP1_32(T_int8, ptls, offset, "gc_state");
+    Value *gc_state = builder.CreateConstInBoundsGEP1_32(T_int8, ptls, gc.tlsGCState, "gc_state");
     if (old_state == nullptr) {
         old_state = builder.CreateLoad(T_int8, gc_state, "old_state");
         cast<LoadInst>(old_state)->setOrdering(AtomicOrdering::Monotonic);
     }
-    builder.CreateAlignedStore(state, gc_state, Align(sizeof(void*)))->setOrdering(AtomicOrdering::Release);
+    builder.CreateAlignedStore(state, gc_state, gc.stateAlign)->setOrdering(AtomicOrdering::Release);
     if (auto *C = dyn_cast<ConstantInt>(old_state))
         if (auto *C2 = dyn_cast<ConstantInt>(state))
             if (C->getZExtValue() == C2->getZExtValue())
@@ -352,38 +404,34 @@ static inline llvm::Value *emit_gc_state_set(llvm::IRBuilder<> &builder, llvm::T
                          passBB, exitBB);
     builder.SetInsertPoint(passBB);
     MDNode *tbaa = get_tbaa_const(builder.getContext());
-    emit_gc_safepoint(builder, T_size, ptls, tbaa, final);
+    emit_gc_safepoint(builder, T_size, ptls, tbaa, final, gc);
     builder.CreateBr(exitBB);
     builder.SetInsertPoint(exitBB);
     return old_state;
 }
 
-static inline llvm::Value *emit_gc_unsafe_enter(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, bool final)
+static inline llvm::Value *emit_gc_unsafe_enter(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls,
+                                               bool final, const JuliaGCLayout &gc)
 {
-    using namespace llvm;
-    Value *state = builder.getInt8(0);
-    return emit_gc_state_set(builder, T_size, ptls, state, nullptr, final);
+    return emit_gc_state_set(builder, T_size, ptls, builder.getInt8(gc.gcStateUnsafe), nullptr, final, gc);
 }
 
-static inline llvm::Value *emit_gc_unsafe_leave(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::Value *state, bool final)
+static inline llvm::Value *emit_gc_unsafe_leave(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls,
+                                               llvm::Value *state, bool final, const JuliaGCLayout &gc)
 {
-    using namespace llvm;
-    Value *old_state = builder.getInt8(JL_GC_STATE_UNSAFE);
-    return emit_gc_state_set(builder, T_size, ptls, state, old_state, final);
+    return emit_gc_state_set(builder, T_size, ptls, state, builder.getInt8(gc.gcStateUnsafe), final, gc);
 }
 
-static inline llvm::Value *emit_gc_safe_enter(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, bool final)
+static inline llvm::Value *emit_gc_safe_enter(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls,
+                                             bool final, const JuliaGCLayout &gc)
 {
-    using namespace llvm;
-    Value *state = builder.getInt8(JL_GC_STATE_SAFE);
-    return emit_gc_state_set(builder, T_size, ptls, state, nullptr, final);
+    return emit_gc_state_set(builder, T_size, ptls, builder.getInt8(gc.gcStateSafe), nullptr, final, gc);
 }
 
-static inline llvm::Value *emit_gc_safe_leave(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::Value *state, bool final)
+static inline llvm::Value *emit_gc_safe_leave(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls,
+                                             llvm::Value *state, bool final, const JuliaGCLayout &gc)
 {
-    using namespace llvm;
-    Value *old_state = builder.getInt8(JL_GC_STATE_SAFE);
-    return emit_gc_state_set(builder, T_size, ptls, state, old_state, final);
+    return emit_gc_state_set(builder, T_size, ptls, state, builder.getInt8(gc.gcStateSafe), final, gc);
 }
 
 namespace {
