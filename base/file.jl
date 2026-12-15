@@ -95,7 +95,7 @@ function cd(dir::AbstractString)
 end
 cd() = cd(homedir())
 
-if Sys.iswindows()
+if Sys.iswindows() || Sys.KERNEL === :WASI
     function cd(f::Function, dir::AbstractString)
         old = pwd()
         try
