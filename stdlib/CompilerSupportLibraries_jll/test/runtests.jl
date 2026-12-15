@@ -3,10 +3,14 @@
 using Test, CompilerSupportLibraries_jll
 
 @testset "CompilerSupportLibraries_jll" begin
-    @test isfile(CompilerSupportLibraries_jll.libgcc_s_path)
-    @test isfile(CompilerSupportLibraries_jll.libgfortran_path)
-    @test isfile(CompilerSupportLibraries_jll.libstdcxx_path)
-    @test isfile(CompilerSupportLibraries_jll.libgomp_path)
+    if Sys.KERNEL === :WASI
+        @test !CompilerSupportLibraries_jll.is_available()
+    else
+        @test isfile(CompilerSupportLibraries_jll.libgcc_s_path)
+        @test isfile(CompilerSupportLibraries_jll.libgfortran_path)
+        @test isfile(CompilerSupportLibraries_jll.libstdcxx_path)
+        @test isfile(CompilerSupportLibraries_jll.libgomp_path)
+    end
 
     # Preserve the JLLWrappers path compatibility accessors used by packages.
     for product in (:libgfortran, :libstdcxx, :libgomp)

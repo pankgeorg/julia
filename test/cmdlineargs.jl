@@ -75,7 +75,7 @@ let
     @test format_filename("%a%%b") == "a%b"
 end
 
-if Sys.isunix()
+if Sys.isunix() && Sys.KERNEL !== :WASI
     # with the event loop on another thread, thread 0 sleeps in the scheduler
     @testset "SIGQUIT prints task backtraces (io_thread=$io_thread)" for io_thread in (false, true)
         script = """
@@ -306,30 +306,32 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`,
         end
     end
 
-    @testset let v = readchomperrors(addenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options"))
-        @test v[1]
-        @test contains(v[2], r"print-options + = 1")
-        @test contains(v[2], r"combiner-store-merge-dependence-limit + = 4")
-        @test contains(v[2], r"enable-tail-merge + = 2")
-        @test isempty(v[3])
-    end
-    @testset let v = readchomperrors(addenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options -enable-tail-merge=1 -combiner-store-merge-dependence-limit=6"))
-        @test v[1]
-        @test contains(v[2], r"print-options + = 1")
-        @test contains(v[2], r"combiner-store-merge-dependence-limit + = 6")
-        @test contains(v[2], r"enable-tail-merge + = 1")
-        @test isempty(v[3])
-    end
-    @testset "time-trace" begin
-        mktempdir() do dir
-            tracefile = joinpath(dir, "test_trace.json")
-            # Use forward slashes on Windows to avoid LLVM command line parser issues with backslashes
-            tracefile_arg = Sys.iswindows() ? replace(tracefile, "\\" => "/") : tracefile
-            v = readchomperrors(addenv(`$exename -e "1+1"`, "JULIA_LLVM_ARGS" => "-time-trace -time-trace-file=$tracefile_arg"))
+    if Sys.KERNEL !== :WASI || ccall(:jl_get_LLVM_VERSION, UInt32, ()) != 0
+        @testset let v = readchomperrors(addenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options"))
             @test v[1]
-            @test isfile(tracefile)
-            content = read(tracefile, String)
-            @test startswith(content, "{\"traceEvents\":")
+            @test contains(v[2], r"print-options + = 1")
+            @test contains(v[2], r"combiner-store-merge-dependence-limit + = 4")
+            @test contains(v[2], r"enable-tail-merge + = 2")
+            @test isempty(v[3])
+        end
+        @testset let v = readchomperrors(addenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options -enable-tail-merge=1 -combiner-store-merge-dependence-limit=6"))
+            @test v[1]
+            @test contains(v[2], r"print-options + = 1")
+            @test contains(v[2], r"combiner-store-merge-dependence-limit + = 6")
+            @test contains(v[2], r"enable-tail-merge + = 1")
+            @test isempty(v[3])
+        end
+        @testset "time-trace" begin
+            mktempdir() do dir
+                tracefile = joinpath(dir, "test_trace.json")
+                # Use forward slashes on Windows to avoid LLVM command line parser issues with backslashes
+                tracefile_arg = Sys.iswindows() ? replace(tracefile, "\\" => "/") : tracefile
+                v = readchomperrors(addenv(`$exename -e "1+1"`, "JULIA_LLVM_ARGS" => "-time-trace -time-trace-file=$tracefile_arg"))
+                @test v[1]
+                @test isfile(tracefile)
+                content = read(tracefile, String)
+                @test startswith(content, "{\"traceEvents\":")
+            end
         end
     end
 end
@@ -466,14 +468,15 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # -t, --threads
     code = "print(Threads.threadpoolsize())"
     code2 = "print(Threads.maxthreadid())"
-    cpu_threads = ccall(:jl_effective_threads, Int32, ())
+    cpu_threads = Sys.KERNEL === :WASI ? 1 : ccall(:jl_effective_threads, Int32, ())
     @test string(cpu_threads) ==
         read(`$exename --threads auto -e $code`, String) ==
         read(`$exename --threads=auto -e $code`, String) ==
         read(`$exename -tauto -e $code`, String) ==
         read(`$exename -t auto -e $code`, String)
-    # `auto` agrees with Sys.EFFECTIVE_CPU_THREADS, which honours JULIA_CPU_THREADS
-    let code = "print(Threads.threadpoolsize() == Sys.EFFECTIVE_CPU_THREADS)"
+    # `auto` agrees with Sys.EFFECTIVE_CPU_THREADS on hosts with thread support.
+    let code = Sys.KERNEL === :WASI ? "print(Threads.threadpoolsize() == 1)" :
+                                     "print(Threads.threadpoolsize() == Sys.EFFECTIVE_CPU_THREADS)"
         for nc in ("1", "2")
             cmd = addenv(`$exename -t auto -e $code`, "JULIA_CPU_THREADS" => nc)
             @test read(cmd, String) == "true"
@@ -481,8 +484,9 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                          "JULIA_NUM_THREADS" => "auto")
             @test read(cmd, String) == "true"
         end
-        @test read(addenv(`$exename -t auto -e $code2`, "JULIA_CPU_THREADS" => "1"), String) == "2"
+        @test read(addenv(`$exename -t auto -e $code2`, "JULIA_CPU_THREADS" => "1"), String) == (Sys.KERNEL === :WASI ? "1" : "2")
     end
+
     # the runtime parses JULIA_CPU_THREADS like Base (checked without starting
     # an uncapped `auto` pool)
     let code = "print(ccall(:jl_effective_threads, Int32, ()) == Sys.EFFECTIVE_CPU_THREADS)"
@@ -491,34 +495,38 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test read(pipeline(cmd; stderr=devnull), String) == "true"
         end
     end
-    for nt in (nothing, "1")
-        withenv("JULIA_NUM_THREADS" => nt) do
-            @test read(`$exename --threads=2 -e $code`, String) ==
-                read(`$exename -t 2 -e $code`, String) == "2"
-            if nt === nothing
-                @test read(`$exename -e $code2`, String) == "2" #default + interactive
-            elseif nt == "1"
-                @test read(`$exename -e $code2`, String) == "1" #if user asks for 1 give 1
+    if Sys.KERNEL !== :WASI
+        for nt in (nothing, "1")
+            withenv("JULIA_NUM_THREADS" => nt) do
+                @test read(`$exename --threads=2 -e $code`, String) ==
+                    read(`$exename -t 2 -e $code`, String) == "2"
+                if nt === nothing
+                    @test read(`$exename -e $code2`, String) == "2" #default + interactive
+                elseif nt == "1"
+                    @test read(`$exename -e $code2`, String) == "1" #if user asks for 1 give 1
+                end
             end
         end
-    end
-    # We want to test oversubscription, but on manycore machines, this can
-    # actually exhaust limited PID spaces
-    cpu_threads = max(2*cpu_threads, min(50, 10*cpu_threads))
-    if Sys.WORD_SIZE == 32
-        cpu_threads = min(cpu_threads, 50)
-    end
-    @test read(`$exename -t $cpu_threads -e $code`, String) == string(cpu_threads)
-    withenv("JULIA_NUM_THREADS" => string(cpu_threads)) do
-        @test read(`$exename -e $code`, String) == string(cpu_threads)
+        # We want to test oversubscription, but on manycore machines, this can
+        # actually exhaust limited PID spaces
+        cpu_threads = max(2*cpu_threads, min(50, 10*cpu_threads))
+        if Sys.WORD_SIZE == 32
+            cpu_threads = min(cpu_threads, 50)
+        end
+        @test read(`$exename -t $cpu_threads -e $code`, String) == string(cpu_threads)
+        withenv("JULIA_NUM_THREADS" => string(cpu_threads)) do
+            @test read(`$exename -e $code`, String) == string(cpu_threads)
+        end
     end
     @test errors_not_signals(`$exename -t 0`)
     @test errors_not_signals(`$exename -t -1`)
 
-    # Combining --threads and --procs: --threads does propagate
-    withenv("JULIA_NUM_THREADS" => nothing) do
-        code = "print(sum(remotecall_fetch(Threads.threadpoolsize, x) for x in procs()))"
-        @test read(`$exename -p2 -t2 -e $code`, String) == "6"
+    if Sys.KERNEL !== :WASI
+        # Combining --threads and --procs: --threads does propagate
+        withenv("JULIA_NUM_THREADS" => nothing) do
+            code = "print(sum(remotecall_fetch(Threads.threadpoolsize, x) for x in procs()))"
+            @test read(`$exename -p2 -t2 -e $code`, String) == "6"
+        end
     end
 
     # Combining --threads and invalid -C should yield a decent error
@@ -537,7 +545,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     @static if Base.USING_STOCK_GC
         # --gcthreads
         code = "print(Threads.ngcthreads())"
-        cpu_threads = ccall(:jl_effective_threads, Int32, ())
+        cpu_threads = Sys.KERNEL === :WASI ? 1 : ccall(:jl_effective_threads, Int32, ())
         @test string(cpu_threads) ==
             read(`$exename --threads auto -e $code`, String) ==
             read(`$exename --threads=auto -e $code`, String) ==
@@ -546,21 +554,23 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         withenv("JULIA_NUM_GC_THREADS" => nothing) do
             @test read(addenv(`$exename -t auto -e $code`, "JULIA_CPU_THREADS" => "1"), String) == "1"
         end
-        for nt in (nothing, "1")
-            withenv("JULIA_NUM_GC_THREADS" => nt) do
-                @test test_read_success(`$exename --gcthreads=2 -e $code`) == "2"
+        if Sys.KERNEL !== :WASI
+            for nt in (nothing, "1")
+                withenv("JULIA_NUM_GC_THREADS" => nt) do
+                    @test test_read_success(`$exename --gcthreads=2 -e $code`) == "2"
+                end
+                withenv("JULIA_NUM_GC_THREADS" => nt) do
+                    @test test_read_success(`$exename --gcthreads=2,1 -e $code`) == "3"
+                end
             end
-            withenv("JULIA_NUM_GC_THREADS" => nt) do
-                @test test_read_success(`$exename --gcthreads=2,1 -e $code`) == "3"
+
+            withenv("JULIA_NUM_GC_THREADS" => 2) do
+                @test test_read_success(`$exename -e $code`) == "2"
             end
-        end
 
-        withenv("JULIA_NUM_GC_THREADS" => 2) do
-            @test test_read_success(`$exename -e $code`) == "2"
-        end
-
-        withenv("JULIA_NUM_GC_THREADS" => "2,1") do
-            @test test_read_success(`$exename -e $code`) == "3"
+            withenv("JULIA_NUM_GC_THREADS" => "2,1") do
+                @test test_read_success(`$exename -e $code`) == "3"
+            end
         end
 
         # invalid JULIA_NUM_GC_THREADS values must be rejected at startup
@@ -1335,7 +1345,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # -g
     @test readchomp(`$exename -E "Base.JLOptions().debug_level" -g`) == "2"
     # --print-before/--print-after with pass names is broken on Windows due to no-gnu-unique issues
-    if !Sys.iswindows()
+    if !Sys.iswindows() && (Sys.KERNEL !== :WASI || ccall(:jl_get_LLVM_VERSION, UInt32, ()) != 0)
         withenv("JULIA_LLVM_ARGS" => "--print-before=BeforeOptimization", "JULIA_OBJCACHE" => "0") do
             let code = readchomperrors(`$exename -g0 -E "@eval Int64(1)+Int64(1)"`)
                 @test code[1]

@@ -5,7 +5,9 @@
 ###################################
 
 using Random, Sockets, SHA
-using Downloads: Downloads, download
+if Sys.KERNEL !== :WASI
+    using Downloads: Downloads, download
+end
 isdefined(Main, :samepath) || @eval Main include("testhelpers/samepath.jl")
 using Main: samepath
 
