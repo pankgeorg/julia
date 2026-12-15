@@ -3,12 +3,15 @@
 ## dummy stub for https://github.com/JuliaBinaryWrappers/LibCURL_jll.jl
 
 baremodule LibCURL_jll
-using Base, Libdl, nghttp2_jll, LibSSH2_jll, Zlib_jll, Zstd_jll
-if !Sys.iswindows()
-    using OpenSSL_jll
-end
-if Sys.iswindows() && Sys.WORD_SIZE == 32
-    using CompilerSupportLibraries_jll
+using Base, Libdl
+if Sys.KERNEL !== :WASI
+    using nghttp2_jll, LibSSH2_jll, Zlib_jll, Zstd_jll
+    if !Sys.iswindows()
+        using OpenSSL_jll
+    end
+    if Sys.iswindows() && Sys.WORD_SIZE == 32
+        using CompilerSupportLibraries_jll
+    end
 end
 
 export libcurl
@@ -21,7 +24,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libcurl_path::String = ""
-const libcurl = LazyLibrary(
+const libcurl = Sys.KERNEL === :WASI ? LazyLibrary("libcurl") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libcurl-4.dll")
     elseif Sys.isapple()
@@ -43,6 +46,7 @@ const libcurl = LazyLibrary(
 )
 
 function eager_mode()
+    Sys.KERNEL === :WASI && return dlopen(libcurl)
     Zlib_jll.eager_mode()
     Zstd_jll.eager_mode()
     nghttp2_jll.eager_mode()
@@ -55,13 +59,19 @@ function eager_mode()
     end
     dlopen(libcurl)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libcurl"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libcurl is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libcurl_path() = libcurl_path
 
 function __init__()
     global libcurl_path = string(libcurl.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libcurl_path)
     push!(LIBPATH_list, LIBPATH[])
