@@ -1,0 +1,30 @@
+Tuple{Base.JuliaSyntax.var"##parse!#73", Symbol, typeof(Base.JuliaSyntax.parse!), Base.JuliaSyntax.ParseStream}
+Tuple{typeof(Core.kwcall), @NamedTuple{rule::Symbol}, typeof(Base.JuliaSyntax.parse!), Base.JuliaSyntax.ParseStream}
+Tuple{typeof(Core.kwcall), @NamedTuple{filename::String, mod::Module, type::DataType}, typeof(Base.Meta.parseall), String}
+Tuple{typeof(Base.JuliaSyntax.new_core_parser_hook), String, String, Int32, Int32, Symbol, Tuple{Int32, Int32}}
+Tuple{typeof(Base.syntax_to_expr), Base.Syntax, Bool}
+Tuple{typeof(Base.syntax_to_expr), Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.lower_step), Base.JuliaLowering.LoweringIterator, Module, UInt32, Bool}
+Tuple{Base.JuliaLowering.var"#est_to_dst##0#est_to_dst##1"{Base.JuliaLowering.SyntaxCompatContext}, Base.Syntax}
+Tuple{Base.JuliaLowering.var"#est_to_dst##2#est_to_dst##3", Base.Syntax}
+Tuple{typeof(Base.JuliaLowering._core_lowering_hook), Module, Any, UInt32, Bool, LineNumberNode}
+Tuple{Base.JuliaLowering.var"#expand_forms_1##0#expand_forms_1##1"{Base.JuliaLowering.MacroExpansionContext}, Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.expand_forms_1), Base.JuliaLowering.MacroExpansionContext, Base.Syntax}
+Tuple{Base.JuliaLowering.var"#expand_forms_2##0#expand_forms_2##1"{Base.JuliaLowering.DesugaringContext}, Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.expand_forms_2), Base.JuliaLowering.DesugaringContext, Base.Syntax, Any}
+Tuple{Base.JuliaLowering.var"##resolve_scopes#115", UInt32, typeof(Base.JuliaLowering.resolve_scopes), Base.JuliaLowering.DesugaringContext, Base.Syntax, Bool, Bool}
+Tuple{typeof(Base.JuliaLowering.resolve_scopes), Base.JuliaLowering.DesugaringContext, Base.Syntax, Bool, Bool}
+Tuple{Base.JuliaLowering.var"#_resolve_scopes##4#_resolve_scopes##5"{Base.JuliaLowering.ScopeResolutionContext}, Base.Syntax}
+Tuple{Base.JuliaLowering.var"#_resolve_scopes##6#_resolve_scopes##7"{Base.JuliaLowering.ScopeResolutionContext}, Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.convert_closures), Base.JuliaLowering.VariableAnalysisContext, Base.Syntax}
+Tuple{Base.JuliaLowering.var"#_convert_closures##2#_convert_closures##3"{Base.JuliaLowering.ClosureConversionCtx}, Base.Syntax}
+Tuple{typeof(Base.JuliaLowering._convert_closures), Base.JuliaLowering.ClosureConversionCtx, Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.linearize_ir), Base.JuliaLowering.ClosureConversionCtx, Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.compile), Base.JuliaLowering.LinearIRContext, Base.Syntax, Bool, Bool}
+Tuple{typeof(Base.JuliaLowering.to_lowered_expr), Base.Syntax}
+Tuple{typeof(Base.JuliaLowering.rebase_layers), Base.Syntax, Module}
+Tuple{typeof(Base.expr_to_syntax), Any, Base.Syntax}
+Tuple{typeof(Base.expr_to_syntax), Any, LineNumberNode, Base.SyntaxContext}
+Tuple{typeof(Base.JuliaLowering.include_string), Module, String, String}
+Tuple{typeof(Base.JuliaLowering.include_string), typeof(identity), Module, String, String}
+Tuple{typeof(include_string), typeof(identity), Module, String, String}
