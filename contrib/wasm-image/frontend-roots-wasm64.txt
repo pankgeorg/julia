@@ -2,7 +2,7 @@ Tuple{Base.JuliaSyntax.var"##parse!#73", Symbol, typeof(Base.JuliaSyntax.parse!)
 Tuple{typeof(Core.kwcall), @NamedTuple{rule::Symbol}, typeof(Base.JuliaSyntax.parse!), Base.JuliaSyntax.ParseStream}
 Tuple{typeof(Core.kwcall), @NamedTuple{filename::String, mod::Module, type::DataType}, typeof(Base.Meta.parseall), String}
 Tuple{typeof(Base.JuliaSyntax.new_core_parser_hook), String, String, Int64, Int64, Symbol, Tuple{Int64, Int64}}
-Tuple{typeof(Base.syntax_to_expr), Base.Syntax, Bool}
+Tuple{typeof(Base._syntax_to_expr), Base.Syntax, Any, Bool}
 Tuple{typeof(Base.syntax_to_expr), Base.Syntax}
 Tuple{typeof(Base.JuliaLowering.lower_step), Base.JuliaLowering.LoweringIterator, Module, UInt64, Bool}
 Tuple{Base.JuliaLowering.var"#est_to_dst##0#est_to_dst##1"{Base.JuliaLowering.SyntaxCompatContext}, Base.Syntax}
