@@ -54,8 +54,23 @@ extern void JL_GC_ENABLEFRAME(interpreter_state*) JL_NOTSAFEPOINT;
 
 #define JL_GC_ENCODE_PUSHFRAME(n)  ((((size_t)(n))<<2)|JL_GCFRAME_INTERP)
 
+#if defined(JL_TASK_SWITCH_WASM)
+// An interpreted call's frame takes, past the interpreter's state and roots,
+// the engine stack of the level beyond the linear frames of eval_body and
+// eval_value: the dispatch to the callee (jl_apply_generic, jl_invoke), the
+// entry (jl_fptr_interpret_call), eval_body, eval_value and do_call or
+// do_invoke, measured (the largest over the tiers of V8 and SpiderMonkey,
+// arm64) with an eighth added.
+#define JL_WASM_INTERP_ENGINE 512
+#define JL_CPPALLOCA_FRAME(frame, size)                                             \
+  jl_check_stack_limit_for(jl_current_task->ptls, (size) + JL_WASM_INTERP_ENGINE); \
+  JL_CPPALLOCA(frame, (size) + JL_WASM_INTERP_ENGINE)
+#else
+#define JL_CPPALLOCA_FRAME(frame, size) JL_CPPALLOCA(frame, size)
+#endif
+
 #define JL_GC_PUSHFRAME(frame,locals,n)                                             \
-  JL_CPPALLOCA(frame, sizeof(*frame)+(((n)+3)*sizeof(jl_value_t*)));                \
+  JL_CPPALLOCA_FRAME(frame, sizeof(*frame)+(((n)+3)*sizeof(jl_value_t*)));          \
   ((void**)&frame[1])[0] = NULL;                                                    \
   ((void**)&frame[1])[1] = (void*)JL_GC_ENCODE_PUSHFRAME(n);                        \
   ((void**)&frame[1])[2] = jl_pgcstack;                                             \
@@ -202,6 +217,153 @@ static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSA
     JL_GC_POP();
     return v;
 }
+
+#if defined(_CPU_WASM_)
+// A ccall type with the static parameters of the running method substituted,
+// as codegen does before it lowers the call.
+static jl_value_t *foreigncall_type_in_env(jl_value_t *t, interpreter_state *s, int cfunction) JL_CANSAFEPOINT
+{
+    if (s->mi == NULL || !jl_is_method(s->mi->def.method) || s->sparam_vals == NULL ||
+            jl_svec_len(s->sparam_vals) == 0)
+        return t;
+    jl_value_t *sig = s->mi->def.method->sig;
+    if (!jl_is_unionall(sig) || !jl_has_typevar_from_unionall(t, (jl_unionall_t*)sig))
+        return t;
+    if (cfunction) {
+        jl_unionall_t *env = (jl_unionall_t*)sig;
+        for (size_t i = 0; jl_is_unionall(env); i++, env = (jl_unionall_t*)env->body) {
+            if (jl_sparam_defined_value(jl_svecref(s->sparam_vals, i)) == NULL && jl_has_typevar(t, env->var))
+                jl_undefined_var_error(env->var->name, (jl_value_t*)jl_static_parameter_sym);
+        }
+    }
+    return jl_instantiate_type_in_env(t, (jl_unionall_t*)sig, jl_svec_data(s->sparam_vals));
+}
+
+// Only a one-element name tuple denotes a named llvmcall. Other target
+// expressions are pointer operands, even if they evaluate to a string.
+static jl_value_t *eval_llvmcall_name(jl_value_t *target, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (!jl_is_expr(target) || ((jl_expr_t*)target)->head != jl_tuple_sym || !jl_expr_nargs(target))
+        jl_error("llvmcall doesn't support dynamic names");
+    if (jl_expr_nargs(target) != 1)
+        jl_error("llvmcall doesn't support dynamic libraries");
+    jl_value_t *name = jl_exprarg(target, 0);
+    if (jl_is_string(name) || jl_is_quotenode(name) ||
+        (jl_is_globalref(name) && jl_is_const(jl_globalref_mod(name), jl_globalref_name(name))) ||
+        (jl_is_symbol(name) && jl_is_const(s->module, (jl_sym_t*)name)) ||
+        (jl_is_binding_partition(name) && jl_bkind_is_real_constant(jl_binding_kind((jl_binding_partition_t*)name))) ||
+        (jl_is_expr(name) && ((jl_expr_t*)name)->head == jl_static_parameter_sym))
+        return eval_value(name, s);
+    jl_error("llvmcall doesn't support dynamic names");
+}
+
+// Expr(:foreigncall, target, rt, at, nreq, cc, args..., roots...)
+static jl_value_t *eval_foreigncall(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (nargs < 5)
+        jl_error("malformed foreigncall expression");
+    JL_TYPECHK(ccall, long, args[3]);
+    size_t nreq = jl_unbox_long(args[3]);
+    JL_TYPECHK(ccall, quotenode, args[4]);
+    jl_value_t *cc = jl_quotenode_value(args[4]);
+    jl_value_t *target = NULL, *rt = NULL, *at = NULL;
+    JL_GC_PUSH3(&target, &rt, &at);
+    jl_value_t *tex = args[0];
+    jl_value_t *cc_sym = jl_is_tuple(cc) ? jl_get_nth_field_noalloc(cc, 0) : cc;
+    if (cc_sym == (jl_value_t*)jl_symbol("llvmcall")) {
+        target = eval_llvmcall_name(tex, s);
+    }
+    else if (jl_is_expr(tex) && ((jl_expr_t*)tex)->head == jl_tuple_sym) {
+        // (name, library), either part an expression
+        size_t nparts = jl_expr_nargs(tex);
+        if (nparts < 1 || nparts > 2)
+            jl_error("ccall function name tuple must have one or two elements");
+        jl_value_t *parts[2] = {NULL, NULL};
+        JL_GC_PUSH2(&parts[0], &parts[1]);
+        for (size_t i = 0; i < nparts; i++)
+            parts[i] = eval_value(jl_exprarg(tex, i), s);
+        target = jl_f_tuple(NULL, parts, nparts);
+        JL_GC_POP();
+    }
+    else if (jl_is_quotenode(tex)) {
+        target = jl_quotenode_value(tex);
+    }
+    else {
+        target = eval_value(tex, s);
+    }
+    rt = eval_value(args[1], s);
+    rt = foreigncall_type_in_env(rt, s, 0);
+    at = eval_value(args[2], s);
+    JL_TYPECHK(ccall, simplevector, at);
+    size_t ncargs = jl_svec_len((jl_svec_t*)at);
+    if (ncargs > nargs - 5)
+        jl_error("ccall: too few arguments");
+    int copied = 0;
+    for (size_t i = 0; i < ncargs; i++) {
+        jl_value_t *ti = jl_svecref(at, i);
+        jl_value_t *ti_env = foreigncall_type_in_env(ti, s, 0);
+        if (ti_env != ti) {
+            if (!copied) {
+                JL_GC_PUSH1(&ti_env);
+                at = (jl_value_t*)jl_svec_copy((jl_svec_t*)at);
+                JL_GC_POP();
+                copied = 1;
+            }
+            jl_svecset(at, i, ti_env);
+        }
+    }
+    // the operands after the arguments only keep objects alive across the
+    // call; an integer there is a placeholder, as in codegen. They are rooted
+    // in the frame up to 64 of them, and in a vector beyond.
+    size_t nops = nargs - 5;
+    jl_check_stack_limit(jl_current_task->ptls);
+    jl_value_t **vals;
+    jl_svec_t *many = NULL;
+    JL_GC_PUSHARGS(vals, nops <= 64 ? nops : 1);
+    if (nops > 64) {
+        many = jl_alloc_svec(nops);
+        vals[0] = (jl_value_t*)many;
+    }
+    for (size_t i = 0; i < nops; i++) {
+        jl_value_t *op = args[5 + i];
+        if (i >= ncargs && jl_is_long(op))
+            continue;
+        jl_value_t *v = eval_value(op, s);
+        if (many != NULL)
+            jl_svecset(many, i, v);
+        else
+            vals[i] = v;
+    }
+    jl_value_t *r = jl_interpret_foreigncall(target, rt, at, nreq, cc, many != NULL ? jl_svec_data(many) : vals, ncargs);
+    JL_GC_POP();
+    JL_GC_POP();
+    return r;
+}
+
+// Expr(:cfunction, type, callable, rt, at, cc)
+static jl_value_t *eval_cfunction(jl_value_t **args, size_t nargs, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (nargs != 5)
+        jl_error("malformed cfunction expression");
+    JL_TYPECHK(cfunction, quotenode, args[4]);
+    jl_value_t *type = NULL, *fobj = NULL, *rt = NULL, *at = NULL, *ti = NULL;
+    JL_GC_PUSH5(&type, &fobj, &rt, &at, &ti);
+    type = eval_value(args[0], s);
+    fobj = eval_value(args[1], s);
+    rt = eval_value(args[2], s);
+    rt = foreigncall_type_in_env(rt, s, 1);
+    at = eval_value(args[3], s);
+    JL_TYPECHK(cfunction, simplevector, at);
+    at = (jl_value_t*)jl_svec_copy((jl_svec_t*)at);
+    for (size_t i = 0; i < jl_svec_len(at); i++) {
+        ti = foreigncall_type_in_env(jl_svecref(at, i), s, 1);
+        jl_svecset(at, i, ti);
+    }
+    jl_value_t *r = jl_interpret_cfunction(type, fobj, rt, at, jl_quotenode_value(args[4]));
+    JL_GC_POP();
+    return r;
+}
+#endif
 
 static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
 {
@@ -387,7 +549,11 @@ static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
         return eval_methoddef(ex, s);
     }
     else if (head == jl_foreigncall_sym) {
+#if defined(_CPU_WASM_)
+        return eval_foreigncall(args, nargs, s);
+#else
         jl_error("`ccall` requires the compiler");
+#endif
     }
     else if (head == jl_foreignglobal_sym) {
         assert(nargs == 1);
@@ -424,7 +590,11 @@ static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s)
         return r;
     }
     else if (head == jl_cfunction_sym) {
+#if defined(_CPU_WASM_)
+        return eval_cfunction(args, nargs, s);
+#else
         jl_error("`cfunction` requires the compiler");
+#endif
     }
     jl_errorf("unsupported or misplaced expression %s", jl_symbol_name(head));
     abort();
@@ -610,6 +780,11 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
     jl_handler_t __eh;
     size_t ns = jl_array_nrows(stmts);
     jl_task_t *ct = jl_current_task;
+#if defined(JL_TASK_SWITCH_WASM)
+    // the frame is in the backtrace if the check throws: give it a statement
+    s->ip = ip;
+    jl_check_stack_limit(ct->ptls);
+#endif
     // Top-level coverage is recorded in jl_toplevel_eval_flex.
     int track_coverage = !toplevel && jl_options.code_coverage != JL_LOG_NONE &&
                          !jl_generating_output() && s->src->debuginfo != NULL;
@@ -856,6 +1031,12 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
         else {
             eval_stmt_value(stmt, s);
         }
+#if defined(_OS_WASI_)
+        // No other thread can interrupt a loop, so the loop polls, and may let
+        // the host run.
+        if (next_ip <= ip)
+            jl_wasm_yield_point(ct->ptls);
+#endif
         ip = eval_phi(stmts, s, ns, next_ip);
     }
     abort();
@@ -1096,6 +1277,19 @@ jl_value_t *NOINLINE jl_interpret_toplevel_expr_in(jl_module_t *m, jl_value_t *e
     return v;
 }
 
+#ifdef _OS_WASI_
+// Only symbol names and literals survive in the profile. The interpreter's
+// CodeInfo and MethodInstance may be collected before the profile is read.
+void jl_wasm_profile_interp(void *stateend, const char **name, const char **file, int *line) JL_NOTSAFEPOINT
+{
+    interpreter_state *s = &((interpreter_state*)stateend)[-1];
+    *name = s->mi ? jl_debuginfo_name((jl_value_t*)s->mi) : "top-level scope";
+    jl_debuginfo_t *di = s->src ? s->src->debuginfo : NULL;
+    *file = di ? jl_cdi_file(di) : NULL;
+    *line = di ? jl_cdi_firstxy(di, s->ip + 1).first : -1;
+}
+
+#endif
 JL_DLLEXPORT size_t jl_capture_interp_frame(jl_bt_element_t *bt_entry,
         void *stateend, size_t space_remaining)
 {
