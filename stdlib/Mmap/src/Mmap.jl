@@ -72,6 +72,7 @@ const MAP_ANONYMOUS = Cint(Sys.isbsd() ? 0x1000 : 0x20)
 const F_GETFL       = Cint(3)
 const F_SETFD       = Cint(2)
 const FD_CLOEXEC    = Cint(1)
+const Coff_t        = Sys.KERNEL === :WASI ? Int64 : Int
 
 gethandle(io::IO) = fd(io)
 
@@ -94,6 +95,7 @@ function Base.open(::Type{SharedMemory}, name::AbstractString, size::Integer;
     validate_sharedmemory_args(name, size, readonly, create)
     io = SharedMemory(name, readonly, create, size)
     if !isempty(name)
+        Sys.KERNEL === :WASI && throw(IOError("named shared memory is unavailable on WASI", Base.UV_ENOSYS))
         oflag = (readonly ? JL_O_RDONLY : JL_O_RDWR)
         if create
             oflag |= JL_O_CREAT | JL_O_EXCL
@@ -127,7 +129,7 @@ function Base.open(::Type{SharedMemory}, name::AbstractString, size::Integer;
                 # OSX does not support this, and has no equivalent. Therefore, cannot guarantee that reading from or
                 # writing to a memory-mapped region will not kill the process on that platform.
                 @static if !Sys.isapple()
-                    status = ccall(:posix_fallocate, Cint, (OS_HANDLE, Int, Int), io.handle, 0, size) # does not set `errno`
+                    status = ccall(:posix_fallocate, Cint, (OS_HANDLE, Coff_t, Coff_t), io.handle, 0, size) # does not set `errno`
                     status != 0 && systemerror(:posix_fallocate, status)
                 end
             catch e
@@ -174,8 +176,14 @@ function settings(s::RawFD, shared::Bool)
     else
         mode = ccall(:fcntl, Cint, (RawFD, Cint, Cint...), s, F_GETFL)
         systemerror("fcntl F_GETFL", mode == -1)
-        mode = mode & 3
-        prot = (mode == 0) ? PROT_READ : ((mode == 1) ? PROT_WRITE : (PROT_READ | PROT_WRITE))
+        @static if Sys.KERNEL === :WASI
+            mode &= JL_O_RDWR
+            prot = (mode & JL_O_RDONLY != 0 ? PROT_READ : Cint(0)) |
+                   (mode & Base.Filesystem.JL_O_WRONLY != 0 ? PROT_WRITE : Cint(0))
+        else
+            mode = mode & 3
+            prot = (mode == 0) ? PROT_READ : ((mode == 1) ? PROT_WRITE : (PROT_READ | PROT_WRITE))
+        end
         if prot & PROT_READ == 0
             throw(ArgumentError("mmap requires read permissions on the file (open with \"r+\" mode to override)"))
         end
@@ -332,7 +340,7 @@ function validate_sharedmemory_args(name::AbstractString, size::Integer, readonl
         throw(ArgumentError("Size of SharedMemory files must be greater than 0."))
 end
 
-function check_can_grow(io::IO, szfile::Csize_t, readonly::Bool, grow::Bool)
+function check_can_grow(io::IO, szfile::(Sys.KERNEL === :WASI ? UInt64 : Csize_t), readonly::Bool, grow::Bool)
     requestedSizeLarger = szfile > filesize(io)
     if requestedSizeLarger
         readonly && throw(ArgumentError("unable to increase file size to $szfile due to read-only permissions"))
@@ -356,6 +364,10 @@ function checked_add_offset(len::Integer, offset::Integer)
     total, overflow = Base.Checked.add_with_overflow(promote(len, offset)...)
     overflow && throw(ArgumentError("requested size $len plus offset $offset too large, would overflow typeof(size) == $(typeof(len))"))
     return total
+end
+
+@static if Sys.KERNEL === :WASI
+    file_extent(len, offset) = UInt64(checked_add_offset(Int64(len), Int64(offset)))
 end
 
 # core implementation of mmap
@@ -440,7 +452,11 @@ function mmap(io::IO,
     mmaplen = (offset - offset_page) + len
 
     file_desc = gethandle(io)
-    szfile = convert(Csize_t, checked_add_offset(len, offset))
+    szfile = @static if Sys.KERNEL === :WASI
+        file_extent(len, offset)
+    else
+        convert(Csize_t, checked_add_offset(len, offset))
+    end
 
     io isa SharedMemory && io.ismapped &&
         throw(ArgumentError("SharedMemory is single-use; this object has already been mapped"))
@@ -450,9 +466,25 @@ function mmap(io::IO,
     try
         @static if Sys.isunix()
             prot, flags, readonly = settings(file_desc, shared)
-            check_can_grow(io, szfile, readonly, grow) && grow!(io, offset, len)
+            if check_can_grow(io, szfile, readonly, grow)
+                @static if Sys.KERNEL === :WASI
+                    status = ccall(:jl_wasi_mmap_grow, Cint, (RawFD, Cint, Cint, Int64),
+                        file_desc, prot, flags, szfile)
+                    systemerror(:ftruncate, status != 0)
+                else
+                    grow!(io, offset, len)
+                end
+            end
             ptr = ccall(:jl_mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, OS_HANDLE, Int64),
                 C_NULL, mmaplen, prot, flags, file_desc, offset_page)
+            @static if Sys.KERNEL === :WASI
+                if reinterpret(Int, ptr) == -1
+                    err = Base.Libc.errno()
+                    if err == -Base.UV_ENOMEM
+                        throw(IOError("Failed to create memory map: WASI copies the full mapping into linear memory, with a second copy for shared writes", err))
+                    end
+                end
+            end
             systemerror(:mmap, reinterpret(Int, ptr) == -1)
         else
             readonly = isreadonly(io)
@@ -487,7 +519,10 @@ function mmap(io::IO,
         # convert mmapped region to Julia Array at `ptr + (offset - offset_page)` since file was mapped at offset_page
         A = unsafe_wrap(Array, convert(Ptr{T}, UInt(ptr) + UInt(offset - offset_page)), dims)
         finalizer(A.ref.mem) do _
-            @static if Sys.isunix()
+            @static if Sys.KERNEL === :WASI
+                ustatus = ccall(:jl_wasi_munmap_finalizer, Cint, (Ptr{Cvoid}, Csize_t), ptr, mmaplen)
+                systemerror(:munmap, ustatus != 0)
+            elseif Sys.isunix()
                 ustatus = ccall(:munmap, Cint, (Ptr{Cvoid}, Int), ptr, mmaplen)
                 systemerror(:munmap, ustatus != 0)
             else
@@ -596,6 +631,23 @@ function mmap(::Type{BitArray{N}}, dims::NTuple{N, Integer}; kwargs...) where {N
 end
 
 
+@static if Sys.KERNEL === :WASI
+    function wasi_munmap!(mem)
+        result = Ref{Cint}(0)
+        GC.@preserve mem result begin
+            ptr = pointer(mem)
+            try
+                ccall(:jl_wasi_munmap_result, Cvoid, (Ptr{Cvoid}, Ref{Cint}, Cint), ptr, result, 0)
+                finalize(mem)
+            finally
+                ccall(:jl_wasi_munmap_result, Cvoid, (Ptr{Cvoid}, Ref{Cint}, Cint), ptr, result, 1)
+            end
+        end
+        result[] == 0 || systemerror(:munmap, result[])
+        return nothing
+    end
+end
+
 """
     Mmap.munmap!(A)
 
@@ -603,8 +655,8 @@ Eagerly release the memory mapping backing `A` (an `Array` or `BitArray` returne
 by `mmap`). After this call, `A` must not be accessed. Equivalent to what happens
 when `A` is garbage-collected, but deterministic.
 """
-munmap!(A::Array) = finalize(A.ref.mem)
-munmap!(B::BitArray) = finalize(B.chunks.ref.mem)
+munmap!(A::Array) = @static Sys.KERNEL === :WASI ? wasi_munmap!(A.ref.mem) : finalize(A.ref.mem)
+munmap!(B::BitArray) = @static Sys.KERNEL === :WASI ? wasi_munmap!(B.chunks.ref.mem) : finalize(B.chunks.ref.mem)
 
 # msync flags for unix
 const MS_ASYNC = 1
