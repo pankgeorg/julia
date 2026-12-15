@@ -62,6 +62,17 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
     *stack_hi = (void**)__readfsdword(0x04); // Stack Base / Bottom of stack (high address)
     *stack_lo = (void**)__readfsdword(0x08); // Stack Limit / Ceiling of stack (low address)
 #  endif // _P64
+#elif defined(_OS_WASI_)
+    (void)ismaster;
+    // the linker places the one linear-memory stack between these symbols,
+    // by default at address 0. A task whose stack starts at NULL counts as
+    // exited, so the lowest 16 bytes are left out of the root task's stack.
+    extern char __stack_low[], __stack_high[];
+    // Where a run-time compiler is linked in, the part of the stack below the root task's
+    // is the compiler's own (wasm-jit.cpp).
+    extern const size_t jl_wasm_compiler_stack_size __attribute__((weak));
+    *stack_lo = __stack_low + 16 + (&jl_wasm_compiler_stack_size ? jl_wasm_compiler_stack_size : 0);
+    *stack_hi = __stack_high;
 #else // !_OS_WINDOWS_
     // Only use pthread_*_np functions to get stack address for non-master
     // threads since it seems to return bogus values for master thread on Linux
@@ -227,6 +238,9 @@ JL_DLLEXPORT void jl_raise(int signo)
     // corresponding to a signal number, but this seems somewhat is uncommon on Windows
     TerminateProcess(GetCurrentProcess(), 3); // aka _exit
     abort(); // prior call does not return, because we passed GetCurrentProcess()
+#elif defined(_OS_WASI_)
+    uv_wasi_signal_terminate(signo);
+    _exit(128 + signo);
 #else
     signal(signo, SIG_DFL);
     sigset_t sset;
@@ -244,6 +258,9 @@ static int jl_image_restored = 0;
 
 JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
+#ifdef _OS_WASI_
+    jl_wasm_sigint_close();
+#endif
     uv_tty_reset_mode();
 
     if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)
@@ -441,6 +458,15 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
 
     return 0;
 }
+#elif defined(_OS_WASI_)
+// WASI preview1 cannot duplicate a descriptor; libuv asks the host to.
+static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
+    int r = uv_wasi_dup(fd);
+    if (r < 0)
+        return r;
+    *dupfd = r;
+    return 0;
+}
 #else
 static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
     if ((*dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3)) == -1)
@@ -479,6 +505,16 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         CloseHandle(fd);
         fd = CreateFile("NUL", readable ? FILE_GENERIC_READ : FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+#elif defined(_OS_WASI_)
+        {
+            // the bit bucket is a host file, which a narrowed file mapping may
+            // not contain: the descriptor is then used as it is
+            int nullfd = open("/dev/null", O_RDWR);
+            if (nullfd != -1) {
+                uv_wasi_dup2(nullfd, fd);
+                close(nullfd);
+            }
+        }
 #else
         {
             int nullfd;
@@ -558,6 +594,16 @@ static void jl_set_io_wait(int v)
 {
     jl_task_t *ct = jl_current_task;
     ct->ptls->io_wait = v;
+#ifdef _OS_WASI_
+    // An interrupt is delivered when an io wait ends without transferring
+    // anything (the host ends a wait that one arrives in with EINTR; a
+    // descriptor in non-blocking mode, which the caller retries after a
+    // sleep, returns EAGAIN), as a signal is during the wait elsewhere.
+    if (v)
+        errno = 0;
+    else if (errno == EINTR || errno == EAGAIN)
+        jl_wasm_safepoint_poll(ct->ptls);
+#endif
 }
 
 extern jl_mutex_t jl_modules_mutex;
@@ -698,8 +744,29 @@ static void init_global_mutexes(void) JL_NOTSAFEPOINT {
     JL_MUTEX_INIT(&profile_show_peek_cond_lock, "profile_show_peek_cond_lock");
 }
 
+#ifdef _OS_WASI_
+// WASI has no working directory of its own: the C library starts at "/". The
+// host names the directory the module starts in by PWD, which is entered once,
+// before any relative path is resolved. If PWD is unset, relative, or names no
+// directory the module can enter (outside its file mapping), the module starts
+// at "/" and PWD is removed, so that it never names another directory.
+void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT
+{
+    static int entered = 0;
+    if (entered)
+        return;
+    entered = 1;
+    const char *pwd = getenv("PWD");
+    if (pwd != NULL && (pwd[0] != '/' || chdir(pwd) != 0))
+        unsetenv("PWD");
+}
+#endif
+
 JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 {
+#ifdef _OS_WASI_
+    jl_wasi_init_cwd();
+#endif
     // initialize many things, in no particular order
     // but generally running from simple platform things to optional
     // configuration features

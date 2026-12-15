@@ -175,7 +175,11 @@ fixnum_t tofixnum(fl_context_t *fl_ctx, value_t v, const char *fname);
 char *tostring(fl_context_t *fl_ctx, value_t v, const char *fname);
 
 /* error handling */
-#if defined(_OS_WINDOWS_)
+#if defined(_OS_WASI_)
+#define fl_jmp_buf jmp_buf
+#define fl_setjmp(a) setjmp(a)
+#define fl_longjmp(a, b) longjmp((a), (b))
+#elif defined(_OS_WINDOWS_)
 #define fl_jmp_buf jmp_buf
 #if defined(_COMPILER_GCC_)
 int __attribute__ ((__nothrow__,__returns_twice__)) (jl_setjmp)(jmp_buf _Buf);
@@ -186,7 +190,7 @@ void (jl_longjmp)(jmp_buf _Buf, int _Value);
 #endif
 #define fl_setjmp(a) (jl_setjmp)((a))
 #define fl_longjmp(a, b) (jl_longjmp)((a), (b))
-#else // !_OS_WINDOWS_
+#else
 #define fl_jmp_buf sigjmp_buf
 #define fl_setjmp(a) sigsetjmp((a), 0)
 #define fl_longjmp(a, b) siglongjmp((a), (b))
@@ -509,6 +513,11 @@ struct _fl_context_t {
     // for julia_extensions.c: normalize
     size_t jlbuflen;
     void *jlbuf;
+#if defined(_CPU_WASM_)
+    // Lowest address the C stack may reach (NULL: unchecked). wasm has no
+    // guard page to stop a deep recursion.
+    char *c_stack_limit;
+#endif
 };
 
 static inline void argcount(fl_context_t *fl_ctx, const char *fname, uint32_t nargs, uint32_t c) JL_NOTSAFEPOINT
