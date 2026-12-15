@@ -82,7 +82,7 @@ end
 
 @testset "Check library features" begin
     f = LibGit2.features()
-    @test findfirst(isequal(LibGit2.Consts.FEATURE_SSH), f) !== nothing
+    @test (LibGit2.Consts.FEATURE_SSH in f) == (Sys.KERNEL !== :WASI)
     @test findfirst(isequal(LibGit2.Consts.FEATURE_HTTPS), f) !== nothing
 end
 
@@ -2281,7 +2281,9 @@ mktempdir() do dir
     # The following tests require that we can fake a TTY so that we can provide passwords
     # which use the `getpass` function. At the moment we can only fake this on UNIX based
     # systems.
-    if Sys.isunix()
+    if Sys.KERNEL === :WASI
+        @test_skip "The credential prompt fixtures require a POSIX PTY"
+    elseif Sys.isunix()
         git_ok = LibGit2.GitError(
             LibGit2.Error.None, LibGit2.Error.GIT_OK,
             "No errors")
@@ -2548,6 +2550,11 @@ mktempdir() do dir
             Base.shred!(valid_p_cred)
         end
 
+    end
+
+    if Sys.KERNEL === :WASI
+        @test_skip "LibGit2 has no SSH transport on WASI"
+    elseif Sys.isunix()
         @testset "SSH known host checking" begin
             CHECK_MATCH    = LibGit2.Consts.LIBSSH2_KNOWNHOST_CHECK_MATCH
             CHECK_MISMATCH = LibGit2.Consts.LIBSSH2_KNOWNHOST_CHECK_MISMATCH
@@ -2617,7 +2624,9 @@ mktempdir() do dir
 
             rm(empty_file)
         end
+    end
 
+    if Sys.isunix() && Sys.KERNEL !== :WASI
         @testset "HTTPS credential prompt" begin
             url = "https://github.com/test/package.jl"
 
