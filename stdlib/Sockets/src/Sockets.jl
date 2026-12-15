@@ -51,6 +51,21 @@ using Base: LibuvStream, LibuvServer, PipeEndpoint, @handle_as, uv_error, associ
 include("IPAddr.jl")
 include("addrinfo.jl")
 
+const AF_INET = @static Sys.KERNEL === :WASI ? ccall(:jl_socket_af_inet, Cint, (Cint,), 0) : 2
+const AF_INET6 = @static if Sys.KERNEL === :WASI
+    ccall(:jl_socket_af_inet, Cint, (Cint,), 1)
+elseif Sys.iswindows()
+    23
+elseif Sys.isapple()
+    30
+elseif Sys.KERNEL ∈ (:FreeBSD, :DragonFly)
+    28
+elseif Sys.KERNEL ∈ (:NetBSD, :OpenBSD)
+    24
+else
+    10
+end
+
 """
     TCPSocket(; delay=true)
 
@@ -87,7 +102,7 @@ end
 # kw arg "delay": if true, libuv delays creation of the socket fd till the first bind call
 function TCPSocket(; delay=true)
     tcp = TCPSocket(Libc.malloc(Base._sizeof_uv_tcp), StatusUninit)
-    af_spec = delay ? 0 : 2   # AF_UNSPEC is 0, AF_INET is 2
+    af_spec = delay ? 0 : AF_INET
     iolock_begin()
     err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
                 eventloop(), tcp.handle, af_spec)
@@ -134,7 +149,7 @@ end
 # further calls to `bind` and `listen`, e.g. `SO_REUSEPORT`.
 function TCPServer(; delay=true)
     tcp = TCPServer(Libc.malloc(Base._sizeof_uv_tcp), StatusUninit)
-    af_spec = delay ? 0 : 2   # AF_UNSPEC is 0, AF_INET is 2
+    af_spec = delay ? 0 : AF_INET
     iolock_begin()
     err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
                 eventloop(), tcp.handle, af_spec)
@@ -867,23 +882,11 @@ function _sockname(sock, self=true)
     iolock_end()
     uv_error("cannot obtain socket name", r)
     port = ntoh(rport[])
-    af_inet6 = @static if Sys.iswindows() # AF_INET6 in <sys/socket.h>
-        23
-    elseif Sys.isapple()
-        30
-    elseif Sys.KERNEL ∈ (:FreeBSD, :DragonFly)
-        28
-    elseif Sys.KERNEL ∈ (:NetBSD, :OpenBSD)
-        24
-    else
-        10
-    end
-
-    if rfamily[] == 2 # AF_INET
+    if rfamily[] == AF_INET
         addrv4 = raddress[1:4]
         naddr = ntoh(unsafe_load(Ptr{Cuint}(pointer(addrv4)), 1))
         addr = IPv4(naddr)
-    elseif rfamily[] == af_inet6
+    elseif rfamily[] == AF_INET6
         naddr = ntoh(unsafe_load(Ptr{UInt128}(pointer(raddress)), 1))
         addr = IPv6(naddr)
     else

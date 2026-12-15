@@ -2020,7 +2020,7 @@ import .Numbered.numbered_prompt!
 # Needs to occur after this module is finished.
 Base.REPL_MODULE_REF[] = REPL
 
-if Base.generating_output()
+if Sys.KERNEL !== :WASI && Base.generating_output()
    include("precompile.jl")
 end
 
