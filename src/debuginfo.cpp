@@ -1723,7 +1723,7 @@ void deregister_eh_frames(uint8_t *Addr, size_t Size)
     // data structures).
 }
 
-#elif !defined(_OS_WINDOWS_)
+#elif !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 
 // only one unwinder to tell
 void register_eh_frames(uint8_t *Addr, size_t Size)

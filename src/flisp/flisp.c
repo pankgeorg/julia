@@ -1023,6 +1023,18 @@ JL_EXTENSION static value_t apply_cl(fl_context_t *fl_ctx, uint32_t nargs)
     VM_LABELS;
     VM_APPLY_LABELS;
     uint32_t top_frame = fl_ctx->curr_frame;
+#if defined(_CPU_WASM_)
+    // The linear frame meters the engine frames of a level of recursion:
+    // apply_cl's, and the builtin (do_trycatch, map) and _applyn between two
+    // calls of it.
+    char engine_frame[768];
+    __asm__ volatile("" : : "r"(engine_frame) : "memory");
+    {
+        extern void *__attribute__((address_space(1))) __stack_pointer;
+        if ((char*)__stack_pointer < fl_ctx->c_stack_limit)
+            lerror(fl_ctx, fl_ctx->OutOfMemoryError, "stack overflow");
+    }
+#endif
     // frame variables
     uint32_t n=0;
     uint32_t bp;
