@@ -17,9 +17,16 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <uv.h>
+#if defined(_OS_WASI_) && defined(JL_NO_LLVM)
+typedef struct LLVMOpaqueContext *LLVMContextRef;
+typedef struct LLVMOpaqueModule *LLVMModuleRef;
+typedef struct LLVMOpaqueValue *LLVMValueRef;
+typedef struct LLVMOrcOpaqueThreadSafeModule *LLVMOrcThreadSafeModuleRef;
+#else
 #include <llvm-c/Types.h>
 #include <llvm-c/Orc.h>
 #include <llvm-version.h>
+#endif
 
 #define STR(x) #x
 #define XSTR(x) STR(x)
@@ -112,10 +119,10 @@ static inline void msan_unpoison_string(const volatile char *a) JL_NOTSAFEPOINT 
 #endif
 
 #ifndef _OS_WINDOWS_
-    #if defined(_CPU_ARM_) || defined(_CPU_PPC_) || defined(_CPU_WASM_)
+    #if defined(_CPU_ARM_) || defined(_CPU_PPC_)
         #define MAX_ALIGN 8
-    #elif defined(_CPU_AARCH64_) || defined(_CPU_RISCV64_) || defined(_CPU_X86_64_) || defined(_CPU_X86_) || defined(_CPU_PPC64_)
-    // int128 is 16 bytes aligned on aarch64, riscv, x86 and ppc64
+    #elif defined(_CPU_AARCH64_) || defined(_CPU_RISCV64_) || defined(_CPU_X86_64_) || defined(_CPU_X86_) || defined(_CPU_PPC64_) || defined(_CPU_WASM_)
+    // int128 is 16 bytes aligned on aarch64, riscv, x86, ppc64 and wasm
         #define MAX_ALIGN 16
     #elif defined(_P64)
     // Generically we assume MAX_ALIGN is sizeof(void*)
@@ -125,6 +132,14 @@ static inline void msan_unpoison_string(const volatile char *a) JL_NOTSAFEPOINT 
     #endif
 #else
         #define MAX_ALIGN 16
+#endif
+
+// The alignment of a primitive type of `nb` bytes, `nb` a power of two.
+#if defined(_CPU_X86_) && !defined(_OS_WINDOWS_)
+// 32-bit x86 aligns 5 to 8 byte types to 4 bytes, but larger ones to MAX_ALIGN
+#define JL_PRIMITIVE_ALIGN(nb) ((nb) == 8 ? 4 : (nb) > MAX_ALIGN ? MAX_ALIGN : (nb))
+#else
+#define JL_PRIMITIVE_ALIGN(nb) ((nb) > MAX_ALIGN ? MAX_ALIGN : (nb))
 #endif
 
 #ifndef alignof
@@ -183,6 +198,9 @@ static inline void msan_unpoison_string(const volatile char *a) JL_NOTSAFEPOINT 
     asm volatile ("\t.cfi_undefined rip"); \
     asm volatile ("\t.cfi_undefined rbp"); \
     asm volatile ("\t.cfi_return_column rbp");
+#elif defined(_CPU_WASM_)
+// wasm frames carry no call-frame information to terminate
+#define CFI_NORETURN
 #else
     // per nongnu libunwind: "DWARF spec says undefined return address location means end of stack"
     // we use whatever happens to be register 1 on this platform for this
@@ -257,6 +275,44 @@ JL_DLLEXPORT void jl_enter_threaded_region(void);
 JL_DLLEXPORT void jl_exit_threaded_region(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_running_under_rr(int recheck) JL_NOTSAFEPOINT;
 int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT;
+#if defined(_OS_WASI_)
+extern JL_HIDDEN int jl_wasm_seed;
+
+// A symbol of the module: `signature` is a function's wasm type, NULL for
+// data or where it is unknown (static_exports.c)
+typedef struct {
+    void *address;
+    const char *signature;
+    int is_function;
+} jl_static_symbol_info_t;
+void *jl_static_symbol_lookup(const char *name) JL_NOTSAFEPOINT;
+int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
+const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT;
+const char *jl_linked_function_pointers(void *address) JL_NOTSAFEPOINT;
+void *jl_linked_library_open(const char *filename) JL_NOTSAFEPOINT;
+int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT;
+int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_wasm_ccall_type_matches(const char *signature, const char *call) JL_NOTSAFEPOINT;
+typedef uint64_t (*jl_wasm_ccall_adapter_t)(void *f, const uint64_t *args) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_wasm_ccall_check(void *f, const char *call, int drops, const char *name);
+JL_DLLEXPORT jl_wasm_ccall_adapter_t jl_wasm_ccall_adapter(void *f, const char *call, const char *kinds, const char *name);
+int jl_ffi_is_c_integer(jl_value_t *t);
+JL_DLLEXPORT void jl_wasm_register_function(void *f, const char *sig) JL_NOTSAFEPOINT;
+const char *jl_wasm_function_signature(void *f) JL_NOTSAFEPOINT;
+void jl_wasm_sigint_close(void) JL_NOTSAFEPOINT;
+#endif
+#if defined(_OS_WASI_)
+void jl_wasi_init_cwd(void) JL_NOTSAFEPOINT;
+#endif
+#if defined(_CPU_WASM_)
+void jl_wasm_set_root_suspendable(int suspendable) JL_NOTSAFEPOINT;
+void jl_wasm_yield_to_host(void) JL_NOTSAFEPOINT;
+int jl_wasm_execution_may_suspend(void) JL_NOTSAFEPOINT;
+#endif
+#if defined(_OS_WASI_)
+void jl_wasm_yield_point(jl_ptls_t ptls);
+void jl_wasm_io_yield_point(jl_ptls_t ptls);
+#endif
 
 //--------------------------------------------------
 // timers
@@ -368,6 +424,9 @@ static inline uint64_t cycleclock(void) JL_NOTSAFEPOINT
     int64_t tb;
     asm volatile("mfspr %0, 268" : "=r" (tb));
     return tb;
+#elif defined(_CPU_WASM_)
+    // wasm exposes no cycle counter; callers only use differences for timing
+    return 0;
 #else
     #warning No cycleclock() definition for your platform
     // copy from https://github.com/google/benchmark/blob/v1.5.0/src/cycleclock.h
@@ -388,7 +447,13 @@ extern JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_recompile_time;
 // Global *atomic* integer controlling *process-wide* task timing.
 extern JL_DLLEXPORT _Atomic(uint8_t) jl_task_metrics_enabled;
 
+#if defined(_CPU_WASM_)
+// No return addresses on wasm: every call site shares the dispatch cache's
+// first probe, which keeps lookups correct but serializes them on one slot.
+#define jl_return_address() ((uintptr_t)0)
+#else
 #define jl_return_address() ((uintptr_t)__builtin_return_address(0))
+#endif
 
 STATIC_INLINE uint32_t jl_int32hash_fast(uint32_t a)
 {
@@ -679,6 +744,18 @@ STATIC_INLINE uint8_t JL_CONST_FUNC jl_gc_szclass_align8(unsigned sz) JL_NOTSAFE
 #define GC_MAX_SZCLASS (2032-sizeof(void*))
 static_assert(ARRAY_CACHE_ALIGN_THRESHOLD > GC_MAX_SZCLASS, "");
 
+#if defined(_OS_WASI_) && !defined(WITH_THIRD_PARTY_HEAP)
+STATIC_INLINE int jl_gc_classify_stock_pools(size_t sz, int *osize) JL_NOTSAFEPOINT
+{
+    if (sz > GC_MAX_SZCLASS)
+        return -1;
+    size_t allocsz = sz + sizeof(jl_taggedvalue_t);
+    int klass = jl_gc_szclass(allocsz);
+    *osize = jl_gc_sizeclasses[klass];
+    return (int)(intptr_t)(&((jl_ptls_t)0)->gc_tls.heap.norm_pools[klass]);
+}
+#endif
+
 // A GenericMemory whose data fits a GC pool together with its header is allocated as a single
 // object, with the data at this offset. Larger ones get their data from
 // `jl_gc_malloc_genericmemory_data`.
@@ -757,7 +834,13 @@ jl_svec_t *jl_perm_symsvec(size_t n, ...);
 #define GC_MALLOCD_ALIGNED 1 // allocated with `jl_malloc_aligned`
 #define GC_MALLOCD_OFFSET  2 // data starts past the allocation, within its first page
 #define GC_MALLOCD_FLAGS   (GC_MALLOCD_ALIGNED | GC_MALLOCD_OFFSET)
+#ifdef _OS_WASI_
+int jl_gc_try_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
+int mtarraylist_try_reserve(small_arraylist_t *a, size_t newlen) JL_NOTSAFEPOINT;
+void jl_gc_wasi_discard_memory(char *data, int flags) JL_NOTSAFEPOINT;
+#else
 void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
+#endif
 size_t jl_genericmemory_nbytes(jl_genericmemory_t *a) JL_NOTSAFEPOINT;
 size_t memory_block_usable_size(void *mem, int isaligned) JL_NOTSAFEPOINT;
 // Counted allocators behind `jl_malloc` and friends; with `usable` set they count the usable
@@ -966,7 +1049,7 @@ JL_DLLEXPORT void jl_typeassert(jl_value_t *x, jl_value_t *t) JL_CANSAFEPOINT;
 JL_CALLABLE(jl_f_tuple) JL_CANSAFEPOINT;
 void jl_install_default_signal_handlers(void) JL_NOTSAFEPOINT;
 void restore_signals(void) JL_NOTSAFEPOINT;
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT;
 #endif
 void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
@@ -1002,6 +1085,9 @@ jl_tupletype_t *jl_lookup_arg_tuple_type(jl_value_t *arg1 JL_PROPAGATES_ROOT, jl
 JL_DLLEXPORT void jl_method_table_insert(jl_methtable_t *mt, jl_method_t *method, jl_tupletype_t *simpletype) JL_CANSAFEPOINT;
 void jl_method_table_activate(jl_typemap_entry_t *newentry) JL_CANSAFEPOINT;
 void jl_method_table_invalidate_deferred(jl_array_t *deferred, size_t max_world) JL_CANSAFEPOINT;
+#ifdef _OS_WASI_
+void jl_drop_template_dispatch(jl_array_t *codeinfos, int external_linkage) JL_CANSAFEPOINT;
+#endif
 jl_typemap_entry_t *jl_method_table_add(jl_methtable_t *mt, jl_method_t *method, jl_tupletype_t *simpletype) JL_CANSAFEPOINT;
 jl_method_t *jl_mk_builtin_func(jl_datatype_t *dt, jl_sym_t *name, jl_fptr_args_t fptr) JL_CANSAFEPOINT JL_GC_DISABLED;
 int jl_obviously_unequal(jl_value_t *a, jl_value_t *b);
@@ -1055,6 +1141,19 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT;
 int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int freevars) JL_NOTSAFEPOINT;
 jl_datatype_t *jl_lookup_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v) JL_CANSAFEPOINT;
+#if defined(_CPU_WASM_)
+#define JL_FFI_MAX_CALLBACK_ARGS 64
+int jl_wasm_julia_signature(jl_value_t *rt, jl_svec_t *at) JL_NOTSAFEPOINT;
+jl_value_t *jl_wasm_call_julia(void *ptr, jl_value_t *rt, jl_svec_t *at, jl_value_t **args,
+                               jl_unionall_t *env, jl_svec_t *sparams) JL_CANSAFEPOINT;
+// `ccall` and `@cfunction` in interpreted code, with evaluated operands
+jl_value_t *jl_interpret_foreigncall(jl_value_t *target, jl_value_t *rt, jl_value_t *at, size_t nreq,
+                                     jl_value_t *cc, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT;
+jl_value_t *jl_interpret_cfunction(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_value_t *at,
+                                   jl_value_t *cc) JL_CANSAFEPOINT;
+jl_value_t *jl_cfunction_with_sparams(jl_value_t *type, jl_value_t *fobj, jl_value_t *rt, jl_svec_t *at,
+                                     jl_unionall_t *env, jl_svec_t *sparams) JL_CANSAFEPOINT;
+#endif
 void jl_cache_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
 void jl_cache_type_if_absent(jl_datatype_t *type) JL_CANSAFEPOINT;
 void jl_cache_new_type_(jl_datatype_t *type) JL_CANSAFEPOINT;
@@ -1546,6 +1645,93 @@ STATIC_INLINE int jl_is_known_closed(jl_value_t *t) JL_NOTSAFEPOINT
     }
 void jl_init_tasks(void) JL_GC_DISABLED JL_NOTSAFEPOINT;
 void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOTSAFEPOINT;
+#if defined(JL_TASK_SWITCH_WASM)
+// A task runs on two stacks (task.c): its linear stack, which has no guard
+// page, and the engine's stack of its execution, which wasm cannot see and
+// whose exhaustion unwinds every frame without running a handler. The linear
+// stack meters both: the limit lies `jl_wasm_stack_span` bytes below the top
+// of the task's linear stack, the engine's stack less a reserve (task.c), and
+// every function that can recur takes at least as much linear stack as the
+// engine frames it brings to the cycle: compiled code by the size of its frame
+// record (wasm-frames.cpp), runtime functions on a cycle with frames that do
+// not meter themselves by JL_WASM_ENGINE_FRAME. The engine stack in use when
+// the linear stack reaches the limit is then at most the span plus what was in
+// use when the task's linear stack was empty, plus the frames entered since
+// the last check, which the reserve covers with what raising the error takes.
+// JL_STACK_LIMIT_RESERVE is linear stack below the limit for the same purpose.
+#define JL_STACK_LIMIT_RESERVE (64*1024)
+extern size_t jl_wasm_stack_span;
+// ptls->stack_limit of the running task, for jl_wasm_stack_check (task.c)
+extern JL_DLLEXPORT char *jl_wasm_stack_limit;
+// Counted down at each compiled call and loop iteration; jl_wasm_loop_poll
+// takes interrupts and refills it when it goes below zero (signals-wasi.c).
+extern JL_DLLEXPORT int32_t jl_wasm_loop_budget;
+JL_DLLEXPORT void jl_wasm_loop_poll(void);
+STATIC_INLINE void jl_set_stack_limit(jl_ptls_t ptls, jl_task_t *t) JL_NOTSAFEPOINT
+{
+    char *lo = (char*)t->ctx.stkbuf;
+    size_t size = t->ctx.bufsz;
+    if (t->ctx.copy_stack) { // the thread's copy stack (task.c)
+        lo = (char*)ptls->stackbase - ptls->stacksize;
+        size = ptls->stacksize;
+    }
+    char *limit = NULL;
+    if (lo != NULL) {
+        limit = lo + JL_STACK_LIMIT_RESERVE;
+        if (size > JL_STACK_LIMIT_RESERVE + jl_wasm_stack_span)
+            limit = lo + size - jl_wasm_stack_span;
+    }
+    ptls->stack_limit = limit;
+    jl_wasm_stack_limit = limit;
+}
+extern void *__attribute__((address_space(1))) __stack_pointer;
+// Elements of a task's exception stack kept free beyond its top for raising
+// StackOverflowError without allocating (rtutils.c).
+#define JL_WASM_OVERFLOW_EXCSTACK 256
+void jl_wasm_reserve_excstack(jl_task_t *ct);
+#ifdef _OS_WASI_
+int jl_wasi_push_emergency_exception(jl_task_t *ct, jl_value_t *exception,
+                                     struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+// Raises InterruptException without allocating, or returns (task.c).
+void jl_wasm_throw_interrupt(jl_task_t *ct);
+#else
+int jl_wasm_push_stack_overflow(jl_task_t *ct, struct _jl_bt_element_t *bt_data, size_t bt_size) JL_NOTSAFEPOINT;
+#endif
+// Raises StackOverflowError where a stack check fails (task.c).
+JL_DLLEXPORT JL_NORETURN void jl_wasm_throw_stack_overflow(void);
+// At the recursive C entry points (interpreter, flisp, inference, subtyping), before a
+// frame of `size` more bytes is written; compiled code checks in its prologue.
+STATIC_INLINE void jl_check_stack_limit_for(jl_ptls_t ptls, size_t size)
+{
+    uintptr_t sp = (uintptr_t)__stack_pointer, limit = (uintptr_t)ptls->stack_limit;
+    if (sp < limit || sp - limit < size)
+        jl_wasm_throw_stack_overflow();
+}
+STATIC_INLINE int jl_wasm_stack_exhausted(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    return (char*)__stack_pointer < ptls->stack_limit;
+}
+STATIC_INLINE void jl_check_stack_limit(jl_ptls_t ptls)
+{
+    if (jl_wasm_stack_exhausted(ptls))
+        jl_wasm_throw_stack_overflow();
+}
+// At the top of a runtime function that may lie on a recursion cycle: takes
+// `bytes` of linear frame, at least the engine stack the cycle's runtime frames
+// take beyond their linear frames (estimated as in wasm-frames.cpp), and checks.
+// A function that may not throw takes the frame alone and, where
+// jl_wasm_stack_exhausted, returns an answer its callers refine.
+#define JL_WASM_ENGINE_FRAME_ONLY(bytes)                                       \
+    char jl_wasm_engine_frame_[bytes];                                         \
+    __asm__ volatile("" : : "r"(jl_wasm_engine_frame_) : "memory")
+#define JL_WASM_ENGINE_FRAME(bytes)                                            \
+    JL_WASM_ENGINE_FRAME_ONLY(bytes);                                          \
+    jl_check_stack_limit(jl_current_task->ptls)
+// A builtin calling back into Julia: its entry (jl_fptr_args), the builtin,
+// and what it calls up to and including the dispatch to its callee. The
+// dispatch to the builtin is its caller's (wasm-frames.cpp).
+#define JL_WASM_CALLBACK_ENGINE 1024
+#endif
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
@@ -1889,6 +2075,9 @@ typedef unw_cursor_t bt_cursor_t;
 typedef int bt_context_t;
 typedef int bt_cursor_t;
 #endif
+#if defined(_CPU_WASM_)
+void jl_wasm_record_task_entry(jl_ptls_t ptls) JL_NOTSAFEPOINT;
+#endif
 size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT;
 // Record backtrace from a signal handler. `ctx` is the context of the code
 // which was asynchronously interrupted.
@@ -1923,6 +2112,10 @@ STATIC_INLINE char *jl_copy_str(char **to, const char *from) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT size_t jl_capture_interp_frame(jl_bt_element_t *bt_data,
         void *frameend, size_t space_remaining) JL_NOTSAFEPOINT;
+#ifdef _OS_WASI_
+void jl_wasm_profile_interp(void *stateend, const char **name, const char **file, int *line) JL_NOTSAFEPOINT;
+size_t jl_wasm_profile_backtrace(jl_task_t *t, jl_bt_element_t *data, size_t capacity) JL_NOTSAFEPOINT;
+#endif
 
 //--------------------------------------------------
 // Exception stack access and manipulation
@@ -2508,6 +2701,15 @@ void jl_task_frame_noreturn(jl_task_t *ct) JL_CANSAFEPOINT;
 void scheduler_delete_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void surprise_wakeup(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
+#if defined(JL_TASK_SWITCH_WASM)
+// Frees the stack of a task the GC found unreachable. With wasm task switching
+// the execution suspended in such a task has frames on that stack until it
+// has retired, and the stack is freed then.
+int jl_wasm_orphan_task(jl_task_t *t, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
+#define jl_free_unreachable_task_stack(ptls, t, stkbuf, bufsz) \
+    do { if (!jl_wasm_orphan_task(t, stkbuf, bufsz)) _jl_free_stack(ptls, stkbuf, bufsz); } while (0)
+void jl_wasm_transfer_task_stack(jl_ptls_t ptls, jl_task_t *lastt, jl_task_t *t) JL_NOTSAFEPOINT;
+#endif
 JL_DLLEXPORT int jl_id_start_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 JL_DLLEXPORT int jl_id_char(uint32_t wc) JL_NOTSAFEPOINT; // declared also in flisp.h
 jl_value_t *simple_union(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
