@@ -108,7 +108,7 @@ endif
 check-wasm-locals: check-wasi-host
 	JULIA_SOURCE="$(JULIAHOME)" \
 	CC="$(CC)" NM="$(WASI_TOOLCHAIN_PREFIX)llvm-nm" AR="$(WASI_TOOLCHAIN_PREFIX)llvm-ar" PYTHON="$(WASI_PYTHON)" \
-		$(wasi_host_dir)/test/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
+		$(wasi_host_dir)/test/core/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
 else
 release debug :  % : julia-% libjulia-%
 endif

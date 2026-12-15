@@ -4,7 +4,7 @@ WASI_FIXTURE_DIR ?= $(abspath $(BUILDDIR)/wasm-fixtures-$(WASI_MODE))
 fixture_dir := $(abspath $(WASI_FIXTURE_DIR))
 fixture_host := $(wasi_host_dir)
 fixture_src := $(fixture_host)/test
-fixture_rules := $(SRCDIR)/wasm-fixtures.mk $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc
+fixture_rules := $(SRCDIR)/wasm-fixtures.mk $(fixture_src)/fixtures.mk $(SRCDIR)/wasm.mk $(SRCDIR)/Makefile $(JULIAHOME)/Make.inc
 
 ifneq ($(strip $(WASI_FIXTURE_ARCH)),)
 ifneq ($(WASI_FIXTURE_ARCH),$(ARCH))
@@ -22,35 +22,15 @@ fixture_julia_flags := -Wno-nullability-completeness -DJL_LIBRARY_STATIC -DJL_DI
 fixture_inputs := $(build_includedir)/uv.h
 fixture_libuv := $(call wasi_archives,uv)
 
-fixture_uv_mains := t1-loop t2-fs t3-tty t4-net t5-spawn t8-modes t9-dup t10-paths t11-teardown \
-	t12-interrupt t13-exepath t14-suspend t15-sockets t17-signals t18-output fs-event-nowait web-signals
-fixture_io := $(fixture_uv_mains) t6-abi t16-spawn-fds child-output pipe-relay
-fixture_mapping := file-mapping web-file-mapping
-fixture_libc := t7-module t7-two process-limits fatal-stack-task
-fixture_core := sockets-core gc-ceiling signal-watch signal-exit task-memory
-fixture_jit := jit-methods jit-worlds jit-tier jit-ffi
+include $(fixture_src)/fixtures.mk
 fixture_image := embed-image jit-lean $(fixture_jit)
 fixture_embedding := embed-core $(fixture_image)
 fixture_standalone := $(fixture_io) $(fixture_mapping) $(fixture_libc) libuv-tests
 fixture_names := $(fixture_standalone) $(fixture_core) $(fixture_embedding)
 
 fixture_source = $(or $(fixture_source_$1),$(fixture_src)/$1.c)
-fixture_source_t7-two := $(fixture_src)/t7-module.c
-fixture_source_signal-watch := $(fixture_src)/t19-signal-watch.c
-fixture_source_signal-exit := $(fixture_src)/t20-signal-exit.c
-fixture_source_gc-ceiling := $(fixture_src)/gc-ceiling/probe.c
-fixture_source_task-memory := $(fixture_src)/task-memory/probe.c
-fixture_source_web-signals := $(fixture_src)/web/signals.c
-fixture_source_web-file-mapping := $(fixture_src)/web/file-mapping.c
-fixture_source_fatal-stack-task := $(fixture_src)/web/fatal-stack-task.c
-fixture_source_libuv-tests := $(fixture_src)/libuv-runner.c
 fixture_source_embed-core = $(WASI_FIXTURE_SOURCE)
 fixture_source_embed-image = $(WASI_FIXTURE_SOURCE)
-fixture_source_jit-tier := $(fixture_src)/guest-jit-tier/main.c
-fixture_source_jit-lean := $(fixture_src)/guest-jit-link/main.c
-fixture_source_jit-methods := $(fixture_source_jit-lean)
-fixture_source_jit-worlds := $(fixture_src)/guest-jit-worlds/main.c
-fixture_source_jit-ffi := $(fixture_src)/guest-jit-ffi/main.c
 
 fixture_goals := $(addprefix wasm-fixture-,$(fixture_names))
 .PHONY: $(fixture_goals) check-wasm-sockets check-wasm-gc-ceiling wasm-fixture-libuv-test-objects wasm-fixture-libuv-source
@@ -75,11 +55,10 @@ $(fixture_mains): $(fixture_dir)/obj/%.o: $$(call fixture_source,$$*) $(fixture_
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_io) $(fixture_mapping) $(fixture_core) $(fixture_embedding) libuv-tests core-image)): $(fixture_inputs)
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_uv_mains))): $(fixture_uv_host) $(JULIAHOME)/src/wasm-host.h
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_uv_mains))): fixture_flags = $(fixture_uv_flags)
-$(fixture_dir)/obj/t7-two.o: fixture_flags := -DSECOND_MODULE='"third_host"'
+$(fixture_dir)/obj/uv-module-two.o: fixture_flags := -DSECOND_MODULE='"third_host"'
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_core) embed-core core-image)): fixture_flags := $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_NO_LLVM
 $(addprefix $(fixture_dir)/obj/,$(addsuffix .o,$(fixture_image))): fixture_flags = $(fixture_julia_flags) -DJL_LIBRARY_EXPORTS_INTERNAL \
 	$(if $(wasi_codegen),-isystem $(WASI_LLVM_INCDIR),-DJL_NO_LLVM)
-$(fixture_dir)/obj/jit-methods.o: fixture_flags += -DCHECK_RUNTIME_CODEGEN
 # The baseline headers rebuild the lean main against another tree for comparison.
 $(fixture_dir)/obj/jit-lean.o: fixture_cflags := $(foreach dir,$(WASI_BASELINE_HEADERS),-I$(dir) -I$(dir)/support -I$(dir)/flisp) $(fixture_cflags)
 
@@ -145,13 +124,13 @@ $(fixture_standalone_wasm) $(fixture_control_wasm): $(wasi_sdk) $(wasi_driver_in
 	@$(call PRINT_LINK,$(wasi_link) -o "$@")
 
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_io) $(fixture_mapping) libuv-tests)): $(fixture_libuv)
-$(fixture_dir)/process-limits.wasm: $(BUILDROOT)/src/sys.static$(if $(wasi_debug_suffix),.dbg.obj,.o)
+$(fixture_dir)/uv-process-limits.wasm: $(BUILDROOT)/src/sys.static$(if $(wasi_debug_suffix),.dbg.obj,.o)
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_mapping))): $(BUILDROOT)/src/wasi-mmap.static$(if $(wasi_debug_suffix),.dbg.obj,.o)
 # An anonymous mapping of 128 MiB must fail inside the mapping fixture.
 $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_mapping))): fixture_link_extra := $(fixture_wrap_flag) -Wl,--max-memory=67108864
 
 # The upstream libuv suite discovers tests that cannot compile or link on WASI.
-fixture_uv_test_flags := -I$(fixture_uv)/test -w -include $(fixture_src)/libuv-test-wasi.h
+fixture_uv_test_flags := -I$(fixture_uv)/test -w -include $(fixture_libuv_test_header)
 $(fixture_dir)/obj/libuv-tests.o: fixture_flags := $(fixture_uv_test_flags)
 fixture_uv_test_names := $(notdir $(basename $(wildcard $(fixture_uv)/test/test-*.c)))
 fixture_uv_results := $(addprefix $(fixture_dir)/obj/,$(addsuffix .result,$(fixture_uv_test_names)))
@@ -160,7 +139,7 @@ fixture_uv_lost := $(foreach r,$(wildcard $(fixture_uv_results)),$(if $(file <$r
 $(fixture_uv_lost): wasm-link-config-force
 wasm-fixture-libuv-test-objects: $(fixture_inputs) $(fixture_uv)/source-extracted $(fixture_uv_results)
 $(fixture_dir)/obj/test-%.result: $(fixture_uv)/test/test-%.c $(fixture_dir)/config $(fixture_rules) \
-		$(fixture_inputs) $(fixture_src)/libuv-test-wasi.h $(wildcard $(fixture_uv)/test/*.h) $(fixture_uv)/source-extracted
+		$(fixture_inputs) $(fixture_libuv_test_header) $(wildcard $(fixture_uv)/test/*.h) $(fixture_uv)/source-extracted
 	@mkdir -p "$(@D)"
 	@if $(CC) $(fixture_cflags) $(fixture_uv_test_flags) -MMD -MP -MF "$(@:.result=.d)" -MT "$@" \
 			-c "$<" -o "$(@:.result=.o)" 2>"$@.tmp"; then \
@@ -235,8 +214,8 @@ $(addprefix $(fixture_dir)/,$(addsuffix .wasm,$(fixture_core) $(fixture_embeddin
 		wasi_fixture_objects="$(filter-out $(fixture_dir)/obj/$*.o,$(filter %.o,$^)) $(WASI_FIXTURE_OBJECTS)" wasi_fixture_wrap="$(WASI_FIXTURE_WRAP)" \
 		wasi_fixture_libraries="$(fixture_libraries)"
 
-# The command itself with the seed, for the foreign calls of an image's code (image-ffi.jl,
-# run-checks.sh --image-ffi).
+# The command itself with the seed, for the foreign calls of an image's code (the host's
+# test/julia/image-ffi.jl).
 .PHONY: wasm-fixture-image-ffi
 wasm-fixture-image-ffi: wasm-link-config-force
 	$(call fixture_stage_check,image-ffi,0)

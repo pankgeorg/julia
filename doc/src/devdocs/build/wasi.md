@@ -1083,44 +1083,27 @@ reports an error if their guest names are `/julia` or below it. Use
 environment entries passed with `--env`. `--host-env` applies to ordinary
 runs only.
 
-The host checkout's `TESTS.md` indexes individual checks. Set
-`JULIA_SOURCE="$src"` and `INSTALL="$prefix"` in the environment and
-run `"$host/check" contract` to check the interface against the installed
-module, or `"$host/check" list` to find another driver. The
-`host/test/run-checks.sh` script builds and runs Node host and libuv
-fixtures using Bash and `timeout`. The signal group also uses `setsid`.
-It takes an output directory, an optional `--width 32|64`, and
-at most one selection. Without a selection it runs the default host
-fixture set and the portable-module and split-image checks.
-`--libuv-tests` adds libuv's own tests. `--split-image` checks split images
-at both widths without a runtime build. `--fs`, `--spawn-fds`,
-`--child-output`, `--pipe-relay`, `--paths`, `--signals`,
-`--signal-exit`, `--zero-length-pipe` and `--gmp-faults` each run one group.
-`--gmp-faults` also needs `WASI_TOOLCHAIN_BINDIR` and `WASI_SYSROOT`. `--image-ffi` links
-the command with the seed (`wasm-fixture-image-ffi`, see `WASI_JULIA_PRODUCER`
-below) and checks the foreign calls of image code. Set `INSTALL` to an
-installed wasm64 Julia to add its signal exit to `--signal-exit`. `--julia`
-runs the Julia scripts of the host services (child processes and their
-descriptors, sockets, signals, file mappings and file events) on `INSTALL`
-and needs no runtime build. The download checks use the `openssl` command
-for a loopback TLS certificate. `--repl-eof` checks Ctrl-D and needs Python
-with access to a pseudo-terminal. `--stack` checks deep calls on the installed
-command. Without `--width` the build-dependent groups run both widths,
-starting with wasm32. A fixture that fails to build fails the run, and the
-checks that use other fixtures still run. Set `NODE` to the
-Node executable and set `RUNTIME_BUILD32` and `RUNTIME_BUILD64` to the
-configured build directories for the selected widths. Build
-`julia-src-release` in each directory first.
+The host checkout's `./check` runs its tests, and `TESTS.md` lists their
+inputs. A test runs when the inputs it needs are given and is reported
+skipped otherwise; `./check --list` shows which. Arguments select tests by
+name or area, `--width=32` or `--width=64` selects a memory width, and
+`--slow` adds the long tests, such as libuv's own tests. Set `NODE` to the
+Node executable, `JULIA_SOURCE` to `$src`, `BUILD32` and `BUILD64` to
+configured builds without codegen (with `julia-src-release` built in each),
+and `INSTALL` to an installed wasm64 Julia. The fixture modules of the
+builds' tests are built once per width with
+`make -C "$build/cli" wasm-fixture-<name>`. The checks use Bash, Python 3
+with access to a pseudo-terminal, and the `openssl` command for a loopback
+TLS certificate.
 
 ```sh
 build32=/path/to/build-wasm32
 build64=/path/to/build-wasm64
 work=/path/to/host-checks
 
-NODE="$node" RUNTIME_BUILD32="$build32" RUNTIME_BUILD64="$build64" \
-    bash "$host/test/run-checks.sh" --fs "$work"
-NODE="$node" INSTALL="$prefix" \
-    bash "$host/test/run-checks.sh" --julia "$work/installed"
+NODE="$node" JULIA_SOURCE="$src" BUILD32="$build32" BUILD64="$build64" \
+    INSTALL="$prefix" "$host/check" --work="$work"
+NODE="$node" JULIA_SOURCE="$src" BUILD64="$build64" "$host/check" --width=64 uv-signals
 ```
 
 To smoke-test installed release images on Linux without a build directory, run the
@@ -1131,7 +1114,7 @@ linked from a different commit than the one baked into the image, set
 to use the baked commit as the release revision.
 
 ```sh
-"$host/test/smoke.sh" --node "$node" --prefix "$prefix" \
+"$host/test/smoke/smoke.sh" --node "$node" --prefix "$prefix" \
     --revision "$link_revision" \
     --jit-prefix "$jit_prefix" --split-prefix "$split_prefix" \
     --browser "chromium=$chromium,firefox=$firefox" --out "$work/smoke"
@@ -1163,13 +1146,6 @@ link an empty image ABI object and initialize Julia in Core-only mode.
 `WASI_FIXTURE_DIR` selects the output directory and defaults to
 `$build/cli/wasm-fixtures-release` for a release build.
 
-The browser fixture builder uses the same Make targets.
-
-```sh
-NODE="$node" bash "$host/test/web/build-fixtures.sh" \
-    64 "$build64" "$work/web-stage" "$work/web-modules"
-```
-
 To probe browser engine features before building a Julia image, set `browser`
 to the path of a Chromium or Firefox executable and run the standalone probe.
 It checks the engine in a page and in a worker.
@@ -1181,17 +1157,16 @@ browser_work=/path/to/browser-checks
     --profile="$browser_work/profile" --map=t="$web_tests" --timeout=45 /t/probe.html
 ```
 
-`host/test/web/run-web-checks.sh --case CASE worker` runs one
-browser fixture in a worker. It uses Bash, GNU `tar`, `pgrep`, Python 3, Node
-for the local server, a headless browser, and prebuilt WebAssembly modules. Set `BROWSER`,
-`NODE` and `WORK`. The standard suite uses `INSTALL` for the installed Julia
-command and standard libraries, `FIXTURES64` for the output of the
-`build-fixtures.sh` command above, and `LOOP64` for the module that
-`host/test/loop-poll/check.sh` links from the seed of an IR-only
-build at wasm64. A single case uses only its own inputs. The
-`WEB_EXTENDED=1` run also takes the wasm32 output of `build-fixtures.sh` as
-`FIXTURES32`. Set `JIT_INSTALL` to the installation prefix of the compiler
-command and its standard libraries to also check run-time code installation. Use
+The browser tests are those of the `web` area: set `BROWSER` as well to run
+them. They use Bash, GNU `tar`, `pgrep`, Python 3, Node for the local
+server, and a headless browser. The fixture cases take their modules from
+`BUILD64`, and `BUILD32` with `--slow`, and two cases of compiled code take
+`LOOP64`, the module that `host/test/loop-poll/check.sh` links from the seed
+of an IR-only build at wasm64. Set `JIT_INSTALL` to the installation prefix of
+the compiler command and its standard libraries to also check run-time code
+installation. `host/test/web/run-web-checks.sh --case CASE worker` runs one
+browser case in a worker, with `BROWSER`, `NODE`, `WORK` and the inputs of
+that case. Use
 `--case jit-install page` or `--case jit-install worker` to check a first call
 and a redefinition. The `jit-install-csp` and `jit-install-throw` page cases
 check that compilation refusal leaves the method running in the interpreter.
