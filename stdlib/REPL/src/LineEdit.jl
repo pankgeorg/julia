@@ -3292,7 +3292,9 @@ function run_interface(terminal::TextTerminal, m::ModalInterface, s::MIState=ini
         try
             buf, ok, suspend = prompt!(terminal, m, s)
             while suspend
-                @static if Sys.isunix(); ccall(:jl_repl_raise_sigtstp, Cint, ()); end
+                @static if Sys.isunix() && Sys.KERNEL !== :WASI
+                    ccall(:jl_repl_raise_sigtstp, Cint, ())
+                end
                 buf, ok, suspend = prompt!(terminal, m, s)
             end
             Base.invokelatest(mode(state(s)).on_done, s, buf, ok)
@@ -3436,7 +3438,7 @@ function prompt!(term::TextTerminal, prompt::ModalInterface, s::MIState = init_s
                 elseif status === :done
                     return buffer(s), true, false
                 elseif status === :suspend
-                    if Sys.isunix()
+                    if Sys.isunix() && Sys.KERNEL !== :WASI
                         return buffer(s), true, true
                     end
                 else
