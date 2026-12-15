@@ -50,6 +50,13 @@ STDLIBS_EXT = Pkg Statistics LazyArtifacts LibCURL DelimitedFiles Downloads ArgT
               Tar NetworkOptions SuiteSparse SparseArrays StyledStrings SHA Distributed \
               JuliaSyntaxHighlighting LinearAlgebra
 
+ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-source.mk
+include $(addprefix $(SRCDIR)/,$(addsuffix .version,$(STDLIBS_EXT)))
+.PHONY: install-wasi-stdlibs
+install-wasi-stdlibs: $(foreach module,$(STDLIBS_EXT),$(if $($(call upper,$(module))_WASI_SHA1),install-$(module)))
+endif
+
 $(foreach module, $(STDLIBS_EXT), $(eval $(call stdlib-external,$(module),$(shell echo $(module) | tr a-z A-Z))))
 
 ifneq ($(filter $(STDLIBS),$(STDLIBS_EXT)),)
@@ -62,6 +69,7 @@ $(foreach module, $(STDLIBS), $(eval $(call symlink_target,$$(JULIAHOME)/stdlib/
 STDLIBS_LINK_TARGETS := $(addprefix $(build_datarootdir)/julia/stdlib/$(VERSDIR)/,$(STDLIBS))
 
 remove-gpl-libs:
+ifneq ($(OS),WASI)
 ifeq ($(USE_GPL_LIBS),0)
 	@echo Removing GPL libs...
 	-rm -f $(build_private_libdir)/libcholmod*
@@ -69,6 +77,7 @@ ifeq ($(USE_GPL_LIBS),0)
 	-rm -f $(build_private_libdir)/librbio*
 	-rm -f $(build_private_libdir)/libspqr*
 	-rm -f $(build_private_libdir)/libumfpack*
+endif
 endif
 
 getall get: $(addprefix get-, $(STDLIBS_EXT) $(JLL_NAMES))
