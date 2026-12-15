@@ -73,6 +73,14 @@ SRCS := \
 	crc32c APInt processor ircode opaque_closure codegen-stubs coverage runtime_ccall engine \
 	$(GC_SRCS)
 
+ifeq ($(OS),WASI)
+SRCS += runtime-layout wasi-sbrk wasi-mmap wasi-fp-mode wasm-pkgimage wasm-code-install wasm-code-publish
+SRCS += wasm-pkgimage-reader wasm-pkgimage-install
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+SRCS += wasm-pkgimage-load
+endif
+endif
+
 RT_LLVMLINK :=
 CG_LLVMLINK :=
 
@@ -90,13 +98,38 @@ CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo disasm llvm-simdloop \
 	llvm-remove-ni llvm-julia-licm llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify \
 	pipeline llvm_api objcache \
 	$(GC_CODEGEN_SRCS)
+ifeq ($(OS)_$(JULIACODEGEN_JIT),WASI_0)
+# Without a JIT the code generator only emits unoptimized bitcode: no ORC layers, object
+# cache, disassembler, optimization pipeline or passes that run after emission.
+CODEGEN_SRCS := codegen jitlayers aotcompile debuginfo llvm-multiversioning llvm-pass-helpers
+ifeq ($(WASM_RUNTIME_CODEGEN),1)
+CODEGEN_SRCS += wasm-jit wasm-jit-tier wasm-jit-link wasm-pkgimage-emit wasm-frames pipeline llvm-simdloop llvm-ptls llvm-propagate-addrspaces \
+	llvm-alloc-opt llvm-alloc-helpers llvm-remove-addrspaces llvm-remove-ni llvm-julia-licm \
+	llvm-demote-float16 llvm-cpufeatures llvm-expand-atomic-modify $(GC_CODEGEN_SRCS)
+endif
+endif
+ifeq ($(OS),WASI)
+# Code generated for wasm is kept within the limits of wasm engines (wasm-limits.h).
+CODEGEN_SRCS += wasm-limits
+ifneq ($(JULIACODEGEN_JIT),0)
+# Objects emitted for wasm have their frame records sized (aotcompile.cpp).
+CODEGEN_SRCS += wasm-frames
+endif
+# The optimization pipeline puts the polls of compiled loops in (wasm-loop-poll.cpp)
+# and keeps the values live across a setjmp in memory (wasm-setjmp.cpp).
+ifneq ($(filter pipeline,$(CODEGEN_SRCS)),)
+CODEGEN_SRCS += wasm-loop-poll wasm-setjmp
+endif
+endif
 # translation units of $(CODEGEN_SRCS), except objcache, which includes the hash
 CODEGEN_SRCS_HASH := $(patsubst %,$(SRCDIR)/%.cpp,$(filter-out objcache llvm-final-gc-lowering-mmtk,$(CODEGEN_SRCS)))
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 CODEGEN_SRCS_HASH += $(SRCDIR)/gc-mmtk/llvm-final-gc-lowering-mmtk.cpp
 endif
+ifneq ($(OS),WASI)
 FLAGS_COMMON += -I$(shell $(LLVM_CONFIG_HOST) --includedir)
 CG_LLVM_LIBS := all
+endif
 ifeq ($(USE_POLLY),1)
 CG_LLVMLINK += -lPolly -lPollyISL
 FLAGS_COMMON += -I$(shell $(LLVM_CONFIG_HOST) --src-root)/tools/polly/include
@@ -154,6 +187,16 @@ HEADERS := $(PUBLIC_HEADERS) $(addprefix $(SRCDIR)/,julia_internal.h options.h t
 PUBLIC_HEADERS += $(addprefix $(SRCDIR)/,julia_gcext.h)
 PUBLIC_HEADER_TARGETS := $(addprefix $(build_includedir)/julia/,$(notdir $(PUBLIC_HEADERS)) $(UV_HEADERS))
 
+ifeq ($(USE_LLVM)_$(OS),1_WASI)
+wasi_llvm_safe_prefix := $(wasi_llvm_make_path)
+LLVM_LDFLAGS := -L$(WASI_LLVM_LIBDIR)
+LLVM_CXXFLAGS := -isystem $(WASI_LLVM_INCDIR) -fno-exceptions -fno-rtti \
+	-D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
+ifneq ($(LLVM_ASSERTIONS),1)
+LLVM_CXXFLAGS += -DNDEBUG
+endif
+LLVM_CFLAGS := -isystem $(WASI_LLVM_INCDIR)
+else ifneq ($(OS),WASI)
 LLVM_LDFLAGS := $(shell $(LLVM_CONFIG_HOST) --ldflags)
 LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG_HOST) --cxxflags)
 LLVM_CFLAGS := $(shell $(LLVM_CONFIG_HOST) --cflags)
@@ -170,8 +213,14 @@ endif
 ifeq ($(shell $(LLVM_CONFIG_HOST) --assertion-mode),OFF)
 LLVM_CXXFLAGS += -DNDEBUG
 endif
+else
+FLAGS_COMMON += -DJL_NO_LLVM
+JCXXFLAGS_COMMON += -fno-exceptions
+endif
 
-ifeq ($(JULIACODEGEN),LLVM)
+ifeq ($(JULIACODEGEN)_$(OS),LLVM_WASI)
+CG_LLVMLINK += $(LLVM_LDFLAGS) $(addprefix -l,$(LLVM_WASI_LIBS))
+else ifeq ($(JULIACODEGEN),LLVM)
 ifneq ($(USE_SYSTEM_LLVM),0)
 # USE_SYSTEM_LLVM != 0
 CG_LLVMLINK += $(LLVM_LDFLAGS) $(shell $(LLVM_CONFIG_HOST) --libs --system-libs)
@@ -201,8 +250,12 @@ endif # JULIACODEGEN == LLVM
 
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
 CG_LLVMLINK := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(CG_LLVMLINK))
+ifeq ($(USE_LLVM)_$(OS),1_WASI)
+RT_LLVMLINK += $(LLVM_LDFLAGS) -lLLVMSupport
+else ifneq ($(OS),WASI)
 RT_LLVM_LINK_ARGS := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(shell $(LLVM_CONFIG_HOST) --libs $(RT_LLVM_LIBS) --system-libs --link-static))
 RT_LLVMLINK += $(LLVM_LDFLAGS) $(RT_LLVM_LINK_ARGS)
+endif
 ifeq ($(OS), WINNT)
 RT_LLVMLINK += -luuid -lole32
 endif
@@ -257,6 +310,10 @@ STATIC_DOBJS := $(SRCS:%=$(BUILDDIR)/%.static.dbg.obj)
 
 CODEGEN_OBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.o)
 CODEGEN_DOBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.dbg.obj)
+ifeq ($(OS),WASI)
+CODEGEN_STATIC_OBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.static.o)
+CODEGEN_STATIC_DOBJS := $(CODEGEN_SRCS:%=$(BUILDDIR)/%.static.dbg.obj)
+endif
 
 ifeq ($(OS)_$(BINARY),WINNT_32)
 OBJS += $(BUILDDIR)/llvm-Compression.o
@@ -298,12 +355,28 @@ default: $(JULIA_BUILD_MODE) # contains either "debug" or "release"
 all: debug release
 
 .PHONY: release debug
+ifeq ($(OS),WASI)
+HOST_FLISP_BOOT := $(FLISPDIR)/flisp.boot
+HEADERS += $(FLISP_DEP_HEADERS)
+release debug: %: libjulia-internal-% $(if $(filter LLVM,$(JULIACODEGEN)),libjulia-codegen-%) regenerate-compile_commands
+else
 release debug: %: libjulia-internal-% libjulia-codegen-% regenerate-compile_commands
+endif
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
+ifneq ($(OS),WASI)
 LLVM_CONFIG_ABSOLUTE := $(shell which $(LLVM_CONFIG))
+else ifeq ($(USE_LLVM),1)
+LLVM_CONFIG_ABSOLUTE := $(wildcard $(WASI_LLVM_INCDIR)/llvm/Config/llvm-config.h)
+ifneq ($(WASI_LLVM_PREFIX_CHECK),)
+$(OBJS) $(DOBJS) $(STATIC_OBJS) $(STATIC_DOBJS) \
+	$(CODEGEN_OBJS) $(CODEGEN_DOBJS) $(CODEGEN_STATIC_OBJS) $(CODEGEN_STATIC_DOBJS) \
+	$(BUILDDIR)/jl_codegen_hash.inc $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT) \
+	regenerate-compile_commands: | $(WASI_LLVM_PREFIX_CHECK)
+endif
+endif
 
 # Generate the DTrace header file, while also renaming the macros from
 # JULIA_ to JL_PROBE to clearly delinate them.
@@ -320,6 +393,13 @@ $(BUILDDIR)/%.h.gen : $(SRCDIR)/%.d
 # When running under clang-tidy or the clang static analyzer, directly alias
 # the _fallback or _impl names to the exported name. This additionally catches any mistakes
 # where the prototype declaration mismatches the declaration.
+ifeq ($(OS),WASI)
+define wasi_static_codegen_aliases
+	echo '#elif defined(JL_LIBRARY_STATIC) && defined(JL_LIBRARY_EXPORTS_CODEGEN)'; \
+	grep '  YY(..*)' $< | sed -E 's/.*YY\((.+)\).*/ #define \1_impl \1/g';
+endef
+endif
+
 $(BUILDDIR)/jl_internal_funcs.inc: $(SRCDIR)/jl_exported_funcs.inc $(SRCDIR)/Makefile
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	{ \
@@ -331,14 +411,18 @@ $(BUILDDIR)/jl_internal_funcs.inc: $(SRCDIR)/jl_exported_funcs.inc $(SRCDIR)/Mak
 		echo ' #ifdef JL_LIBRARY_EXPORTS_CODEGEN'; \
 		grep '  YY(..*)' $< | sed -E 's/.*YY\((.+)\).*/  #define \1 \1_impl/g'; \
 		echo ' #endif'; \
+		$(if $(filter WASI,$(OS)),$(wasi_static_codegen_aliases)) \
 		echo '#endif'; \
 	} > $$TMPFILE; \
 	mv $$TMPFILE $@
 
 $(BUILDDIR)/jl_static_codegen_fallbacks.inc: $(SRCDIR)/jl_exported_funcs.inc $(SRCDIR)/Makefile
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
-	grep 'YY(..*)' $< | sed -E 's/.*YY\((.+)\).*/#define \1_fallback \1/g' > $$TMPFILE; \
+	grep 'YY(..*)' $< | sed -E 's/.*YY\((.+)\).*/#define \1_fallback \1$(if $(filter WASI,$(OS)),$(WASI_STATIC_FALLBACK_WEAK))/g' > $$TMPFILE; \
 	mv $$TMPFILE $@
+ifeq ($(OS),WASI)
+$(BUILDDIR)/jl_static_codegen_fallbacks.inc: WASI_STATIC_FALLBACK_WEAK := \n\#pragma weak \1
+endif
 
 # Generate `.inc` file that contains a list of `#define` macros to access global data through struct instances
 $(BUILDDIR)/jl_data_globals_defs.inc: $(SRCDIR)/jl_exported_data.inc
@@ -384,6 +468,16 @@ $(BUILDDIR)/%.static.o: $(SRCDIR)/%.c $(HEADERS) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCFLAGS) $(DISABLE_ASSERTIONS) -c $< -o $@)
 $(BUILDDIR)/%.static.dbg.obj: $(SRCDIR)/%.c $(HEADERS) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CC) $(LLVM_CFLAGS) $(DEBUGFLAGS) $(JCPPFLAGS) $(JCFLAGS) -c $< -o $@)
+
+LAYOUT_SRCS := $(filter-out llvm-simdloop llvm-expand-atomic-modify wasm-limits wasm-frames \
+	wasm-loop-poll wasm-setjmp wasm-jit-tier wasm-jit-link,$(CODEGEN_SRCS))
+$(addprefix $(BUILDDIR)/,$(foreach f,$(LAYOUT_SRCS),$(f).o $(f).dbg.obj $(f).static.o $(f).static.dbg.obj)): $(SRCDIR)/llvm-runtime-layout.h
+
+ifeq ($(OS),WASI)
+$(BUILDDIR)/runtime-layout.static.o $(BUILDDIR)/runtime-layout.static.dbg.obj: $(SRCDIR)/runtime-layout.h
+endif
+$(BUILDDIR)/llvm-pass-helpers.o $(BUILDDIR)/llvm-pass-helpers.dbg.obj: $(SRCDIR)/runtime-layout.h
+
 $(BUILDDIR)/%.o: $(SRCDIR)/%.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) | $(BUILDDIR)
 	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
 $(BUILDDIR)/%.dbg.obj: $(SRCDIR)/%.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) | $(BUILDDIR)
@@ -486,14 +580,14 @@ $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvmcalltest.cpp $(LLV
 .PHONY: julia_flisp.boot.inc.phony
 julia_flisp.boot.inc.phony: $(BUILDDIR)/julia_flisp.boot.inc
 
-$(BUILDDIR)/julia_flisp.boot.inc: $(BUILDDIR)/julia_flisp.boot $(FLISP_EXECUTABLE_release)
+$(BUILDDIR)/julia_flisp.boot.inc: $(BUILDDIR)/julia_flisp.boot $(FLISP_EXECUTABLE_release) $(HOST_FLISP_BOOT)
 	@$(call PRINT_FLISP, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	  $(call spawn,$(FLISP_EXECUTABLE_release)) $(call cygpath_w,$(SRCDIR)/bin2hex.scm) < $< > $$TMPFILE; \
 	  mv $$TMPFILE $@)
 
 $(BUILDDIR)/julia_flisp.boot: $(addprefix $(SRCDIR)/,jlfrontend.scm flisp/aliases.scm flisp/profile.scm \
 		julia-parser.scm julia-syntax.scm match.scm utils.scm ast.scm macroexpand.scm mk_julia_flisp_boot.scm) \
-		$(FLISP_EXECUTABLE_release)
+		$(FLISP_EXECUTABLE_release) $(HOST_FLISP_BOOT)
 	@$(call PRINT_FLISP, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	  $(call spawn,$(FLISP_EXECUTABLE_release)) \
 		$(call cygpath_w,$(SRCDIR)/mk_julia_flisp_boot.scm) $(call cygpath_w,$(dir $<)) $(notdir $<) $(call cygpath_w,$$TMPFILE); \
@@ -502,12 +596,25 @@ $(BUILDDIR)/julia_flisp.boot: $(addprefix $(SRCDIR)/,jlfrontend.scm flisp/aliase
 # additional dependency links
 $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(BUILDDIR)/jl_static_codegen_fallbacks.inc
 $(BUILDDIR)/codegen-stubs.o $(BUILDDIR)/codegen-stubs.dbg.obj $(BUILDDIR)/codegen-stubs.static.o $(BUILDDIR)/codegen-stubs.static.dbg.obj: $(addprefix $(SRCDIR)/,intrinsics.h llvm-julia-passes.inc)
+ifeq ($(OS),WASI)
+$(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/codegen.o $(BUILDDIR)/codegen.dbg.obj: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/codegen.static.o $(BUILDDIR)/codegen.static.dbg.obj: $(addprefix $(SRCDIR)/,\
+	intrinsics.cpp aotcompile.h jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h wasm-limits.h)
+$(BUILDDIR)/aotcompile.static.o $(BUILDDIR)/aotcompile.static.dbg.obj: $(addprefix $(SRCDIR)/,aotcompile.h jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h wasm-limits.h)
+$(addprefix $(BUILDDIR)/,wasm-limits.o wasm-limits.dbg.obj wasm-limits.static.o wasm-limits.static.dbg.obj runtime_ccall.o runtime_ccall.dbg.obj runtime_ccall.static.o runtime_ccall.static.dbg.obj): $(SRCDIR)/wasm-limits.h
+$(BUILDDIR)/debuginfo.static.o $(BUILDDIR)/debuginfo.static.dbg.obj: $(addprefix $(SRCDIR)/,debuginfo.h processor.h jitlayers.h llvm-codegen-shared.h objcache.h debug-registry.h)
+$(BUILDDIR)/llvm-multiversioning.static.o $(BUILDDIR)/llvm-multiversioning.static.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/processor.h
+$(BUILDDIR)/jitlayers.static.o $(BUILDDIR)/jitlayers.static.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h julia-task-dispatcher.h objcache.h processor.h)
+$(BUILDDIR)/llvm-pass-helpers.static.o $(BUILDDIR)/llvm-pass-helpers.static.dbg.obj: $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/runtime-layout.h
+endif
 $(BUILDDIR)/aotcompile.o $(BUILDDIR)/aotcompile.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h objcache.h serialize.h processor.h)
 $(BUILDDIR)/ast.o $(BUILDDIR)/ast.dbg.obj $(BUILDDIR)/ast.static.o $(BUILDDIR)/ast.static.dbg.obj: $(BUILDDIR)/julia_flisp.boot.inc $(SRCDIR)/flisp/*.h
 $(BUILDDIR)/builtins.o $(BUILDDIR)/builtins.dbg.obj $(BUILDDIR)/builtins.static.o $(BUILDDIR)/builtins.static.dbg.obj: $(addprefix $(SRCDIR)/,iddict.c idset.c builtin_proto.h intrinsics.h)
 $(BUILDDIR)/cgmemmgr.o $(BUILDDIR)/cgmemmgr.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/codegen.o $(BUILDDIR)/codegen.dbg.obj: $(addprefix $(SRCDIR)/,\
-	intrinsics.cpp jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp abi_*.cpp processor.h builtin_proto.h)
+	intrinsics.cpp jitlayers.h intrinsics.h llvm-codegen-shared.h objcache.h cgutils.cpp ccall.cpp processor.h builtin_proto.h) \
+	$(filter-out $(SRCDIR)/abi_wasm.cpp,$(wildcard $(SRCDIR)/abi_*.cpp))
 $(BUILDDIR)/crc32c.o $(BUILDDIR)/crc32c.dbg.obj $(BUILDDIR)/crc32c.static.o $(BUILDDIR)/crc32c.static.dbg.obj: $(SRCDIR)/crc32c-tables.c $(SRCDIR)/processor.h
 $(BUILDDIR)/datatype.o $(BUILDDIR)/datatype.dbg.obj $(BUILDDIR)/datatype.static.o $(BUILDDIR)/datatype.static.dbg.obj: $(SRCDIR)/support/htable.h $(SRCDIR)/support/htable.inc
 $(BUILDDIR)/debuginfo.o $(BUILDDIR)/debuginfo.dbg.obj: $(addprefix $(SRCDIR)/,debuginfo.h processor.h jitlayers.h llvm-codegen-shared.h objcache.h debug-registry.h)
@@ -525,6 +632,15 @@ $(BUILDDIR)/interpreter.o $(BUILDDIR)/interpreter.dbg.obj $(BUILDDIR)/interprete
 $(BUILDDIR)/jitlayers.o $(BUILDDIR)/jitlayers.dbg.obj: $(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h julia-task-dispatcher.h objcache.h processor.h)
 $(BUILDDIR)/jltypes.o $(BUILDDIR)/jltypes.dbg.obj $(BUILDDIR)/jltypes.static.o $(BUILDDIR)/jltypes.static.dbg.obj: $(SRCDIR)/builtin_proto.h
 $(BUILDDIR)/static_exports.static.o $(BUILDDIR)/static_exports.static.dbg.obj: $(SRCDIR)/jl_exported_data_defs.inc $(SRCDIR)/jl_exported_data.inc $(SRCDIR)/jl_exported_funcs.inc
+ifeq ($(OS),WASI)
+$(BUILDDIR)/static_exports.static.o $(BUILDDIR)/static_exports.static.dbg.obj: $(SRCDIR)/static_exports.h
+$(BUILDDIR)/wasm-code-install.static.o $(BUILDDIR)/wasm-code-install.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-code-install.h wasm-host.h)
+$(BUILDDIR)/wasm-code-publish.static.o $(BUILDDIR)/wasm-code-publish.static.dbg.obj: $(SRCDIR)/wasm-code-publish.h
+$(BUILDDIR)/wasm-pkgimage.static.o $(BUILDDIR)/wasm-pkgimage.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage.h wasm-pkgimage-private.h)
+$(BUILDDIR)/wasm-pkgimage-reader.static.o $(BUILDDIR)/wasm-pkgimage-reader.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-reader.h wasm-code-install.h)
+$(BUILDDIR)/wasm-pkgimage-install.static.o $(BUILDDIR)/wasm-pkgimage-install.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-install.h wasm-pkgimage-reader.h wasm-pkgimage.h wasm-pkgimage-private.h wasm-code-install.h wasm-code-publish.h static_exports.h)
+$(BUILDDIR)/wasm-pkgimage-load.static.o $(BUILDDIR)/wasm-pkgimage-load.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-install.h wasm-pkgimage-reader.h wasm-pkgimage.h wasm-code-install.h wasm-host.h)
+endif
 $(build_shlibdir)/libllvmcalltest.$(SHLIB_EXT): $(SRCDIR)/llvm-codegen-shared.h $(BUILDDIR)/julia_version.h
 $(BUILDDIR)/llvm-alloc-helpers.o $(BUILDDIR)/llvm-alloc-helpers.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-alloc-helpers.h
 $(BUILDDIR)/llvm-alloc-opt.o $(BUILDDIR)/llvm-alloc-opt.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-alloc-helpers.h
@@ -541,6 +657,7 @@ $(addprefix $(BUILDDIR)/,llvm-final-gc-lowering.o llvm-final-gc-lowering.dbg.obj
 $(BUILDDIR)/llvm-multiversioning.o $(BUILDDIR)/llvm-multiversioning.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h $(SRCDIR)/processor.h
 $(BUILDDIR)/llvm-pass-helpers.o $(BUILDDIR)/llvm-pass-helpers.dbg.obj: $(SRCDIR)/llvm-pass-helpers.h $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/llvm-propagate-addrspaces.o $(BUILDDIR)/llvm-propagate-addrspaces.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
+$(BUILDDIR)/llvm-remove-ni.o $(BUILDDIR)/llvm-remove-ni.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/llvm-remove-addrspaces.o $(BUILDDIR)/llvm-remove-addrspaces.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/llvm-ptls.o $(BUILDDIR)/llvm-ptls.dbg.obj: $(SRCDIR)/llvm-codegen-shared.h
 $(BUILDDIR)/method.o $(BUILDDIR)/method.dbg.obj $(BUILDDIR)/method.static.o $(BUILDDIR)/method.static.dbg.obj: $(SRCDIR)/builtin_proto.h
@@ -550,20 +667,50 @@ $(BUILDDIR)/processor.o $(BUILDDIR)/processor.dbg.obj $(BUILDDIR)/processor.stat
 $(BUILDDIR)/runtime_ccall.o $(BUILDDIR)/runtime_ccall.dbg.obj $(BUILDDIR)/runtime_ccall.static.o $(BUILDDIR)/runtime_ccall.static.dbg.obj: $(SRCDIR)/processor.h
 $(BUILDDIR)/signal-handling.o $(BUILDDIR)/signal-handling.dbg.obj $(BUILDDIR)/signal-handling.static.o $(BUILDDIR)/signal-handling.static.dbg.obj: $(addprefix $(SRCDIR)/,signals-*.c)
 $(BUILDDIR)/stackwalk.o $(BUILDDIR)/stackwalk.dbg.obj $(BUILDDIR)/stackwalk.static.o $(BUILDDIR)/stackwalk.static.dbg.obj: $(SRCDIR)/gc-common.h $(SRCDIR)/threading.h
-$(BUILDDIR)/staticdata.o $(BUILDDIR)/staticdata.dbg.obj $(BUILDDIR)/staticdata.static.o $(BUILDDIR)/staticdata.static.dbg.obj: $(addprefix $(SRCDIR)/,staticdata_utils.c precompile_utils.c processor.h builtin_proto.h serialize.h)
+$(BUILDDIR)/staticdata.o $(BUILDDIR)/staticdata.dbg.obj $(BUILDDIR)/staticdata.static.o $(BUILDDIR)/staticdata.static.dbg.obj: $(addprefix $(SRCDIR)/,staticdata_utils.c ji-header.h precompile_utils.c processor.h builtin_proto.h serialize.h)
 $(BUILDDIR)/toplevel.o $(BUILDDIR)/toplevel.dbg.obj $(BUILDDIR)/toplevel.static.o $(BUILDDIR)/toplevel.static.dbg.obj: $(SRCDIR)/builtin_proto.h $(SRCDIR)/intrinsics.h
 $(BUILDDIR)/ircode.o $(BUILDDIR)/ircode.dbg.obj $(BUILDDIR)/ircode.static.o $(BUILDDIR)/ircode.static.dbg.obj: $(SRCDIR)/serialize.h $(SRCDIR)/common_symbols1.inc $(SRCDIR)/common_symbols2.inc
 $(BUILDDIR)/pipeline.o $(BUILDDIR)/pipeline.dbg.obj: $(addprefix $(SRCDIR)/,passes.h jitlayers.h llvm-codegen-shared.h objcache.h llvm-julia-passes.inc)
+ifeq ($(OS)_$(WASM_RUNTIME_CODEGEN),WASI_1)
+$(BUILDDIR)/pipeline.static.o $(BUILDDIR)/pipeline.static.dbg.obj: $(SRCDIR)/jitlayers.h $(SRCDIR)/wasm-bfloat.h $(SRCDIR)/wasm-loop-poll.h $(SRCDIR)/wasm-setjmp.h
+$(BUILDDIR)/wasm-jit.static.o $(BUILDDIR)/wasm-jit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h wasm-code-install.h wasm-code-publish.h jitlayers.h aotcompile.h wasm-limits.h wasm-pkgimage.h wasm-pkgimage-emit.h wasm-jit-template.h)
+$(BUILDDIR)/wasm-pkgimage-emit.static.o $(BUILDDIR)/wasm-pkgimage-emit.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-pkgimage-emit.h wasm-pkgimage.h wasm-jit-template.h wasm-jit-link.h wasm-jit-tier.h builtin_proto.h wasm-host.h)
+$(BUILDDIR)/wasm-jit-tier.static.o $(BUILDDIR)/wasm-jit-tier.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit.h wasm-jit-tier.h wasm-jit-link.h)
+$(BUILDDIR)/wasm-frames.static.o $(BUILDDIR)/wasm-frames.static.dbg.obj: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/wasm-jit-link.static.o $(BUILDDIR)/wasm-jit-link.static.dbg.obj: $(addprefix $(SRCDIR)/,wasm-jit-link.h wasm-jit-object.h wasm-jit-template.h wasm-host.h wasm-code-install.h)
+endif
 $(BUILDDIR)/llvm_api.o $(BUILDDIR)/llvm_api.dbg.obj: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc jitlayers.h llvm-codegen-shared.h objcache.h)
 $(BUILDDIR)/objcache.o $(BUILDDIR)/objcache.dbg.obj: $(SRCDIR)/objcache.h $(SRCDIR)/jitlayers.h $(BUILDDIR)/jl_codegen_hash.inc
 
 $(addprefix $(BUILDDIR)/,threading.o threading.dbg.obj threading.static.o threading.static.dbg.obj gc-common.o gc-common.dbg.obj gc-common.static.o gc-common.static.dbg.obj gc-stock.o gc-stock.dbg.obj gc-stock.static.o gc-stock.static.dbg.obj init.o init.dbg.obj init.static.o init.static.dbg.obj task.o task.dbg.obj task.static.o task.static.dbg.obj safepoint.o safepoint.dbg.obj safepoint.static.o safepoint.static.dbg.obj scheduler.o scheduler.dbg.obj scheduler.static.o scheduler.static.dbg.obj): $(addprefix $(SRCDIR)/,threading.h)
 $(addprefix $(BUILDDIR)/,gc-common.o gc-common.dbg.obj gc-common.static.o gc-common.static.dbg.obj): $(SRCDIR)/gc-common.h
 $(addprefix $(BUILDDIR)/,task.o task.dbg.obj task.static.o task.static.dbg.obj): $(SRCDIR)/builtin_proto.h
+ifeq ($(OS),WASI)
+$(addprefix $(BUILDDIR)/,task.o task.dbg.obj task.static.o task.static.dbg.obj signal-handling.o signal-handling.dbg.obj signal-handling.static.o signal-handling.static.dbg.obj): $(SRCDIR)/wasm-host.h
+endif
 $(addprefix $(BUILDDIR)/,APInt.o APInt.dbg.obj APInt.static.o APInt.static.dbg.obj runtime_intrinsics.o runtime_intrinsics.dbg.obj runtime_intrinsics.static.o runtime_intrinsics.static.dbg.obj): $(SRCDIR)/APInt-C.h
 $(addprefix $(BUILDDIR)/,runtime_intrinsics.o runtime_intrinsics.dbg.obj runtime_intrinsics.static.o runtime_intrinsics.static.dbg.obj): $(SRCDIR)/processor.h
 
 # archive library file rules
+ifeq ($(OS),WASI)
+SUPPORT_INPUTS := $(wildcard $(addprefix $(SRCDIR)/support/,*.h *.c *.inc)) $(SRCDIR)/support/Makefile
+FLISP_INPUTS := $(wildcard $(addprefix $(SRCDIR)/flisp/,*.h *.c)) $(SRCDIR)/flisp/Makefile
+HOST_FLISP_PREFIX := $(build_prefix)/host
+HOST_FLISP_HEADERS := $(call libuv_headers,$(HOST_FLISP_PREFIX)/include) $(HOST_FLISP_PREFIX)/include/utf8proc.h
+
+$(BUILDDIR)/support/libsupport.a $(BUILDDIR)/support/libsupport-debug.a: $(SUPPORT_INPUTS) $(FLISP_DEP_HEADERS)
+	$(MAKE) -C $(SRCDIR)/support BUILDDIR='$(abspath $(BUILDDIR)/support)' '$(abspath $@)'
+
+$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/flisp/libflisp-debug.a: $(BUILDDIR)/flisp/libflisp%.a: $(FLISP_INPUTS) $(FLISP_DEP_HEADERS) $(BUILDDIR)/support/libsupport%.a
+	$(MAKE) -C $(SRCDIR)/flisp BUILDDIR='$(abspath $(BUILDDIR)/flisp)' '$(abspath $@)'
+
+$(HOST_FLISP_BOOT): $(SRCDIR)/flisp/flisp.boot
+	$(MAKE) -C $(BUILDDIR)/flisp BUILDDIR=. host/flisp.boot
+
+$(FLISP_EXECUTABLE_release): $(FLISP_INPUTS) $(SUPPORT_INPUTS) $(HOST_FLISP_HEADERS) \
+		$(HOST_FLISP_PREFIX)/lib/libuv.a $(HOST_FLISP_PREFIX)/lib/libutf8proc.a | $(HOST_FLISP_BOOT)
+	$(MAKE) -C $(BUILDDIR)/flisp BUILDDIR=. host/flisp$(BUILD_EXE)
+else
 $(BUILDDIR)/support/libsupport.a: $(addprefix $(SRCDIR)/support/,*.h *.c *.S *.inc) $(SRCDIR)/support/*.c
 	$(MAKE) -C $(SRCDIR)/support BUILDDIR='$(abspath $(BUILDDIR)/support)'
 
@@ -581,6 +728,7 @@ $(BUILDDIR)/flisp/libflisp.a: $(addprefix $(SRCDIR)/flisp/,*.h *.c) $(BUILDDIR)/
 
 $(BUILDDIR)/flisp/libflisp-debug.a: $(addprefix $(SRCDIR)/,flisp/*.h flisp/*.c) $(BUILDDIR)/support/libsupport-debug.a $(BUILDDIR)/julia.expmap
 	$(MAKE) -C $(SRCDIR)/flisp debug BUILDDIR='$(abspath $(BUILDDIR)/flisp)'
+endif
 
 $(BUILDDIR)/julia_version.h: $(JULIAHOME)/VERSION
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
@@ -627,8 +775,13 @@ $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_MINOR_SHLIB_EXT): $(BUILDDI
 # Fold in the support archives, so consumers only add the sysimage object and
 # the external libraries (libunwind, zstd, ...); `-l` system
 # libraries are left to the consumer.
+ifeq ($(OS),WASI)
+STATIC_LIBS := $(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/support/libsupport.a
+STATIC_DEBUG_LIBS := $(BUILDDIR)/flisp/libflisp-debug.a $(BUILDDIR)/support/libsupport-debug.a
+else
 STATIC_LIBS := $(filter %.a,$(BUILDDIR)/flisp/libflisp.a $(BUILDDIR)/support/libsupport.a $(LIBUV) $(LIBUTF8PROC) $(LIBTARGET_PARSING))
 STATIC_DEBUG_LIBS := $(filter %.a,$(BUILDDIR)/flisp/libflisp-debug.a $(BUILDDIR)/support/libsupport-debug.a $(LIBUV) $(LIBUTF8PROC) $(LIBTARGET_PARSING))
+endif
 # $(1): objects, $(2): archives to fold in
 ifeq ($(OS),Darwin)
 static_archive = libtool -static -o $@ $(1) $(2)
@@ -643,6 +796,10 @@ $(build_libdir)/libjulia-internal-debug.a: $(STATIC_DOBJS) $(STATIC_DEBUG_LIBS)
 	@rm -rf $@
 	@$(call PRINT_LINK, $(call static_archive,$(STATIC_DOBJS),$(STATIC_DEBUG_LIBS)))
 
+ifeq ($(OS),WASI)
+libjulia-internal-release: $(build_libdir)/libjulia-internal.a
+libjulia-internal-debug: $(build_libdir)/libjulia-internal-debug.a
+else
 ifneq ($(OS), WINNT)
 $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_SHLIB_EXT) $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_SHLIB_EXT): $(build_shlibdir)/libjulia-internal%.$(JL_MAJOR_SHLIB_EXT): \
 		$(build_shlibdir)/libjulia-internal%.$(JL_MAJOR_MINOR_SHLIB_EXT)
@@ -657,8 +814,19 @@ libjulia-internal-debug: $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_SH
 endif
 libjulia-internal-release: $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_MINOR_SHLIB_EXT) $(build_libdir)/libjulia-internal.a
 libjulia-internal-debug: $(build_shlibdir)/libjulia-internal-debug.$(JL_MAJOR_MINOR_SHLIB_EXT) $(build_libdir)/libjulia-internal-debug.a
+endif
 libjulia-internal-debug libjulia-internal-release: $(PUBLIC_HEADER_TARGETS)
 
+ifeq ($(OS),WASI)
+$(build_libdir)/libjulia-codegen.a: $(CODEGEN_STATIC_OBJS)
+	@rm -rf $@
+	@$(call PRINT_LINK, $(call static_archive,$(CODEGEN_STATIC_OBJS),))
+$(build_libdir)/libjulia-codegen-debug.a: $(CODEGEN_STATIC_DOBJS)
+	@rm -rf $@
+	@$(call PRINT_LINK, $(call static_archive,$(CODEGEN_STATIC_DOBJS),))
+libjulia-codegen-release: $(build_libdir)/libjulia-codegen.a
+libjulia-codegen-debug: $(build_libdir)/libjulia-codegen-debug.a
+else
 ifneq ($(USE_SYSTEM_LMDB),1)
 $(build_shlibdir)/libjulia-codegen.$(JL_MAJOR_MINOR_SHLIB_EXT): $(LIBLMDB)
 $(build_shlibdir)/libjulia-codegen-debug.$(JL_MAJOR_MINOR_SHLIB_EXT): $(LIBLMDB)
@@ -694,12 +862,62 @@ libjulia-codegen-debug: $(build_shlibdir)/libjulia-codegen-debug.$(JL_MAJOR_SHLI
 endif
 libjulia-codegen-release: $(build_shlibdir)/libjulia-codegen.$(JL_MAJOR_MINOR_SHLIB_EXT)
 libjulia-codegen-debug: $(build_shlibdir)/libjulia-codegen-debug.$(JL_MAJOR_MINOR_SHLIB_EXT)
+endif
 libjulia-codegen-debug libjulia-codegen-release: $(PUBLIC_HEADER_TARGETS)
+
+ifneq (,$(filter julia-image,$(MAKECMDGOALS)))
+ifeq ($(JULIACODEGEN)_$(XC_HOST),LLVM_)
+.PHONY: julia-image
+julia-image: $(build_bindir)/julia-image$(EXE)
+
+$(BUILDDIR)/image-codegen.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+$(BUILDDIR)/image-codegen.o: $(SRCDIR)/aotcompile.h $(SRCDIR)/llvm-runtime-layout.h $(BUILDDIR)/julia_version.h $(SRCDIR)/wasm-limits.h $(SRCDIR)/ji-header.h
+
+IMAGE_OBJS := $(BUILDDIR)/julia-image.o $(BUILDDIR)/image-codegen.o $(CODEGEN_OBJS)
+IMAGE_SRCS := aotcompile jitlayers pipeline
+IMAGE_OBJS := $(filter-out $(IMAGE_SRCS:%=$(BUILDDIR)/%.o),$(IMAGE_OBJS)) $(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o) \
+	$(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/wasm-loop-poll.o $(BUILDDIR)/wasm-setjmp.o
+$(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o) $(BUILDDIR)/wasm-limits.o $(BUILDDIR)/wasm-frames.o $(BUILDDIR)/wasm-loop-poll.o $(BUILDDIR)/wasm-setjmp.o: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED -DJL_IMAGE_EMITTER
+$(BUILDDIR)/wasm-limits.o: $(SRCDIR)/wasm-limits.h
+$(BUILDDIR)/wasm-frames.o: $(SRCDIR)/aotcompile.h
+$(BUILDDIR)/wasm-loop-poll.o: $(SRCDIR)/wasm-loop-poll.h
+$(BUILDDIR)/wasm-setjmp.o: $(SRCDIR)/wasm-setjmp.h
+$(IMAGE_SRCS:%=$(BUILDDIR)/%.image.o): $(BUILDDIR)/%.image.o: $(SRCDIR)/%.cpp $(SRCDIR)/llvm-version.h $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) \
+		$(addprefix $(SRCDIR)/,jitlayers.h llvm-codegen-shared.h llvm-runtime-layout.h objcache.h) | $(BUILDDIR)
+	@$(call PRINT_CC, $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -c $< -o $@)
+$(BUILDDIR)/jitlayers.image.o: $(addprefix $(SRCDIR)/,julia-task-dispatcher.h processor.h)
+$(BUILDDIR)/pipeline.image.o: $(addprefix $(SRCDIR)/,llvm-julia-passes.inc wasm-bfloat.h wasm-loop-poll.h wasm-setjmp.h)
+$(BUILDDIR)/aotcompile.image.o: $(addprefix $(SRCDIR)/,aotcompile.h serialize.h processor.h wasm-limits.h)
+ifneq ($(USE_SYSTEM_LMDB),1)
+$(build_bindir)/julia-image$(EXE): $(LIBLMDB)
+endif
+$(build_bindir)/julia-image$(EXE): $(IMAGE_OBJS) $(build_shlibdir)/libjulia-internal.$(JL_MAJOR_MINOR_SHLIB_EXT) | $(build_bindir) libjulia-internal-release
+	@$(call PRINT_LINK, $(call link-exe,$@, \
+		$(JLDFLAGS), \
+		$(WIN_LD_EXE_CRT_START) $(IMAGE_OBJS) $(CG_RELEASE_LIBS) $(WIN_LD_CRT_END), \
+		$(CXX) $(SHIPFLAGS) $(JCXXFLAGS) $(CXXLDFLAGS) $(RPATH), \
+		$(IMAGE_OBJS) $(JLDFLAGS) $(CG_RELEASE_LIBS) $(call LTO_OBJECT_PATH,$(BUILDDIR)/$(notdir $@))))
+endif
+endif
 
 # set the exports for the source files based on where they are getting linked
 $(OBJS) $(DOBJS): FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_INTERNAL -DBUILDING_UV_SHARED
 $(CODEGEN_OBJS) $(CODEGEN_DOBJS) $(BUILDDIR)/jl_codegen_hash.inc: FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DUSING_UV_SHARED
+ifeq ($(OS),WASI)
+$(CODEGEN_STATIC_OBJS) $(CODEGEN_STATIC_DOBJS): FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_CODEGEN -DJL_LIBRARY_STATIC
+ifeq ($(JULIACODEGEN_JIT),0)
+$(CODEGEN_OBJS) $(CODEGEN_DOBJS) $(CODEGEN_STATIC_OBJS) $(CODEGEN_STATIC_DOBJS) $(BUILDDIR)/jl_codegen_hash.inc: FLAGS_COMMON += -DJL_NO_JIT
+endif
+endif
 $(STATIC_OBJS) $(STATIC_DOBJS): FLAGS_COMMON += -DJL_LIBRARY_EXPORTS_INTERNAL -DJL_LIBRARY_STATIC
+ifeq ($(OS),WASI)
+ifeq ($(JULIACODEGEN),none)
+$(addprefix $(BUILDDIR)/,$(foreach f,jloptions interpreter gf,$(f).static.o $(f).static.dbg.obj)): FLAGS_COMMON += -DJL_NO_CODEGEN
+endif
+ifeq ($(JULIACODEGEN_JIT),0)
+$(BUILDDIR)/toplevel.static.o $(BUILDDIR)/toplevel.static.dbg.obj: FLAGS_COMMON += -DJL_NO_JIT
+endif
+endif
 # set the exports for the source files based on where they are getting linked
 $(addprefix clang-sa-,$(SRCS)) \
 $(addprefix clang-sagc-,$(SRCS)) \
@@ -740,6 +958,9 @@ INCLUDED_C_FILES := \
 	signal-handling.c:signals-mach.c \
 	staticdata.c:staticdata_utils.c \
 	staticdata.c:precompile_utils.c
+ifeq ($(OS),WASI)
+INCLUDED_C_FILES += signal-handling.c:signals-wasi.c
+endif
 INCLUDED_CXX_FILES := \
 	codegen.cpp:abi_llvm.cpp \
 	codegen.cpp:abi_arm.cpp \
