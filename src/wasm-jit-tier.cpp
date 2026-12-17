@@ -7,7 +7,7 @@
 //
 // Failures during tier decisions leave the original entry callable. An interrupt stays
 // pending for the next poll.
-// No code is asked for while an image is being produced, nor under --compile=no.
+// A nonincremental producer under --compile=min can still need a body the interpreter cannot run.
 
 #include "julia.h"
 #include "julia_internal.h"
@@ -929,7 +929,8 @@ extern "C" JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl
 extern "C" int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci)
 {
     jl_task_t *ct = jl_current_task;
-    if (jl_options.compile_enabled == JL_OPTIONS_COMPILE_OFF || jl_generating_output() || compiler_running(ct) ||
+    if (jl_options.compile_enabled == JL_OPTIONS_COMPILE_OFF || compiler_running(ct) ||
+        (jl_generating_output() && (jl_options.incremental || jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN)) ||
         ci->owner != jl_nothing || jl_is_compiled_codeinst(ci) || !jl_is_method(jl_get_ci_mi(ci)->def.method))
         return 0;
     configure();
