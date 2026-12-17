@@ -480,6 +480,10 @@ typedef enum { FUNCTION_BUILTIN, FUNCTION_RUNTIME, FUNCTION_NATIVE, FUNCTION_NON
 #define IMPORT_ENCODE(type, payload) (((import_t)(type) << IMPORT_TYPE_OFFSET) | (import_t)(payload))
 #define IMPORT_PAYLOAD(x) ((x) & (((import_t)1 << IMPORT_TYPE_OFFSET) - 1))
 #define IMPORT_FUNCTION_KIND_OFFSET 57
+#ifdef _OS_WASI_
+#define FUNCTION_WASM_OPAQUE 4
+extern jl_fptr_args_t const jl_wasm_opaque_closure_entries[3];
+#endif
 
 #define DEPREF_DEPS_BITS 21
 #define DEPREF_OFFSET_BITS 38
@@ -1688,6 +1692,38 @@ static void record_memoryref(jl_serializer_state *s, size_t reloc_offset, jl_gen
     }
 }
 
+#ifdef _OS_WASI_
+// Table indices belong to the producer, including those in inline copies.
+// Only the two constant thunks replace the captures with a result.
+static void record_opaque_closures(jl_serializer_state *s, jl_datatype_t *t, size_t base, size_t count, size_t stride)
+{
+    if (!t->layout->npointers)
+        return;
+    if (jl_is_opaque_closure_type(t)) {
+        for (size_t i = 0; i < count; i++) {
+            size_t pos = base + i * stride;
+            jl_opaque_closure_t *oc = (jl_opaque_closure_t*)&s->s->buf[pos];
+            uintptr_t id = oc->invoke == jl_wasm_opaque_closure_entries[1] ? 1 :
+                           oc->invoke == jl_wasm_opaque_closure_entries[2] ? 2 : 0;
+            oc->invoke = NULL;
+            oc->specptr = NULL;
+            import_t payload = ((import_t)FUNCTION_WASM_OPAQUE << IMPORT_FUNCTION_KIND_OFFSET) | id;
+            uintptr_t ref = add_keyed_import(s, &jl_wasm_opaque_closure_entries[id],
+                                             IMPORT_ENCODE(IMPORT_FUNCTION, payload), NULL);
+            record_reloc(s, pos + offsetof(jl_opaque_closure_t, invoke), ref);
+        }
+        return;
+    }
+    for (size_t i = 0; i < jl_datatype_nfields(t); i++) {
+        if (jl_field_isptr(t, i))
+            continue;
+        jl_value_t *ft = jl_field_type_concrete(t, i);
+        if (jl_is_datatype(ft))
+            record_opaque_closures(s, (jl_datatype_t*)ft, base + jl_field_offset(t, i), count, stride);
+    }
+}
+#endif
+
 static void record_memoryrefs_inside(jl_serializer_state *s, jl_datatype_t *t, size_t reloc_offset, const char *data)
 {
     assert(jl_is_datatype(t));
@@ -1923,6 +1959,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         // copy all of the data first
                         const char *data = (const char*)m->ptr;
                         ios_write(f, data, datasize);
+#ifdef _OS_WASI_
+                        if (len)
+                            record_opaque_closures(s, (jl_datatype_t*)jl_tparam1(t), reloc_offset + headersize, len, layout->size);
+#endif
                         // the rewrite all of the embedded pointers to null+relocation
                         uint16_t elsz = layout->size;
                         size_t j, np = layout->first_ptr < 0 ? 0 : layout->npointers;
@@ -2051,6 +2091,9 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
 
             // Need do a tricky fieldtype walk an record all memoryref we find inlined in this value
             record_memoryrefs_inside(s, t, reloc_offset, data);
+#ifdef _OS_WASI_
+            record_opaque_closures(s, t, reloc_offset, 1, 0);
+#endif
 
             // A few objects need additional handling beyond the generic serialization above
             if (s->incremental && jl_typetagis(v, jl_typemap_entry_type)) {
@@ -2313,6 +2356,12 @@ static uintptr_t jl_resolve_import(jl_loader_state *s, import_t imp, const char 
         return (uintptr_t)jl_current_task->ptls->root_task;
     case IMPORT_FUNCTION: {
         size_t idx = payload & (((import_t)1 << IMPORT_FUNCTION_KIND_OFFSET) - 1);
+#ifdef _OS_WASI_
+        if ((payload >> IMPORT_FUNCTION_KIND_OFFSET) == FUNCTION_WASM_OPAQUE) {
+            assert(idx < 3);
+            return (uintptr_t)jl_wasm_opaque_closure_entries[idx];
+        }
+#endif
         if ((function_kind_t)(payload >> IMPORT_FUNCTION_KIND_OFFSET) == FUNCTION_BUILTIN) {
             assert(idx < jl_n_builtins);
             return (uintptr_t)jl_builtin_f_addrs[idx];
