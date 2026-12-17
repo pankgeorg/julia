@@ -926,13 +926,18 @@ extern "C" JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl
     return counted_entry(c, jl_get_ci_mi(ci), ct);
 }
 
-extern "C" int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci)
+extern "C" int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci, jl_method_instance_t *required)
 {
     jl_task_t *ct = jl_current_task;
     if (jl_options.compile_enabled == JL_OPTIONS_COMPILE_OFF || compiler_running(ct) ||
-        (jl_generating_output() && (jl_options.incremental || jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN)) ||
         ci->owner != jl_nothing || jl_is_compiled_codeinst(ci) || !jl_is_method(jl_get_ci_mi(ci)->def.method))
         return 0;
+    if (jl_generating_output()) {
+        if (jl_options.incremental || jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN ||
+            !required || required != jl_get_ci_mi(ci) || required->def.method->is_for_opaque_closure ||
+            !valid_in(ci, ct->world_age))
+            return 0;
+    }
     configure();
     if (jl_wasm_tier_stats.disabled)
         return 0;
