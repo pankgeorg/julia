@@ -578,6 +578,10 @@ const uintptr_t BuiltinFunctionTag = ((uintptr_t)1 << (RELOC_TAG_OFFSET - 1));
 // Bit set on FunctionRef when invoke should be set to jl_fptr_args, and should
 // not be zeroed when we want to disable native code.
 const uintptr_t BuiltinInvokeTag = ((uintptr_t)1 << (RELOC_TAG_OFFSET - 2));
+#ifdef _OS_WASI_
+static const uintptr_t OpaqueClosureTag = (uintptr_t)1 << (RELOC_TAG_OFFSET - 3);
+extern jl_fptr_args_t const jl_wasm_opaque_closure_entries[3];
+#endif
 
 
 #if RELOC_TAG_OFFSET <= 32
@@ -1720,6 +1724,36 @@ static void record_memoryref(jl_serializer_state *s, size_t reloc_offset, jl_gen
     }
 }
 
+#ifdef _OS_WASI_
+// Table indices belong to the producer, including those in inline copies.
+// Only the two constant thunks replace the captures with a result.
+static void record_opaque_closures(jl_serializer_state *s, jl_datatype_t *t, size_t base, size_t count, size_t stride)
+{
+    if (!t->layout->npointers)
+        return;
+    if (jl_is_opaque_closure_type(t)) {
+        for (size_t i = 0; i < count; i++) {
+            size_t pos = base + i * stride;
+            jl_opaque_closure_t *oc = (jl_opaque_closure_t*)&s->s->buf[pos];
+            uintptr_t id = oc->invoke == jl_wasm_opaque_closure_entries[1] ? 1 :
+                           oc->invoke == jl_wasm_opaque_closure_entries[2] ? 2 : 0;
+            oc->invoke = NULL;
+            oc->specptr = NULL;
+            arraylist_push(&s->relocs_list, (void*)(pos + offsetof(jl_opaque_closure_t, invoke)));
+            arraylist_push(&s->relocs_list, (void*)(((uintptr_t)FunctionRef << RELOC_TAG_OFFSET) | OpaqueClosureTag | id));
+        }
+        return;
+    }
+    for (size_t i = 0; i < jl_datatype_nfields(t); i++) {
+        if (jl_field_isptr(t, i))
+            continue;
+        jl_value_t *ft = jl_field_type_concrete(t, i);
+        if (jl_is_datatype(ft))
+            record_opaque_closures(s, (jl_datatype_t*)ft, base + jl_field_offset(t, i), count, stride);
+    }
+}
+#endif
+
 static void record_memoryrefs_inside(jl_serializer_state *s, jl_datatype_t *t, size_t reloc_offset, const char *data)
 {
     assert(jl_is_datatype(t));
@@ -1959,6 +1993,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         // copy all of the data first
                         const char *data = (const char*)m->ptr;
                         ios_write(f, data, datasize);
+#ifdef _OS_WASI_
+                        if (len)
+                            record_opaque_closures(s, (jl_datatype_t*)jl_tparam1(t), reloc_offset + headersize, len, layout->size);
+#endif
                         // the rewrite all of the embedded pointers to null+relocation
                         uint16_t elsz = layout->size;
                         size_t j, np = layout->first_ptr < 0 ? 0 : layout->npointers;
@@ -2092,6 +2130,9 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
 
             // Need do a tricky fieldtype walk an record all memoryref we find inlined in this value
             record_memoryrefs_inside(s, t, reloc_offset, data);
+#ifdef _OS_WASI_
+            record_opaque_closures(s, t, reloc_offset, 1, 0);
+#endif
 
             // A few objects need additional handling beyond the generic serialization above
             if (s->incremental && jl_typetagis(v, jl_typemap_entry_type)) {
@@ -2380,6 +2421,12 @@ static uintptr_t get_reloc_for_item(uintptr_t reloc_item, size_t reloc_offset)
             assert(offset < 2 * NBOX_C + 258 && "corrupt relocation item id");
             break;
         case FunctionRef:
+#ifdef _OS_WASI_
+            if (offset & OpaqueClosureTag) {
+                assert((offset & ~OpaqueClosureTag) < 3);
+                break;
+            }
+#endif
             if (offset & BuiltinFunctionTag) {
                 offset &= ~BuiltinFunctionTag;
                 assert(offset < jl_n_builtins && "unknown function pointer id");
@@ -2440,6 +2487,13 @@ static inline uintptr_t get_item_for_reloc(jl_serializer_state *s, uintptr_t bas
         jl_unreachable(); // terminate control flow if assertion is disabled.
     }
     case FunctionRef: {
+#ifdef _OS_WASI_
+        if (offset & OpaqueClosureTag) {
+            offset &= ~OpaqueClosureTag;
+            assert(offset < 3);
+            return (uintptr_t)jl_wasm_opaque_closure_entries[offset];
+        }
+#endif
         if (offset & BuiltinFunctionTag) {
             offset &= ~BuiltinFunctionTag;
             assert(offset < jl_n_builtins && "unknown function pointer ID");

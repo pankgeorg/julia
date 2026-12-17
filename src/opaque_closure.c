@@ -13,6 +13,14 @@ static jl_value_t *jl_fptr_const_opaque_closure_typeerror(jl_opaque_closure_t *o
     jl_type_error("OpaqueClosure", jl_tparam1(jl_typeof(oc)), oc->captures);
 }
 
+#ifdef _OS_WASI_
+jl_fptr_args_t const jl_wasm_opaque_closure_entries[] = {
+    (jl_fptr_args_t)jl_interpret_opaque_closure,
+    (jl_fptr_args_t)jl_fptr_const_opaque_closure,
+    (jl_fptr_args_t)jl_fptr_const_opaque_closure_typeerror,
+};
+#endif
+
 // determine whether `argt` is a valid argument type tuple for the given opaque closure method
 JL_DLLEXPORT int jl_is_valid_oc_argtype(jl_tupletype_t *argt, jl_method_t *source)
 {
