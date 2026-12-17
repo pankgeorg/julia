@@ -846,7 +846,7 @@ extern "C" Status jl_wasm_compile_method(jl_method_instance_t *mi, size_t world,
 // here is the tiering policy's decision (wasm-jit-tier.cpp).
 extern "C" JL_DLLEXPORT_CODEGEN int jl_compile_codeinst_impl(jl_code_instance_t *ci)
 {
-    return jl_wasm_tier_compile_codeinst(ci);
+    return jl_wasm_tier_compile_codeinst(ci, nullptr);
 }
 
 // C++ allocation in a build with the run-time compiler: as libc++'s, except that a failure

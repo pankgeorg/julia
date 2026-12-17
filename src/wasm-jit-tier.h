@@ -21,9 +21,11 @@ extern "C" {
 //        Compiled templates count expensive calls per concrete signature at four times
 //        the threshold.
 //   all: on the first interpreter entry.
-// Never while an image is being produced. Top-level code, opaque closures and a method's
-// interpreted template stay interpreted under every setting (a template whose body the
-// interpreter cannot run leads to a request for its specialization). The fields are read at
+// During nonincremental image generation under --compile=min only dispatch can request
+// a body the interpreter cannot run. Automatic tiering and explicit requests stay off
+// during all output generation. Automatic tiering skips top-level code, opaque closures
+// and interpreted templates (a template whose body the interpreter cannot run leads
+// to a request for its specialization). The fields are read at
 // each decision; the environment variables named set them when the first decision is made.
 typedef struct {
     uint32_t threshold;          // JULIA_WASM_TIER_THRESHOLD (3); 0 acts as 1
@@ -108,9 +110,9 @@ JL_DLLEXPORT jl_code_instance_t *jl_wasm_tier_entry(jl_value_t *f, jl_value_t **
 // Dispatch's first call of a method (gf.c): whether a method under `option` starts in the
 // interpreter rather than being inferred and compiled.
 JL_DLLEXPORT int jl_wasm_tier_interprets_first(int option) JL_NOTSAFEPOINT;
-// jl_compile_codeinst (wasm-jit.cpp): compiles `ci` if the policy asks for it, for the
-// calling task's world when `ci` is valid there. Raises nothing.
-int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci) JL_CANSAFEPOINT;
+// Only dispatch can supply the MethodInstance whose body requires compilation.
+// Explicit CodeInstance requests pass NULL.
+int jl_wasm_tier_compile_codeinst(jl_code_instance_t *ci, jl_method_instance_t *required) JL_CANSAFEPOINT;
 
 #ifdef __cplusplus
 }
