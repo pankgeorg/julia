@@ -4719,6 +4719,7 @@ void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_c
 // Where a run-time compiler is linked (wasm-jit-tier.cpp): whether a method whose compile
 // setting is `option` starts in the interpreter.
 extern int jl_wasm_tier_interprets_first(int option) __attribute__((weak));
+extern int jl_wasm_tier_compile_codeinst(jl_code_instance_t *, jl_method_instance_t *) __attribute__((weak));
 JL_DLLIMPORT uint32_t jl_get_LLVM_VERSION(void);
 #endif
 
@@ -5067,7 +5068,14 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         }
 
         JL_GC_PUSH1(&codeinst);
+#if defined(_OS_WASI_) && !defined(JL_NO_CODEGEN)
+        // Under min, only a body rejected by the interpreter check above reaches here.
+        int did_compile = F && compile_option == JL_OPTIONS_COMPILE_MIN && jl_generating_output() &&
+                          jl_wasm_tier_compile_codeinst ? jl_wasm_tier_compile_codeinst(codeinst, mi) :
+                          jl_compile_codeinst(codeinst);
+#else
         int did_compile = jl_compile_codeinst(codeinst);
+#endif
         double compile_time = jl_hrtime() - compilation_start;
 
         if (jl_atomic_load_relaxed(&codeinst->invoke) == NULL) {
