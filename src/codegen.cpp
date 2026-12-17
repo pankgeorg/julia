@@ -6474,6 +6474,13 @@ static jl_cgval_t emit_call(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt, bo
 
     // handle calling an OpaqueClosure
     if (jl_is_concrete_type(f.typ) && jl_subtype(f.typ, (jl_value_t*)jl_opaque_closure_type)) {
+#if defined(_CPU_WASM_)
+        // Interpreted closures, including those restored from an image, have no specptr.
+        if (!f.constant || jl_generating_output() || !((jl_opaque_closure_t*)f.constant)->specptr) {
+            Value *callval = emit_jlcall(ctx, jlapplygeneric_func, nullptr, argv, n_generic_args, julia_call);
+            return mark_julia_type(ctx, callval, true, rt);
+        }
+#endif
         jl_value_t *oc_argt = jl_tparam0(f.typ);
         jl_value_t *oc_rett = jl_tparam1(f.typ);
         if (jl_is_datatype(oc_argt) && jl_tupletype_length_compat(oc_argt, nargs-1)) {
