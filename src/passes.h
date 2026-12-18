@@ -11,6 +11,20 @@ using namespace llvm;
 
 namespace llvm { class TargetMachine; }
 
+struct JuliaWasmTargetProfile {
+    std::string cpu;
+    std::string features;
+
+    ~JuliaWasmTargetProfile() JL_NOTSAFEPOINT = default;
+};
+
+JuliaWasmTargetProfile getJuliaWasmTargetProfile(const Module &M) JL_NOTSAFEPOINT;
+void applyJuliaWasmTargetProfile(Module &M, const JuliaWasmTargetProfile &profile) JL_NOTSAFEPOINT;
+std::unique_ptr<TargetMachine> createJuliaWasmTargetMachine(
+    const Module &M, const JuliaWasmTargetProfile &profile, unsigned optlevel);
+
+void runJuliaNativePipeline(ModulePassManager &MPM, Module &M, ModuleAnalysisManager &AM);
+
 // Function Passes
 struct DemoteFloat16Pass : RequiredPassInfoMixin<DemoteFloat16Pass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
@@ -73,6 +87,10 @@ struct RemoveAddrspacesPass : RequiredPassInfoMixin<RemoveAddrspacesPass> {
     ~RemoveAddrspacesPass() JL_NOTSAFEPOINT = default;
 
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) JL_NOTSAFEPOINT;
+};
+
+struct CheckJuliaRuntimeLayoutPass : RequiredPassInfoMixin<CheckJuliaRuntimeLayoutPass> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
 struct LowerPTLSPass : RequiredPassInfoMixin<LowerPTLSPass> {

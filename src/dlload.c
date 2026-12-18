@@ -175,6 +175,9 @@ int jl_running_under_sanitizer(int recheck) JL_NOTSAFEPOINT
 {
 #if defined(_COMPILER_ASAN_ENABLED_) || defined(_COMPILER_TSAN_ENABLED_) || defined(_COMPILER_MSAN_ENABLED_)
     return 1;
+#elif defined(_OS_WASI_)
+    (void)recheck;
+    return 0;
 #else
     static _Atomic(int) detected_ = -1;
     int detected = jl_atomic_load_relaxed(&detected_);
@@ -211,6 +214,7 @@ static int jl_use_rtld_deepbind(int recheck) JL_NOTSAFEPOINT
 }
 #endif
 
+#if !defined(_OS_WASI_)
 /* The sanitizers break RUNPATH use in dlopen for annoying reasons that are
    are hard to fix. Specifically, libc will use the return address of the
    caller to determine certain paths and flags that affect .so location lookup.
@@ -245,9 +249,21 @@ static JL_NO_SANITIZE dlopen_prototype resolve_dlopen(void) JL_CANCALLBACK
 #endif
     return &dlopen;
 }
+#endif
+
+#if defined(_OS_WASI_)
+static char jl_module_handle;
+#endif
 
 JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
 {
+#if defined(_OS_WASI_)
+    // There is no dynamic loader: every library is linked into the module.
+    // A NULL file name opens the module, whose handle finds all their symbols;
+    // the name of a linked library opens a handle that finds only its own.
+    (void)flags;
+    return filename == NULL ? (void*)&jl_module_handle : jl_linked_library_open(filename);
+#else
     dlopen_prototype dlopen_fptr = resolve_dlopen();
     if (dlopen_fptr == NULL)
         return NULL;
@@ -275,6 +291,7 @@ JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
       ForEachMappedRegion(map, __msan_unpoison);
 #endif
     return hnd;
+#endif
 }
 #endif
 
@@ -282,6 +299,9 @@ static void jl_dlopen_throw(int err, const char *filename) {
 #ifdef _OS_WINDOWS_
     char reason[256];
     win32_formatmessage(err, reason, sizeof(reason));
+#elif defined(_OS_WASI_)
+    (void)err;
+    const char *reason = "no library of this name is linked into the module, and none can be loaded at run time";
 #else
     const char *reason = dlerror();
 #endif
@@ -307,6 +327,8 @@ int jl_dlclose(void *handle)
         return -1;
     }
     return !FreeLibrary((HMODULE) handle);
+#elif defined(_OS_WASI_)
+    return handle == (void*)&jl_module_handle || jl_linked_library_is_handle(handle) ? 0 : -1;
 #else
     if (!handle) {
         dlerror(); /* Reset error status. */
@@ -334,6 +356,11 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
             jl_error("could not load base module");
         return NULL;
     }
+#if defined(_OS_WASI_)
+    handle = jl_dlopen(NULL, 0);
+    if (handle != NULL && close)
+        jl_dlclose(handle);
+#else
     if (path[0] == '\0') { // symbol is in the main executable
         handle = dlopen(NULL, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
     } else {
@@ -341,6 +368,7 @@ void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL
     }
     if (handle != NULL && close)
         dlclose(handle); // Undo ref count increment from `dlopen`
+#endif
 #endif
     return handle;
 }
@@ -502,6 +530,12 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
         handle != RTLD_SELF && handle != RTLD_MAIN_ONLY)
         handle = (void *)((uintptr_t)handle | 1);
     *value = dlsym(handle, symbol);
+#elif defined(_OS_WASI_)
+    // a library handle finds only that library's symbols: nothing records
+    // what it depends on
+    (void)search_deps;
+    jl_static_symbol_info_t info;
+    *value = jl_dlsym_info(handle, symbol, &info) ? info.address : NULL;
 #else
     *value = dlsym(handle, symbol);
 #endif
@@ -515,7 +549,10 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
      * https://github.com/freebsd/freebsd-src/blob/12db51d20823a5e3b9e5f8a2ea73156fe1cbfc28/libexec/rtld-elf/rtld.c#L198
      */
     symbol_found = *value != NULL;
-#ifndef _OS_WINDOWS_
+#if defined(_OS_WASI_)
+    const char *err = handle == RTLD_DEFAULT || handle == (void*)&jl_module_handle
+        ? "the symbol is not linked into the module" : "the library does not define the symbol";
+#elif !defined(_OS_WINDOWS_)
     const char *err = "";
     if (!symbol_found) {
         dlerror(); /* Reset error status. */
@@ -525,7 +562,7 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
     }
 #endif
 
-#if !defined(_OS_DARWIN_) && !defined(_OS_WINDOWS_)
+#if !defined(_OS_DARWIN_) && !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     /*
      * Unlike GetProcAddress, dlsym will search the dependencies of the given
      * library, so we must check where the symbol came from.
@@ -549,6 +586,20 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 
     return 1;
 }
+
+#if defined(_OS_WASI_)
+// The symbol `symbol` as jl_dlsym finds it through `handle`, with its kind and
+// wasm type from the same entry. RTLD_DEFAULT and the module handle find every
+// symbol of the module.
+int jl_dlsym_info(void *handle, const char *symbol, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT
+{
+    if (handle == RTLD_DEFAULT || handle == (void*)&jl_module_handle)
+        return jl_static_symbol_find(NULL, symbol, info);
+    if (jl_linked_library_is_handle(handle))
+        return jl_static_symbol_find(handle, symbol, info);
+    return 0;
+}
+#endif
 
 // Look for symbols in internal libraries
 JL_DLLEXPORT const char *jl_dlfind(const char *f_name)

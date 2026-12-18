@@ -2085,7 +2085,7 @@ function current_coverage_path()
     return unsafe_string(opts.tracked_path)
 end
 # reflecting jloptions.c defaults
-const DefaultCacheFlags = CacheFlags(use_pkgimages=true, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, coverage=0)
+const DefaultCacheFlags = CacheFlags(use_pkgimages=Sys.KERNEL !== :WASI, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, coverage=0)
 
 function _cacheflag_to_uint8(cf::CacheFlags)::UInt8
     f = UInt8(0)
@@ -2544,6 +2544,12 @@ end
 # returns the set of modules restored if the cache load succeeded
 @constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
     assert_havelock(require_lock)
+    if Sys.KERNEL === :WASI
+        image = get(task_local_storage(), :wasm_package_image, nothing)
+        if image !== nothing && image[1] == pkg
+            DEPOT_PATH = [DEPOT_PATH; image[2]]
+        end
+    end
     newdeps = PkgId[]
     try_build_ids = UInt128[build_id]
     if build_id == UInt128(0)
@@ -3099,6 +3105,14 @@ function __require(into::Module, mod::Symbol)
     LOADING_CACHE[] = LoadingCache()
     try
         uuidkey_env = identify_package_env(into, String(mod))
+        if Sys.KERNEL === :WASI && uuidkey_env !== nothing && table === nothing && !_track_dependencies[]
+            depot = wasm_image_fetch(uuidkey_env...)
+            resolved = identify_package_env(into, String(mod))
+            if depot !== nothing && resolved == uuidkey_env
+                return wasm_require_image(resolved..., depot)
+            end
+            uuidkey_env = resolved
+        end
         # Core.println("require($(PkgId(into)), $mod) -> $uuidkey_env")
         if uuidkey_env === nothing
             where = PkgId(into)
@@ -3203,6 +3217,10 @@ function __require(uuidkey::PkgId)
     set_cache = loading_cache() === nothing
     set_cache && (LOADING_CACHE[] = LoadingCache())
     try
+        if Sys.KERNEL === :WASI
+            depot = wasm_image_fetch(uuidkey, active_project())
+            depot === nothing || return wasm_require_image(uuidkey, nothing, depot)
+        end
         return _require_prelocked(uuidkey)
     finally
         set_cache && (LOADING_CACHE[] = nothing)
@@ -3215,6 +3233,31 @@ end
 const _precompile_track_dep_load = Ref{Bool}(false)
 const _precompile_dep_load_ns = Ref{UInt64}(0)
 const _precompile_dep_load_depth = Ref{Int}(0)
+
+if Sys.KERNEL === :WASI
+    const _sysimage_requirements = Dict{Module,Vector{Pair{PkgId,Module}}}()
+
+    function sysimage_dependencies_match(mod::Module, seen::IdSet{Module})
+        deps = get(_sysimage_requirements, mod, nothing)
+        deps === nothing && return true
+        mod in seen && return true
+        push!(seen, mod)
+        pkg = PkgId(mod)
+        table = preresolved_table()
+        for (dep, expected) in deps
+            resolved = table === nothing ? nothing : get(table.names, (pkg, dep.name), nothing)
+            resolved === nothing && (resolved = _nothing_or_first(identify_package_env(pkg, dep.name)))
+            resolved == dep || return false
+            get(loaded_modules, dep, nothing) === expected || return false
+            sysimage_dependencies_match(expected, seen) || return false
+        end
+        return true
+    end
+
+    sysimage_dependencies_match(mod::Module) =
+        !haskey(_sysimage_requirements, mod) || @lock require_lock sysimage_dependencies_match(mod, IdSet{Module}())
+end
+
 function _require_prelocked(uuidkey::PkgId, env=nothing)
     assert_havelock(require_lock)
     track = _precompile_track_dep_load[]
@@ -3225,6 +3268,13 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
     end
     try
         m = start_loading(uuidkey, UInt128(0), true)
+        resident = nothing
+        if Sys.KERNEL === :WASI && m isa Module && !sysimage_dependencies_match(m)
+            start_loading(uuidkey, UInt128(0), false)
+            resident = pop!(loaded_modules, uuidkey)
+            resident_origin = pop!(pkgorigins, uuidkey, nothing)
+            m = nothing
+        end
         if m === nothing
             last = toplevel_load[]
             try
@@ -3233,6 +3283,14 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
                 m isa Module || check_package_module_loaded_error(uuidkey)
             finally
                 toplevel_load[] = last
+                if Sys.KERNEL === :WASI && resident !== nothing && m === nothing
+                    loaded_modules[uuidkey] = resident
+                    if resident_origin === nothing
+                        delete!(pkgorigins, uuidkey)
+                    else
+                        pkgorigins[uuidkey] = resident_origin
+                    end
+                end
                 end_loading(uuidkey, m)
             end
             insert_extension_triggers(uuidkey)
@@ -3407,7 +3465,7 @@ function __require_prelocked(pkg::PkgId, env)
         error("Precompiled image $pkg not available with flags $(CacheFlags())$(list_reasons(reasons; full=true))")
     end
 
-    if JLOptions().use_compiled_modules == 1
+    if JLOptions().use_compiled_modules == 1 && !(Sys.KERNEL === :WASI && in_sysimage(pkg))
         if !generating_output(#=incremental=#false)
             # If a background precompile task is working on this package,
             # temporarily monitor it until done, then retry from cache.
@@ -3989,6 +4047,8 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
     cmd = addenv(cmd, "OPENBLAS_NUM_THREADS" => 1, "JULIA_NUM_THREADS" => 1,
                  # don't let the worker outlive us if we get killed
                  "JULIA_EXIT_WITH_PARENT_PID" => Int(getpid()))
+    # a WASI worker cannot watch its parent, so it must not see the request, inherited or ours
+    Sys.KERNEL === :WASI && (cmd = addenv(cmd, "JULIA_EXIT_WITH_PARENT_PID" => nothing))
     # Only request per-package timing reports when explicitly asked for (e.g. by
     # precompilepkgs), so that the marker lines don't leak into normal load logs.
     report_timing && (cmd = addenv(cmd, "JULIA_PRECOMP_REPORT_TIMING" => 1))
@@ -5287,6 +5347,10 @@ end
                 # which cannot differ, are accepted on that basis; everything else is checked below
                 # against its located source and on-disk cache.
                 if PkgId(M) == req_key && module_build_id(M) === req_build_id && (!ignore_loaded || in_sysimage(req_key))
+                    if Sys.KERNEL === :WASI && stalecheck && !sysimage_dependencies_match(M)
+                        record_reason(reasons, :dep_identity_changed)
+                        return true
+                    end
                     depmods[i] = M
                     continue
                 elseif M == Core
@@ -5498,4 +5562,8 @@ function precompile(@nospecialize(argt::Type), m::Method)
     atype, sparams = typeintersect_env(hint_call_signature(argt), m.sig)
     mi = Base.Compiler.specialize_method(m, atype, sparams)
     return precompile(mi)
+end
+
+if Sys.KERNEL === :WASI
+    include("wasipkgimages.jl")
 end

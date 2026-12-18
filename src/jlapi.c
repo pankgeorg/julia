@@ -95,6 +95,12 @@ JL_DLLEXPORT void jl_init_with_image_handle(void *handle) {
         return;
 #endif
 
+#if defined(JL_LIBRARY_STATIC) && defined(_OS_WASI_)
+    // A WASI module has no loader library to give the options their defaults
+    // before its embedder runs; an embedder that adjusts them calls
+    // jl_init_options first, and this call then changes nothing.
+    jl_init_options();
+#endif
     const char *image_path = jl_pathname_for_handle(handle);
     jl_options.image_file = image_path;
 
@@ -106,6 +112,31 @@ JL_DLLEXPORT void jl_init_with_image_handle(void *handle) {
 
     jl_exception_clear();
 }
+#ifdef _OS_WASI_
+/**
+ * @brief Entry point of a WASI command whose program is a C-callable function of its image.
+ *
+ * Starts the runtime from the image linked into the module, calls `entry` with the
+ * command's arguments and, when it returns, runs the exit hooks with its result, as the
+ * REPL entry point does for its program. The command's `main` calls it, so the root
+ * execution is the one the host entered to run the command, and it may suspend
+ * (wasm-host.h). An exception that escapes `entry` exits with status 1 after the hooks.
+ *
+ * @param argc The number of command-line arguments.
+ * @param argv Array of command-line arguments.
+ * @param entry The program, such as the C-callable function an app image defines.
+ * @return The value `entry` returns, the command's exit status.
+ */
+JL_DLLEXPORT int jl_wasi_image_entrypoint(int argc, char *argv[], int (*entry)(int, char *[]))
+{
+    jl_wasm_set_root_suspendable(1);
+    jl_init_with_image_handle(NULL);
+    int ret = entry(argc, argv);
+    jl_atexit_hook(ret);
+    return ret;
+}
+
+#endif
 /**
  * @brief Initialize Julia with a specified system image file.
  *
@@ -907,6 +938,15 @@ JL_DLLEXPORT void jl_task_metrics_disable(void)
  */
 JL_DLLEXPORT void jl_get_fenv_consts(int *ret)
 {
+#if defined(_CPU_WASM_)
+    // wasm keeps no exception flags and rounds to nearest only; the other
+    // rounding modes get distinct values, which fesetround rejects
+    ret[0] = ret[1] = ret[2] = ret[3] = ret[4] = 0;
+    ret[5] = FE_TONEAREST;
+    ret[6] = -1;
+    ret[7] = -2;
+    ret[8] = -3;
+#else
     ret[0] = FE_INEXACT;
     ret[1] = FE_UNDERFLOW;
     ret[2] = FE_OVERFLOW;
@@ -916,6 +956,7 @@ JL_DLLEXPORT void jl_get_fenv_consts(int *ret)
     ret[6] = FE_UPWARD;
     ret[7] = FE_DOWNWARD;
     ret[8] = FE_TOWARDZERO;
+#endif
 }
 
 // TODO: Windows binaries currently load msvcrt which doesn't have these C99 functions.
@@ -1107,7 +1148,7 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
     const char *env = getenv("JULIA_EXIT_WITH_PARENT_PID");
     if (env == NULL)
         return;
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     char *endptr;
     errno = 0;
     long parent = strtol(env, &endptr, 10);
@@ -1115,7 +1156,10 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
 #endif
     // don't pass the request on to our own children
     uv_os_unsetenv("JULIA_EXIT_WITH_PARENT_PID");
-#ifndef _OS_WINDOWS_
+#ifdef _OS_WASI_
+    jl_safe_printf("WARNING: JULIA_EXIT_WITH_PARENT_PID is unsupported on WASI\n");
+#endif
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     // detaching from rr re-executes us under another parent
     if (!valid || (jl_options.rr_detach && jl_running_under_rr(0)))
         return;
@@ -1136,6 +1180,11 @@ static void exit_with_parent(void) JL_NOTSAFEPOINT
  */
 JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTER_LEAVE
 {
+#ifdef _OS_WASI_
+    // the host enters the command so that it may suspend (wasm-host.h)
+    jl_wasm_set_root_suspendable(1);
+    jl_wasi_init_cwd();
+#endif
 #ifdef USE_TRACY
     if (getenv("JULIA_WAIT_FOR_TRACY"))
         while (!TracyCIsConnected) jl_cpu_pause(); // Wait for connection

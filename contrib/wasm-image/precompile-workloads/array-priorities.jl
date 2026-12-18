@@ -1,0 +1,32 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+# Keep these concrete boundaries even when the native image already compiled them.
+const ARRAY_PRIORITIES = """
+precompile(Tuple{typeof(sum), Vector{Float64}})
+precompile(Tuple{typeof(maximum), Vector{Float64}})
+precompile(Tuple{typeof(cumsum), Vector{Float64}})
+precompile(Tuple{typeof(sort), Vector{Float64}})
+precompile(Tuple{typeof(findall), Base.Fix2{typeof(>), Float64}, Vector{Float64}})
+precompile(Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(+), Tuple{Vector{Float64}, Vector{Float64}}}})
+precompile(Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(*), Tuple{Vector{Float64}, Vector{Float64}}}})
+precompile(Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(sin), Tuple{Vector{Float64}}}})
+precompile(Tuple{typeof(Base.Broadcast.materialize), Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(>), Tuple{Vector{Float64}, Float64}}})
+precompile(Tuple{typeof(Base.Broadcast.materialize!), Vector{Float64}, Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(+), Tuple{Vector{Float64}, Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}, Nothing, typeof(*), Tuple{Float64, Vector{Float64}}}}}})
+precompile(Tuple{typeof(Base.collect_similar), Vector{Float64}, Base.Generator{Vector{Float64}, typeof(abs)}})
+precompile(Tuple{typeof(Base._unsafe_getindex!), Matrix{Float64}, Matrix{Float64}, StepRange{Int, Int}, Base.Slice{Base.OneTo{Int}}})
+precompile(Tuple{typeof(permutedims!), Matrix{Float64}, Matrix{Float64}, Tuple{Int, Int}})
+precompile(Tuple{typeof(fill!), Vector{Float64}, Float64})
+precompile(Tuple{typeof(vcat), Matrix{Float64}, Matrix{Float64}})
+precompile(Tuple{typeof(sum), SubArray{Float64, 2, Matrix{Float64}, Tuple{StepRange{Int, Int}, Base.Slice{Base.OneTo{Int}}}, false}})
+precompile(Tuple{typeof(LinearAlgebra.LAPACK.chkfinite), Matrix{Float64}})
+precompile(Tuple{typeof(LinearAlgebra.LAPACK.chkfinite), Matrix{Float32}})
+precompile(Tuple{typeof(LinearAlgebra.LAPACK.chkfinite), Matrix{ComplexF64}})
+precompile(Tuple{typeof(LinearAlgebra.LAPACK.chkuplofinite), Matrix{Float64}, Char})
+precompile(Tuple{typeof(LinearAlgebra.generic_norm2), Matrix{Float64}})
+precompile(Tuple{typeof(copy), LinearAlgebra.Adjoint{Float64, Matrix{Float64}}})
+precompile(Tuple{typeof(LinearAlgebra.eigen), Matrix{Float64}})
+precompile(Tuple{typeof(LinearAlgebra.BLAS.trsv!), Char, Char, Char, Matrix{Float64}, Vector{Float64}})
+precompile(Tuple{typeof(Random.rand!), Random.TaskLocalRNG, Vector{Float64}})
+precompile(Tuple{typeof(Random.rand!), Random.TaskLocalRNG, Vector{Float32}})
+precompile(Tuple{typeof(Random.randn!), Random.TaskLocalRNG, Vector{Float64}})
+"""

@@ -1,5 +1,8 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
+#if defined(__wasi__) && defined(JL_NO_LLVM)
+#include "platform.h"
+#else
 #include <llvm/Config/llvm-config.h>
 #include "julia_assert.h"
 #include "platform.h"
@@ -18,5 +21,6 @@
 #if defined(__GNUC__) && (__GNUC__ >= 9)
 // Added in GCC 9, this warning is annoying
 #pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
 #endif
 #endif

@@ -292,6 +292,52 @@ let src = first(only(code_typed(+, (Int, Int))))
     @test_throws TypeError oc("40", 2)
     @test OpaqueClosure(ir)(40, 2) == 42 # the `OpaqueClosure(::IRCode)` constructor should be non-destructive
 end
+
+@testset "Inferred opaque closure with --compile=min" begin
+    code = """
+        using InteractiveUtils
+        src = first(only(code_typed(+, (Int, Int))))
+        ir = Core.Compiler.inflate_ir(src, Core.Compiler.VarState[], src.slottypes)
+        ir.argtypes[1] = Tuple{}
+        oc = Core.OpaqueClosure(ir)
+        @assert oc(40, 2) === 42
+        @assert oc(41, 2) === 43
+
+        # A scoped enter with destination zero restores scope but has no catch block.
+        src = first(only(code_typed(identity, (Any,))))
+        src.slottypes[1] = Tuple{}
+        scope = Base.ScopedValues.Scope(nothing)
+        src.code = Any[
+            Core.EnterNode(0, QuoteNode(scope)),
+            Expr(:call, Core.SlotNumber(2)),
+            Expr(:leave, Core.SSAValue(1)),
+            Core.ReturnNode(Core.SSAValue(2)),
+        ]
+        src.ssavaluetypes = Any[Any, Any, Nothing, Any]
+        src.ssaflags = fill(UInt32(0), length(src.code))
+        src.debuginfo = Core.DebugInfo(:none)
+        err = ErrorException("raised inside the scope")
+        raise = () -> begin
+            @assert Core.current_scope() === scope
+            throw(err)
+        end
+        scoped = Core.OpaqueClosure(src; sig=Tuple{Any}, rettype=Any, nargs=1)
+        entry_scope = Core.current_scope()
+        @assert scoped(Core.current_scope) === scope
+        @assert Core.current_scope() === entry_scope
+        try
+            scoped(raise)
+            error("expected the exception to propagate")
+        catch caught
+            @assert caught === err
+            @assert Core.current_scope() === entry_scope
+            @assert length(current_exceptions()) == 1
+        end
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --compile=min -e $code`
+    @test success(run(ignorestatus(cmd)))
+end
+
 let ir = first(only(Base.code_ircode(sin, (Int,))))
     ir.argtypes[1] = Tuple{}
     @test OpaqueClosure(ir)(42) == sin(42)

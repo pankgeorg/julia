@@ -55,6 +55,9 @@ static bool have_fp16(Function &F, const Triple &TT) {
     if (Attr.isValid())
         return Attr.getValueAsBool();
 
+    if (TT.isWasm())
+        return false;
+
     // llvm/llvm-project#97975: on some platforms, `half` uses excessive precision
     if (TT.isPPC())
         return false;

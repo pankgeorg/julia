@@ -210,6 +210,46 @@ DEP_LIBS += libwhich
 endif
 endif
 
+ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+ifeq ($(strip $(WASI_HOST_DIR)),)
+.PHONY: get-wasi-host extract-wasi-host
+get-wasi-host: $(HOST_SRC_FILE)
+extract-wasi-host: check-wasi-host
+get getall: get-wasi-host
+distcleanall: distclean-wasi-host
+endif
+include $(SRCDIR)/wasi-jll-recipes.version
+ifneq ($(strip $(WASI_JLL_DIR)),)
+WASI_RECIPES := $(abspath $(WASI_JLL_DIR))/recipes
+else
+$(eval $(call wasi-source,wasi-jll-recipes,JLL_RECIPES,$(SRCCACHE),recipes))
+WASI_RECIPES := $(SRCCACHE)/$(JLL_RECIPES_SRC_DIR)/recipes
+$(WASI_RECIPES)/%.patch: | $(SRCCACHE)/$(JLL_RECIPES_SRC_DIR)/source-extracted
+	test -f "$@"
+get-wasi-jll-recipes: $(JLL_RECIPES_SRC_FILE)
+extract-wasi-jll-recipes: $(SRCCACHE)/$(JLL_RECIPES_SRC_DIR)/source-extracted
+.PHONY: get-wasi-jll-recipes extract-wasi-jll-recipes
+get getall: get-wasi-jll-recipes
+distcleanall: distclean-wasi-jll-recipes
+endif
+# A static WebAssembly module: no shared libraries to patch or locate, no compiler
+# support libraries but the sysroot's. WASI preview 1 gives C
+# no sockets or child processes (libuv reaches them through its host interface), so
+# the network and archive libraries are left out.
+DEP_LIBS := $(filter-out objconv csl lld lmdb \
+	libssh2 nghttp2 p7zip libwhich patchelf, \
+	$(DEP_LIBS))
+ifneq ($(USE_LLVM),1)
+DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
+else ifneq ($(strip $(WASI_LLVM_PREFIX)),)
+DEP_LIBS := $(filter-out llvm,$(DEP_LIBS))
+endif
+ifeq ($(USE_SYSTEM_WASI_SDK),0)
+DEP_LIBS += wasi-sdk
+endif
+endif
+
 DEP_LIBS_STAGED := $(DEP_LIBS)
 
 # list all targets
@@ -218,7 +258,14 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd lmdb p7zip libpicosat csl \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
 	terminfo cpufeatures
+ifeq ($(OS),WASI)
+DEP_LIBS_STAGED_ALL := $(filter-out lapack,$(DEP_LIBS_STAGED_ALL))
+endif
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
+ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
+DEP_LIBS_STAGED := $(filter-out wasi-sdk,$(DEP_LIBS_STAGED))
+DEP_LIBS_ALL += wasi-sdk
+endif
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
 DEP_LIBS_ALL := $(filter-out lapack,$(DEP_LIBS_ALL))
@@ -243,6 +290,13 @@ check: $(addprefix check-, $(DEP_LIBS))
 fastcheck: $(addprefix fastcheck-, $(DEP_LIBS))
 stage: $(addprefix stage-, $(DEP_LIBS_STAGED))
 install: version-check $(addprefix install-, $(DEP_LIBS))
+ifeq ($(OS),WASI)
+.PHONY: install-host-flisp-deps
+install: install-host-flisp-deps
+install-host-flisp-deps:
+	+$(host_make) BUILDING_HOST_TOOLS=1 XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)" USE_BINARYBUILDER_LIBUV=0 \
+		SRCCACHE="$(abspath $(BUILDDIR)/host/srccache)" install-libuv install-utf8proc
+endif
 version-check: $(addprefix version-check-, $(DEP_LIBS_STAGED))
 
 uninstall: $(addprefix uninstall-, $(DEP_LIBS_STAGED_ALL))
@@ -278,10 +332,15 @@ include $(SRCDIR)/pcre.mk
 include $(SRCDIR)/openlibm.mk
 include $(SRCDIR)/dsfmt.mk
 include $(SRCDIR)/objconv.mk
+ifeq ($(OS),WASI)
+include $(SRCDIR)/openblas-wasi.mk
+include $(SRCDIR)/libsuitesparse-wasi.mk
+else
 include $(SRCDIR)/blastrampoline.mk
 include $(SRCDIR)/openblas.mk
-include $(SRCDIR)/utf8proc.mk
 include $(SRCDIR)/libsuitesparse.mk
+endif
+include $(SRCDIR)/utf8proc.mk
 include $(SRCDIR)/zlib.mk
 include $(SRCDIR)/zstd.mk
 include $(SRCDIR)/lmdb.mk
@@ -300,5 +359,11 @@ include $(SRCDIR)/libwhich.mk
 include $(SRCDIR)/p7zip.mk
 include $(SRCDIR)/libtracyclient.mk
 include $(SRCDIR)/terminfo.mk
+
+ifeq ($(OS)_$(USE_SYSTEM_WASI_SDK),WASI_0)
+include $(SRCDIR)/wasi-sdk.mk
+stage: stage-wasi-sdk
+uninstall: uninstall-wasi-sdk
+endif
 
 include $(SRCDIR)/tools/uninstallers.mk

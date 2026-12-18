@@ -156,6 +156,7 @@ Notes for various architectures:
 
 * [ARM](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/build/arm.md)
 * [RISC-V](https://github.com/JuliaLang/julia/blob/master/doc/src/devdocs/build/riscv.md)
+* [WebAssembly (WASI)](wasi.md)
 
 ## Required Build Tools and External Libraries
 

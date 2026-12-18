@@ -17,7 +17,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libnghttp2_path::String = ""
-const libnghttp2 = LazyLibrary(
+const libnghttp2 = Sys.KERNEL === :WASI ? LazyLibrary("libnghttp2") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libnghttp2-14.dll")
     elseif Sys.isapple()
@@ -38,13 +38,19 @@ function eager_mode()
     end
     dlopen(libnghttp2)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libnghttp2"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libnghttp2 is not linked into this WASI image"
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessor
 get_libnghttp2_path() = libnghttp2_path
 
 function __init__()
     global libnghttp2_path = string(libnghttp2.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libnghttp2_path)
     push!(LIBPATH_list, LIBPATH[])

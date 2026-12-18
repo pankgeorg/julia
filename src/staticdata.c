@@ -108,6 +108,9 @@ Glossary
 
 #include "julia.h"
 #include "julia_internal.h"
+#ifdef _OS_WASI_
+#include "wasm-pkgimage.h"
+#endif
 #include "julia_gcext.h"
 #include "builtin_proto.h"
 #include "processor.h"
@@ -119,7 +122,9 @@ Glossary
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
+#ifndef _OS_WASI_
 #include <sys/resource.h>
+#endif
 #endif
 
 #include "valgrind.h"
@@ -244,7 +249,7 @@ uintptr_t jl_sysimage_size = 0;
 uintptr_t jl_pkgimage_range_start = 0;
 uintptr_t jl_pkgimage_range_size = 0;
 
-#if defined(_P64) && !defined(_OS_WINDOWS_)
+#if defined(_P64) && !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 #define PKGIMAGE_RANGE_RESERVE ((uintptr_t)1 << 36)
 #define PKGIMAGE_RANGE_ALIGN ((uintptr_t)1 << 21) // huge page size
 static uv_once_t pkgimage_range_once = UV_ONCE_INIT;
@@ -272,7 +277,7 @@ static void pkgimage_range_init(void) JL_NOTSAFEPOINT
 // Where to map a package image of `size` bytes, or NULL to let the kernel choose.
 static char *pkgimage_range_alloc(size_t size) JL_NOTSAFEPOINT
 {
-#ifdef _P64
+#if defined(_P64) && !defined(_OS_WASI_)
     uv_once(&pkgimage_range_once, pkgimage_range_init);
     size = LLT_ALIGN(size, PKGIMAGE_RANGE_ALIGN);
     if (size > jl_pkgimage_range_size)
@@ -573,6 +578,10 @@ const uintptr_t BuiltinFunctionTag = ((uintptr_t)1 << (RELOC_TAG_OFFSET - 1));
 // Bit set on FunctionRef when invoke should be set to jl_fptr_args, and should
 // not be zeroed when we want to disable native code.
 const uintptr_t BuiltinInvokeTag = ((uintptr_t)1 << (RELOC_TAG_OFFSET - 2));
+#ifdef _OS_WASI_
+static const uintptr_t OpaqueClosureTag = (uintptr_t)1 << (RELOC_TAG_OFFSET - 3);
+extern jl_fptr_args_t const jl_wasm_opaque_closure_entries[3];
+#endif
 
 
 #if RELOC_TAG_OFFSET <= 32
@@ -1611,6 +1620,13 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
 
     // Handle the fields requiring special attention
     jl_module_t *newm = (jl_module_t*)&s->s->buf[reloc_offset];
+    size_t line_end = offsetof(jl_module_t, line) + sizeof(newm->line);
+    size_t flags_end = offsetof(jl_module_t, has_reexports) + sizeof(newm->has_reexports);
+    size_t lock_count_end = offsetof(jl_module_t, lock.count) + sizeof(newm->lock.count);
+    // These ranges must contain only alignment padding in jl_module_t and jl_mutex_t.
+    memset((char*)newm + line_end, 0, offsetof(jl_module_t, usings_backedges) - line_end);
+    memset((char*)newm + flags_end, 0, offsetof(jl_module_t, lock) - flags_end);
+    memset((char*)newm + lock_count_end, 0, offsetof(jl_module_t, hash) - lock_count_end);
     newm->name = NULL;
     arraylist_push(&s->relocs_list, (void*)(reloc_offset + offsetof(jl_module_t, name)));
     arraylist_push(&s->relocs_list, (void*)backref_id(s, m->name, s->link_ids_relocs));
@@ -1707,6 +1723,36 @@ static void record_memoryref(jl_serializer_state *s, size_t reloc_offset, jl_gen
         arraylist_push(&s->memref_list, NULL); // relocation target (ignored)
     }
 }
+
+#ifdef _OS_WASI_
+// Table indices belong to the producer, including those in inline copies.
+// Only the two constant thunks replace the captures with a result.
+static void record_opaque_closures(jl_serializer_state *s, jl_datatype_t *t, size_t base, size_t count, size_t stride)
+{
+    if (!t->layout->npointers)
+        return;
+    if (jl_is_opaque_closure_type(t)) {
+        for (size_t i = 0; i < count; i++) {
+            size_t pos = base + i * stride;
+            jl_opaque_closure_t *oc = (jl_opaque_closure_t*)&s->s->buf[pos];
+            uintptr_t id = oc->invoke == jl_wasm_opaque_closure_entries[1] ? 1 :
+                           oc->invoke == jl_wasm_opaque_closure_entries[2] ? 2 : 0;
+            oc->invoke = NULL;
+            oc->specptr = NULL;
+            arraylist_push(&s->relocs_list, (void*)(pos + offsetof(jl_opaque_closure_t, invoke)));
+            arraylist_push(&s->relocs_list, (void*)(((uintptr_t)FunctionRef << RELOC_TAG_OFFSET) | OpaqueClosureTag | id));
+        }
+        return;
+    }
+    for (size_t i = 0; i < jl_datatype_nfields(t); i++) {
+        if (jl_field_isptr(t, i))
+            continue;
+        jl_value_t *ft = jl_field_type_concrete(t, i);
+        if (jl_is_datatype(ft))
+            record_opaque_closures(s, (jl_datatype_t*)ft, base + jl_field_offset(t, i), count, stride);
+    }
+}
+#endif
 
 static void record_memoryrefs_inside(jl_serializer_state *s, jl_datatype_t *t, size_t reloc_offset, const char *data)
 {
@@ -1947,6 +1993,10 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                         // copy all of the data first
                         const char *data = (const char*)m->ptr;
                         ios_write(f, data, datasize);
+#ifdef _OS_WASI_
+                        if (len)
+                            record_opaque_closures(s, (jl_datatype_t*)jl_tparam1(t), reloc_offset + headersize, len, layout->size);
+#endif
                         // the rewrite all of the embedded pointers to null+relocation
                         uint16_t elsz = layout->size;
                         size_t j, np = layout->first_ptr < 0 ? 0 : layout->npointers;
@@ -2080,6 +2130,9 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
 
             // Need do a tricky fieldtype walk an record all memoryref we find inlined in this value
             record_memoryrefs_inside(s, t, reloc_offset, data);
+#ifdef _OS_WASI_
+            record_opaque_closures(s, t, reloc_offset, 1, 0);
+#endif
 
             // A few objects need additional handling beyond the generic serialization above
             if (s->incremental && jl_typetagis(v, jl_typemap_entry_type)) {
@@ -2368,6 +2421,12 @@ static uintptr_t get_reloc_for_item(uintptr_t reloc_item, size_t reloc_offset)
             assert(offset < 2 * NBOX_C + 258 && "corrupt relocation item id");
             break;
         case FunctionRef:
+#ifdef _OS_WASI_
+            if (offset & OpaqueClosureTag) {
+                assert((offset & ~OpaqueClosureTag) < 3);
+                break;
+            }
+#endif
             if (offset & BuiltinFunctionTag) {
                 offset &= ~BuiltinFunctionTag;
                 assert(offset < jl_n_builtins && "unknown function pointer id");
@@ -2428,6 +2487,13 @@ static inline uintptr_t get_item_for_reloc(jl_serializer_state *s, uintptr_t bas
         jl_unreachable(); // terminate control flow if assertion is disabled.
     }
     case FunctionRef: {
+#ifdef _OS_WASI_
+        if (offset & OpaqueClosureTag) {
+            offset &= ~OpaqueClosureTag;
+            assert(offset < 3);
+            return (uintptr_t)jl_wasm_opaque_closure_entries[offset];
+        }
+#endif
         if (offset & BuiltinFunctionTag) {
             offset &= ~BuiltinFunctionTag;
             assert(offset < jl_n_builtins && "unknown function pointer ID");
@@ -2598,6 +2664,12 @@ static size_t jl_read_relocbitmaps(jl_serializer_state *s) JL_CANSAFEPOINT
     const uintptr_t *tags = (const uintptr_t*)(relocs->buf + relocs->bpos);
     const uintptr_t *ptrs = tags + nmap;
     assert((uintptr_t)tags % sizeof(uintptr_t) == 0);
+#ifdef _OS_WASI_
+    size_t object_count = 0;
+    for (size_t i = 0; i < nmap; i++)
+        object_count += __builtin_popcountll(tags[i]);
+    jl_gc_wasi_reserve_image_remset(object_count);
+#endif
     int tags_link_index = 0;
     int ptrs_link_index = 0;
     for (size_t i = 0; i < nmap; i++) {
@@ -2722,7 +2794,12 @@ static void jl_update_all_fptrs(jl_serializer_state *s, jl_image_t *image)
     if (fvars.nptrs == 0)
         return;
 
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+    // A statically linked image can share the runtime's public table.
+    memmove(image->jl_small_typeof, &jl_small_typeof, sizeof(jl_small_typeof));
+#else
     memcpy(image->jl_small_typeof, &jl_small_typeof, sizeof(jl_small_typeof));
+#endif
 
     int img_fvars_max = s->fptr_record->size / sizeof(void*);
     size_t i;
@@ -3913,6 +3990,15 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
     // Collect and infer the code to store in the image.
     // A sysimage is inferred when its native code is emitted, a package image always.
     int external_linkage = worklist != NULL; // package images link to the code of other images
+#ifdef _OS_WASI_
+    if (jl_wasm_seed) {
+        assert(_native_data && !worklist);
+        // Emit the image descriptor without collecting code. Keep the live caches
+        // and compiler hooks, as when saving an image with only --output-ji.
+        collected = (jl_value_t*)jl_svec2(jl_an_empty_vec_any, jl_an_empty_vec_any);
+    }
+    else
+#endif
     if (worklist || _native_data != NULL) {
         int trim = 0, all = 0;
         jl_array_t *newmodules = NULL, *allmodules = NULL;
@@ -3929,6 +4015,9 @@ JL_DLLEXPORT uint32_t jl_create_system_image(void **_native_data, jl_array_t *wo
         collected = jl_collect_and_infer_code(trim, external_linkage, jl_atomic_load_acquire(&jl_world_counter),
                                               allmodules, newmodules, all, module_init_order, ext_foreign_cis);
         image_code = collected;
+#ifdef _OS_WASI_
+        jl_drop_template_dispatch((jl_array_t*)jl_svecref(collected, 0), external_linkage);
+#endif
     }
     if (_native_data != NULL)
         *_native_data = jl_create_native((jl_array_t*)jl_svecref(collected, 0), external_linkage);
@@ -4147,6 +4236,10 @@ static char *jl_image_alloc_pages(size_t size)
                                     PAGE_READWRITE);
     }
     fail = !data;
+#elif defined(_OS_WASI_)
+    // the C library's emulated mmap returns memory only as aligned as malloc's
+    data = (char *)aligned_alloc(page_size, aligned_size);
+    fail = !data;
 #else
     data = (char *)mmap(NULL, aligned_size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -4223,12 +4316,15 @@ JL_DLLEXPORT void jl_image_unpack_zstd(void *handle, jl_image_buf_t *image) JL_C
 #ifdef _OS_WINDOWS_
     if (len)
         VirtualFree((void *)data, len, MEM_RELEASE);
+#elif defined(_OS_WASI_)
+    // the compressed image is in the module's data segment, which cannot be released
+    (void)len;
 #else
     munmap((void *)data, len);
 #endif
 }
 
-#if !defined(_OS_WINDOWS_) && defined(MADV_HUGEPAGE)
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_) && defined(MADV_HUGEPAGE)
 // Return the file offset of the end of the object section of a split .ji, or `size`
 // if the header cannot be read.
 static size_t jl_image_split_ji_objects_end(ios_t *s, size_t size) JL_CANSAFEPOINT
@@ -4331,7 +4427,8 @@ static size_t jl_image_read_split_ji(const char *ji_path, void *handle, char **d
         CloseHandle(map);
         if (!*dest)
             goto error;
-#elif defined(MADV_HUGEPAGE)
+#elif defined(MADV_HUGEPAGE) && !defined(_OS_WASI_)
+        // (linear memory has neither huge pages nor fixed mappings)
         // Relocation writes to every page of the object section, and in a private file
         // mapping each of those writes takes a copy-on-write fault, so read that part
         // into anonymous memory backed by huge pages. The sections after it are mostly
@@ -4381,9 +4478,16 @@ error:
 
 JL_DLLEXPORT void jl_image_unpack_split(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
 {
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+    // The split heap of a statically linked WebAssembly image is linked into the module
+    // as jl_system_image_data, checked at startup, and restored in place like an embedded one.
+    jl_image_unpack_uncomp(handle, image);
+    image->is_split = 1;
+#else
     image->size = jl_image_get_split_ji(handle, (char **)&image->data, 1);
     image->is_split = 1;
     jl_image_load_metadata(handle, image);
+#endif
 }
 
 JL_DLLEXPORT void jl_image_unpack_split_zstd(void *handle, jl_image_buf_t *image) JL_CANSAFEPOINT
@@ -4404,6 +4508,10 @@ static intptr_t jl_image_base(const void *addr) JL_NOTSAFEPOINT
 #ifdef _OS_WINDOWS_
     // an HMODULE is the load address of the module
     return (intptr_t)jl_find_dynamic_library_by_addr((void*)addr, /* throw_err */ 0, /* close */ 0);
+#elif defined(_OS_WASI_)
+    // a statically linked module is not relocated: addresses are absolute
+    (void)addr;
+    return 0;
 #else
     Dl_info dlinfo;
     if (dladdr((void*)addr, &dlinfo) != 0)
@@ -4450,11 +4558,135 @@ static jl_image_buf_t get_image_buf(void *handle, int is_pkgimage) JL_NOTSAFEPOI
 }
 
 // Allow passing in a module handle directly, rather than a path
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+// Every object of a statically linked WebAssembly image registers itself from a
+// constructor that `julia-image emit` adds, before main runs. The image is restored
+// only if the registered objects are the complete member set of one producer run,
+// in the producer's order, produced together with the linked heap.
+typedef struct {
+    uint32_t index;
+    uint32_t count;
+    uint32_t checksum;
+    const uint8_t *digest;
+} jl_image_member_t;
+#define JL_IMAGE_MEMBER_DIGEST_SIZE 32
+static jl_image_member_t *jl_image_members;
+static size_t jl_n_image_members;
+
+JL_HIDDEN void jl_register_image_member(uint32_t index, uint32_t count, uint32_t checksum,
+                                        const uint8_t *digest) JL_NOTSAFEPOINT
+{
+    jl_image_member_t *members = (jl_image_member_t*)realloc(jl_image_members,
+        (jl_n_image_members + 1) * sizeof(jl_image_member_t));
+    if (members == NULL) {
+        fputs("Julia image members cannot be recorded: out of memory\n", stderr);
+        abort();
+    }
+    members[jl_n_image_members++] = (jl_image_member_t){index, count, checksum, digest};
+    jl_image_members = members;
+}
+
+static void JL_NORETURN jl_image_members_mismatch(const char *reason) JL_NOTSAFEPOINT
+{
+    fprintf(stderr, "Julia image members do not belong together: %s\n", reason);
+    abort();
+}
+
+static void JL_NORETURN jl_linked_heap_invalid(const char *reason) JL_NOTSAFEPOINT
+{
+    fprintf(stderr, "Julia image heap cannot be restored: %s\n", reason);
+    abort();
+}
+
+// The linked heap is restored in place, so it must be uncompressed: a system image heap
+// written separately from its code (unpacked by jl_image_unpack_split) or embedded in the
+// image's data (jl_image_unpack_uncomp), in this runtime's format, with the header's split
+// flag matching the unpacker the code names. Its payload must be exactly the rest of the
+// linked data, aligned as the serializer laid it out, and must match the checksum its code
+// was compiled with.
+static void jl_verify_linked_heap(uint32_t expected)
+{
+    int split = jl_image_unpack == jl_image_unpack_split;
+    if (!split && jl_image_unpack != jl_image_unpack_uncomp)
+        jl_linked_heap_invalid("it is compressed, and a linked heap is restored in place");
+    const char *data = (const char*)jl_system_image_data;
+    size_t size = jl_system_image_size;
+    if ((uintptr_t)data % JL_CACHE_BYTE_ALIGNMENT != 0)
+        jl_linked_heap_invalid("the linked data is not aligned for restore");
+    ios_t f;
+    ios_static_buffer(&f, (char*)data, size);
+    // Before Base exists, even a malformed header must not look up GIT_VERSION_INFO.
+    uint16_t bom;
+    if (!(readstr_verify(&f, JI_MAGIC, 0) &&
+          read_uint16(&f) == JI_FORMAT_VERSION &&
+          ios_read(&f, (char*)&bom, 2) == 2 && bom == JI_BOM &&
+          read_uint8(&f) == sizeof(void*) &&
+          readstr_verify(&f, JL_BUILD_UNAME, 1) &&
+          readstr_verify(&f, JL_BUILD_ARCH, 1) &&
+          readstr_verify(&f, JULIA_VERSION_STRING, 1) &&
+          readstr_verify(&f, jl_gc_image_abi(), 1)))
+        jl_linked_heap_invalid("its header was not written by this runtime");
+    uint32_t flags = read_uint32(&f);
+    if (flags & (JI_FLAG_PKGIMAGE | JI_FLAG_NO_NATIVE))
+        jl_linked_heap_invalid("it is not a system image heap");
+    uint32_t checksum = read_uint32(&f);
+    int64_t datastartpos = (int64_t)read_uint64(&f);
+    int64_t dataendpos = (int64_t)read_uint64(&f);
+    if (split != !!(flags & JI_FLAG_SPLIT))
+        jl_linked_heap_invalid(split ? "its code unpacks a heap written separately, but the heap was embedded" :
+                                       "its code unpacks an embedded heap, but the heap was written separately");
+    if (datastartpos < ios_pos(&f) || datastartpos > dataendpos || (uint64_t)dataendpos != size ||
+        datastartpos % JL_CACHE_BYTE_ALIGNMENT != 0)
+        jl_linked_heap_invalid("its payload bounds disagree with the linked data");
+    if (checksum != expected)
+        jl_image_members_mismatch("the heap comes from another producer run");
+    if (jl_crc32c(0, data + datastartpos, dataendpos - datastartpos) != checksum)
+        jl_linked_heap_invalid("its payload does not match its checksum");
+}
+
+static void jl_verify_image_members(void)
+{
+    size_t n = jl_n_image_members;
+    if (n == 0)
+        jl_image_members_mismatch("the image has no member records");
+    const jl_image_member_t *first = &jl_image_members[0];
+    for (size_t i = 0; i < n; i++) {
+        const jl_image_member_t *m = &jl_image_members[i];
+        if (m->count != first->count)
+            jl_image_members_mismatch("members disagree on the member count");
+        if (memcmp(m->digest, first->digest, JL_IMAGE_MEMBER_DIGEST_SIZE) != 0)
+            jl_image_members_mismatch("a member comes from another producer run");
+        if (m->checksum != first->checksum)
+            jl_image_members_mismatch("a member was produced with another heap");
+        if (m->index >= m->count)
+            jl_image_members_mismatch("a member index is out of range");
+    }
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < i; j++) {
+            if (jl_image_members[j].index == jl_image_members[i].index)
+                jl_image_members_mismatch("a member is duplicated");
+        }
+    }
+    if (n != first->count)
+        jl_image_members_mismatch("a member is missing");
+    for (size_t i = 0; i < n; i++) {
+        if (jl_image_members[i].index != i)
+            jl_image_members_mismatch("members are not in the producer's order");
+    }
+    if (first->checksum != jl_system_image_checksum)
+        jl_image_members_mismatch("the heap comes from another producer run");
+    jl_verify_linked_heap(first->checksum);
+}
+#endif
+
 JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle)
 {
     if (jl_sysimage_buf.kind != JL_IMAGE_KIND_NONE)
         return jl_sysimage_buf;
 
+#if defined(_OS_WASI_) && defined(JL_LIBRARY_STATIC)
+    jl_verify_image_members();
+#endif
 #ifdef JL_LIBRARY_STATIC
     // the linked-in sysimage is used regardless of `handle` (see get_image_buf);
     // record the binary containing it as the image file
@@ -5353,6 +5585,37 @@ JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *d
             "Cache file \"%s\" not found.\n", fname);
     }
     jl_image_t pkgimage = {};
+#ifdef _OS_WASI_
+    if (jl_wasm_pkg_hook && !completeinfo && !jl_generating_output() &&
+        jl_options.use_compiled_modules != JL_OPTIONS_USE_COMPILED_MODULES_NO &&
+        jl_options.use_pkgimages == JL_OPTIONS_USE_PKGIMAGES_EXISTING) {
+        uint8_t digest[32];
+        jl_image_buf_t buf = { JL_IMAGE_KIND_JI };
+        if (jl_wasm_pkg_snapshot(&f, &buf, digest)) {
+            jl_value_t *result;
+            JL_TRY {
+                result = jl_restore_incremental_from_buf(buf, &pkgimage, depmods, 0, pkgname, 1);
+            }
+            JL_CATCH {
+                ios_close(&f);
+                jl_rethrow();
+            }
+            ios_close(&f);
+            if (jl_is_svec(result)) {
+                JL_GC_PUSH1(&result);
+                JL_TRY {
+                    jl_wasm_pkg_capture((jl_svec_t*)result, digest);
+                }
+                JL_CATCH {
+                    if (jl_current_exception(jl_current_task) != jl_memory_exception)
+                        jl_rethrow();
+                }
+                JL_GC_POP();
+            }
+            return result;
+        }
+    }
+#endif
     jl_value_t *ret = jl_restore_package_image_from_stream(&f, &pkgimage, depmods, completeinfo, pkgname, 1);
     ios_close(&f);
     return ret;

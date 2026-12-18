@@ -37,6 +37,31 @@ OPENSSL_TARGET := linux-ppc64le
 else ifeq ($(ARCH),riscv64)
 OPENSSL_TARGET := linux64-riscv64
 endif
+else ifeq ($(OS),WASI)
+# The portable C code for the target's `long`; the generic Linux targets add no
+# assembly or kernel interfaces. WASI preview 1 has no sockets, threads, dynamic
+# loading, memory locking or terminal control, so the libraries work only on
+# BIOs their caller supplies, and seed from getentropy.
+ifeq ($(ARCH),wasm64)
+OPENSSL_TARGET := linux-generic64
+else
+OPENSSL_TARGET := linux-generic32
+endif
+OPENSSL_WASI_PREFIX := $(WASI_IMAGE_ROOT)
+OPENSSL_WASI_LIBDIR := $(patsubst $(build_prefix)/%,%,$(build_libdir))
+OPENSSL_WASI_CONFIGURE_OPTS := no-shared no-pic no-asm no-threads no-sock no-dso no-module no-afalgeng \
+	no-secure-memory no-ui-console no-apps no-tests no-docs \
+	--prefix=$(OPENSSL_WASI_PREFIX) --openssldir=$(OPENSSL_WASI_PREFIX)/ssl \
+	--libdir=$(OPENSSL_WASI_LIBDIR) \
+	-D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_PROCESS_CLOCKS
+$(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCDIR)/openssl.mk $(WASI_SDK_STAMP) \
+	$(BUILDDIR)/openssl-$(OPENSSL_VER)/wasi-config
+
+.PHONY: openssl-wasi-config-force
+$(BUILDDIR)/openssl-$(OPENSSL_VER)/wasi-config: openssl-wasi-config-force
+	@mkdir -p $(dir $@)
+	@printf '%s\n' $(call shell_escape,$(OPENSSL_WASI_PREFIX)) > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 else
 OPENSSL_TARGET := unknown
 endif
@@ -57,13 +82,25 @@ checksum-openssl: $(SRCCACHE)/openssl-$(OPENSSL_VER).tar.gz
 # and does not like that we pass make variables as arguments, it wants them in the environment
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured: $(SRCCACHE)/openssl-$(OPENSSL_VER)/source-extracted
 	mkdir -p $(dir $@)
+ifeq ($(OS),WASI)
+	cd $(dir $@) && \
+	CC="$(CC) $(SANITIZE_OPTS)" CXX="$(CXX) $(SANITIZE_OPTS)" LDFLAGS="$(LDFLAGS) $(RPATH_ESCAPED_ORIGIN) $(SANITIZE_LDFLAGS)" \
+	AR="$(AR)" RANLIB="$(RANLIB)" CFLAGS="-O2" $(dir $<)/Configure $(OPENSSL_WASI_CONFIGURE_OPTS) $(OPENSSL_TARGET)
+	$(MAKE) -C $(dir $@) clean
+else
 	cd $(dir $@) && \
         CC="$(CC) $(SANITIZE_OPTS)" CXX="$(CXX) $(SANITIZE_OPTS)" LDFLAGS="$(LDFLAGS) $(RPATH_ESCAPED_ORIGIN) $(SANITIZE_LDFLAGS)" \
-	$(dir $<)/Configure shared --prefix=$(abspath $(build_prefix)) --libdir=$(abspath $(build_libdir)) $(OPENSSL_TARGET)
+	$(if $(filter WASI,$(OS)),AR="$(AR)" RANLIB="$(RANLIB)" CFLAGS="-O2" )$(dir $<)/Configure $(if $(filter WASI,$(OS)),$(OPENSSL_WASI_CONFIGURE_OPTS),shared) --prefix=$(abspath $(build_prefix)) --libdir=$(abspath $(build_libdir)) $(OPENSSL_TARGET)
+endif
 	echo 1 > $@
 
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-compiled: $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-configured
-	$(MAKE) -C $(dir $<)
+ifeq ($(OS),WASI)
+	# Developer metadata locates the staged libraries; runtime build info records only target options.
+	$(MAKE) -C $(dir $<) installdata.pm crypto/buildinf.h INSTALLTOP="$(build_prefix)" \
+		CC="$(notdir $(firstword $(WASI_CC))) --target=$(XC_HOST) $(WASI_EH_FLAGS)"
+endif
+	$(MAKE) -C $(dir $<)$(if $(filter WASI,$(OS)), build_libs)
 	echo 1 > $@
 
 $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-checked: $(BUILDDIR)/openssl-$(OPENSSL_VER)/build-compiled
@@ -72,10 +109,17 @@ ifeq ($(OS),$(BUILD_OS))
 endif
 	echo 1 > $@
 
+ifeq ($(OS),WASI)
+OPENSSL_INSTALL = \
+	$$(MAKE) -C $1 install_dev DESTDIR="$2/openssl-destdir" \
+		libdir="$(OPENSSL_WASI_PREFIX)/$(OPENSSL_WASI_LIBDIR)" && \
+	cp -R "$2/openssl-destdir$(OPENSSL_WASI_PREFIX)/." "$2$$(build_prefix)"
+else
 # Override bindir and only install runtime libraries, otherwise they'll go into build_depsbindir.
 OPENSSL_INSTALL = \
 	mkdir -p $2$$(build_shlibdir) && \
 	$$(MAKE) -C $1 install_dev $$(MAKE_COMMON) bindir=$$(build_shlibdir) $3 DESTDIR="$2"
+endif
 
 OPENSSL_POST_INSTALL := \
 	$(WIN_MAKE_HARD_LINK) $(build_bindir)/libcrypto-*.dll $(build_bindir)/libcrypto.dll && \

@@ -26,7 +26,14 @@ NATIVE_BUILDDIR := $(BUILDDIR)
 LLT_BUILDDIR := $(BUILDDIR)/$(LLTDIR)
 endif
 
+ifeq ($(WASI_HOST_TOOLS),1)
+OSLIBS := $(filter-out %-version-script=$(BUILDROOT)/src/julia.expmap,$(OSLIBS))
+endif
+
 HEADERS := $(wildcard *.h) $(LIBUV_INC)/uv.h $(wildcard $(LLTDIR)/*.h) $(wildcard $(LLTDIR)/*.inc)
+ifneq (,$(filter WASI,$(OS))$(filter 1,$(WASI_HOST_TOOLS)))
+HEADERS := $(wildcard $(SRCDIR)/*.h $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.inc) $(FLISP_DEP_HEADERS)
+endif
 
 OBJS := $(SRCS:%.c=$(BUILDDIR)/%.o)
 DOBJS := $(SRCS:%.c=$(BUILDDIR)/%.dbg.obj)
@@ -85,6 +92,10 @@ $(LLT_release): $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.c
 $(LLT_debug): $(LLTSRCDIR)/*.h $(LLTSRCDIR)/*.c
 	$(MAKE) -C $(NATIVE_BUILDDIR)/$(LLTDIR) $(subst $(abspath $(NATIVE_BUILDDIR)/$(LLTDIR))/,,$(abspath $(LLT_debug)))
 
+ifeq ($(WASI_HOST_TOOLS),1)
+$(LLT_release) $(LLT_debug): $(wildcard $(LLTSRCDIR)/*.inc) $(LLTSRCDIR)/Makefile $(FLISP_DEP_HEADERS)
+endif
+
 $(BUILDDIR)/$(LIBTARGET)-debug.a: $(DOBJS) | $(BUILDDIR)
 	rm -rf $@
 	@$(call PRINT_LINK, $(AR) -rcs $@ $(DOBJS))
@@ -126,8 +137,14 @@ $(BUILDDIR)/host/Makefile:
 	@printf "%s\n" 'BUILDING_HOST_TOOLS=1' >> $@
 	@printf "%s\n" 'include $(SRCDIR)/Makefile' >> $@
 
+ifeq ($(OS),WASI)
+.PHONY: $(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE)
+$(BUILDDIR)/host/$(EXENAME)$(BUILD_EXE): $(BUILDDIR)/host/Makefile | $(BUILDDIR)/host/flisp.boot
+	+$(host_make) -C $(BUILDDIR)/host $(EXENAME)$(BUILD_EXE) WASI_HOST_TOOLS=1 XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)"
+else
 $(BUILDDIR)/host/$(EXENAME): $(BUILDDIR)/host/Makefile | ${BUILDDIR}/host/flisp.boot
 	$(MAKE) -C $(BUILDDIR)/host $(EXENAME)
+endif
 
 
 $(BUILDDIR)/host/flisp.boot: $(SRCDIR)/flisp.boot | $(BUILDDIR)/host/Makefile
