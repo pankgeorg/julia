@@ -203,3 +203,16 @@ end
         @test_throws ArgumentError write(file, "x")
     end
 end
+
+@testset "reinit_stdio after redirecting stdout to devnull" begin
+    code = """
+        redirect_stdout(devnull)
+        Base.reinit_stdio()
+        @assert (stdout isa IOContext ? stdout.io : stdout) isa IOStream
+        """
+    err = IOBuffer()
+    proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no -e $code`); stderr=err))
+    @testset let stderr_output = String(take!(err))
+        @test (proc.exitcode, proc.termsignal) == (0, 0)
+    end
+end
