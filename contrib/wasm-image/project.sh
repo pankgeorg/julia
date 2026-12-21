@@ -178,7 +178,13 @@ install_image() {
     echo "Linking $dest"
     run "$link" --no-entry -o "$work/module.wasm" "$stage/emitted/manifest.json" "$entry/loader_exe.o"
     mkdir -p "$dest/bin" "$dest/share/julia"
+    for path in "$work"/lib*.wasm; do
+        [[ ! -f $path ]] || run mv "$path" "$dest/bin/"
+    done
     run "$wasi_python" "$wasi_share/wasm-split-data.py" --chunk-size single "$work/module.wasm" "$dest/bin/julia.wasm"
+    if [[ -d $prefix/share/wasi-libraries ]]; then
+        run cp -R "$prefix/share/wasi-libraries" "$dest/share/"
+    fi
     run cp -R "$prefix/etc" "$dest/"
     run cp -R "$(dirname "$wasi_host")" "$dest/share/"
     for path in "$data"/*; do
@@ -200,6 +206,9 @@ export JULIA_PROJECT' "$wasi_share/launcher.sh" >"$dest/bin/julia"
     if (( browser )); then
         mkdir "$dest/browser"
         ln "$dest"/bin/julia.wasm* "$dest/browser/"
+        for path in "$dest"/bin/lib*.wasm; do
+            [[ ! -f $path ]] || ln "$path" "$dest/browser/"
+        done
         cp "$dest"/share/wasi-host/*.mjs "$dest/browser/"
         run tar --format=gnu --owner=0 --group=0 -cf "$dest/browser/julia-share.tar" -C "$dest" share/julia
     fi

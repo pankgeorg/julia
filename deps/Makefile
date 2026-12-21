@@ -347,6 +347,18 @@ include $(SRCDIR)/objconv.mk
 ifeq ($(OS),WASI)
 include $(SRCDIR)/openblas-wasi.mk
 include $(SRCDIR)/libsuitesparse-wasi.mk
+.PHONY: install-wasi-library-sources
+install-wasi-library-sources:
+	mkdir -p "$(LIBRARY_SPEC)/sources" "$(LIBRARY_SPEC)/patches"
+	set -e; for file in gmp-$(GMP_VER).tar.bz2 mpfr-$(MPFR_VER).tar.bz2 \
+			$(LIBSUITESPARSE_SRC_DIR).tar.gz libgit2-$(LIBGIT2_SHA1).tar.gz; do \
+		dir="$(LIBRARY_SPEC)/sources"; name=$${file%%-*}; \
+		rm -f "$$dir/$$name"-*.tar.*; \
+		$(INSTALL_F) "$(SRCCACHE)/$$file" "$$dir/"; \
+		printf '%s\n' "$$file" > "$$dir/$$name.archive"; \
+	done
+	$(INSTALL_F) $(WASI_RECIPES)/GMP/patches/gmp-*.patch $(WASI_RECIPES)/LibGit2/patches/libgit2-wasi.patch \
+		$(WASI_RECIPES)/SuiteSparse/patches/libsuitesparse-wasi-blas-lengths.patch "$(LIBRARY_SPEC)/patches/"
 else
 include $(SRCDIR)/blastrampoline.mk
 include $(SRCDIR)/openblas.mk
