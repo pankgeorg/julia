@@ -1,6 +1,6 @@
 # WebAssembly (WASI)
 
-Julia has experimental support for cross-compiling to a statically linked
+Julia has experimental support for cross-compiling to a
 WebAssembly command module for WASI preview 1. Use `wasm32-wasip1` for
 32-bit pointers or `wasm64-wasip1` for 64-bit pointers. The runtime has one
 Julia thread. It uses
@@ -10,10 +10,10 @@ module for task switching and asynchronous libuv operations (`task_switch`,
 `_wasm64` suffixes and 64-bit pointer arguments.
 
 The full wasm64 image runs scripts and the REPL on Node and in a browser.
-It includes Pkg and statically linked numerical libraries. The default command
+It includes Pkg and numerical libraries. The default command
 interprets Julia code that has no compiled entry in the image. An optional
 build can compile eligible methods at run time. Packages that call native
-libraries need those libraries linked into the module. See
+libraries need those libraries available to the command. See
 [Running Julia](#running-julia) for the differences between the two hosts.
 
 ## Prerequisites
@@ -339,8 +339,8 @@ staged data, including the standard libraries' sources, in `share/julia`, and
 the startup file in `etc/julia`. The installation does not refer to the
 build directory. The launcher runs `NODE`, or `node` from `PATH`, which must
 be Node 24 or later. The command uses code from the linked image and
-the interpreter by default. This target does not support dynamic library
-loading. C calls can use libraries and symbols linked into the module. The
+the interpreter by default. C calls can use symbols from the command
+and its startup libraries. The
 runtime build omits libssh2 and builds and installs SuiteSparse's static libraries.
 OpenBLAS is a single-threaded static library whose LAPACK is its C
 translation, and libblastrampoline's interface forwards to it without loading
@@ -352,9 +352,112 @@ at suspension points. The default linear stack is 16 MiB. The engine stack
 the host grants also bounds the usable depth. The default linear-memory limit
 is 4 GiB at wasm32 and 16 GiB at wasm64.
 
+### Replacing a library
+
+The default WASI build installs six shared libraries beside the command.
+The same files work with release, debug and application commands built
+against the same SDK and library ABI. Each is a stock `wasm-ld -shared`
+module. A replacement takes effect on the next start. No Julia object,
+command link or image build is needed.
+
+| File | Installed source | Other startup library it may import |
+| --- | --- | --- |
+| `libgmp.wasm` | GMP 6.3.0 | |
+| `libmpfr.wasm` | MPFR 4.2.2 | GMP |
+| `libbtf.wasm` | SuiteSparse 7.14.0, BTF | |
+| `libklu.wasm` | SuiteSparse 7.14.0, KLU | BTF |
+| `libldl.wasm` | SuiteSparse 7.14.0, LDL | |
+| `libgit2.wasm` | libgit2 1.9.8 including LibXDiff | |
+
+Build Julia with `WASI_HOST_DIR` pointing to a host checkout with loader
+ABI 3 until the host pin includes it. Set `WASI_STATIC_LIBS=1` for a static
+command. Installing that command removes the six managed files and their
+replacement kit from the prefix.
+
+#### Build and swap one file
+
+Start in an empty directory on Linux. Put the matching LLVM tools
+(`clang`, `llvm-ar`, `llvm-nm`, `llvm-ranlib`, `wasm-ld`) on PATH.
+Use Bash, GCC for build-machine tools, GNU make, tar, bzip2, gzip and
+patch. Set `prefix` to the installation and `sysroot` to the matching
+WASI SDK sysroot. Use absolute paths without spaces. Choose any name from
+the table without its `.wasm` suffix and use the command's pointer width.
+
+```sh
+arch=wasm64
+name=libgmp
+spec="$prefix/share/wasi-libraries"
+bash "$spec/unpack-library.sh" "$name" "$name-src"
+```
+
+The exact archives are in `$spec/sources`, including libgit2 at
+`22ebbe6b04048de51b74d4735de48503f9f3a7b6`. The unpack script applies
+the files in `$spec/patches` in build order. MPFR has no patch. Edit
+`$name-src` now. When adding translation units, include them in the source
+build or the file list in a local copy of the kit. Then run
+
+```sh
+bash "$spec/build-library.sh" "$name" "$name-src" "$arch" "$sysroot"
+cp "$prefix/bin/$name.wasm" "$name.original"
+cp "$name.wasm" "$prefix/bin/"
+"$prefix/bin/julia" -e 'println(Base.GMP._version(), " ", big(123)*big(321))'
+```
+
+The last line checks startup and GMP arithmetic. Check the modified API
+with a library-qualified call, for example
+`ccall((:added_gmp, "libgmp"), Cint, (Cint,), 8)` for a new
+`int added_gmp(int)`. Restore with
+`cp "$name.original" "$prefix/bin/$name.wasm"`. MPFR builds a temporary
+GMP for configure checks. Only the MPFR archive enters its shared link.
+
+#### Interface
+
+Use trusted replacements. They share Julia's memory, table, stack pointer,
+exception tag and access to host services. Keep the C calling conventions,
+structure layouts, library data, allocation callbacks and required symbols.
+The loader checks names and kinds. A wrong signature can trap on use.
+Julia checks GMP's major version and limb width when it first loads GMP.
+
+The command provides the SDK libc and libm functions and data, including
+the common allocator, streams and errno. The installed
+`wasi-library-exports.rsp` lists command exports by name.
+`wasi-library-symbols.txt` lists additional runtime and bundled-library
+entries including OpenSSL, zlib, PCRE2, libuv, AMD, COLAMD and
+SuiteSparse_config. Keep these as imports. The loader binds command names
+first, then the dependency in the table. The runtime interposes on
+`close`, `mmap`, `munmap` and `raise`. The GMP exception shim in
+`wasm-gmp.c` forwards to Julia's exception handlers.
+
+The link script exports all definitions and `__wasm_call_ctors`, and uses
+position-independent code, `dylink.0` and local binding with `-Bsymbolic`.
+The loader allocates aligned static data and table space, resolves GOT
+entries and applies relocations. Unresolved weak addresses are zero and
+unresolved weak calls trap. Strong imports and required command bindings
+must resolve before constructors run. Constructors run in table order
+after host attachment and stack setup. They may suspend through JSPI.
+Julia is still uninitialized. A failure prevents startup and cannot undo
+external effects of earlier constructors.
+
+Opening a known library reuses the loaded instance. Additional C exports
+are visible through its handle and qualified calls. A Wasm function type
+does not encode pointer annotations or variadic declarations. New functions
+use fixed signatures. Wrap new variadic APIs in fixed C functions. Use explicit
+C argument types and the supported Julia foreign-call ABI. Resolve pointers
+in `__init__` when precompiling packages. Arbitrary late loading, unloading,
+extra dependencies, TLS and shared memory are unsupported. The linear stack
+and engine stack have separate limits. Ordinary C frames lack Julia's
+generated stack checks.
+
+Serve all six siblings as `application/wasm` in browsers. Workers fetch
+them in parallel with revalidation and streaming compilation. Restart the
+Worker or call `loadImage` again. A cached compiled command retains its
+compiled companions. Invalidate service-worker caches and update any
+deployment-specific integrity pins for the changed URL. The Julia image
+manifest covers only the command and image chunks.
+
 ### Installing the image data separately
 
-The default installation uses one WebAssembly module. To install the code
+The default installation embeds image data in the command. To install the code
 and data chunks into a separate prefix, run
 
 ```sh
@@ -376,7 +479,7 @@ To package an existing linked command, run:
 python3 contrib/wasm-split-data.py input.wasm output/julia.wasm --chunk-size 24000000
 ```
 
-Create the output directory first. Add `--separate-debug` to move DWARF and
+Create the output directory first and copy the companion libraries into it. Add `--separate-debug` to move DWARF and
 Wasm names into `julia.wasm.debug.wasm`. The loader does not need that file.
 The splitter supports constant-offset active segments in one defined memory
 exported as `memory`. It rejects modules with a Wasm start section or a
@@ -527,7 +630,7 @@ runtime layout.
   line.
 
 The host needs the build's Clang, `wasm-ld`, `llvm-nm`, Node 24 or later and
-Python 3. The recipe names these by the paths the build used. The installation
+Python 3. Put these tools on PATH under the names used at build time. The installation
 can be moved as a whole: the compiler flags name the installed sysroot and
 resource directory relative to the prefix, whether the build used an explicit
 `WASI_SYSROOT`, Clang's default sysroot or the tree's SDK. As with `install`,
