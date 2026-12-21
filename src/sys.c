@@ -969,7 +969,7 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
     return data.result;
 
 #elif defined(_OS_WASI_)
-    // one module, with no file of its own to name
+    return jl_linked_library_path(handle);
 
 #else // Linux, FreeBSD, ...
 
