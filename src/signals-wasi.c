@@ -285,7 +285,9 @@ JL_NORETURN void __wrap___gmp_divide_by_zero(void)
 JL_NORETURN void __wrap___gmp_exception(int error_bit);
 JL_NORETURN void __wrap___gmp_exception(int error_bit)
 {
-    gmp_errno |= error_bit;
+    jl_static_symbol_info_t info;
+    if (jl_static_symbol_find(NULL, "__gmp_errno", &info))
+        *(int *)info.address |= error_bit;
     jl_throw(jl_diverror_exception);
 }
 
