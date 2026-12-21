@@ -161,6 +161,7 @@ def install(a, compiler, check_only=False):
     ffi = need_lines(work / 'ffi-config', 8, 'the foreign-call configuration')
     image_config = need_lines(work / 'image-config', 2, 'the image link configuration')
     cxx, ldflags, inputs = (words(line) for line in config[:3])
+    sides = words(config[3]) if len(config) > 3 else []
     cc = words(ffi[0])
     nm, node, python = ffi[2], ffi[4], ffi[5]
     runtime, c_sdk_archives = words(ffi[6]), words(ffi[7])
@@ -188,6 +189,9 @@ def install(a, compiler, check_only=False):
     emitter = need(a.emitter, 'the host emitter julia-image', executable=True)
     producer = need(a.producer / 'julia.wasm',
                     'the producer module (made by the image stages of a compiler-free wasm64 build)')
+    producer_config = need_lines(a.producer / 'config', 3, 'the producer link configuration')
+    producer_sides = [need(a.producer / (name + '.wasm'), 'a producer library')
+                      for name in words(producer_config[3])] if len(producer_config) > 3 else []
     need(a.headers / 'julia.h', 'the built headers')
     project_tools = ('wasm-split-data.py', 'wasm-image-stage.py', a.host / 'launcher.sh',
                      'wasm-image/verify-project.jl')
@@ -252,7 +256,7 @@ def install(a, compiler, check_only=False):
     sysroot_flags = ['--sysroot="$prefix/' + str(tools_lib / 'sysroot') + '"',
                      '-resource-dir="$prefix/' + str(tools_lib / 'clang') + '"']
     def driver(cmd, what):
-        out, i = [shlex.quote(cmd[0])], 1
+        out, i = [shlex.quote(Path(cmd[0]).name)], 1
         while i < len(cmd):
             w = cmd[i]
             if w in ('--sysroot', '-resource-dir'):
@@ -298,6 +302,8 @@ def install(a, compiler, check_only=False):
         copy(f, root / tools_lib / f.name)
 
     copy(command, root / tools_lib / 'loader_exe.o')
+    if sides:
+        copy(Path(archives[0]).parent / 'wasi-library-exports.rsp', root / tools_share / 'wasi-library-exports.rsp')
 
     # Foreign-call tables and the link's scripts.
     for f in sorted(work.iterdir()):
@@ -312,6 +318,8 @@ def install(a, compiler, check_only=False):
     if not compiler:
         # The producer and the emitter.
         copy(producer, root / tools_exec / 'julia-producer.wasm')
+        for side in producer_sides:
+            copy(side, root / tools_exec / side.name)
         host = root / tools_exec / 'host'
         copy(emitter, host / 'bin' / emitter.name)
         for name, path in host_libraries(a.readobj, emitter, emitter.parent.parent / 'lib').items():
@@ -356,11 +364,14 @@ def install(a, compiler, check_only=False):
         'wasi_libs=(' + ' '.join([*map(shlex.quote, libraries)] +
                                  [installed_c(f) for f in archives if Path(f).parent == sysroot_lib]) + ')',
         'wasi_c_sdk_archives=(' + ' '.join(map(installed_c, c_sdk_archives)) + ')',
+        'wasi_bin="$prefix/' + a.bindir + '"',
+        'wasi_spec="$prefix/' + a.datarootdir + '/wasi-libraries"',
+        'wasi_sides=(' + ' '.join(sides) + ')',
         'wasi_c_packages=(' + ' '.join(c_packages) + ')',
-        'wasi_ld=' + shlex.quote(ld),
-        'wasi_nm=' + shlex.quote(nm),
-        'wasi_node=' + shlex.quote(node),
-        'wasi_python=' + shlex.quote(python),
+        'wasi_ld=' + shlex.quote(Path(ld).name),
+        'wasi_nm=' + shlex.quote(Path(nm).name),
+        'wasi_node=' + shlex.quote(Path(node).name),
+        'wasi_python=' + shlex.quote(Path(python).name),
         'wasi_lib="$prefix/' + str(tools_lib) + '"',
         'wasi_share="$prefix/' + str(tools_share) + '"',
         'wasi_entry="$prefix/' + str(tools_lib / 'wasm-image-main.o') + '"',

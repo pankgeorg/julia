@@ -397,7 +397,27 @@ WASI_HOST_SOURCE_URL ?= $(HOST_WASI_SOURCE_URL)
 ifneq ($(if $(wasi_image_stages),,$(wasi_image_error)),)
 install: wasi-image-error
 else
-install: julia-wasm $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
+wasi_library_spec := $(DESTDIR)$(datarootdir)/wasi-libraries
+.PHONY: install-wasi-libraries
+install-wasi-libraries: julia-wasm
+ifneq ($(wasi_side_libs),)
+	mkdir -p $(DESTDIR)$(bindir) $(wasi_library_spec)/include
+	$(INSTALL_F) $(addprefix $(build_bindir)/,$(addsuffix .wasm,$(wasi_side_libs))) $(DESTDIR)$(bindir)/
+	$(INSTALL_F) $(addprefix $(JULIAHOME)/contrib/,wasm-gmp.c wasi-link-flags.rsp wasi-library-symbols.txt \
+		wasi-app-tools/build-library.sh wasi-app-tools/link-library.sh wasi-app-tools/unpack-library.sh) $(build_libdir)/wasi-library-exports.rsp $(wasi_library_spec)/
+	cp -RL $(addprefix $(build_includedir)/,uv uv.h openssl pcre2.h zlib.h zconf.h suitesparse) $(wasi_library_spec)/include/
+	sed -e 's/^#define __GMP_CC .*/#define __GMP_CC "clang"/' -e 's/^#define __GMP_CFLAGS .*/#define __GMP_CFLAGS ""/' \
+		$(build_includedir)/gmp.h > $(wasi_library_spec)/include/gmp.h
+	$(INSTALL_F) $(build_includedir)/git2/experimental.h $(build_includedir)/git2_features.h $(wasi_library_spec)/include/
+	+$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/deps install-wasi-library-sources LIBRARY_SPEC="$(abspath $(wasi_library_spec))"
+else
+	rm -f $(addprefix $(DESTDIR)$(bindir)/,$(addsuffix .wasm,$(wasi_shared_libs)))
+	rm -f $(addprefix $(wasi_library_spec)/,build-library.sh link-library.sh unpack-library.sh wasm-gmp.c \
+		wasi-library-symbols.txt wasi-library-exports.rsp wasi-link-flags.rsp $(addsuffix .exports,$(wasi_shared_libs)))
+	rm -rf $(addprefix $(wasi_library_spec)/,include patches sources)
+	@rmdir "$(wasi_library_spec)" 2>/dev/null || true
+endif
+install: install-wasi-libraries $(if $(and $(wasi_image_stages),$(wasi_shared_producer)),,julia-base julia-stdlib $(TOP_LEVEL_PKG_LINK_TARGETS))
 	mkdir -p $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/wasi-host $(DESTDIR)$(datarootdir)/julia/base \
 		$(DESTDIR)$(sysconfdir)/julia
 	rm -f $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.txt $(DESTDIR)$(datarootdir)/julia/THIRD-PARTY-NOTICES.json \
