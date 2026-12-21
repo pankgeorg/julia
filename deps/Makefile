@@ -293,6 +293,14 @@ install: version-check $(addprefix install-, $(DEP_LIBS))
 ifeq ($(OS),WASI)
 .PHONY: install-host-flisp-deps
 install: install-host-flisp-deps
+ifneq ($(wasi_side_libs),)
+include $(SRCDIR)/wasi-libraries.mk
+install: $(wasi_side_products)
+$(build_libdir)/libgmp.a: | $(build_prefix)/manifest/gmp
+$(build_libdir)/libmpfr.a: | $(build_prefix)/manifest/mpfr
+$(build_libdir)/libgit2.a: | $(build_prefix)/manifest/libgit2
+$(addprefix $(build_libdir)/,libklu.a libbtf.a libldl.a): | $(build_prefix)/manifest/libsuitesparse
+endif
 install-host-flisp-deps:
 	+$(host_make) BUILDING_HOST_TOOLS=1 XC_HOST= CC="$(HOSTCC)" CXX="$(HOSTCXX)" USE_BINARYBUILDER_LIBUV=0 \
 		SRCCACHE="$(abspath $(BUILDDIR)/host/srccache)" install-libuv install-utf8proc

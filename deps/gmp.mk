@@ -30,7 +30,7 @@ ifeq ($(OS),WASI)
 # fat binary whatever the build machine. errno.c
 # raises SIGFPE, which the WASI C library only emulates.
 GMP_CONFIGURE_OPTS += --disable-cxx --disable-shared --enable-static --disable-assembly --disable-fat
-GMP_CONFIGURE_OPTS += CFLAGS="-O2 -D_WASI_EMULATED_SIGNAL" LIBS="-lwasi-emulated-signal"
+GMP_CONFIGURE_OPTS += CFLAGS="-O2 -fPIC -D_WASI_EMULATED_SIGNAL" LIBS="-lwasi-emulated-signal"
 endif
 
 $(SRCCACHE)/gmp-$(GMP_VER).tar.bz2: | $(SRCCACHE)
