@@ -260,7 +260,6 @@ static char jl_module_handle;
 JL_NO_SANITIZE void *jl_dlopen(const char *filename, unsigned flags)
 {
 #if defined(_OS_WASI_)
-    // There is no dynamic loader: every library is linked into the module.
     // A NULL file name opens the module, whose handle finds all their symbols;
     // the name of a linked library opens a handle that finds only its own.
     (void)flags;
@@ -623,6 +622,11 @@ JL_DLLEXPORT int jl_dlsym(void *handle, const char *symbol, void ** value, int t
 #ifdef _OS_WINDOWS_
             char err[256];
             win32_formatmessage(GetLastError(), err, sizeof(err));
+#endif
+#if defined(_OS_WASI_)
+            const char *path = jl_linked_library_path(handle);
+            if (path)
+                jl_errorf("could not load symbol \"%s\" from %s", symbol, path);
 #endif
             jl_errorf("could not load symbol \"%s\":\n%s", symbol, err);
         }

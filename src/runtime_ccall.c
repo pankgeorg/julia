@@ -525,6 +525,14 @@ static const jl_ffi_adapters_t *jl_ffi_linked_adapters(void) JL_NOTSAFEPOINT
     return &jl_ffi_adapters == NULL ? NULL : &jl_ffi_adapters;
 }
 
+#ifdef _OS_WASI_
+typedef struct jl_extra_adapter_t {
+    jl_ffi_call_t entry;
+    struct jl_extra_adapter_t *next;
+} jl_extra_adapter_t;
+static jl_extra_adapter_t *jl_extra_adapters;
+#endif
+
 static jl_ffi_call_adapter_t jl_ffi_find_adapter(const char *type) JL_NOTSAFEPOINT
 {
     const jl_ffi_adapters_t *a = jl_ffi_linked_adapters();
@@ -539,8 +547,32 @@ static jl_ffi_call_adapter_t jl_ffi_find_adapter(const char *type) JL_NOTSAFEPOI
         else
             lo = mid + 1;
     }
+#ifdef _OS_WASI_
+    for (jl_extra_adapter_t *a = jl_extra_adapters; a; a = a->next)
+        if (strcmp(type, a->entry.type) == 0)
+            return a->entry.call;
+#endif
     return NULL;
 }
+
+#ifdef _OS_WASI_
+// The loader owns the signature strings for the lifetime of the instance.
+int jl_wasi_register_adapter(const char *type, jl_ffi_call_adapter_t call)
+{
+    if (jl_ffi_find_adapter(type))
+        return 1;
+    if (!call)
+        return 0;
+    jl_extra_adapter_t *a = malloc(sizeof(*a));
+    if (!a)
+        return 0;
+    a->entry.type = type;
+    a->entry.call = call;
+    a->next = jl_extra_adapters;
+    jl_extra_adapters = a;
+    return 1;
+}
+#endif
 
 static ssize_t jl_ffi_find_pool(const char *type) JL_NOTSAFEPOINT
 {

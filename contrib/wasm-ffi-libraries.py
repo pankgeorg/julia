@@ -80,7 +80,7 @@ def wasm_sections(path):
                     yield 0, Section(module.read(end - module.tell()))
                 elif name == VARIADIC_SECTION:
                     yield name, Section(module.read(end - module.tell()))
-            elif kind[0] in (1, 2, 3, 5):
+            elif kind[0] in (1, 2, 3, 5, 7):
                 yield kind[0], Section(module.read(size))
             module.seek(end)
 
@@ -112,6 +112,7 @@ def linked_symbols(section):
 
 def linked_functions(path):
     types, functions, definitions = [], [], {}
+    exports = {}
     variadic_calls = set()
     memory64 = False
     for kind, section in wasm_sections(path):
@@ -145,6 +146,11 @@ def linked_functions(path):
             if section.leb() != 1:
                 raise ValueError('expected one linear memory in the command module')
             memory64 = bool(section.leb() & 4)
+        elif kind == 7:
+            for _ in range(section.leb()):
+                name, export_kind, index = section.name(), section.byte(), section.leb()
+                if export_kind == 0:
+                    exports[name] = index
         elif kind == 0:
             definitions.update(linked_symbols(section))
         elif kind == VARIADIC_SECTION:
@@ -154,8 +160,12 @@ def linked_functions(path):
             variadic_calls.update(zip(fields[:-1:2], fields[1::2]))
     if not definitions:
         raise ValueError('the link probe must retain its WebAssembly symbol table')
+    by_index = {index: name for name, index in definitions.items()}
+    # A command wrapper has the C symbol's public name but a different function index.
+    targets = {name: name if name in definitions else by_index.get(index)
+               for name, index in exports.items()}
     return ({name: types[functions[index]] for name, index in definitions.items()},
-            'j' if memory64 else 'i', variadic_calls)
+            'j' if memory64 else 'i', variadic_calls, targets)
 
 
 def write_symbols(args):
@@ -283,8 +293,48 @@ def renamed_symbols(maps, libraries):
         renamed[aliases] = symbols
     return renamed
 
+
+def side_bindings(args, library, index, symbols, functions, types, roots):
+    binding = f'__jl_dylib_v3_{args.side.index(library)}_{library}'
+    print(f'const uintptr_t {binding}[] = {{')
+    print(f'    (uintptr_t)&extra{index},')
+    for number, (_, name) in enumerate(symbols):
+        kind = int(name in functions)
+        if name in functions and name not in roots:
+            kind |= 2
+        print(f'    (uintptr_t)"{name}", (uintptr_t)&symbols{index}[{number}].address, {kind},')
+    print('    0 };')
+
+    # Direct relocations use typed wasm calls. Only referenced forwarders survive GC.
+    for number, (_, name) in enumerate(symbols):
+        if name not in functions:
+            continue
+        result, *params = types[name]
+        decl = ', '.join(f'{C_TYPES[t]} a{i}' for i, t in enumerate(params)) or 'void'
+        call = ', '.join(f'a{i}' for i in range(len(params)))
+        label = f'ffi_{index}_{number}'
+        ret = '' if result == 'v' else 'return '
+        print(f'{C_TYPES[result]} {label}({decl}) {{')
+        print(f'    if (!symbols{index}[{number}].address) __builtin_trap();')
+        print(f'    {ret}((__typeof__(&{label}))symbols{index}[{number}].address)({call});')
+        print('}')
+
+
+def command_functions(targets, types):
+    for i, (name, symbol) in enumerate(targets.items()):
+        if symbol is None:
+            sys.exit(f'no C symbol for command export {name}')
+        result, *params = types[symbol]
+        decl = ', '.join(C_TYPES[t] for t in params) or 'void'
+        print(f'extern {C_TYPES[result]} command_{i}({decl}) __asm__({json.dumps(symbol)});')
+    print('const uintptr_t __jl_command_functions[] = {')
+    for i, name in enumerate(targets):
+        print(f'    (uintptr_t){json.dumps(name)}, (uintptr_t)&command_{i},')
+    print('    0 };')
+
+
 def write_descriptor(args):
-    functions_by_name, intptr, variadic_calls = linked_functions(args.module)
+    functions_by_name, intptr, variadic_calls, targets = linked_functions(args.module)
     roots = {line.split('=', 1)[1] for line in lines(args.roots)}
     data = {aliases: set(lines(path)) for aliases, path in args.library_data}
     declarations, pointers = {}, {}
@@ -326,10 +376,14 @@ def write_descriptor(args):
     print('''#include <stddef.h>
 #include <stdint.h>
 typedef struct { const char *name; void *address; const char *signature; const char *pointers; int qualified_only; } jl_linked_symbol_t;
-typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_library_t;
+typedef struct { const jl_linked_symbol_t *symbols; size_t nsymbols; } jl_linked_extra_t;
+typedef struct { const char *const *names; const jl_linked_symbol_t *symbols; size_t nsymbols; const jl_linked_extra_t *extra; } jl_linked_library_t;
 typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_linked_libraries_t;''')
+    if args.side:
+        command_functions(targets, functions_by_name)
     counts = []
     for index, (aliases, functions) in enumerate(libraries):
+        side = aliases in args.side
         functions = functions - unsupported
         actual_symbols = functions | data.get(aliases, set())
         public_symbols = {name: name for name in actual_symbols}
@@ -351,8 +405,11 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
             else:
                 print(f'extern char {label} {asm_name};')
         names = ', '.join(json.dumps(alias) for alias in aliases.split(','))
+        if side:
+            names += ", " + json.dumps(aliases + ".wasm")
         print(f'static const char *const names{index}[] = {{ {names}, NULL }};')
-        print(f'static const jl_linked_symbol_t symbols{index}[] = {{')
+        qualifier = '' if side else 'const '
+        print(f'static {qualifier}jl_linked_symbol_t symbols{index}[] = {{')
         for number, (public, name) in enumerate(symbols):
             signature = mask = 'NULL'
             if name in functions:
@@ -360,11 +417,16 @@ typedef struct { const jl_linked_library_t *libraries; size_t nlibraries; } jl_l
                 if name in signatures:
                     mask = json.dumps(pointers[name])
             qualified_only = int(public != name)
-            print(f'    {{ {json.dumps(public)}, (void *)&ffi_{index}_{number}, {signature}, {mask}, {qualified_only} }},')
+            address = 'NULL' if side else f'(void *)&ffi_{index}_{number}'
+            print(f'    {{ {json.dumps(public)}, {address}, {signature}, {mask}, {qualified_only} }},')
         print('};')
+        if side:
+            print(f'static jl_linked_extra_t extra{index};')
+            side_bindings(args, aliases, index, symbols, functions, functions_by_name, roots)
     print('static const jl_linked_library_t libraries[] = {')
     for index, count in enumerate(counts):
-        print(f'    {{ names{index}, symbols{index}, {count} }},')
+        extra = f'&extra{index}' if libraries[index][0] in args.side else 'NULL'
+        print(f'    {{ names{index}, symbols{index}, {count}, {extra} }},')
     print('};')
     print(f'const jl_linked_libraries_t jl_linked_libraries = {{ libraries, {len(counts)} }};')
     print(f'WASM FFI: {sum(counts)} linked symbols', file=sys.stderr)
@@ -397,6 +459,7 @@ def main():
     descriptor.add_argument('module')
     descriptor.add_argument('--library-data', nargs=2, action='append', default=[])
     descriptor.add_argument('--library-symbol-map', nargs=2, action='append', default=[])
+    descriptor.add_argument('--side', action='append', default=[])
     descriptor.set_defaults(run=write_descriptor)
     args = parser.parse_args()
     args.run(args)

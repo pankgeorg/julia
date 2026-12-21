@@ -106,9 +106,14 @@ typedef struct {
     int qualified_only;
 } jl_linked_symbol_t;
 typedef struct {
+    const jl_linked_symbol_t *symbols;
+    size_t nsymbols;
+} jl_linked_extra_t;
+typedef struct {
     const char *const *names;
     const jl_linked_symbol_t *symbols;
     size_t nsymbols;
+    const jl_linked_extra_t *extra;
 } jl_linked_library_t;
 typedef struct {
     const jl_linked_library_t *libraries;
@@ -174,42 +179,72 @@ int jl_linked_library_is_handle(void *handle) JL_NOTSAFEPOINT
     return 0;
 }
 
+const char *jl_linked_library_path(void *handle) JL_NOTSAFEPOINT
+{
+    static char **paths;
+    if (!jl_linked_library_is_handle(handle))
+        return NULL;
+    const jl_linked_library_t *lib = handle;
+    const char *file = lib->names[1];
+    if (!file || !strstr(file, ".wasm"))
+        return NULL;
+    const char *dir = jl_options.julia_bindir;
+    if (!dir)
+        return file;
+    if (!paths)
+        paths = (char **)calloc(jl_nlinked_libraries(), sizeof(char *));
+    if (!paths)
+        return file;
+    char **path = &paths[lib - jl_linked_libraries.libraries];
+    if (!*path) {
+        size_t size = strlen(dir) + strlen(file) + 2;
+        *path = (char *)malloc(size);
+        if (!*path)
+            return file;
+        snprintf(*path, size, "%s/%s", dir, file);
+    }
+    return *path;
+}
+
 static int jl_linked_symbol_info(const jl_linked_symbol_t *sym, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT
 {
+    if (sym->address == NULL)
+        return 0;
     info->address = sym->address;
     info->signature = sym->signature;
     info->is_function = sym->signature != NULL;
     return 1;
 }
 
-// The wasm type of the linked function at `address`, or NULL if no library
-// lists a function there.
-const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT
+static const jl_linked_symbol_t *jl_linked_function(void *address) JL_NOTSAFEPOINT
 {
+    if (!address)
+        return NULL;
     size_t nlibs = jl_nlinked_libraries();
     for (size_t i = 0; i < nlibs; i++) {
         const jl_linked_library_t *lib = &jl_linked_libraries.libraries[i];
-        for (size_t k = 0; k < lib->nsymbols; k++) {
-            if (lib->symbols[k].signature != NULL && lib->symbols[k].address == address)
-                return lib->symbols[k].signature;
+        jl_linked_extra_t stock = { lib->symbols, lib->nsymbols };
+        for (const jl_linked_extra_t *set = &stock; set; set = set == &stock ? lib->extra : NULL) {
+            for (size_t k = 0; k < set->nsymbols; k++) {
+                const jl_linked_symbol_t *sym = &set->symbols[k];
+                if (sym->signature && sym->address == address)
+                    return sym;
+            }
         }
     }
     return NULL;
 }
 
-// Which values of the linked function at `address` its C declaration has as
-// pointers (jl_linked_symbol_t), or NULL if that is not known.
+const char *jl_linked_function_signature(void *address) JL_NOTSAFEPOINT
+{
+    const jl_linked_symbol_t *sym = jl_linked_function(address);
+    return sym ? sym->signature : NULL;
+}
+
 const char *jl_linked_function_pointers(void *address) JL_NOTSAFEPOINT
 {
-    size_t nlibs = jl_nlinked_libraries();
-    for (size_t i = 0; i < nlibs; i++) {
-        const jl_linked_library_t *lib = &jl_linked_libraries.libraries[i];
-        for (size_t k = 0; k < lib->nsymbols; k++) {
-            if (lib->symbols[k].signature != NULL && lib->symbols[k].address == address)
-                return lib->symbols[k].pointers;
-        }
-    }
-    return NULL;
+    const jl_linked_symbol_t *sym = jl_linked_function(address);
+    return sym ? sym->pointers : NULL;
 }
 
 // The wasm type of the runtime's public function `name` at `address`: that of
@@ -239,7 +274,14 @@ static const char *jl_public_function_signature(const char *name, void *address)
 int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info_t *info) JL_NOTSAFEPOINT
 {
     if (library != NULL) {
-        const jl_linked_symbol_t *sym = jl_find_linked_symbol((const jl_linked_library_t*)library, name);
+        const jl_linked_library_t *lib = library;
+        const jl_linked_symbol_t *sym = jl_find_linked_symbol(lib, name);
+        if (!sym && lib->extra) {
+            for (size_t i = 0; i < lib->extra->nsymbols; i++) {
+                if (strcmp(lib->extra->symbols[i].name, name) == 0)
+                    return jl_linked_symbol_info(&lib->extra->symbols[i], info);
+            }
+        }
         return sym != NULL && jl_linked_symbol_info(sym, info);
     }
     size_t nfuncs = sizeof(jl_static_exported_funcs) / sizeof(jl_static_exported_funcs[0]);
@@ -272,7 +314,7 @@ int jl_static_symbol_find(void *library, const char *name, jl_static_symbol_info
     size_t nlibs = jl_nlinked_libraries();
     for (size_t i = 0; i < nlibs; i++) {
         const jl_linked_symbol_t *sym = jl_find_linked_symbol(&jl_linked_libraries.libraries[i], name);
-        if (sym != NULL && !sym->qualified_only)
+        if (sym != NULL && sym->address && !sym->qualified_only)
             return jl_linked_symbol_info(sym, info);
     }
     return 0;
