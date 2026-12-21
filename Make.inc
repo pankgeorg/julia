@@ -589,6 +589,9 @@ USE_LLVM ?= $(if $(filter LLVM,$(JULIACODEGEN)),1,0)
 override USE_BINARYBUILDER_LLVM := 0
 # Node runs the link-time FFI generators and the WASI launcher.
 WASI_NODE ?= node
+WASI_STATIC_LIBS ?= 0
+wasi_shared_libs := libgmp libmpfr libbtf libklu libldl libgit2
+wasi_side_libs := $(if $(filter 0,$(WASI_STATIC_LIBS)),$(wasi_shared_libs))
 # The linked-library descriptor generator requires Python 3.8 or newer.
 WASI_PYTHON ?= python3
 wasi_default_image_tool := $(if $(filter undefined,$(origin WASI_JULIA_IMAGE)),1)

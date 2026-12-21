@@ -28,6 +28,7 @@ wasi_runner_exe := $(shell command -v "$(firstword $(WASI_RUNNER))" 2>/dev/null)
 # Files a custom WASI_RUNNER reads beyond its first word, such as a script given to an interpreter.
 WASI_RUNNER_DEPENDENCIES ?=
 wasi_stage_dir = $(wasi_work)/stage$1
+wasi_missing_sides = $(if $(strip $(call wasi_stale_sides,$1)),wasm-link-config-force)
 wasi_stage_module = $(call wasi_stage_dir,$1)/julia.wasm
 wasi_stage_dry_run = $(findstring n,$(filter-out --%,$(firstword $(MAKEFLAGS))))
 
@@ -66,7 +67,7 @@ $(call wasi_stage_signature,$2/guest-config,$(ARCH) $(call shell_escape,$(wasi_s
 	$(call shell_escape,$(call wasi_stage_guest,$1,$2,$3,$4)),$2)
 
 # The guest candidate is visible only to the emitter until verification commits it.
-$2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_stage_$1_program) $(wasi_stage_$1_sources) $(wasi_stage_$1_dependencies) \
+$2/.guest/stage.a $2/.guest/stage.ji &: $3 $4 $(wasi_side_products) $(wasi_stage_$1_program) $(wasi_stage_$1_sources) $(wasi_stage_$1_dependencies) \
 		$(wasi_stage_helper) $(wasi_host_sources) $(wasi_runner_exe) $(WASI_RUNNER_DEPENDENCIES) \
 		$2/guest-config $2/sources.list \
 		$(if $(wildcard $2/.image),$(if $(filter 2,$(words $(wildcard $2/stage.a $2/stage.ji))),,wasm-link-config-force)) \
@@ -104,10 +105,11 @@ $2/link.sources: $2/emitted/manifest.json wasm-link-config-force | $2
 	@cmp -s "$$@.tmp" "$$@" && rm -f "$$@.tmp" || mv "$$@.tmp" "$$@",\
 $(call wasi_stage_signature,$2/link.sources,,$2))
 $(call wasi_stage_signature,$2/link-config, \
-	$(foreach v,ARCH WASI_MODE CXX wasi_flags wasi_inputs wasi_generator_flags WASI_NODE WASI_PYTHON,$(call shell_escape,$($v))),$2)
+	$(foreach v,ARCH WASI_MODE CXX wasi_flags wasi_inputs wasi_side_libs wasi_generator_flags WASI_NODE WASI_PYTHON,$(call shell_escape,$($v))),$2)
 
-$2/julia.wasm: $2/image.o $2/link-config $2/link.sources $(wasi_stage_$1_link_sources) $3 \
-		$(wasi_stage_helper) $(SRCDIR)/wasm.mk $(wasi_runtime) $(WASI_COMMAND_OBJECT) $(wasi_link_deps) | $2/logs/$(ARCH)
+$2/julia.wasm: $(wasi_side_products) $(wasi_side_interface) $(call wasi_missing_sides,$2) \
+		$2/image.o $2/link-config $2/link.sources $(wasi_stage_$1_link_sources) $3 \
+		$(wasi_stage_helper) $(SRCDIR)/wasm.mk $(wasi_side_tool) $(wasi_side_adapter) $(wasi_runtime) $(WASI_COMMAND_OBJECT) $(wasi_link_deps) | $2/logs/$(ARCH)
 	+$$(if $$(wasi_stage_dry_run),,$(wasi_stage_run) link "$2" "$2/logs/$(ARCH)/link.log") \
 		$$(MAKE) $$(QUIET_MAKE) $$(if $$(wasi_stage_dry_run),-o "$2/image.o") wasm-command \
 		WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$2" WASI_IMAGE_MANIFEST= WASI_IMAGE_OBJECTS="$2/image.o" \
@@ -139,7 +141,7 @@ wasi_seed_check_module := $(wasi_seed_dir)/check/julia.wasm
 wasi_seed_logs := $(wasi_seed_dir)/logs/$(ARCH)
 wasi_seed_boot_runner = $(WASI_RUNNER) --dir=/ --env=JULIA_NUM_THREADS=1
 
-$(wasi_seed_check_module): $(call wasi_stage_module,0) | $(wasi_seed_logs)
+$(wasi_seed_check_module): $(call wasi_stage_module,0) $(call wasi_missing_sides,$(wasi_seed_dir)/check) | $(wasi_seed_logs)
 	+$(if $(wasi_stage_dry_run),,$(wasi_stage_run) link "$(wasi_seed_dir)" "$(wasi_seed_logs)/check-link.log") \
 		$(MAKE) $(QUIET_MAKE) $(if $(wasi_stage_dry_run),-o "$(wasi_seed_manifest)" -o "$(dir $(wasi_seed_manifest))") \
 		wasm-command JULIACODEGEN=none WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$(@D)" \
@@ -246,7 +248,7 @@ $(eval $(call wasi_image_stage,fixture,$(wasi_fixture_dir),$(call wasi_stage_mod
 # runner if not the seed's.
 # The check boots the stage's image in a compiler-free command and has invalid member sets rejected.
 define wasi_stage_check
-$1/check/julia.wasm: $1/julia.wasm | $1/logs/$(ARCH)
+$1/check/julia.wasm: $1/julia.wasm $(call wasi_missing_sides,$1/check) | $1/logs/$(ARCH)
 	+$$(if $$(wasi_stage_dry_run),,$(wasi_stage_run) link "$1" "$1/logs/$(ARCH)/check-link.log") \
 		$$(MAKE) $$(QUIET_MAKE) $$(if $$(wasi_stage_dry_run),-o "$1/emitted/manifest.json" -o "$1/emitted/") \
 		wasm-command JULIACODEGEN=none WASI_MODE=$(WASI_MODE) WASI_IMAGE_STAGE_DIR="$1/check" \
@@ -339,7 +341,7 @@ $(wasi_stage_repro): julia-wasm-build $(build_datarootdir)/julia/Compiler \
 			for n in 0 1 2 3; do mv "$$dir/stage$$n" "$$dir/first/"; done; \
 		else \
 			for n in 0 1 2 3; do \
-				for file in stage.ji stage.a emitted/manifest.json emitted/members.list julia.wasm; do \
+				for file in stage.ji stage.a emitted/manifest.json emitted/members.list julia.wasm $(addsuffix .wasm,$(wasi_side_libs)); do \
 					if cmp "$$dir/first/stage$$n/$$file" "$$dir/stage$$n/$$file"; then :; else \
 						status=$$?; \
 						trap - EXIT; \
@@ -394,7 +396,7 @@ check-wasm-seed-reproducible: julia-wasm-build $(build_datarootdir)/julia/Compil
 		if [ "$$run" = 1 ]; then \
 			mv "$$dir/stage" "$$dir/first"; \
 		else \
-			for file in stage.ji stage.a emitted/manifest.json julia.wasm; do \
+			for file in stage.ji stage.a emitted/manifest.json julia.wasm $(addsuffix .wasm,$(wasi_side_libs)); do \
 				if cmp "$$dir/first/$$file" "$$dir/stage/$$file"; then :; else \
 					status=$$?; \
 					trap - EXIT; \

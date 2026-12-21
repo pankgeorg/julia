@@ -62,7 +62,7 @@ LIBGIT2_OPTS := $(CMAKE_COMMON) -DCMAKE_BUILD_TYPE=Release -DUSE_THREADS=OFF -DU
 	-DUSE_SSH=OFF -DUSE_HTTPS=OpenSSL -DUSE_SHA1=CollisionDetection -DUSE_SHA256=HTTPS \
 	-DREGEX_BACKEND=pcre2 -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF \
 	-DOPENSSL_USE_STATIC_LIBS=TRUE \
-	-DCMAKE_C_FLAGS="-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir) -I$(build_includedir)/uv/wasi-posix"
+	-DCMAKE_C_FLAGS="-fPIC -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -I$(build_includedir) -I$(build_includedir)/uv/wasi-posix"
 $(BUILDDIR)/$(LIBGIT2_SRC_DIR)/build-configured: | $(build_prefix)/manifest/libuv
 
 # The patched source is a copy of the shared extraction, made again when the patch changes.
@@ -99,6 +99,9 @@ ifeq ($$(OS),WINNT)
 	cp $1/libgit2.$$(SHLIB_EXT) $2/$$(build_shlibdir)/libgit2.$$(SHLIB_EXT)
 else
 	$(call MAKE_INSTALL,$1,$2,$3)
+ifeq ($$(OS),WASI)
+	cp $1/gen_headers/git2_features.h $2/$$(build_includedir)/
+endif
 endif
 endef
 $(eval $(call staged-install, \

@@ -14,4 +14,8 @@ endif
 
 .PHONY: check-wasi-host
 check-wasi-host: $(wasi_host_input)
+ifneq ($(wasi_side_libs),)
+	@grep -qs '^export const libraryABI = 3;' "$(wasi_host_dir)/dylibs.mjs" || { \
+		echo "WASI shared libraries require loader ABI 3. Set WASI_HOST_DIR to a matching checkout or build with WASI_STATIC_LIBS=1." >&2; exit 1; }
+endif
 	"$(WASI_NODE)" "$(wasi_host_dir)/tools/contract.mjs" "$(JULIAHOME)/cli/wasm-host.json"

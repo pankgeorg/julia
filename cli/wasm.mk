@@ -110,7 +110,7 @@ $(wasi_work):
 	mkdir -p $@
 
 # Keep the link current when a command-line option or the ordered input list changes.
-$(wasi_work)/config: wasi_config_vars := CXX wasi_flags wasi_inputs
+$(wasi_work)/config: wasi_config_vars := CXX wasi_flags wasi_inputs wasi_side_libs
 $(wasi_work)/ffi-config: wasi_config_vars := CC CXX wasi_nm wasi_readobj WASI_NODE WASI_PYTHON wasi_runtime wasi_sdk wasi_generator_flags
 $(wasi_work)/image-config: wasi_config_vars := AR LD WASI_NODE WASI_JULIA_IMAGE wasi_image_tool wasi_manifest
 $(wasi_work)/config $(wasi_work)/ffi-config $(wasi_work)/image-config: wasm-link-config-force | $(wasi_work)
@@ -312,9 +312,13 @@ $(wasi_work)/adapters.c: $(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_i
 	$(WASI_NODE) $(wasi_contrib)/wasm-ffi-adapters.mjs $(filter %.a %.o %.obj,$^) > $@
 
 # The retained symbol table maps aliases to the linker-selected function types.
-$(wasi_work)/probe.wasm: $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
+ifneq ($(wasi_side_libs),)
+wasi_side_interface := $(build_libdir)/wasi-library-exports.rsp
+wasi_probe_exports := -Wl,@$(wasi_side_interface)
+endif
+$(wasi_work)/probe.wasm: $(wasi_side_interface) $(wasi_work)/adapters.o $(wasi_work)/roots.rsp \
 		$(WASI_COMMAND_OBJECT) $(wasi_fixture_objects) $(wasi_image) $(wasi_missing_image) $(wasi_runtime) $(wasi_link_deps) $(wasi_rules) $(wasi_work)/config | $(WASI_LLVM_PREFIX_CHECK)
-	@$(call PRINT_LINK,$(wasi_link) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
+	@$(call PRINT_LINK,$(wasi_link) $(wasi_probe_exports) -Wl$(COMMA)--no-gc-sections$(COMMA)--emit-relocs$(COMMA)--strip-debug -o $@)
 
 # A fixture's own libraries (wasi_fixture_libraries) are described from the functions, data
 # and declarations it writes to the work directory as <name>.functions, .data and .decl.
@@ -325,6 +329,7 @@ $(wasi_work)/libraries.c: $(wasi_work)/probe.wasm $(wasi_work)/julia.data $(wasi
 		--library-data $(call wasi_lib_aliases,julia) $(wasi_work)/julia.data \
 		$(foreach l,libc $(wasi_c_packages) $(wasi_fixture_libraries),--library-data $(call wasi_lib_aliases,$l) $(wasi_work)/$l.data) \
 		$(foreach l,$(wasi_libraries) $(wasi_fixture_libraries),--library $(call wasi_lib_aliases,$l) $(wasi_work)/$l.functions) \
+		$(addprefix --side=,$(wasi_side_libs)) \
 		--declarations $(wasi_wanted) $(addprefix $(wasi_work)/,$(addsuffix .decl,$(wasi_fixture_libraries))) > $@
 
 $(wasi_work)/adapters.o $(wasi_work)/libraries.o: $(wasi_work)/%.o: $(wasi_work)/%.c $(wasi_rules)
@@ -333,8 +338,31 @@ $(wasi_work)/adapters.o $(wasi_work)/libraries.o: $(wasi_work)/%.o: $(wasi_work)
 ifeq ($(WASI_MODE),release)
 wasi_check_locals := $(wasi_contrib)/check-wasm-locals.py
 endif
+ifneq ($(wasi_side_libs),)
+include $(JULIAHOME)/deps/wasi-libraries.mk
+wasi_side_outputs := $(addprefix $(dir $(wasi_output)),$(wasi_side_files))
+wasi_side_symbols := $(wasi_contrib)/wasi-library-symbols.txt
+wasi_side_inputs := $(filter-out $(addprefix $(build_libdir)/,$(addsuffix .a,$(wasi_side_libs))),$(wasi_inputs))
+wasi_final_link = $(CXX) $(wasi_flags) -Wl,@$(wasi_side_interface),--export-table,--growable-table,--export=__c_longjmp \
+	$(wasi_side_inputs) $(wasi_link_adapters)
+
+$(wasi_side_interface): $(wasi_contrib)/wasm-side-libraries.mjs $(wasi_side_symbols) $(wasi_wrap_response) $(wasi_sdk) $(wasi_sdk_dir)libm.a $(JULIAHOME)/Make.inc
+	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	$(WASI_NODE) $< $(wasi_nm) $(wasi_side_symbols) $(wasi_wrap_response) "$(wasi_side_libs)" $(wasi_sdk) $(wasi_sdk_dir)libm.a > "$$tmp"; \
+	chmod 644 "$$tmp"; mv -f "$$tmp" "$@"
+
+wasi_stale_sides = $(foreach f,$(wasi_side_files),$(if $(filter $(realpath $(build_bindir)/$f),$(realpath $1/$f)),,$1/$f))
+ifneq ($(WASI_IMAGE_STAGE_DIR),)
+$(foreach side,$(call wasi_stale_sides,$(wasi_work)),$(eval $(side): wasm-link-config-force))
+$(wasi_side_outputs): $(wasi_work)/%: $(build_bindir)/% | $(wasi_work)
+	ln -sf "$(build_bindir)/$(notdir $@)" "$@"
+endif
+$(wasi_output): $(wasi_side_outputs) $(wasi_side_interface) | check-wasi-host
+else
+wasi_final_link = $(wasi_link)
+endif
 $(wasi_output): $(wasi_work)/libraries.o $(wasi_work)/probe.wasm $(wasi_check_locals) | $(build_bindir) $(WASI_LLVM_PREFIX_CHECK)
-	@$(call PRINT_LINK,$(wasi_link) $< -o $@)
+	@$(call PRINT_LINK,$(wasi_final_link) $(wasi_work)/libraries.o -o $@)
 ifeq ($(WASI_MODE),release)
 	$(WASI_PYTHON) $(wasi_check_locals) --nm=$(wasi_nm) $(addprefix --julia=,$(wasi_image)) \
 		$(addprefix --audited=,$(wasi_runtime) $(call wasi_archives,$(wasi_c_packages))) $@
