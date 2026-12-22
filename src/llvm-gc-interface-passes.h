@@ -15,6 +15,7 @@
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/SparseBitVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SmallSet.h>
@@ -312,8 +313,9 @@ struct State {
     // The set of values that are kept alive by the callee.
     SmallVector<SmallVector<int, 0>> CalleeRoots;
     // We don't bother doing liveness on Allocas that were not mem2reg'ed.
-    // they just get directly sunk into the root array.
-    DenseMap<AllocaInst *, unsigned> ArrayAllocas;
+    // they just get directly sunk into the root array, in insertion order so
+    // that the frame layout does not depend on addresses.
+    MapVector<AllocaInst *, unsigned> ArrayAllocas;
     DenseMap<AllocaInst *, AllocaInst *> ShadowAllocas;
     SmallVector<std::pair<StoreInst *, unsigned>, 0> TrackedStores;
     State(Function &F) : F(&F), DT(nullptr), MaxPtrNumber(-1), MaxSafepointNumber(-1) {}
@@ -330,6 +332,8 @@ public:
 private:
     Value *pgcstack;
     Function *smallAllocFunc;
+    bool isWasm;
+    Align pointerAlign;
 
     bool MaybeNoteDef(State &S, BBState &BBS, Value *Def,
                       SmallVector<int, 1> &&RefinedPtr = SmallVector<int, 1>());
@@ -391,6 +395,9 @@ private:
     Function *allocTypedFunc;
     Value *pgcstack;
     Type *T_size;
+    bool isWasm;
+    bool isWASI;
+    Align pointerAlign;
 
     // Lowers a `julia.new_gc_frame` intrinsic.
     void lowerNewGCFrame(CallInst *target, Function &F);
@@ -423,7 +430,7 @@ private:
 
 // These are used by LateLower and FinalLower
 
-// Size of T is assumed to be `sizeof(void*)`
+// The Julia GC tag occupies the pointer-sized word before the value.
 inline Value *EmitTagPtr(IRBuilder<> &builder, Type *T, Type *T_size, Value *V)
 {
     assert(T == T_size || isa<PointerType>(T));

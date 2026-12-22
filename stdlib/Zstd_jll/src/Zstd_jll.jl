@@ -21,7 +21,9 @@ libzstd_path::String = ""
 zstd_path::String = ""
 zstdmt_path::String = ""
 const libzstd = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libzstd"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libzstd-1.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libzstd.1.dylib")
@@ -72,17 +74,24 @@ function adjust_ENV()
 end
 
 function zstd(f::Function; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = true) # deprecated, for compat only
+    Sys.KERNEL === :WASI && return zstd()
     withenv((adjust_PATH ? adjust_ENV() : ())...) do
         f(zstd())
     end
 end
 function zstdmt(f::Function; adjust_PATH::Bool = true, adjust_LIBPATH::Bool = true) # deprecated, for compat only
+    Sys.KERNEL === :WASI && return zstdmt()
     withenv((adjust_PATH ? adjust_ENV() : ())...) do
         f(zstdmt())
     end
 end
-zstd() = adjust_ENV(`$zstd_path`)
-zstdmt() = adjust_ENV(`$zstdmt_path`)
+@static if Sys.KERNEL === :WASI
+    zstd() = error("Zstd_jll: Executable 'zstd' is not available on WASI")
+    zstdmt() = error("Zstd_jll: Executable 'zstdmt' is not available on WASI")
+else
+    zstd() = adjust_ENV(`$zstd_path`)
+    zstdmt() = adjust_ENV(`$zstdmt_path`)
+end
 
 # Function to eagerly dlopen our library and thus resolve all dependencies
 function eager_mode()
@@ -92,10 +101,21 @@ function eager_mode()
     dlopen(libzstd)
 end
 
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = is_available("libzstd")
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason(product::AbstractString="libzstd")
+        product in ("zstd", "zstdmt") && return "$product has no WASI command in this image"
+        product == "libzstd" || throw(ArgumentError("Unknown Zstd product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = true
+end
 
 function __init__()
     global libzstd_path = string(libzstd.path)
+    Sys.KERNEL === :WASI && return nothing
     global zstd_path = joinpath(Sys.BINDIR, Base.PRIVATE_LIBEXECDIR, zstd_exe)
     global zstdmt_path = joinpath(Sys.BINDIR, Base.PRIVATE_LIBEXECDIR, zstdmt_exe)
     global artifact_dir = dirname(Sys.BINDIR)

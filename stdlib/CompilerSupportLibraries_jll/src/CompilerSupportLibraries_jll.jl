@@ -15,7 +15,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libatomic_path::String = ""
-const libatomic = LazyLibrary(
+const libatomic = Sys.KERNEL === :WASI ? LazyLibrary("libatomic") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libatomic-1.dll")
     elseif Sys.isapple()
@@ -29,7 +29,7 @@ const libatomic = LazyLibrary(
     end
 )
 
-if Sys.iswindows() || Sys.isapple() || arch(HostPlatform()) ∈ ("x86_64", "i686")
+if Sys.KERNEL !== :WASI && (Sys.iswindows() || Sys.isapple() || arch(HostPlatform()) ∈ ("x86_64", "i686"))
     global libquadmath_path::String = ""
     const libquadmath = LazyLibrary(
         if Sys.iswindows()
@@ -45,7 +45,7 @@ if Sys.iswindows() || Sys.isapple() || arch(HostPlatform()) ∈ ("x86_64", "i686
 end
 
 libgcc_s_path::String = ""
-const libgcc_s = LazyLibrary(
+const libgcc_s = Sys.KERNEL === :WASI ? LazyLibrary("libgcc_s") : LazyLibrary(
     if Sys.iswindows()
         if arch(HostPlatform()) == "x86_64"
             BundledLazyLibraryPath("libgcc_s_seh-1.dll")
@@ -66,7 +66,7 @@ const libgcc_s = LazyLibrary(
 )
 
 libgfortran_path::String = ""
-const libgfortran = LazyLibrary(
+const libgfortran = Sys.KERNEL === :WASI ? LazyLibrary("libgfortran") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath(string("libgfortran-", libgfortran_version(HostPlatform()).major, ".dll"))
     elseif Sys.isapple()
@@ -84,7 +84,7 @@ const libgfortran = LazyLibrary(
 )
 
 libstdcxx_path::String = ""
-const libstdcxx = LazyLibrary(
+const libstdcxx = Sys.KERNEL === :WASI ? LazyLibrary("libstdc++") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libstdc++-6.dll")
     elseif Sys.isapple()
@@ -98,7 +98,7 @@ const libstdcxx = LazyLibrary(
 )
 
 libgomp_path::String = ""
-const libgomp = LazyLibrary(
+const libgomp = Sys.KERNEL === :WASI ? LazyLibrary("libgomp") : LazyLibrary(
     if Sys.iswindows()
         BundledLazyLibraryPath("libgomp-1.dll")
     elseif Sys.isapple()
@@ -117,7 +117,7 @@ const libgomp = LazyLibrary(
 
 # only define if isfile
 let
-    if Sys.iswindows() || Sys.isapple() || libc(HostPlatform()) != "musl"
+    if Sys.KERNEL !== :WASI && (Sys.iswindows() || Sys.isapple() || libc(HostPlatform()) != "musl")
         _libssp_path = if Sys.iswindows()
             BundledLazyLibraryPath("libssp-0.dll")
         elseif Sys.isapple()
@@ -133,7 +133,14 @@ let
 end
 
 # Conform to LazyJLLWrappers API
+@static if Sys.KERNEL === :WASI
+    const libwasi_fp_mode = LazyLibrary("libwasi-fp-mode")
+end
+
 function eager_mode()
+    @static if Sys.KERNEL === :WASI
+        return is_available() ? dlopen(libwasi_fp_mode) : nothing
+    end
     dlopen(libatomic)
     dlopen(libgcc_s)
     dlopen(libgomp)
@@ -146,7 +153,18 @@ function eager_mode()
     dlopen(libgfortran)
     dlopen(libstdcxx)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    const wasi_libraries = ("libwasi-fp-mode", "libatomic", "libgcc_s", "libgfortran",
+                            "libstdc++", "libgomp", "libquadmath", "libssp")
+    is_available() = is_available("libwasi-fp-mode")
+    is_available(product::AbstractString) = availability_reason(product) === nothing
+    function availability_reason(product::AbstractString="libwasi-fp-mode")
+        product in wasi_libraries || throw(ArgumentError("Unknown compiler support product: $product"))
+        return dlopen(product; throw_error=false) === nothing ? "$product is not linked into this WASI image" : nothing
+    end
+else
+    is_available() = Sys.KERNEL !== :WASI
+end
 
 # JLLWrappers path compatibility accessors
 get_libgfortran_path() = libgfortran_path
@@ -165,6 +183,7 @@ function __init__()
     end
     global libgfortran_path = string(libgfortran.path)
     global libstdcxx_path = string(libstdcxx.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libgcc_s_path)
     push!(LIBPATH_list, LIBPATH[])

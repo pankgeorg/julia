@@ -24,6 +24,10 @@ ifeq ($(OS),emscripten)
 MPFR_CONFIGURE_OPTS += CFLAGS="-fPIC"
 endif
 
+ifeq ($(OS),WASI)
+MPFR_CONFIGURE_OPTS += --disable-shared --enable-static CFLAGS="-O2 -fPIC"
+endif
+
 $(SRCCACHE)/mpfr-$(MPFR_VER).tar.bz2: | $(SRCCACHE)
 	$(JLDOWNLOAD) $@ https://www.mpfr.org/mpfr-$(MPFR_VER)/$(notdir $@)
 

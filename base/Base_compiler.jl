@@ -381,6 +381,9 @@ const LATEST_EDITION = normalized_edition(
 
 BUILDROOT::String = ""
 DATAROOT::String = ""
+if ccall(:jl_get_UNAME, Any, ()) === :WASI
+    COMPILER_PREINFER::Bool = true
+end
 const DL_LOAD_PATH = String[]
 
 baremodule BuildSettings end
@@ -389,11 +392,14 @@ function process_sysimg_args!()
     let i = 2 # skip file name
         while i <= length(Core.ARGS)
             if Core.ARGS[i] == "--buildsettings"
-                include(BuildSettings, ARGS[i+1])
+                include(BuildSettings, Core.ARGS[i+1])
             elseif Core.ARGS[i] == "--buildroot"
                 global BUILDROOT = Core.ARGS[i+1]
             elseif Core.ARGS[i] == "--dataroot"
                 global DATAROOT = Core.ARGS[i+1]
+            elseif Core.ARGS[i] == "--compiler-preinfer" && ccall(:jl_get_UNAME, Any, ()) === :WASI &&
+                   (Core.ARGS[i+1] == "yes" || Core.ARGS[i+1] == "no")
+                global COMPILER_PREINFER = Core.ARGS[i+1] == "yes"
             else
                 error(strcat("invalid sysimage argument: ", Core.ARGS[i]))
             end
@@ -411,7 +417,11 @@ using .Compiler.ReinferUtils: ReinferUtils, invalidate_code_for_globalref!
 const _return_type = Compiler.return_type
 
 # Enable compiler
-Compiler.bootstrap!()
+if ccall(:jl_get_UNAME, Any, ()) === :WASI && !COMPILER_PREINFER
+    Compiler.activate_codegen!()
+else
+    Compiler.bootstrap!()
+end
 
 include("flfrontend.jl")
 Core._setparser!(fl_parse)

@@ -16,12 +16,23 @@
 extern "C" {
 #endif
 
+#ifdef _CPU_WASM_
+static int wasm_boxed_union(jl_value_t *t)
+{
+    return jl_is_uniontype(t) && !jl_has_free_typevars(t) && !jl_stored_inline(t);
+}
+
+#endif
 static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT
 {
     if (jl_is_svec(rt))
         jl_errorf("%s: missing return type", where);
     JL_TYPECHKS(where, type, rt);
+#ifdef _CPU_WASM_
+    if (!jl_type_mappable_to_c(rt) && !wasm_boxed_union(rt))
+#else
     if (!jl_type_mappable_to_c(rt))
+#endif
         jl_errorf("%s: return type doesn't correspond to a C type", where);
     JL_TYPECHKS(where, simplevector, at);
     int i, l = jl_svec_len(at);
@@ -30,7 +41,11 @@ static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at) JL_
         if (jl_is_vararg(ati))
             jl_errorf("%s: Vararg not allowed for argument list", where);
         JL_TYPECHKS(where, type, ati);
+#ifdef _CPU_WASM_
+        if (!jl_type_mappable_to_c(ati) && !wasm_boxed_union(ati))
+#else
         if (!jl_type_mappable_to_c(ati))
+#endif
             jl_errorf("%s: argument %d type doesn't correspond to a C type", where, i + 1);
     }
 }
@@ -1145,12 +1160,16 @@ int clear_next_edge(jl_array_t *list JL_PROPAGATES_ROOT, int i,
     return i;
 }
 
+// Both slots of an (invokesig, caller) pair exist before either is written: a growth that
+// fails leaves the list as it was, never a signature without the caller get_next_edge reads
+// after it.
 void push_edge(jl_array_t *list, jl_value_t *invokesig, jl_code_instance_t *caller)
 {
+    size_t i = jl_array_nrows(list);
+    jl_array_grow_end(list, invokesig ? 2 : 1);
     if (invokesig)
-        jl_array_ptr_1d_push(list, invokesig);
-    jl_array_ptr_1d_push(list, (jl_value_t*)caller);
-    return;
+        jl_array_ptr_set(list, i++, invokesig);
+    jl_array_ptr_set(list, i, (jl_value_t*)caller);
 }
 
 void jl_mi_done_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t old_flags) {

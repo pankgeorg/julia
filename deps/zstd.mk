@@ -5,23 +5,38 @@ ZSTD_TAR_URL = https://api.github.com/repos/facebook/zstd/tarball/$1
 $(eval $(call git-external,zstd,ZSTD,,,$(BUILDDIR)))
 $(BUILDDIR)/$(ZSTD_SRC_DIR)/source-extracted: export MSYS=$(MSYS_NONEXISTENT_SYMLINK_TARGET_FIX)
 
+ZSTD_MAKE_TARGETS :=
+ZSTD_INSTALL_MT := MT=1
+ZSTD_INSTALL_TARGETS := install
+ifeq ($(OS), WASI)
+# The static library only, single-threaded and without the x86-64 assembly decoder;
+# the command-line programs need processes and threads.
+# Keep the Huffman encoder within the WASI command's locals bound.
+ZSTD_BUILD_OPTS := CC="$(CC)" AR="$(AR)" MOREFLAGS="-O2" ZSTD_NO_ASM=1 bindir=$(build_private_libexecdir)
+ZSTD_MAKE_TARGETS := -C lib libzstd.a
+ZSTD_INSTALL_TARGETS := -C lib install-static install-includes install-pc
+ZSTD_INSTALL_MT :=
+$(BUILDDIR)/$(ZSTD_SRC_DIR)/build-compiled: $(SRCDIR)/zstd.mk
+else
 ZSTD_BUILD_OPTS := MOREFLAGS="-DZSTD_MULTITHREAD $(fPIC)" bindir=$(build_private_libexecdir)
+endif
 ifeq ($(OS), WINNT)
 # Zstd detects "Windows" not WINNT, ordinarily from the inherited $(OS), but it expects the
 # override to be done using TARGET_SYSTEM.
 ZSTD_BUILD_OPTS += TARGET_SYSTEM="Windows"
 endif
+ZSTD_INSTALL = MSYS2_ARG_CONV_EXCL="prefix=" $$(MAKE) -C $1 $(ZSTD_INSTALL_TARGETS) $$(MAKE_COMMON) $3 DESTDIR="$2"
 
 $(BUILDDIR)/$(ZSTD_SRC_DIR)/build-configured: $(BUILDDIR)/$(ZSTD_SRC_DIR)/source-extracted
 	echo 1 > $@
 
 $(BUILDDIR)/$(ZSTD_SRC_DIR)/build-compiled: $(BUILDDIR)/$(ZSTD_SRC_DIR)/build-configured
-	$(MAKE) -C $(dir $<) $(MAKE_COMMON) $(ZSTD_BUILD_OPTS)
+	$(MAKE) -C $(dir $<) $(MAKE_COMMON) $(ZSTD_BUILD_OPTS) $(ZSTD_MAKE_TARGETS)
 	echo 1 > $@
 
 $(eval $(call staged-install, \
 	zstd,$(ZSTD_SRC_DIR), \
-	MAKE_INSTALL,$(ZSTD_BUILD_OPTS) MT=1,, \
+	ZSTD_INSTALL,$(ZSTD_BUILD_OPTS) $(ZSTD_INSTALL_MT),, \
 	$(INSTALL_NAME_CMD)libzstd.$(SHLIB_EXT) $(build_shlibdir)/libzstd.$(SHLIB_EXT)))
 
 clean-zstd:

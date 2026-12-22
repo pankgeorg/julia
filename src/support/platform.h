@@ -21,6 +21,7 @@
  *          _OS_WINDOWS_
  *          _OS_DARWIN_
  *          _OS_EMSCRIPTEN_
+ *          _OS_WASI_
  *
  *      CPU/Architecture:
  *          _CPU_X86_
@@ -93,6 +94,8 @@
 #define _OS_DARWIN_
 #elif defined(__EMSCRIPTEN__)
 #define _OS_EMSCRIPTEN_
+#elif defined(__wasi__)
+#define _OS_WASI_
 #endif
 
 /*******************************************************************************

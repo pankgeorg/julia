@@ -51,13 +51,26 @@ using namespace llvm;
 #include <mutex>
 
 #include "jitlayers.h"
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include "aotcompile.h"
+#include "llvm-runtime-layout.h"
+#include "passes.h"
+#endif
 #include "serialize.h"
 #include "julia_assert.h"
+#if defined(_CPU_WASM_) || defined(JL_IMAGE_EMITTER)
+#include "wasm-limits.h"
+#endif
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+#include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Object/Wasm.h>
+#endif
 #include "processor.h"
 
 #ifdef _OS_WINDOWS_
 #include <windows.h>
-#else
+#elif !defined(_OS_WASI_)
 #include <semaphore.h>
 #include <fcntl.h>
 #endif
@@ -77,6 +90,16 @@ using namespace llvm;
 // phase's first codegen thread. The pool is elastic (see add_output), letting a
 // lone worker expand to all cores while concurrent workers share the budget.
 namespace {
+#ifdef _OS_WASI_
+// A WebAssembly module shares no CPU budget with other processes.
+struct JobserverClient {
+    bool open() { return false; }
+    bool active() const { return false; }
+    unsigned acquire(unsigned) { return 0; }
+    void release(unsigned) {}
+    void close() {}
+};
+#else
 struct JobserverClient {
 #ifdef _OS_WINDOWS_
     HANDLE sem = NULL;
@@ -141,6 +164,7 @@ struct JobserverClient {
 #endif
     }
 };
+#endif
 } // namespace
 
 STATISTIC(CreateNativeCalls, "Number of jl_create_native calls made");
@@ -690,6 +714,11 @@ void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage)
         }
     });
 
+#ifdef _OS_WASI_
+    // Nothing reads the code generation state after this point: the serializer and
+    // jl_dump_native use the module and the descriptor's own tables.
+    data->out.reset();
+#endif
     jl_typeinf_timing_end(start, 0);
     return data;
 }
@@ -881,6 +910,77 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
 }
 
+#ifdef _OS_WASI_
+static std::string wasm_image_signature(jl_method_instance_t *mi)
+{
+    alignas(8) ios_t signature;
+    ios_mem(&signature, 0);
+    jl_static_show((JL_STREAM *)&signature, mi->specTypes);
+    std::string result(signature.buf, signature.size);
+    ios_close(&signature);
+    return result;
+}
+
+static bool wasm_image_method_has_source(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    auto *mi = jl_get_ci_mi(ci);
+    return ci->owner == jl_nothing && jl_is_method(mi->def.method) &&
+        !mi->def.method->is_for_opaque_closure && mi->def.method->source &&
+        mi->def.method->source != jl_nothing;
+}
+
+static bool wasm_image_method_is_interpretable(jl_method_instance_t *mi) JL_CANSAFEPOINT
+{
+    auto *m = mi->def.method;
+    auto *src = jl_is_code_info(m->source) ? (jl_code_info_t*)m->source : jl_uncompress_ir(m, nullptr, m->source);
+    JL_GC_PUSH1(&src);
+    const bool interpretable = !jl_code_requires_compiler(src, 0);
+    JL_GC_POP();
+    return interpretable;
+}
+
+// Leaves codeinst, just emitted, without code if the image emitter asked for
+// one of its functions by name: a reproducible producer gives every function
+// the same name on every run, so the names of an earlier run identify the
+// method. Both of its entry points go, and every requested name they have is
+// taken from `requested`. Its callers in the image reach it through jl_invoke
+// (aot_link_output), and it runs as dispatch finds it without code: from its
+// method's template if that has code, else interpreted. Returns the omission's
+// record, "symbol<TAB>name<TAB>signature".
+static std::string wasm_image_omit(jl_codegen_output_t &out, jl_code_instance_t *codeinst,
+                                   StringSet<> &requested) JL_CANSAFEPOINT
+{
+    auto it = out.ci_funcs.find(codeinst);
+    if (it == out.ci_funcs.end())
+        return {};
+    SmallSetVector<Function*, 2> emitted;
+    for (Function *F : {it->second.invoke, it->second.specptr})
+        if (F)
+            emitted.insert(F);
+    std::string symbol;
+    for (Function *F : emitted) {
+        if (requested.erase(F->getName()) && symbol.empty())
+            symbol = F->getName().str();
+    }
+    if (symbol.empty())
+        return {};
+    if (!wasm_image_method_has_source(codeinst))
+        jl_errorf("cannot leave %s without code: its method has no source", symbol.c_str());
+    auto *mi = jl_get_ci_mi(codeinst);
+    if (!wasm_image_method_is_interpretable(mi))
+        jl_errorf("cannot leave %s without code: its method requires the compiler", symbol.c_str());
+    out.ci_funcs.erase(it);
+    for (Function *F : emitted)
+        F->deleteBody();
+    for (Function *F : emitted)
+        if (!F->use_empty())
+            jl_errorf("cannot leave %s without code: it is referenced", symbol.c_str());
+    for (Function *F : emitted)
+        F->eraseFromParent();
+    return symbol + "\t" + jl_symbol_name(mi->def.method->name) + "\t" + wasm_image_signature(mi);
+}
+#endif
+
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
                                       const jl_cgparams_t *cgparams,
                                       int external_linkage) JL_CANSAFEPOINT
@@ -899,6 +999,27 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
     bool safepoint_on_entry = out.safepoint_on_entry;
     JL_GC_PUSH3(&out.temporary_roots, &method_roots.list, &method_roots.keyset);
+#ifdef _OS_WASI_
+    // The image emitter's request: one symbol per line in OUTPUT.omissions.
+    StringSet<> omission_request;
+    std::string omission_records;
+    SmallPtrSet<jl_code_instance_t*, 4> omitted;
+    if (out.TargetTriple.isOSWASI() && !external_linkage && jl_options.outputunoptbc) {
+        auto path = Twine(jl_options.outputunoptbc) + ".omissions";
+        auto file = MemoryBuffer::getFile(path.str());
+        if (file) {
+            SmallVector<StringRef, 4> lines;
+            (*file)->getBuffer().split(lines, '\n', -1, false);
+            for (StringRef line : lines)
+                omission_request.insert(line.trim());
+        }
+        else if (file.getError() != std::errc::no_such_file_or_directory) {
+            jl_errorf("cannot read %s: %s", path.str().c_str(), file.getError().message().c_str());
+        }
+    }
+    if (!omission_request.empty() && (jl_options.strip_ir || jl_options.trim))
+        jl_error("cannot leave image methods without code when their source is stripped");
+#endif
     size_t i, l;
     for (i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
         // each item in this list is either a CodeInstance followed by a CodeInfo indicating something
@@ -921,10 +1042,24 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                 out.safepoint_on_entry = false; // ensure we don't block ExpandAtomicModifyPass from inlining this code if applicable
             if (out.ci_funcs.contains(codeinst))
                 continue;       // TODO: make this an error
+#ifdef _OS_WASI_
+            if (omitted.contains(codeinst))
+                continue;
+#endif
             if (!(out.params->force_emit_all) && jl_atomic_load_relaxed(&codeinst->invoke) == jl_fptr_const_return_addr)
                 out.ci_funcs[codeinst] = {JL_INVOKE_CONST};
             else
                 jl_emit_codeinst(out, codeinst, src);
+#ifdef _OS_WASI_
+            if (!omission_request.empty()) {
+                JL_GC_PROMISE_ROOTED(codeinst);
+                auto record = wasm_image_omit(out, codeinst, omission_request);
+                if (!record.empty()) {
+                    omission_records += record + "\n";
+                    omitted.insert(codeinst);
+                }
+            }
+#endif
             out.safepoint_on_entry = safepoint_on_entry;
             JL_GC_PROMISE_ROOTED(codeinst);
             record_method_roots(method_roots, jl_get_ci_mi(codeinst));
@@ -939,11 +1074,37 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
         }
     }
 
+#ifdef _OS_WASI_
+    if (!omission_request.empty()) {
+        std::string names;
+        for (auto &entry : omission_request)
+            names += (names.empty() ? "" : ", ") + entry.getKey().str();
+        jl_errorf("cannot leave without code functions that are no entry point of the image's code instances: %s",
+                  names.c_str());
+    }
+    if (!omission_records.empty())
+        out.get_module().addModuleFlag(Module::Error, jl_wasm_image_omissions_flag,
+                                       MDString::get(out.get_context(), omission_records));
+#endif
+#ifdef _OS_WASI_
+    // An omitted code instance is not emitted again for inlining, so the calls
+    // to it are linked to jl_invoke.
+    emit_always_inline(out, [&](jl_code_instance_t *ci) {
+        return omitted.contains(ci) ? nullptr : ci_infos.lookup(ci);
+    });
+#else
     emit_always_inline(out,
                        [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
+#endif
     emit_llvmcall_modules(out);
     // finally, make sure all referenced methods get fixed up, particularly if the user declined to compile them
     aot_link_output(out);
+#ifdef _OS_WASI_
+    for (jl_code_instance_t *ci : omitted)
+        if (out.ci_funcs.contains(ci))
+            jl_errorf("an image method left without code has code: %s",
+                      jl_symbol_name(jl_get_ci_mi(ci)->def.method->name));
+#endif
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots);
@@ -1012,8 +1173,13 @@ void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvm
     if (llvmmod) {
         data->TSM_ref = unwrap(llvmmod);
     } else {
+#ifdef JL_NO_JIT
+        const DataLayout &DL = jl_codegen_target_datalayout();
+        const Triple &triple = jl_codegen_target_triple();
+#else
         const DataLayout &DL = jl_ExecutionEngine->getDataLayout();
         const Triple &triple = jl_ExecutionEngine->getTargetTriple();
+#endif
         auto ctx = std::make_unique<LLVMContext>();
         auto M = jl_create_llvm_module("text", *ctx, DL, triple);
         ctx->setDiscardValueNames(true);
@@ -1043,6 +1209,7 @@ static void reportWriterError(const ErrorInfoBase &E)
     jl_safe_printf("ERROR: failed to emit output file %s\n", err.c_str());
 }
 
+#ifndef JL_NO_JIT
 static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionType *FT)
 {
     Function *target = M.getFunction(alias);
@@ -1059,6 +1226,7 @@ static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionT
     auto val = builder.CreateCall(target, CallArgs);
     builder.CreateRet(val);
 }
+#endif
 
 // See src/processor.h for documentation about this table. Corresponds to jl_image_shard_t.
 static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, unsigned threads) {
@@ -1577,6 +1745,136 @@ struct ShardTimers {
 };
 }  // anonymous namespace
 
+#ifdef JL_NO_JIT
+static AOTOutputs add_output_impl(Module &M, std::nullptr_t, ShardTimers &timers,
+        bool unopt, bool opt, bool obj, bool asm_)
+{
+    assert(unopt && !opt && !obj && !asm_);
+    AOTOutputs out;
+    timers.unopt.startTimer();
+    raw_svector_ostream OS(out.unopt);
+    WriteBitcodeToFile(M, OS);
+    timers.unopt.stopTimer();
+    return out;
+}
+#else
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+static void emit_bitcode(Module &M, SmallVectorImpl<char> &buf)
+{
+    raw_svector_ostream OS(buf);
+    WriteBitcodeToFile(M, OS);
+}
+
+static Error emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_, bool standalone)
+{
+    raw_svector_ostream OS(buf);
+    legacy::PassManager emitter;
+    addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
+    auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
+    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false)) {
+        if (standalone)
+            return createStringError(inconvertibleErrorCode(), asm_ ? "target cannot emit assembly" : "target cannot emit objects");
+        jl_safe_printf("ERROR: target does not support generation of %s files\n",
+                       asm_ ? "assembly" : "object");
+    }
+    emitter.run(M);
+    return Error::success();
+}
+
+// The state of a function shrink_wasm_bodies changes: its record, the next
+// alternative to try, and the last applied and the body it was applied to.
+struct WasmShrinkState {
+    size_t index;
+    unsigned next = 0;
+    unsigned last = JL_WASM_SHRINK_COUNT;
+    uint64_t applied_at = 0;
+};
+
+// Applies to each function of M whose body in `obj` is over `bodies.limit`
+// the first alternative of jl_wasm_shrink_function, from the one it reached,
+// that changes it. Outlining and splitting are applied again while the last
+// application made the body smaller, and M changes at most
+// JL_WASM_SHRINK_ROUNDS times. A function outlined from another is recorded
+// with that one. Returns whether M changed.
+static bool shrink_wasm_bodies(Module &M, const object::WasmObjectFile &obj, WasmBodyLimit &bodies,
+                               StringMap<WasmShrinkState> &state)
+{
+    StringMap<std::pair<uint64_t, uint64_t>> measured; // body bytes, locals with parameters
+    for (const auto &fn : obj.functions()) {
+        uint64_t locals = obj.types()[fn.SigIndex].Params.size();
+        for (const auto &l : fn.Locals)
+            locals += l.Count;
+        measured[fn.SymbolName] = {jl_wasm_function_body_size(fn), locals};
+    }
+    for (auto &record : bodies.records) {
+        record.final_size = measured.lookup(record.symbol).first;
+        record.largest_helper = 0;
+        record.locals = 0;
+    }
+    for (auto &[name, st] : state) {
+        auto &record = bodies.records[st.index];
+        auto [size, locals] = measured.lookup(name);
+        if (name != record.symbol)
+            record.largest_helper = std::max(record.largest_helper, size);
+        record.locals = std::max(record.locals, locals);
+    }
+    if (bodies.rounds >= JL_WASM_SHRINK_ROUNDS)
+        return false;
+    bool changed = false;
+    for (const auto &fn : obj.functions()) {
+        uint64_t size = jl_wasm_function_body_size(fn);
+        if (size <= bodies.limit)
+            continue;
+        Function *F = M.getFunction(fn.SymbolName);
+        if (!F || F->isDeclaration())
+            continue;
+        auto [it, inserted] = state.try_emplace(fn.SymbolName, WasmShrinkState{bodies.records.size()});
+        if (inserted) {
+            WasmBodyRecord record;
+            record.symbol = fn.SymbolName.str();
+            record.size = record.final_size = size;
+            bodies.records.push_back(std::move(record));
+        }
+        auto &st = it->second;
+        if (st.last == st.next && st.applied_at && size >= st.applied_at)
+            st.next++;
+        for (; st.next < JL_WASM_SHRINK_COUNT; st.next++) {
+            if (!(bodies.alternatives & (1u << st.next)))
+                continue;
+            SmallVector<Function*, 4> helpers;
+            if (!jl_wasm_shrink_function(*F, st.next, size, bodies.limit, helpers))
+                continue;
+            auto &record = bodies.records[st.index];
+            record.tried.push_back(jl_wasm_shrink_name(st.next));
+            record.helpers += helpers.size();
+            for (Function *G : helpers)
+                state.try_emplace(G->getName(), WasmShrinkState{st.index});
+            st.last = st.next;
+            st.applied_at = size;
+            if (st.next == JL_WASM_SHRINK_MINSIZE)
+                st.next++;
+            changed = true;
+            break;
+        }
+    }
+    bodies.rounds += changed;
+    return changed;
+}
+
+static Expected<AOTOutputs> add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
+        bool unopt, bool opt, bool obj, bool asm_, int optlevel,
+        const OptimizationOptions &options, bool standalone, WasmBodyLimit *bodies = nullptr) {
+    assert((unopt || opt || obj || asm_) && "no output requested");
+    AOTOutputs out;
+    if (unopt) {
+        timers.unopt.startTimer();
+        emit_bitcode(M, out.unopt);
+        timers.unopt.stopTimer();
+    }
+    if (!opt && !obj && !asm_) {
+        return out;
+    }
+#else
 namespace {
 struct AOTOutputs {
     SmallVector<char, 0> unopt, opt, obj, asm_;
@@ -1610,6 +1908,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         bool unopt, bool opt, bool obj, bool asm_) {
     assert((unopt || opt || obj || asm_) && "no output requested");
     AOTOutputs out;
+#endif
     auto TM = std::unique_ptr<TargetMachine>(
         SourceTM.getTarget().createTargetMachine(
             SourceTM.getTargetTriple(),
@@ -1619,6 +1918,9 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             SourceTM.getRelocationModel(),
             SourceTM.getCodeModel(),
             SourceTM.getOptLevel()));
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    fixupTM(*TM, optlevel);
+#else
     fixupTM(*TM);
     if (unopt) {
         timers.unopt.startTimer();
@@ -1628,6 +1930,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
     if (!opt && !obj && !asm_) {
         return out;
     }
+#endif
     assert(!verifyLLVMIR(M));
 
     {
@@ -1642,16 +1945,30 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
                 SourceTM.getRelocationModel(),
                 SourceTM.getCodeModel(),
                 SourceTM.getOptLevel()));
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        fixupTM(*PMTM, optlevel);
+        NewPM optimizer{std::move(PMTM), getOptLevel(optlevel), options};
+#else
         fixupTM(*PMTM);
         auto options = OptimizationOptions::defaults(true, true);
         options.sanitize_memory = jl_options.target_sanitize_memory;
         options.sanitize_thread = jl_options.target_sanitize_thread;
         options.sanitize_address = jl_options.target_sanitize_address;
         NewPM optimizer{std::move(PMTM), getOptLevel(jl_options.opt_level), options};
+#endif
         {
             TimeTraceScope OptimizeScope("AOT Optimize", M.getModuleIdentifier());
             optimizer.run(M);
         }
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        // Julia's tracked pointers have been lowered, so the backend owns AS10 again.
+        if (M.getTargetTriple().isWasm()) {
+            M.setDataLayout(TM->createDataLayout());
+            for (Function &F : M)
+                if (!F.isDeclaration())
+                    jl_wasm_bound_locals(F);
+        }
+#endif
         assert(!verifyLLVMIR(M));
         bool inject_aliases = false;
         for (auto &F : M.functions()) {
@@ -1668,7 +1985,22 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             // So for now we inject a definition of these functions that calls our runtime
             // functions. We do so after optimization to avoid cloning these functions.
             // Float16 conversion routines
-#if defined(_CPU_X86_64_) && defined(_OS_DARWIN_)
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+            const Triple &triple = M.getTargetTriple();
+            bool soft = triple.isWasm() || (triple.getArch() == Triple::x86_64 && triple.isOSDarwin());
+            auto &ctx = M.getContext();
+            Type *half = soft ? Type::getInt16Ty(ctx) : Type::getHalfTy(ctx);
+            auto *extend = FunctionType::get(Type::getFloatTy(ctx), {half}, false);
+            auto *trunc = FunctionType::get(half, {Type::getFloatTy(ctx)}, false);
+            auto *truncDouble = FunctionType::get(half, {Type::getDoubleTy(ctx)}, false);
+            const char *toFloat = soft ? "julia_half_to_float" : "julia__gnu_h2f_ieee";
+            const char *fromFloat = soft ? "julia_float_to_half" : "julia__gnu_f2h_ieee";
+            injectCRTAlias(M, "__gnu_h2f_ieee", toFloat, extend);
+            injectCRTAlias(M, "__extendhfsf2", toFloat, extend);
+            injectCRTAlias(M, "__gnu_f2h_ieee", fromFloat, trunc);
+            injectCRTAlias(M, "__truncsfhf2", fromFloat, trunc);
+            injectCRTAlias(M, "__truncdfhf2", soft ? "julia_double_to_half" : "julia__truncdfhf2", truncDouble);
+#elif defined(_CPU_X86_64_) && defined(_OS_DARWIN_)
             // LLVM 16 reverted to soft-float ABI for passing half on x86_64 Darwin
             // https://github.com/llvm/llvm-project/commit/2bcf51c7f82ca7752d1bba390a2e0cb5fdd05ca9
             injectCRTAlias(M, "__gnu_h2f_ieee", "julia_half_to_float",
@@ -1703,27 +2035,93 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         timers.optimize.stopTimer();
     }
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+    // Grows the frame records to meter the engine frames (wasm-frames.cpp) and
+    // keeps the object compiled last, which is the module's.
+    if (M.getTargetTriple().isWasm()) {
+        timers.obj.startTimer();
+        SmallVector<char, 0> sized_obj;
+        StringMap<WasmShrinkState> shrink_state;
+        auto shrink = [&](Module &C, const object::WasmObjectFile &o) {
+            return shrink_wasm_bodies(C, o, *bodies, shrink_state);
+        };
+        if (auto error = size_wasm_frames(M, sized_obj, [&](Module &C, SmallVectorImpl<char> &buf) {
+                return emit_native(C, *TM, buf, false, standalone);
+            }, nullptr, bodies ? function_ref<bool(Module &, const object::WasmObjectFile &)>(shrink) : nullptr))
+            return std::move(error);
+        if (obj)
+            out.obj = std::move(sized_obj);
+        obj = false;
+        timers.obj.stopTimer();
+    }
+#endif
+
     if (opt) {
         timers.opt.startTimer();
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        emit_bitcode(M, out.opt);
+#else
         emit_bitcode(M, *TM, out.opt);
+#endif
         timers.opt.stopTimer();
     }
 
     if (obj) {
         timers.obj.startTimer();
         TimeTraceScope EmitScope("AOT Emit Object", M.getModuleIdentifier());
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        // WebAssembly emission records target features in the input module.
+        auto objectModule = asm_ && M.getTargetTriple().isWasm() ? CloneModule(M) : nullptr;
+        if (auto error = emit_native(objectModule ? *objectModule : M, *TM, out.obj, false, standalone))
+            return std::move(error);
+#else
         emit_native(M, *TM, out.obj, false);
+#endif
         timers.obj.stopTimer();
     }
 
     if (asm_) {
         timers.asm_.startTimer();
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+        if (auto error = emit_native(M, *TM, out.asm_, true, standalone))
+            return std::move(error);
+#else
         emit_native(M, *TM, out.asm_, true);
+#endif
         timers.asm_.stopTimer();
     }
 
     return out;
 }
+
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+static AOTOutputs add_output_impl(Module &M, TargetMachine &TM, ShardTimers &timers,
+                                  bool unopt, bool opt, bool obj, bool asm_)
+{
+    auto options = OptimizationOptions::defaults(true, true);
+    options.sanitize_memory = jl_options.target_sanitize_memory;
+    options.sanitize_thread = jl_options.target_sanitize_thread;
+    options.sanitize_address = jl_options.target_sanitize_address;
+    return cantFail(add_output_impl(M, TM, timers, unopt, opt, obj, asm_, jl_options.opt_level, options, false));
+}
+
+Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
+                                    bool bitcode, bool object, bool assembly)
+{
+    ShardTimers timers;
+    return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
+                           OptimizationOptions::defaults(true, true), true);
+}
+
+Expected<AOTOutputs> emitImageMember(Module &M, TargetMachine &TM, int optlevel,
+                                    bool bitcode, bool object, bool assembly, WasmBodyLimit &bodies)
+{
+    ShardTimers timers;
+    return add_output_impl(M, TM, timers, false, bitcode, object, assembly, optlevel,
+                           OptimizationOptions::defaults(true, true), true, &bodies);
+}
+#endif
+#endif
 
 // serialize module to bitcode
 static auto serializeModule(const Module &M) {
@@ -1893,6 +2291,12 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
 template<typename CB>
 static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 {
+#ifdef _OS_WASI_
+    // Without threads, the work runs on the calling thread, which keeps its own
+    // time trace profiler.
+    (void)worker;
+    cb();
+#else
     auto func = new CB(std::move(cb));
     // Use libuv thread to avoid issues with stack sizes
     uv_thread_create(worker, [] (void *arg) {
@@ -1900,6 +2304,7 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
         (*func)();
         delete func;
     }, func);
+#endif
 }
 
 // Entrypoint to optionally-multithreaded image compilation. This handles global coordination of the threading,
@@ -1908,7 +2313,11 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 // `jobserver` is non-null the actual thread pool is rationed elastically from
 // the shared imaging token budget.
 template<typename ModuleReleasedFunc>
+#ifdef JL_NO_JIT
+static SmallVector<AOTOutputs, 16> add_output(Module &M, std::nullptr_t TM, StringRef name, unsigned threads, unsigned workers,
+#else
 static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, StringRef name, unsigned threads, unsigned workers,
+#endif
                 bool unopt_out, bool opt_out, bool obj_out, bool asm_out,
                 JobserverClient *jobserver, ModuleReleasedFunc module_released) {
     SmallVector<AOTOutputs, 16> outputs(threads);
@@ -2016,9 +2425,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
         auto spawn_worker = [&]() {
             unsigned t = spawned++;
             schedule_uv_thread(&worker_threads[t], [&, t]() {
+#ifndef _OS_WASI_
                 // Initialize time trace profiler for this thread if enabled
                 if (jl_is_timing_trace)
                     timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
+#endif
 #ifdef USE_TRACY
                 std::string tracy_thread_name = "AOT thread " + std::to_string(t);
                 TracyCSetThreadName(tracy_thread_name.c_str());
@@ -2058,9 +2469,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
 
                     outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
                 }
+#ifndef _OS_WASI_
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)
                     timeTraceProfilerFinishThread();
+#endif
                 if (jobserver) {
                     // Out of work: return the surplus token so siblings can scale
                     // into it. The baseline token covers one thread, so keep
@@ -2109,8 +2522,10 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
         }
 
         // Wait for all of the worker threads to finish
+#ifndef _OS_WASI_
         for (unsigned t = 0; t < spawned; t++)
             uv_thread_join(&worker_threads[t]);
+#endif
         assert(held_tokens == 0 && "precompile jobserver tokens leaked");
     }
 
@@ -2195,6 +2610,37 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
+#if defined(_OS_WASI_) || defined(JL_IMAGE_EMITTER)
+Expected<std::unique_ptr<TargetMachine>> createAOTTargetMachine(
+    const Triple &TheTriple, StringRef CPU, StringRef Features, TargetOptions Options, int optlevel)
+{
+    std::optional<Reloc::Model> RelocModel;
+    if (TheTriple.isOSLinux() || TheTriple.isOSFreeBSD() || TheTriple.isOSOpenBSD()) {
+        RelocModel = Reloc::PIC_;
+    }
+
+    CodeModel::Model CMModel = CodeModel::Small;
+    if (TheTriple.isPPC() || TheTriple.isRISCV() ||
+        (TheTriple.isX86() && TheTriple.isArch64Bit() && TheTriple.isOSLinux())) {
+        // On PPC the small model is limited to 16bit offsets. For very large images the small code model
+        CMModel = CodeModel::Medium; //  isn't good enough on x86 so use Medium, it has no cost because only the image goes in .ldata
+    }
+    if (TheTriple.isWasm()) {
+        RelocModel = Reloc::Static;
+        Options.ExceptionModel = ExceptionHandling::Wasm;
+    }
+    std::string error;
+    const Target *target = TargetRegistry::lookupTarget(TheTriple, error);
+    if (!target)
+        return createStringError(inconvertibleErrorCode(), error);
+    auto machine = std::unique_ptr<TargetMachine>(target->createTargetMachine(
+        TheTriple, CPU, Features, Options, RelocModel, CMModel, CodeGenOptLevelFor(optlevel)));
+    if (!machine)
+        return createStringError(inconvertibleErrorCode(), "cannot construct the AOT target machine");
+    return machine;
+}
+#endif
+
 static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
@@ -2209,7 +2655,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // it uses the large code model and we may potentially
     // want less optimizations there.
     // make sure to emit the native object format, even if FORCE_ELF was set in codegen
+#ifdef _OS_WASI_
+    Triple TheTriple = dataM.getTargetTriple();
+#else
     Triple TheTriple = data->out->TargetTriple;
+#endif
     if (TheTriple.isOSWindows()) {
         TheTriple.setObjectFormat(Triple::COFF);
     } else if (TheTriple.isOSDarwin()) {
@@ -2222,6 +2672,29 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             Str += "10.14.0";
         TheTriple.setOSName(Str);
     }
+#ifdef _OS_WASI_
+#ifdef JL_NO_JIT
+    // Without a JIT there is no backend: only unoptimized bitcode is written, for this
+    // process's own target, and another process optimizes and compiles it.
+    if (bc_fname || obj_fname || asm_fname)
+        jl_error("only --output-unopt-bc is supported by a code generator without a JIT");
+    auto [TargetCPU, TargetFeatures] = jl_get_llvm_target(jl_options.cpu_target, true);
+    std::string CPU = TargetCPU;
+    std::string Features = TargetFeatures;
+    const DataLayout &DL = jl_codegen_target_datalayout();
+#else
+    std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
+    if (TheTriple.isRISCV())
+        Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
+    auto SourceTM = cantFail(createAOTTargetMachine(TheTriple,
+        jl_ExecutionEngine->getTargetCPU(), Features, jl_ExecutionEngine->getTargetOptions(),
+        jl_options.opt_level));
+    fixupTM(*SourceTM);
+    auto DL = jl_create_datalayout(*SourceTM);
+    std::string CPU = SourceTM->getTargetCPU().str();
+    Features = SourceTM->getTargetFeatureString().str();
+#endif
+#else
     std::optional<Reloc::Model> RelocModel;
     if (TheTriple.isOSLinux() || TheTriple.isOSFreeBSD() || TheTriple.isOSOpenBSD()) {
         RelocModel = Reloc::PIC_;
@@ -2248,11 +2721,32 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             ));
     fixupTM(*SourceTM);
     auto DL = jl_create_datalayout(*SourceTM);
+#endif
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
 
+#ifdef _OS_WASI_
+    auto prepareWasmModule = [&](Module &M) {
+        if (!TheTriple.isWasm())
+            return;
+        if (!M.getModuleFlag("julia.runtime.layout"))
+            addJuliaRuntimeLayout(M);
+        auto &C = M.getContext();
+        M.setModuleFlag(Module::Error, "julia.cpu", MDString::get(C, CPU));
+        M.setModuleFlag(Module::Error, "julia.cpu.features", MDString::get(C, Features));
+        // binds every member to the heap written with it (the checksum in its header)
+        M.setModuleFlag(Module::Error, "julia.image.checksum",
+                        ConstantInt::get(Type::getInt32Ty(C), checksum));
+        applyJuliaWasmTargetProfile(M, getJuliaWasmTargetProfile(M));
+    };
+#endif
+
     auto compile = [&](Module &M, StringRef name, unsigned shards, unsigned workers, JobserverClient *jobserver, auto module_released) {
+#ifdef JL_NO_JIT
+        return add_output(M, nullptr, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+#else
         return add_output(M, *SourceTM, name, shards, workers, !!unopt_bc_fname, !!bc_fname, !!obj_fname, !!asm_fname, jobserver, module_released);
+#endif
     };
 
     SmallVector<AOTOutputs, 16> sysimg_outputs;
@@ -2265,6 +2759,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         Module sysimgM("sysimg", Context);
         sysimgM.setTargetTriple(TheTriple);
         sysimgM.setDataLayout(DL);
+#ifdef _OS_WASI_
+        prepareWasmModule(sysimgM);
+#endif
         sysimgM.setStackProtectorGuard(StackProtectorGuard);
         sysimgM.setOverrideStackAlignment(OverrideStackAlignment);
 
@@ -2287,15 +2784,40 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             ios_close(z);
             free(z);
         }
+#ifdef _OS_WASI_
+        else if (TheTriple.isWasm()) {
+            // The separately written heap is linked into the WebAssembly module as data,
+            // defined by another member at least this aligned.
+            auto sysdata = new GlobalVariable(sysimgM, ArrayType::get(Type::getInt8Ty(Context), 0), false,
+                                              GlobalVariable::ExternalLinkage, nullptr,
+                                              "jl_system_image_data");
+            sysdata->setAlignment(Align(jl_page_size));
+            new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true, GlobalVariable::ExternalLinkage,
+                               nullptr, "jl_system_image_size");
+        }
+#endif
 
         Constant *checksum_val = ConstantInt::get(Type::getInt32Ty(Context), checksum);
         addComdat(new GlobalVariable(sysimgM, checksum_val->getType(), true,
                                      GlobalVariable::ExternalLinkage,
                                      checksum_val, "jl_system_image_checksum"), TheTriple);
 
+#ifdef _OS_WASI_
+        Constant *unpack;
+        if (TheTriple.isWasm()) {
+            auto *ptr = PointerType::getUnqual(Context);
+            auto *type = FunctionType::get(Type::getVoidTy(Context), {ptr, ptr}, false);
+            unpack = Function::Create(type, GlobalValue::ExternalLinkage, unpack_func, sysimgM);
+        }
+        else {
+            unpack = new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true,
+                                        GlobalValue::ExternalLinkage, nullptr, unpack_func);
+        }
+#else
         auto unpack =
             new GlobalVariable(sysimgM, DL.getIntPtrType(Context), true,
                                GlobalVariable::ExternalLinkage, nullptr, unpack_func);
+#endif
         addComdat(new GlobalVariable(sysimgM, PointerType::getUnqual(Context), true,
                                      GlobalVariable::ExternalLinkage, unpack,
                                      "jl_image_unpack"),
@@ -2325,8 +2847,15 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Setup);
         dataM.setDataLayout(DL);
+#ifdef _OS_WASI_
+        prepareWasmModule(dataM);
+#endif
         dataM.setPICLevel(PICLevel::BigPIC);
+#ifdef _OS_WASI_
+        auto &Context = dataM.getContext();
+#else
         auto &Context = data->out->get_context();
+#endif
 
         Type *T_psize = PointerType::getUnqual(Context);
 
@@ -2401,7 +2930,11 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             // let the compiler know we are going to internalize a copy of this,
             // if it has a current usage with ExternalLinkage
             auto jl_small_typeof_copy = dataM.getGlobalVariable("jl_small_typeof");
+#ifdef _OS_WASI_
+            if (jl_small_typeof_copy && !TheTriple.isOSWASI()) {
+#else
             if (jl_small_typeof_copy) {
+#endif
                 jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
                 jl_small_typeof_copy->setDSOLocal(true);
                 jl_small_typeof_copy->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
@@ -2429,6 +2962,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         Module metadataM("metadata", Context);
         metadataM.setTargetTriple(TheTriple);
         metadataM.setDataLayout(DL);
+#ifdef _OS_WASI_
+        prepareWasmModule(metadataM);
+#endif
         metadataM.setStackProtectorGuard(StackProtectorGuard);
         metadataM.setOverrideStackAlignment(OverrideStackAlignment);
 
@@ -2472,12 +3008,24 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
             auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));
+#ifdef _OS_WASI_
+            const bool shared_small_typeof = TheTriple.isOSWASI();
+            auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
+                                                        GlobalVariable::ExternalLinkage,
+                                                        shared_small_typeof ? nullptr : Constant::getNullValue(AT),
+                                                        "jl_small_typeof");
+            if (!shared_small_typeof) {
+                jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
+                jl_small_typeof_copy->setDSOLocal(true);
+            }
+#else
             auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
                                                         GlobalVariable::ExternalLinkage,
                                                         Constant::getNullValue(AT),
                                                         "jl_small_typeof");
             jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
             jl_small_typeof_copy->setDSOLocal(true);
+#endif
 
             // Create CPU target string constant.
             // Don't store "sysimage" keyword — store the actual resolved target string.
@@ -2552,7 +3100,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         JL_TIMING(NATIVE_AOT, NATIVE_Write);
 
         object::Archive::Kind Kind = getDefaultForHost(TheTriple);
-#define WRITE_ARCHIVE(fname, field, prefix, suffix) \
+#define WRITE_ARCHIVE(fname, field, prefix, suffix, symtab) \
     if (fname) {\
         SmallVector<NewArchiveMember, 0> archive; \
         SmallVector<std::string, 16> filenames; \
@@ -2568,13 +3116,18 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         for (size_t i = 0; i < filenames.size(); i++) { \
             archive.push_back(NewArchiveMember(MemoryBufferRef(buffers[i], filenames[i]))); \
         } \
-        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::NormalSymtab, Kind, true, false), reportWriterError); \
+        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::symtab, Kind, true, false), reportWriterError); \
     }
 
-        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc");
-        WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc");
-        WRITE_ARCHIVE(obj_fname, obj, "", ".o");
-        WRITE_ARCHIVE(asm_fname, asm_, "", ".s");
+#ifdef _OS_WASI_
+        // The host emitter reads the unoptimized bitcode members in archive order.
+        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc", NoSymtab);
+#else
+        WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc", NormalSymtab);
+#endif
+        WRITE_ARCHIVE(bc_fname, opt, "_opt", ".bc", NormalSymtab);
+        WRITE_ARCHIVE(obj_fname, obj, "", ".o", NormalSymtab);
+        WRITE_ARCHIVE(asm_fname, asm_, "", ".s", NormalSymtab);
 #undef WRITE_ARCHIVE
     }
 }
@@ -2672,8 +3225,13 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
     dump->TSM = nullptr;
     dump->pass_output = nullptr;
     if (src && jl_is_code_info(src)) {
+#ifdef JL_NO_JIT
+        const auto &DL = jl_codegen_target_datalayout();
+        const auto &TT = jl_codegen_target_triple();
+#else
         const auto &DL = jl_ExecutionEngine->getDataLayout();
         const auto &TT = jl_ExecutionEngine->getTargetTriple();
+#endif
         auto ctx = std::make_unique<LLVMContext>();
         auto mod = jl_create_llvm_module(name_from_method_instance(mi), *ctx, DL, TT);
         jl_codegen_output_t output{*mod};
@@ -2717,12 +3275,19 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                 decl_names.invoke = decls->invoke ? decls->invoke->getName() : "";
                 decl_names.specptr = decls->specptr ? decls->specptr->getName() : "";
                 // if compilation succeeded, prepare to return the result
+#ifdef JL_NO_JIT
+                // Without a JIT there are no resolved addresses to substitute and no optimization
+                // pipeline: the IR is shown as emitted.
+                (void)ct;
+#else
                 if (!jl_options.image_codegen) {
                     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
                     optimizeDLSyms(output.get_module());
                     jl_gc_safe_leave(ct->ptls, gc_state);
                 }
+#endif
                 assert(!verifyLLVMIR(output.get_module()));
+#ifndef JL_NO_JIT
                 if (optimize) {
                     auto opts = OptimizationOptions::defaults();
                     opts.sanitize_memory = params.sanitize_memory;
@@ -2744,6 +3309,7 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                         dump->pass_output = strdup(pass_output_buffer.c_str());
                     }
                 }
+#endif
                 const std::string *fname;
                 if (decls->invoke_api == JL_INVOKE_ARGS || decls->invoke_api == JL_INVOKE_SPARAM)
                     getwrapper = false;

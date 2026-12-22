@@ -1,8 +1,14 @@
 ## LIBUV ##
 ifneq ($(USE_BINARYBUILDER_LIBUV),1)
+ifeq ($(OS),WASI)
+include $(SRCDIR)/libuv.version
+$(eval $(call wasi-source,libuv,LIBUV,$(SRCCACHE)))
+distclean-libuv: clean-libuv
+else
 LIBUV_GIT_URL:=https://github.com/JuliaLang/libuv.git
 LIBUV_TAR_URL=https://api.github.com/repos/JuliaLang/libuv/tarball/$1
 $(eval $(call git-external,libuv,LIBUV,configure,,$(SRCCACHE)))
+endif
 
 UV_CFLAGS := -O2 -DBUILDING_UV_SHARED=1
 
@@ -32,7 +38,7 @@ $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracte
 $(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
 	emmake $(MAKE) -C $(dir $<) $(UV_MFLAGS)
 	echo 1 > $@
-else
+else ifneq ($(OS), WASI)
 $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted
 	touch -c $(SRCCACHE)/$(LIBUV_SRC_DIR)/aclocal.m4 # touch a few files to prevent autogen from getting called
 	touch -c $(SRCCACHE)/$(LIBUV_SRC_DIR)/Makefile.in
@@ -40,6 +46,26 @@ $(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracte
 	mkdir -p $(dir $@)
 	cd $(dir $@) && \
 	$(dir $<)/configure --with-pic $(CONFIGURE_COMMON) $(UV_FLAGS)
+	echo 1 > $@
+
+$(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured
+	$(MAKE) -C $(dir $<) $(UV_MFLAGS)
+	echo 1 > $@
+endif
+
+ifeq ($(OS), WASI)
+# The WASI backend reaches the host through one import module, the runtime's
+# (JL_WASM_HOST_MODULE in src/wasm-host.h).
+LIBUV_WASI_HOST_MODULE := $(shell sed -n 's/^\#define JL_WASM_HOST_MODULE "\([A-Za-z0-9_]*\)".*/\1/p' $(JULIAHOME)/src/wasm-host.h)
+ifeq ($(LIBUV_WASI_HOST_MODULE),)
+$(error src/wasm-host.h defines no JL_WASM_HOST_MODULE)
+endif
+
+$(LIBUV_BUILDDIR)/build-configured: $(SRCCACHE)/$(LIBUV_SRC_DIR)/source-extracted
+	mkdir -p $(dir $@)
+	cd $(dir $@) && $(CMAKE) $(abspath $(dir $<)) $(CMAKE_GENERATOR_COMMAND) $(CMAKE_COMMON) \
+		-DCMAKE_BUILD_TYPE=Release -DLIBUV_BUILD_SHARED=OFF -DBUILD_TESTING=OFF \
+		-DUV_WASI_HOST_MODULE=$(LIBUV_WASI_HOST_MODULE)
 	echo 1 > $@
 
 $(LIBUV_BUILDDIR)/build-compiled: $(LIBUV_BUILDDIR)/build-configured

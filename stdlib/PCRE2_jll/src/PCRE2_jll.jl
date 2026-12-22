@@ -15,7 +15,9 @@ artifact_dir::String = ""
 
 libpcre2_8_path::String = ""
 const libpcre2_8 = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libpcre2-8"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libpcre2-8-0.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libpcre2-8.0.dylib")
@@ -29,13 +31,19 @@ const libpcre2_8 = LazyLibrary(
 function eager_mode()
     dlopen(libpcre2_8)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libpcre2-8"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libpcre2-8 is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libpcre2_8_path() = libpcre2_8_path
 
 function __init__()
     global libpcre2_8_path = string(libpcre2_8.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libpcre2_8_path)
     push!(LIBPATH_list, LIBPATH[])

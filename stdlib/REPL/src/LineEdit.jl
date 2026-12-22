@@ -3032,7 +3032,7 @@ AnyDict(
     "\ed" => (s::MIState,o...)->edit_delete_next_word(s),
     "^C" => (s::MIState,o...)->begin
         try # raise the debugger if present
-            ccall(:jl_raise_debugger, Int, ())
+            ccall(:jl_raise_debugger, Cvoid, ())
         catch
         end
         cancel_beep(s)
@@ -3207,7 +3207,7 @@ activate(m::ModalInterface, s::MIState, termbuf::AbstractTerminal, term::TextTer
 
 commit_changes(t::UnixTerminal, termbuf::TerminalBuffer) = (write(t, take!(termbuf.out_stream)); nothing)
 
-function transition(f::Function, s::MIState, newmode::Union{TextInterface,Symbol})
+function transition(f::Function, s::MIState, newmode::Union{TextInterface,Symbol}; redraw::Bool=true)
     cancel_beep(s)
     if newmode === :abort
         s.aborted = true
@@ -3225,7 +3225,7 @@ function transition(f::Function, s::MIState, newmode::Union{TextInterface,Symbol
     s.mode_state[mode(s)] = deactivate(mode(s), state(s), termbuf, t)
     s.current_mode = newmode
     f()
-    activate(newmode, state(s, newmode), termbuf, t)
+    redraw && activate(newmode, state(s, newmode), termbuf, t)
     commit_changes(t, termbuf)
     nothing
 end
@@ -3292,7 +3292,9 @@ function run_interface(terminal::TextTerminal, m::ModalInterface, s::MIState=ini
         try
             buf, ok, suspend = prompt!(terminal, m, s)
             while suspend
-                @static if Sys.isunix(); ccall(:jl_repl_raise_sigtstp, Cint, ()); end
+                @static if Sys.isunix() && Sys.KERNEL !== :WASI
+                    ccall(:jl_repl_raise_sigtstp, Cint, ())
+                end
                 buf, ok, suspend = prompt!(terminal, m, s)
             end
             Base.invokelatest(mode(state(s)).on_done, s, buf, ok)
@@ -3436,7 +3438,7 @@ function prompt!(term::TextTerminal, prompt::ModalInterface, s::MIState = init_s
                 elseif status === :done
                     return buffer(s), true, false
                 elseif status === :suspend
-                    if Sys.isunix()
+                    if Sys.isunix() && Sys.KERNEL !== :WASI
                         return buffer(s), true, true
                     end
                 else

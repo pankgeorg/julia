@@ -12,7 +12,15 @@ include $(JULIAHOME)/deps/tools/git-external.mk
 
 define stdlib-external
 
+ifneq ($(and $(filter WASI,$(OS)),$($2_WASI_SHA1)),)
+$$(eval $$(call wasi-source,$1,$2,$$(BUILDDIR)))
+ifneq ($$(shell readlink "$$(build_datarootdir)/julia/stdlib/$$(VERSDIR)/$1"),$$(abspath $$(BUILDDIR)/$$($2_SRC_DIR)))
+$$(build_prefix)/manifest/$$(VERSDIR)/$1: stdlib-external-link-force
+endif
+.PHONY: stdlib-external-link-force
+else
 $$(eval $$(call git-external,$1,$2,,,$$(BUILDDIR)))
+endif
 $$(BUILDDIR)/$$($2_SRC_DIR)/build-compiled: $$(BUILDDIR)/$$($2_SRC_DIR)/source-extracted
 	@# no build steps
 	echo 1 > $$@

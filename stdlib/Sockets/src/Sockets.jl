@@ -51,6 +51,21 @@ using Base: LibuvStream, LibuvServer, PipeEndpoint, @handle_as, uv_error, associ
 include("IPAddr.jl")
 include("addrinfo.jl")
 
+const AF_INET = @static Sys.KERNEL === :WASI ? ccall(:jl_socket_af_inet, Cint, (Cint,), 0) : 2
+const AF_INET6 = @static if Sys.KERNEL === :WASI
+    ccall(:jl_socket_af_inet, Cint, (Cint,), 1)
+elseif Sys.iswindows()
+    23
+elseif Sys.isapple()
+    30
+elseif Sys.KERNEL ∈ (:FreeBSD, :DragonFly)
+    28
+elseif Sys.KERNEL ∈ (:NetBSD, :OpenBSD)
+    24
+else
+    10
+end
+
 """
     TCPSocket(; delay=true)
 
@@ -87,7 +102,7 @@ end
 # kw arg "delay": if true, libuv delays creation of the socket fd till the first bind call
 function TCPSocket(; delay=true)
     tcp = TCPSocket(Libc.malloc(Base._sizeof_uv_tcp), StatusUninit)
-    af_spec = delay ? 0 : 2   # AF_UNSPEC is 0, AF_INET is 2
+    af_spec = delay ? 0 : AF_INET
     iolock_begin()
     err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
                 eventloop(), tcp.handle, af_spec)
@@ -134,7 +149,7 @@ end
 # further calls to `bind` and `listen`, e.g. `SO_REUSEPORT`.
 function TCPServer(; delay=true)
     tcp = TCPServer(Libc.malloc(Base._sizeof_uv_tcp), StatusUninit)
-    af_spec = delay ? 0 : 2   # AF_UNSPEC is 0, AF_INET is 2
+    af_spec = delay ? 0 : AF_INET
     iolock_begin()
     err = ccall(:uv_tcp_init_ex, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cuint),
                 eventloop(), tcp.handle, af_spec)
@@ -425,12 +440,12 @@ function uv_recvcb(handle::Ptr{Cvoid}, nread::Cssize_t, buf::Ptr{Cvoid}, addr::P
     nothing
 end
 
-function _send_async(sock::UDPSocket, ipaddr::Union{IPv4, IPv6}, port::UInt16, buf)
+function _send_async(sock::UDPSocket, ipaddr::Union{IPv4, IPv6}, port::UInt16, buf, size::UInt32)
     req = Libc.malloc(Base._sizeof_uv_udp_send)
     uv_req_set_data(req, C_NULL) # in case we get interrupted before arriving at the wait call
     host_in = Ref(hton(ipaddr.host))
-    err = ccall(:jl_udp_send, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{Cvoid}, Cint),
-                req, sock, hton(port), host_in, buf, sizeof(buf),
+    err = ccall(:jl_udp_send, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, UInt16, Ptr{Cvoid}, Ptr{UInt8}, UInt32, Ptr{Cvoid}, Cint),
+                req, sock, hton(port), host_in, buf, size,
                 @cfunction(Base.uv_writecb_task, Cvoid, (Ptr{Cvoid}, Cint)),
                 ipaddr isa IPv6)
     if err < 0
@@ -446,12 +461,13 @@ end
 Send `msg` over `socket` to `host:port`.
 """
 function send(sock::UDPSocket, ipaddr::IPAddr, port::Integer, msg)
+    size = UInt32(sizeof(msg))
     # If the socket has not been bound, it will be bound implicitly to ::0 and a random port
     iolock_begin()
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
-    uvw = _send_async(sock, ipaddr, UInt16(port), msg)
+    uvw = _send_async(sock, ipaddr, UInt16(port), msg, size)
     ct = current_task()
     preserve_handle(ct)
     Base.sigatomic_begin()
@@ -536,24 +552,33 @@ connect!(sock::TCPSocket, addr::InetAddr) = connect!(sock, addr.host, addr.port)
 
 function wait_connected(x::LibuvStream)
     iolock_begin()
-    check_open(x)
-    isopen(x) || x.readerror === nothing || throw(x.readerror)
-    preserve_handle(x)
-    lock(x.cond)
+    io_locked = true
     try
-        while x.status == StatusConnecting
-            iolock_end()
-            wait(x.cond)
-            unlock(x.cond)
-            iolock_begin()
-            lock(x.cond)
+        x.readerror === nothing || throw(x.readerror)
+        check_open(x)
+        preserve_handle(x)
+        try
+            while true
+                lock(x.cond)
+                try
+                    x.readerror === nothing || throw(x.readerror)
+                    x.status == StatusConnecting || break
+                    # Ending the I/O lock can throw after releasing it.
+                    io_locked = false
+                    iolock_end()
+                    wait(x.cond)
+                finally
+                    unlock(x.cond)
+                end
+                iolock_begin()
+                io_locked = true
+            end
+        finally
+            unpreserve_handle(x)
         end
-        isopen(x) || x.readerror === nothing || throw(x.readerror)
     finally
-        unlock(x.cond)
-        unpreserve_handle(x)
+        io_locked && iolock_end()
     end
-    iolock_end()
     nothing
 end
 
@@ -857,23 +882,11 @@ function _sockname(sock, self=true)
     iolock_end()
     uv_error("cannot obtain socket name", r)
     port = ntoh(rport[])
-    af_inet6 = @static if Sys.iswindows() # AF_INET6 in <sys/socket.h>
-        23
-    elseif Sys.isapple()
-        30
-    elseif Sys.KERNEL ∈ (:FreeBSD, :DragonFly)
-        28
-    elseif Sys.KERNEL ∈ (:NetBSD, :OpenBSD)
-        24
-    else
-        10
-    end
-
-    if rfamily[] == 2 # AF_INET
+    if rfamily[] == AF_INET
         addrv4 = raddress[1:4]
         naddr = ntoh(unsafe_load(Ptr{Cuint}(pointer(addrv4)), 1))
         addr = IPv4(naddr)
-    elseif rfamily[] == af_inet6
+    elseif rfamily[] == AF_INET6
         naddr = ntoh(unsafe_load(Ptr{UInt128}(pointer(raddress)), 1))
         addr = IPv6(naddr)
     else

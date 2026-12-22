@@ -3,14 +3,32 @@ include $(SRCDIR)/dsfmt.version
 
 ifneq ($(USE_BINARYBUILDER_DSFMT),1)
 
+ifeq ($(OS), WASI)
+# A static archive: the module is linked statically.
+DSFMT_CFLAGS := $(CFLAGS) -DNDEBUG -DDSFMT_MEXP=19937 -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB $(SANITIZE_OPTS)
+DSFMT_CFLAGS += -O3 -finline-functions -fomit-frame-pointer -fno-strict-aliasing \
+		-Wall  -std=c99
+DSFMT_LIB := libdSFMT.a
+DSFMT_LIBDIR := $(build_libdir)
+else
 DSFMT_CFLAGS := $(CFLAGS) -DNDEBUG -DDSFMT_MEXP=19937 $(fPIC) -DDSFMT_DO_NOT_USE_OLD_NAMES -DDSFMT_SHLIB $(SANITIZE_OPTS)
 DSFMT_CFLAGS += -O3 -finline-functions -fomit-frame-pointer -fno-strict-aliasing \
 		-Wall  -std=c99 -shared
+DSFMT_LIB := libdSFMT.$(SHLIB_EXT)
+DSFMT_LIBDIR := $(build_shlibdir)
+endif
 ifeq ($(ARCH), x86_64)
 DSFMT_CFLAGS += -msse2 -DHAVE_SSE2
 endif
-ifneq ($(OS), emscripten)
+ifeq (,$(filter $(OS),emscripten WASI))
 DSFMT_CFLAGS += --param max-inline-insns-single=1800
+endif
+
+ifeq ($(OS), WASI)
+DSFMT_COMPILE = $(CC) $(CPPFLAGS) $(DSFMT_CFLAGS) -c dSFMT.c -o dSFMT.o && \
+	rm -f $(DSFMT_LIB) && $(AR) rcs $(DSFMT_LIB) dSFMT.o
+else
+DSFMT_COMPILE = $(CC) $(CPPFLAGS) $(DSFMT_CFLAGS) $(LDFLAGS) dSFMT.c -o $(DSFMT_LIB)
 endif
 
 $(SRCCACHE)/dsfmt-$(DSFMT_VER).tar.gz: | $(SRCCACHE)
@@ -29,8 +47,12 @@ checksum-dsfmt: $(SRCCACHE)/dsfmt-$(DSFMT_VER).tar.gz
 
 $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled: $(BUILDDIR)/dsfmt-$(DSFMT_VER)/source-extracted
 	cd $(dir $<) && \
-	$(CC) $(CPPFLAGS) $(DSFMT_CFLAGS) $(LDFLAGS) dSFMT.c -o libdSFMT.$(SHLIB_EXT)
+	$(DSFMT_COMPILE)
 	echo 1 > $@
+
+ifeq ($(OS), WASI)
+$(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled: $(SRCDIR)/dsfmt.mk
+endif
 
 $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-checked: $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled
 ifeq ($(OS),$(BUILD_OS))
@@ -40,9 +62,9 @@ endif
 
 define DSFMT_INSTALL
 	mkdir -p $2/$$(build_includedir)
-	mkdir -p $2/$$(build_shlibdir)
+	mkdir -p $2/$$(DSFMT_LIBDIR)
 	cp $1/dSFMT.h $2/$$(build_includedir)
-	cp $1/libdSFMT.$$(SHLIB_EXT) $2/$$(build_shlibdir)
+	cp $1/$$(DSFMT_LIB) $2/$$(DSFMT_LIBDIR)
 endef
 $(eval $(call staged-install, \
 	dsfmt,dsfmt-$(DSFMT_VER), \
@@ -52,7 +74,7 @@ $(eval $(call staged-install, \
 
 clean-dsfmt:
 	-rm -f $(BUILDDIR)/dsfmt-$(DSFMT_VER)/build-compiled
-	-rm -f $(BUILDDIR)/dsfmt-$(DSFMT_VER)/libdSFMT.$(SHLIB_EXT)
+	-rm -f $(BUILDDIR)/dsfmt-$(DSFMT_VER)/$(DSFMT_LIB)
 
 distclean-dsfmt:
 	rm -rf $(SRCCACHE)/dsfmt*.tar.gz $(SRCCACHE)/dsfmt-$(DSFMT_VER) $(BUILDDIR)/dsfmt-$(DSFMT_VER)

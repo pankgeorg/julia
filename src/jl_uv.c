@@ -18,6 +18,11 @@
 #include "errno.h"
 #include <unistd.h>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <signal.h>
+#ifndef _OS_WASI_
+#include <poll.h>
+#endif
 #endif
 
 #include "julia.h"
@@ -132,6 +137,31 @@ void jl_wake_signal_watchers(void)
 {
     uv_async_send(&signal_watch_async);
 }
+
+#ifdef _OS_WASI_
+static unsigned int signal_waiters;
+
+JL_DLLEXPORT void jl_wasi_signal_wait_begin(void)
+{
+    signal_waiters++;
+}
+
+JL_DLLEXPORT void jl_wasi_signal_wait_end(void)
+{
+    signal_waiters--;
+}
+
+int jl_wasi_run_event_loop(uv_loop_t *loop, int wait_for_signals)
+{
+    int keep_alive = wait_for_signals && signal_waiters != 0;
+    if (keep_alive)
+        uv_ref((uv_handle_t*)&signal_watch_async);
+    int active = uv_run(loop, UV_RUN_ONCE);
+    if (keep_alive)
+        uv_unref((uv_handle_t*)&signal_watch_async);
+    return active;
+}
+#endif
 
 jl_mutex_t jl_uv_mutex;
 int jl_uv_loop_unwatched = 0;
@@ -419,7 +449,14 @@ JL_DLLEXPORT int jl_process_events(void)
 {
     jl_task_t *ct = jl_current_task;
     uv_loop_t *loop = jl_io_loop;
+#ifdef _OS_WASI_
+    if (uv_wasi_fs_event_count)
+        jl_wasm_io_yield_point(ct->ptls);
+    else
+        jl_wasm_yield_point(ct->ptls);
+#else
     jl_gc_safepoint_(ct->ptls);
+#endif
     if (loop && (jl_atomic_load_relaxed(&_threadedregion) || jl_atomic_load_relaxed(&ct->tid) == jl_atomic_load_relaxed(&io_loop_tid))) {
         if (jl_atomic_load_relaxed(&jl_uv_n_waiters) == 0 && jl_mutex_trylock(&jl_uv_mutex)) {
             JL_PROBE_RT_START_PROCESS_EVENTS(ct);
@@ -731,6 +768,62 @@ JL_DLLEXPORT int jl_uv_write(uv_stream_t *stream, const char *data, size_t n,
     return err;
 }
 
+#ifndef _OS_WINDOWS_
+// The caller holds the I/O lock. Leave any unsent bytes with the caller.
+JL_DLLEXPORT size_t jl_uv_write_at_exit(uv_stream_t *stream, const char *data, size_t n,
+                                       size_t max_write) JL_NOTSAFEPOINT
+{
+    uv_os_fd_t fd;
+    if (max_write == 0 || !uv_is_writable(stream) || uv_is_closing((uv_handle_t*)stream) ||
+            uv_stream_get_write_queue_size(stream) != 0 ||
+            uv_fileno((uv_handle_t*)stream, &fd) != 0)
+        return 0;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags == -1 || !(flags & O_NONBLOCK))
+        return 0;
+    if (stream->type != UV_TTY) {
+        // A best-effort write must not run a SIGPIPE handler or terminate the process.
+#ifdef _OS_WASI_
+        if (uv_wasi_signal_is_ignored(SIGPIPE) != 1)
+            return 0;
+#else
+        struct sigaction action;
+        if (sigaction(SIGPIPE, NULL, &action) != 0 || action.sa_handler != SIG_IGN)
+            return 0;
+#endif
+    }
+
+#ifndef _OS_WASI_
+    uint64_t start = uv_hrtime();
+#endif
+    size_t written = 0;
+    while (written < n) {
+        size_t remaining = n - written;
+        uv_buf_t buf = { .base = (char*)data + written,
+                         .len = remaining < max_write ? remaining : max_write };
+        int count = uv_try_write(stream, &buf, 1);
+        if (count > 0) {
+            written += count;
+            continue;
+        }
+#ifndef _OS_WASI_
+        if (count == UV_EAGAIN && stream->type != UV_TTY) {
+            const uint64_t budget = 100000000; // ns
+            uint64_t elapsed = uv_hrtime() - start;
+            if (elapsed < budget) {
+                struct pollfd out = { .fd = fd, .events = POLLOUT };
+                int timeout = (int)((budget - elapsed + 999999) / 1000000);
+                if (poll(&out, 1, timeout) == 1 && out.revents == POLLOUT)
+                    continue;
+            }
+        }
+#endif
+        break;
+    }
+    return written;
+}
+#endif
+
 static void jl_uv_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
 {
     free(req);
@@ -900,6 +993,13 @@ typedef union {
     struct sockaddr_in v4;
     struct sockaddr_in6 v6;
 } uv_sockaddr_in;
+
+#ifdef _OS_WASI_
+JL_DLLEXPORT int jl_socket_af_inet(int ipv6)
+{
+    return ipv6 ? AF_INET6 : AF_INET;
+}
+#endif
 
 static void jl_sockaddr_fill(uv_sockaddr_in *addr, uint16_t port, void *host, int ipv6)
 {
@@ -1114,6 +1214,13 @@ JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
     return 0;
 }
 
+#elif defined(_OS_WASI_)
+JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
+{
+    (void)handle;
+    (void)on;
+    return 0;
+}
 #endif
 
 JL_DLLEXPORT int jl_has_so_reuseport(void)
@@ -1227,7 +1334,11 @@ JL_DLLEXPORT int jl_tty_set_mode(uv_tty_t *handle, int mode)
     if (handle->type != UV_TTY) return 0;
     uv_tty_mode_t mode_enum = UV_TTY_MODE_NORMAL;
     if (mode)
+#ifdef _OS_WASI_
+        mode_enum = UV_TTY_MODE_RAW;
+#else
         mode_enum = UV_TTY_MODE_RAW_VT;
+#endif
     // TODO: do we need lock?
     return uv_tty_set_mode(handle, mode_enum);
 }

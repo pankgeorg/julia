@@ -25,6 +25,14 @@ ifeq ($(OS),emscripten)
 GMP_CONFIGURE_OPTS += CFLAGS="-fPIC"
 endif
 
+ifeq ($(OS),WASI)
+# Portable C limbs of the target's `long` (32 or 64 bits), no assembly, and so no
+# fat binary whatever the build machine. errno.c
+# raises SIGFPE, which the WASI C library only emulates.
+GMP_CONFIGURE_OPTS += --disable-cxx --disable-shared --enable-static --disable-assembly --disable-fat
+GMP_CONFIGURE_OPTS += CFLAGS="-O2 -fPIC -D_WASI_EMULATED_SIGNAL" LIBS="-lwasi-emulated-signal"
+endif
+
 $(SRCCACHE)/gmp-$(GMP_VER).tar.bz2: | $(SRCCACHE)
 	$(JLDOWNLOAD) $@ https://gmplib.org/download/gmp/$(notdir $@)
 
@@ -55,7 +63,22 @@ $(SRCCACHE)/gmp-$(GMP_VER)/gmp-mpz_realloc.patch-applied: $(SRCCACHE)/gmp-$(GMP_
 $(SRCCACHE)/gmp-$(GMP_VER)/source-patched: $(SRCCACHE)/gmp-$(GMP_VER)/gmp-mpz_realloc.patch-applied
 	echo 1 > $@
 
-$(BUILDDIR)/gmp-$(GMP_VER)/build-configured: $(SRCCACHE)/gmp-$(GMP_VER)/source-patched
+GMP_SOURCE_PATCHED := $(SRCCACHE)/gmp-$(GMP_VER)/source-patched
+ifeq ($(OS),WASI)
+GMP_WASI_SRCDIR := $(abspath $(BUILDDIR)/gmp-$(GMP_VER)-wasi-src)
+
+$(GMP_WASI_SRCDIR)/wasi-patched: $(GMP_SOURCE_PATCHED) $(WASI_RECIPES)/GMP/patches/gmp-wasi-powm.patch $(WASI_RECIPES)/GMP/patches/gmp-wasi-iset-d.patch $(SRCDIR)/gmp.mk
+	rm -rf $(dir $@)
+	mkdir -p $(dir $@)
+	cp -pR $(dir $<). $(dir $@)
+	cd $(dir $@) && patch -p1 --fuzz=0 -f < $(WASI_RECIPES)/GMP/patches/gmp-wasi-powm.patch
+	cd $(dir $@) && patch -p1 --fuzz=0 -f < $(WASI_RECIPES)/GMP/patches/gmp-wasi-iset-d.patch
+	echo 1 > $@
+
+GMP_SOURCE_PATCHED := $(GMP_WASI_SRCDIR)/wasi-patched
+endif
+
+$(BUILDDIR)/gmp-$(GMP_VER)/build-configured: $(GMP_SOURCE_PATCHED)
 	mkdir -p $(dir $@)
 	cd $(dir $@) && \
 	$(dir $<)/configure $(GMP_CONFIGURE_OPTS)
@@ -84,7 +107,7 @@ clean-gmp:
 distclean-gmp:
 	rm -rf $(SRCCACHE)/gmp-$(GMP_VER).tar.bz2 \
 		$(SRCCACHE)/gmp-$(GMP_VER) \
-		$(BUILDDIR)/gmp-$(GMP_VER)
+		$(BUILDDIR)/gmp-$(GMP_VER) $(GMP_WASI_SRCDIR)
 
 get-gmp: $(SRCCACHE)/gmp-$(GMP_VER).tar.bz2
 extract-gmp: $(SRCCACHE)/gmp-$(GMP_VER)/source-extracted

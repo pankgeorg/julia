@@ -18,6 +18,11 @@ LOADER_CFLAGS += -municode -mconsole -nostdlib -fno-stack-check -fno-stack-prote
 LOADER_LIBPATHS := -L$(build_private_libdir) $(LOADER_LIBPATHS)
 else ifeq ($(OS),Linux)
 LOADER_CFLAGS += -DGLIBCXX_LEAST_VERSION_SYMBOL=\"$(shell echo "$(CSL_NEXT_GLIBCXX_VERSION)" | cut -d'|' -f1 | sed 's/\\//g')\"
+else ifeq ($(OS),WASI)
+# The loader is part of a hosted program, the WASI command, whose start file calls
+# main by the C library's convention; the runtime's preprocessor flags select the
+# C library's emulated signals, memory mapping, clocks and process ids.
+LOADER_CFLAGS := $(filter-out -ffreestanding,$(LOADER_CFLAGS)) $(JCPPFLAGS)
 endif
 
 ifeq ($(OS),WINNT)
@@ -80,7 +85,33 @@ endif
 
 default: release
 all: release debug
+ifeq ($(OS),WASI)
+include $(JULIAHOME)/deps/tools/wasi-host.mk
+$(SRCCACHE):
+	mkdir -p "$@"
+release julia-release: $(EXE_OBJS)
+debug julia-debug: $(EXE_DOBJS)
+wasi_image_goals := wasm-seed% check-wasm-seed% wasm-lowered% wasm-kernel% wasm-compiler% wasm-base% \
+	wasm-image-fixture% check-wasm-lowered% check-wasm-kernel% check-wasm-compiler% check-wasm-base% \
+	check-wasm-image-fixture% wasm-image-stages wasm-image wasm-image-% check-wasm-image%
+ifneq (,$(filter wasm-command wasm-runtime-layout $(wasi_image_goals) wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling \
+	check-wasm-setjmp-values,$(MAKECMDGOALS)))
+include $(SRCDIR)/wasm.mk
+endif
+ifneq (,$(filter $(wasi_image_goals),$(MAKECMDGOALS)))
+include $(SRCDIR)/wasm-image.mk
+endif
+ifneq (,$(filter wasm-fixture-% check-wasm-sockets check-wasm-gc-ceiling check-wasm-setjmp-values,$(MAKECMDGOALS)))
+include $(SRCDIR)/wasm-fixtures.mk
+endif
+.PHONY: check-wasm-locals
+check-wasm-locals: check-wasi-host
+	JULIA_SOURCE="$(JULIAHOME)" \
+	CC="$(CC)" NM="$(WASI_TOOLCHAIN_PREFIX)llvm-nm" AR="$(WASI_TOOLCHAIN_PREFIX)llvm-ar" PYTHON="$(WASI_PYTHON)" \
+		$(wasi_host_dir)/test/core/check-locals.sh "$(abspath $(BUILDDIR)/wasm-locals)"
+else
 release debug :  % : julia-% libjulia-%
+endif
 
 $(BUILDDIR)/loader_lib.o : $(SRCDIR)/loader_lib.c $(HEADERS) $(JULIAHOME)/VERSION
 	@$(call PRINT_CC, $(CC) -DJL_LIBRARY_EXPORTS $(SHIPFLAGS) $(LOADER_CFLAGS) -c $< -o $@)
@@ -142,6 +173,7 @@ $(build_bindir)/julia$(EXE): Info.plist.phony
 $(build_bindir)/julia-debug$(EXE): Info.plist.phony
 endif
 
+ifneq ($(OS),WASI)
 julia-release: $(build_bindir)/julia$(EXE)
 julia-debug: $(build_bindir)/julia-debug$(EXE)
 libjulia-release: $(build_shlibdir)/libjulia.$(SHLIB_EXT)
@@ -217,9 +249,13 @@ $(BUILDDIR)/julia.expmap: $(SRCDIR)/julia.expmap.in $(JULIAHOME)/VERSION
 	@TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	sed <'$<' >$$TMPFILE -e 's/@JULIA_SHLIB_SYMBOL_VERSION@/JL_LIBJULIA_$(SOMAJOR)/'; \
 	mv $$TMPFILE $@
+endif
 
 clean: | $(CLEAN_TARGETS)
 	rm -rf $(BUILDDIR)/*.lto
+ifeq ($(OS),WASI)
+	rm -rf $(BUILDDIR)/wasm-release $(BUILDDIR)/wasm-debug $(BUILDDIR)/wasm-fixtures-*
+endif
 	rm -f $(BUILDDIR)/*.o $(BUILDDIR)/*.dbg.obj
 	rm -f $(build_bindir)/julia*
 	rm -f $(BUILDDIR)/julia.expmap

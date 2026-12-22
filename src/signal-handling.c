@@ -364,7 +364,7 @@ static int jl_check_force_sigint(void)
     return 0;
 }
 
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 // Not thread local, should only be accessed by the signal handler thread.
 static volatile int jl_sigint_passed = 0;
 static sigset_t jl_sigint_sset;
@@ -376,7 +376,7 @@ static int jl_ignore_sigint(void)
     // hard to interrupt a running process in the debugger with `Ctrl-C`.
     // Manually raise a `SIGINT` on current thread with the signal temporarily
     // unblocked and use its behavior to decide if we need to handle the signal.
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
     jl_sigint_passed = 0;
     pthread_sigmask(SIG_UNBLOCK, &jl_sigint_sset, NULL);
     // This can swallow an external `SIGINT` but it's not an issue
@@ -629,6 +629,8 @@ static int jl_notify_signal_watchers(int sig) JL_NOTSAFEPOINT
 
 #if defined(_WIN32)
 #include "signals-win.c"
+#elif defined(_OS_WASI_)
+#include "signals-wasi.c"
 #else
 #include "signals-unix.c"
 #endif
@@ -640,6 +642,10 @@ JL_DLLEXPORT int jl_signal_watch_start(int sig, int intercept, uv_async_cb cb)
     if (jl_signal_is_reserved(sig) || sig > JL_MAX_WATCHED_SIGNAL)
         return UV_EINVAL;
     jl_init_signal_watchers(cb);
+#ifdef _OS_WASI_
+    if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON && sig != SIGINT)
+        uv_wasi_signal_flush(jl_wasi_signal_handles[sig]);
+#endif
     // with --handle-signals=no, leave signal dispositions alone and never notify watchers
     if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON &&
             jl_atomic_load_relaxed(&signal_watchers[sig]) == 0) {
@@ -655,6 +661,13 @@ JL_DLLEXPORT int jl_signal_watch_start(int sig, int intercept, uv_async_cb cb)
 
 JL_DLLEXPORT void jl_signal_watch_stop(int sig, int intercept)
 {
+#ifdef _OS_WASI_
+    if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON && sig != SIGINT) {
+        uv_wasi_signal_flush(jl_wasi_signal_handles[sig]);
+        if (jl_atomic_load_relaxed(&signal_watchers[sig]) == 1)
+            jl_atomic_store_relaxed(&signal_pending[sig], 0);
+    }
+#endif
     if (intercept)
         jl_atomic_fetch_add_relaxed(&signal_interceptors[sig], -1);
     if (jl_atomic_fetch_add(&signal_watchers[sig], -1) == 1 &&
@@ -838,7 +851,7 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
         // kill this task, so that we cannot get back to it accidentally (via an untimely ^C or jl_fprint_backtrace in jl_exit)
         // and also resets the state of ct and ptls so that some code can run on this task again
         jl_task_frame_noreturn(ct);
-#ifndef _OS_WINDOWS_
+#if !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
         sigset_t sset;
         sigemptyset(&sset);
         // n.b. In `abort()`, Apple's libSystem "helpfully" blocks all signals

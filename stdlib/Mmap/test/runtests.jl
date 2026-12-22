@@ -106,7 +106,16 @@ close(s); finalize(m); m=nothing; GC.gc()
 if !(Sys.ARCH === :powerpc64le || Sys.ARCH === :ppc64le) && !(Sys.isfreebsd() && Sys.ARCH === :aarch64)
     s = open(file, "r")
     m = mmap(s)
-    @test_throws ReadOnlyMemoryError m[5] = UInt8('x') # tries to setindex! on read-only array
+    if Sys.KERNEL === :WASI
+        original = read(file)
+        m[5] = UInt8('x')
+        @test m[5] == UInt8('x')
+        Mmap.munmap!(m)
+        @test read(file) == original
+        close(s)
+    else
+        @test_throws ReadOnlyMemoryError m[5] = UInt8('x') # tries to setindex! on read-only array
+    end
     finalize(m); m=nothing;
 end
 GC.gc()
@@ -116,17 +125,33 @@ s = open(file, "r")
 m = mmap(s)
 close(s)
 finalize(m); m=nothing; GC.gc()
-m = mmap(file)
-s = open(file, "r+")
-c = mmap(s)
-d = mmap(s)
-c[1] = UInt8('J')
-Mmap.sync!(c)
-close(s)
-@test m[1] == UInt8('J')
-@test d[1] == UInt8('J')
-finalize(m); finalize(c); finalize(d)
-m=nothing; c=nothing; d=nothing; GC.gc()
+if Sys.KERNEL === :WASI
+    open(file, "r") do reader
+        m = mmap(reader)
+        open(file, "r+") do writer
+            @test_throws Base.IOError("Failed to create memory map", -Base.UV_EBUSY) mmap(writer)
+            Mmap.munmap!(m)
+            c = mmap(writer)
+            @test_throws Base.IOError("Failed to create memory map", -Base.UV_EBUSY) mmap(writer)
+            c[1] = UInt8('J')
+            Mmap.sync!(c)
+            Mmap.munmap!(c)
+        end
+    end
+    @test read(file, String) == "Jello World\n"
+else
+    m = mmap(file)
+    s = open(file, "r+")
+    c = mmap(s)
+    d = mmap(s)
+    c[1] = UInt8('J')
+    Mmap.sync!(c)
+    close(s)
+    @test m[1] == UInt8('J')
+    @test d[1] == UInt8('J')
+    finalize(m); finalize(c); finalize(d)
+    m=nothing; c=nothing; d=nothing; GC.gc()
+end
 
 write(file, "Hello World\n")
 
@@ -216,6 +241,10 @@ b = @inferred mmap(s, BitArray, (17,13))
 overflow_dim = Int(typemax(UInt) ÷ 3 + 1)
 @test_throws ArgumentError mmap(IOBuffer(), BitArray, (3, overflow_dim))
 @test_throws ArgumentError mmap(BitMatrix, (3, overflow_dim))
+if Sys.KERNEL === :WASI
+    Mmap.munmap!(b)
+    GC.gc() # Collect the read-only mapping from the invalid BitArray.
+end
 close(s)
 s = open(file, "r+")
 b = mmap(s, BitArray, (17,19))
@@ -224,6 +253,7 @@ rand!(b)
 Mmap.sync!(b)
 b0 = copy(b)
 @test Test._check_bitarray_consistency(b0)
+Sys.KERNEL === :WASI && Mmap.munmap!(b)
 close(s)
 s = open(file, "r")
 @test isreadonly(s)
@@ -411,14 +441,19 @@ end
         close(io)
         @test !isopen(io)
 
-        name = shm_name
-        io = open(Mmap.SharedMemory, name, 12; readonly = false, create = true)
-        @test io.name == name
-        @test io.handle != Base.INVALID_OS_HANDLE
-        @test isopen(io)
-        @test !Mmap.isanonymous(io)
-        close(io)
-        @test !isopen(io)
+        if Sys.KERNEL === :WASI
+            @test_throws Base.IOError("named shared memory is unavailable on WASI", Base.UV_ENOSYS) open(
+                Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
+        else
+            name = shm_name
+            io = open(Mmap.SharedMemory, name, 12; readonly = false, create = true)
+            @test io.name == name
+            @test io.handle != Base.INVALID_OS_HANDLE
+            @test isopen(io)
+            @test !Mmap.isanonymous(io)
+            close(io)
+            @test !isopen(io)
+        end
     end
 
     @testset "SharedMemory is single-use" begin
@@ -427,10 +462,12 @@ end
         @test_throws ArgumentError mmap(io, Vector{UInt8}, 12)
         close(io); finalize(m); m = nothing; GC.gc()
 
-        io = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
-        m = mmap(io, Vector{UInt8}, 12)
-        @test_throws ArgumentError mmap(io, Vector{UInt8}, 12)
-        close(io); finalize(m); m = nothing; GC.gc()
+        if Sys.KERNEL !== :WASI
+            io = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
+            m = mmap(io, Vector{UInt8}, 12)
+            @test_throws ArgumentError mmap(io, Vector{UInt8}, 12)
+            close(io); finalize(m); m = nothing; GC.gc()
+        end
     end
 
     @testset "Anonymous SharedMemory mmaps are independent" begin
@@ -451,14 +488,16 @@ end
         @test_throws ArgumentError open(Mmap.SharedMemory, "", 12; readonly = true, create = true)
         @test_throws Base.IOError open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = false)
 
-        io1 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
-        @test_throws Base.IOError open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
-        io2 = open(Mmap.SharedMemory, shm_name, 12; readonly = true, create = false)
-        m = mmap(io2, Vector{UInt8}, 12)
-        if !(Sys.isfreebsd() && Sys.ARCH === :aarch64)
-            @test_throws ReadOnlyMemoryError m .= 1
+        if Sys.KERNEL !== :WASI
+            io1 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
+            @test_throws Base.IOError open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
+            io2 = open(Mmap.SharedMemory, shm_name, 12; readonly = true, create = false)
+            m = mmap(io2, Vector{UInt8}, 12)
+            if !(Sys.isfreebsd() && Sys.ARCH === :aarch64)
+                @test_throws ReadOnlyMemoryError m .= 1
+            end
+            close(io1); close(io2); finalize(m); m = nothing; GC.gc()
         end
-        close(io1); close(io2); finalize(m); m = nothing; GC.gc()
     end
 
     @static if Sys.islinux()
@@ -503,36 +542,44 @@ end
     end
 
     @testset "Named SharedMemory mmaps are shared" begin
-        io1 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
-        io2 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = false)
-        m1 = mmap(io1, Vector{UInt8}, 12)
-        m2 = mmap(io2, Vector{UInt8}, 12)
-        @test all(m1 .== 0)
-        @test all(m2 .== 0)
-        m1 .= 1
-        @test all(m1 .== 1)
-        @test all(m2 .== 1)
-        close(io1); close(io2); finalize(m1); finalize(m2); m1 = m2 = nothing; GC.gc()
+        if Sys.KERNEL === :WASI
+            @test_skip "Named shared memory is unavailable on WASI"
+        else
+            io1 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
+            io2 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = false)
+            m1 = mmap(io1, Vector{UInt8}, 12)
+            m2 = mmap(io2, Vector{UInt8}, 12)
+            @test all(m1 .== 0)
+            @test all(m2 .== 0)
+            m1 .= 1
+            @test all(m1 .== 1)
+            @test all(m2 .== 1)
+            close(io1); close(io2); finalize(m1); finalize(m2); m1 = m2 = nothing; GC.gc()
+        end
     end
 
     @testset "Resource cleanup" begin
-        name = shm_name
+        if Sys.KERNEL === :WASI
+            @test_skip "Named shared memory is unavailable on WASI"
+        else
+            name = shm_name
 
-        @static if !Sys.isapple()
+            @static if !Sys.isapple()
 
-            io = open(Mmap.SharedMemory, name, 12; readonly = false, create = true)
-            @test named_mapping_open(name)
-            close(io)
-            @test !named_mapping_open(name)
+                io = open(Mmap.SharedMemory, name, 12; readonly = false, create = true)
+                @test named_mapping_open(name)
+                close(io)
+                @test !named_mapping_open(name)
 
-            io = open(Mmap.SharedMemory, name, 12; readonly = false, create = true)
-            @test named_mapping_open(name)
-            finalize(io)
-            @test !named_mapping_open(name)
-            io = nothing; GC.gc()
+                io = open(Mmap.SharedMemory, name, 12; readonly = false, create = true)
+                @test named_mapping_open(name)
+                finalize(io)
+                @test !named_mapping_open(name)
+                io = nothing; GC.gc()
 
-        else # macOS, tests TODO
+            else # macOS, tests TODO
 
+            end
         end
     end
 
@@ -578,21 +625,25 @@ end
     end
 
     @testset "String mode" begin
-        name = shm_name
-        io1 = open(Mmap.SharedMemory, name, 12, "w+")
-        @test isreadable(io1)
-        @test iswritable(io1)
-        io2 = open(Mmap.SharedMemory, name, 12, "r+")
-        @test isreadable(io2)
-        @test iswritable(io2)
-        io3 = open(Mmap.SharedMemory, name, 12, "r")
-        @test isreadable(io3)
-        @test !iswritable(io3)
-        @test_throws Base.IOError open(Mmap.SharedMemory, name, 12, "w+")
-        @test_throws ArgumentError open(Mmap.SharedMemory, name, 12, "w")
-        @test_throws ArgumentError open(Mmap.SharedMemory, name, 12, "a")
-        @test_throws ArgumentError open(Mmap.SharedMemory, name, 12, "a+")
-        close(io1); close(io2); close(io3);
+        if Sys.KERNEL === :WASI
+            @test_skip "Named shared memory is unavailable on WASI"
+        else
+            name = shm_name
+            io1 = open(Mmap.SharedMemory, name, 12, "w+")
+            @test isreadable(io1)
+            @test iswritable(io1)
+            io2 = open(Mmap.SharedMemory, name, 12, "r+")
+            @test isreadable(io2)
+            @test iswritable(io2)
+            io3 = open(Mmap.SharedMemory, name, 12, "r")
+            @test isreadable(io3)
+            @test !iswritable(io3)
+            @test_throws Base.IOError open(Mmap.SharedMemory, name, 12, "w+")
+            @test_throws ArgumentError open(Mmap.SharedMemory, name, 12, "w")
+            @test_throws ArgumentError open(Mmap.SharedMemory, name, 12, "a")
+            @test_throws ArgumentError open(Mmap.SharedMemory, name, 12, "a+")
+            close(io1); close(io2); close(io3);
+        end
     end
 
     # TODO: Test for validation in `mmap`, `shared` kwarg usage, sync method, size == 0 error
@@ -637,12 +688,22 @@ if Sys.isunix()
     file = tempname()
     write(file, rand(Float64, 20))
     A = mmap(file, Vector{Float64}, 20)
-    @test Mmap.madvise!(A, Mmap.MADV_WILLNEED) === nothing # checking for no error
+    if Sys.KERNEL === :WASI
+        @test_throws SystemError("madvise", -Base.UV_ENOSYS) Mmap.madvise!(A, Mmap.MADV_WILLNEED)
+        Mmap.munmap!(A)
+    else
+        @test Mmap.madvise!(A, Mmap.MADV_WILLNEED) === nothing # checking for no error
+    end
     finalize(A); A = nothing; GC.gc()
 
     write(file, BitArray(rand(Bool, 20)))
     b = mmap(file, BitArray, 20)
-    @test Mmap.madvise!(b, Mmap.MADV_WILLNEED) === nothing
+    if Sys.KERNEL === :WASI
+        @test_throws SystemError("madvise", -Base.UV_ENOSYS) Mmap.madvise!(b, Mmap.MADV_WILLNEED)
+        Mmap.munmap!(b)
+    else
+        @test Mmap.madvise!(b, Mmap.MADV_WILLNEED) === nothing
+    end
     finalize(b); b = nothing; GC.gc()
     rm(file)
 end
@@ -653,10 +714,18 @@ touch(file)
 open(file, "r+") do s
     A = mmap(s, Vector{UInt8}, (10,), 0)
     Mmap.sync!(A)
-    finalize(A); A = nothing; GC.gc()
+    if Sys.KERNEL === :WASI
+        Mmap.munmap!(A)
+    else
+        finalize(A); A = nothing; GC.gc()
+    end
     A = mmap(s, Vector{UInt8}, (10,), 1)
     Mmap.sync!(A)
-    finalize(A); A = nothing;
+    if Sys.KERNEL === :WASI
+        Mmap.munmap!(A)
+    else
+        finalize(A); A = nothing;
+    end
 end
 GC.gc()
 rm(file)
