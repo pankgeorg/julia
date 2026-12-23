@@ -1326,7 +1326,8 @@ function respond(f, repl, main; pass_empty::Bool = false, suppress_on_semicolon:
         end
         prepare_next(repl)
         reset_state(s)
-        return s.current_mode.sticky ? true : transition(s, main)
+        # The input loop draws after enabling raw input.
+        return s.current_mode.sticky ? true : transition(()->nothing, s, main; redraw=false)
     end
 end
 
@@ -1650,10 +1651,10 @@ function setup_interface(
                     # Check if the next statement starts with a prompt i.e. "julia> ", in that case
                     # skip it. But first skip whitespace unless pasting in a docstring which may have
                     # indented prompt examples that we don't want to execute
-                    while input[oldpos] in (pasting_help ? ('\n') : ('\n', ' ', '\t'))
-                        oldpos = nextind(input, oldpos)
-                        oldpos >= sizeof(input) && return
-                    end
+                    whitespace = pasting_help ? ('\n',) : ('\n', ' ', '\t')
+                    nextpos = findnext(!in(whitespace), input, oldpos)
+                    nextpos === nothing && break
+                    oldpos = nextpos
                     substr = SubString(input, oldpos)
                     # Check if input line starts with "julia> ", remove it if we are in prompt paste mode
                     if (firstline || isprompt_paste) && startswith(substr, jl_prompt_regex)
@@ -1692,10 +1693,9 @@ function setup_interface(
                         pasting_help = true
                     # If we are prompt pasting and current statement does not begin with a mode prefix, skip to next line
                     elseif isprompt_paste
-                        while input[oldpos] != '\n'
-                            oldpos = nextind(input, oldpos)
-                            oldpos >= sizeof(input) && return
-                        end
+                        nextpos = findnext('\n', input, oldpos)
+                        nextpos === nothing && break
+                        oldpos = nextind(input, nextpos)
                         continue
                     end
                 end
@@ -1759,6 +1759,10 @@ function setup_interface(
                 end
                 oldpos = pos
                 firstline = false
+            end
+            # A complete paste resumes the current input loop in raw mode.
+            if !s.aborted && LineEdit.state(s).ias.num_rows == 0
+                LineEdit.refresh_line(s)
             end
         end,
 
@@ -2016,7 +2020,7 @@ import .Numbered.numbered_prompt!
 # Needs to occur after this module is finished.
 Base.REPL_MODULE_REF[] = REPL
 
-if Base.generating_output()
+if Sys.KERNEL !== :WASI && Base.generating_output()
    include("precompile.jl")
 end
 

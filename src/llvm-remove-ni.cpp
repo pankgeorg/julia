@@ -9,6 +9,7 @@
 #include <llvm/Support/Debug.h>
 
 #include "julia.h"
+#include "llvm-codegen-shared.h"
 
 #define DEBUG_TYPE "remove_ni"
 
@@ -29,7 +30,23 @@ static bool removeNI(Module &M) JL_NOTSAFEPOINT
             break;
         }
     }
-    dlstr.erase(nistart, niend - nistart);
+    if (M.getTargetTriple().isWasm()) {
+        std::string remaining;
+        SmallVector<StringRef, 8> spaces;
+        StringRef(dlstr).slice(nistart + 4, niend).split(spaces, ':');
+        for (StringRef space : spaces) {
+            unsigned AS;
+            if (!space.getAsInteger(10, AS) &&
+                    AddressSpace::FirstSpecial <= AS && AS <= AddressSpace::LastSpecial)
+                continue;
+            remaining += remaining.empty() ? "-ni:" : ":";
+            remaining += space;
+        }
+        dlstr.replace(nistart, niend - nistart, remaining);
+    }
+    else {
+        dlstr.erase(nistart, niend - nistart);
+    }
     M.setDataLayout(dlstr);
     return true;
 }

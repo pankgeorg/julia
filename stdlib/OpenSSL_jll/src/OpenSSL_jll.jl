@@ -15,7 +15,7 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libcrypto_path::String = ""
-const libcrypto = LazyLibrary(
+const libcrypto = Sys.KERNEL === :WASI ? LazyLibrary("libcrypto") : LazyLibrary(
     if Sys.iswindows()
         if arch(HostPlatform()) == "x86_64"
             BundledLazyLibraryPath("libcrypto-3-x64.dll")
@@ -32,7 +32,7 @@ const libcrypto = LazyLibrary(
 )
 
 libssl_path::String = ""
-const libssl = LazyLibrary(
+const libssl = Sys.KERNEL === :WASI ? LazyLibrary("libssl") : LazyLibrary(
     if Sys.iswindows()
         if arch(HostPlatform()) == "x86_64"
             BundledLazyLibraryPath("libssl-3-x64.dll")
@@ -53,7 +53,17 @@ function eager_mode()
     dlopen(libcrypto)
     dlopen(libssl)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    function availability_reason()
+        for product in ("libssl", "libcrypto")
+            dlopen(product; throw_error=false) === nothing && return "$product is not linked into this WASI image"
+        end
+        return nothing
+    end
+    is_available() = availability_reason() === nothing
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessors
 get_libcrypto_path() = libcrypto_path
@@ -62,6 +72,7 @@ get_libssl_path() = libssl_path
 function __init__()
     global libcrypto_path = string(libcrypto.path)
     global libssl_path = string(libssl.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libssl_path)
     push!(LIBPATH_list, LIBPATH[])

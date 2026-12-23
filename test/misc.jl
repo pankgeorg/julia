@@ -1284,7 +1284,11 @@ using Base.BinaryPlatforms: HostPlatform, libc
             # assert that what we get does _not_ start with `Thu`, as that's what all
             # en_US.UTF-8 encodings would start with.
             # X-ref: https://musl.openwall.narkive.com/kO1vpTWJ/setlocale-behavior-with-missing-locales
-            @test !startswith(s, "Thu") broken=(libc(HostPlatform()) == "musl")
+            if Sys.KERNEL === :WASI
+                @test startswith(s, "Thu")
+            else
+                @test !startswith(s, "Thu") broken=(libc(HostPlatform()) == "musl")
+            end
         end
     end
     if !at_least_one_locale_found

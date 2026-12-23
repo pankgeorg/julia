@@ -11,7 +11,9 @@ import ..Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
 include(string(Base.BUILDROOT, "pcre_h.jl"))
 
 const PCRE_LIB = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libpcre2-8"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libpcre2-8-0.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libpcre2-8.0.dylib")

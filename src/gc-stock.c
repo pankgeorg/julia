@@ -49,10 +49,12 @@ uv_cond_t gc_threads_cond;
 // Mutex used to coordinate entry of GC threads in the mark loop
 uv_mutex_t gc_queue_observer_lock;
 
+#ifndef _OS_WASI_
 // Number of threads sweeping
 _Atomic(int) gc_n_threads_sweeping_pools;
 // Temporary for the `ptls->gc_tls.page_metadata_allocd` used during parallel sweeping (padded to avoid false sharing)
 _Atomic(jl_gc_padded_page_stack_t *) gc_allocd_scratch;
+#endif
 
 // Number of GC threads that may run concurrent sweeping (0 or 1)
 int jl_n_sweepthreads;
@@ -376,6 +378,100 @@ STATIC_INLINE void maybe_collect(jl_ptls_t ptls) JL_CANSAFEPOINT
     }
 }
 
+#ifdef _OS_WASI_
+// With one collector thread, mark work that does not fit in the fixed queue and the remembered
+// set are bits in page metadata and links in big-object headers, so neither grows while collecting.
+static jl_gc_pagemeta_t *wasi_work_pages[GC_WASI_NWORKLISTS];
+static bigval_t *wasi_work_big[GC_WASI_NWORKLISTS];
+
+static void gc_wasi_work_push(int list, jl_value_t *obj) JL_NOTSAFEPOINT
+{
+    jl_taggedvalue_t *tag = jl_astaggedvalue(obj);
+    assert(!tag->bits.perm);
+    jl_gc_pagemeta_t *page = page_metadata(tag);
+    if (page == NULL) {
+        bigval_t *big = bigval_header(tag);
+        if (big->wasi_links[list] == NULL) {
+            big->wasi_links[list] = wasi_work_big[list] ? wasi_work_big[list] : big;
+            wasi_work_big[list] = big;
+        }
+        return;
+    }
+    gc_wasi_page_work_t *work = &page->wasi_work[list];
+    size_t cell = ((char*)tag - page->data - GC_PAGE_OFFSET) / page->osize;
+    assert(cell / 64 < GC_WASI_BITMAP_WORDS);
+    work->bits[cell / 64] |= UINT64_C(1) << (cell % 64);
+    if (work->next == NULL) {
+        work->next = wasi_work_pages[list] ? wasi_work_pages[list] : page;
+        wasi_work_pages[list] = page;
+    }
+}
+
+static jl_value_t *gc_wasi_work_pop(int list) JL_NOTSAFEPOINT
+{
+    jl_gc_pagemeta_t *page;
+    while ((page = wasi_work_pages[list]) != NULL) {
+        gc_wasi_page_work_t *work = &page->wasi_work[list];
+        for (size_t i = 0; i < GC_WASI_BITMAP_WORDS; i++) {
+            uint64_t bits = work->bits[i];
+            if (bits != 0) {
+                size_t cell = i * 64 + __builtin_ctzll(bits);
+                work->bits[i] = bits & (bits - 1);
+                return jl_valueof(page->data + GC_PAGE_OFFSET + cell * page->osize);
+            }
+        }
+        wasi_work_pages[list] = work->next == page ? NULL : work->next;
+        work->next = NULL;
+    }
+    bigval_t *big = wasi_work_big[list];
+    if (big == NULL)
+        return NULL;
+    bigval_t *next = big->wasi_links[list];
+    wasi_work_big[list] = next == big ? NULL : next;
+    big->wasi_links[list] = NULL;
+    return jl_valueof(&big->header);
+}
+
+static void gc_wasi_finish_remset(int full) JL_NOTSAFEPOINT
+{
+    if (full) {
+        while (gc_wasi_work_pop(GC_WASI_REMEMBERED) != NULL) {}
+        return;
+    }
+    jl_gc_pagemeta_t *page = wasi_work_pages[GC_WASI_REMEMBERED];
+    while (page != NULL) {
+        gc_wasi_page_work_t *work = &page->wasi_work[GC_WASI_REMEMBERED];
+        for (size_t i = 0; i < GC_WASI_BITMAP_WORDS; i++) {
+            for (uint64_t bits = work->bits[i]; bits != 0; bits &= bits - 1) {
+                size_t cell = i * 64 + __builtin_ctzll(bits);
+                jl_taggedvalue_t *tag = (jl_taggedvalue_t*)(page->data + GC_PAGE_OFFSET + cell * page->osize);
+                tag->bits.gc = GC_MARKED;
+            }
+        }
+        page = work->next == page ? NULL : work->next;
+    }
+    bigval_t *big = wasi_work_big[GC_WASI_REMEMBERED];
+    while (big != NULL) {
+        big->bits.gc = GC_MARKED;
+        bigval_t *next = big->wasi_links[GC_WASI_REMEMBERED];
+        big = next == big ? NULL : next;
+    }
+}
+
+// Every permanent object has a slot available before it can reach the write barrier.
+static size_t wasi_image_remset_capacity;
+
+int jl_gc_wasi_try_reserve_image_remset(size_t count)
+{
+    size_t capacity = wasi_image_remset_capacity + count;
+    if (capacity < wasi_image_remset_capacity || capacity > SIZE_MAX / sizeof(void*) ||
+        !arraylist_try_reserve(&image_remset, capacity))
+        return 0;
+    wasi_image_remset_capacity = capacity;
+    return 1;
+}
+#endif
+
 // weak references
 
 JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *value)
@@ -383,6 +479,16 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
     jl_weakref_t *wr = (jl_weakref_t*)jl_gc_alloc(ptls, sizeof(void*),
                                                   jl_weakref_type);
     wr->value = value;  // NOTE: wb not needed here
+#ifdef _OS_WASI_
+    small_arraylist_t *refs = &ptls->gc_tls_common.heap.weak_refs;
+    if (__unlikely(!small_arraylist_try_reserve(refs, refs->len + 1))) {
+        JL_GC_PUSH2(&wr, &value);
+        jl_gc_collect(JL_GC_FULL);
+        if (!small_arraylist_try_reserve(refs, refs->len + 1))
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
+#endif
     small_arraylist_push(&ptls->gc_tls_common.heap.weak_refs, wr);
     return wr;
 }
@@ -395,7 +501,9 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
 // Storing into an old WeakRef puts it in the remset, from where quick marks
 // pick it up (`remset_weak_refs`) and check it. If the new value is young,
 // the WeakRef stays in the remset until the value is old.
+#ifndef _OS_WASI_
 static arraylist_t remset_weak_refs;
+#endif
 
 STATIC_INLINE void clear_weak_ref(jl_ptls_t ptls, jl_weakref_t *wr, int remember) JL_NOTSAFEPOINT
 {
@@ -404,13 +512,35 @@ STATIC_INLINE void clear_weak_ref(jl_ptls_t ptls, jl_weakref_t *wr, int remember
         wr->value = (jl_value_t*)jl_nothing;
     }
     else if (remember && bits != GC_OLD_MARKED) {
+#ifdef _OS_WASI_
+        gc_wasi_work_push(GC_WASI_REMEMBERED, (jl_value_t*)wr);
+#else
         arraylist_push(&ptls->gc_tls.heap.remset, wr);
         ptls->gc_tls.heap.remset_nptr++;
+#endif
     }
 }
 
 static void clear_weak_refs(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
+#ifdef _OS_WASI_
+    for (int tid = 0; tid < gc_n_threads; tid++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[tid];
+        if (ptls2 == NULL)
+            continue;
+        small_arraylist_t *refs = &ptls2->gc_tls_common.heap.weak_refs;
+        for (size_t i = 0; i < refs->len; i++) {
+            jl_weakref_t *wr = (jl_weakref_t*)refs->items[i];
+            if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
+                clear_weak_ref(ptls2, wr, jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED);
+        }
+    }
+    for (size_t i = 0; i < image_remset.len; i++) {
+        jl_value_t *obj = (jl_value_t*)image_remset.items[i];
+        if (jl_typetagis(obj, jl_weakref_type))
+            clear_weak_ref(ptls, (jl_weakref_t*)obj, 0);
+    }
+#else
     assert(gc_n_threads != 0);
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls2 = gc_all_tls_states[i];
@@ -431,16 +561,34 @@ static void clear_weak_refs(jl_ptls_t ptls) JL_NOTSAFEPOINT
             clear_weak_ref(ptls, (jl_weakref_t*)remset_weak_refs.items[n], 1);
     }
     remset_weak_refs.len = 0;
+#endif
 }
 
+#ifndef _OS_WASI_
 STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
 {
     return jl_astaggedvalue(wr)->bits.gc == GC_OLD_MARKED &&
            jl_astaggedvalue(wr->value)->bits.gc == GC_OLD_MARKED;
 }
+#endif
 
 static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 {
+#ifdef _OS_WASI_
+    for (int tid = 0; tid < gc_n_threads; tid++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[tid];
+        if (ptls2 == NULL)
+            continue;
+        small_arraylist_t *refs = &ptls2->gc_tls_common.heap.weak_refs;
+        size_t len = 0;
+        for (size_t i = 0; i < refs->len; i++) {
+            void *wr = refs->items[i];
+            if (gc_marked(jl_astaggedvalue(wr)->bits.gc))
+                refs->items[len++] = wr;
+        }
+        refs->len = len;
+    }
+#else
     assert(gc_n_threads != 0);
     // Outside of full collections, old WeakRefs stay alive with an old value
     // (or are in the remset). Otherwise, drop dead ones and move back any that
@@ -480,6 +628,7 @@ static void sweep_weak_refs(void) JL_NOTSAFEPOINT
             old->len = m;
         }
     }
+#endif
 }
 
 
@@ -534,6 +683,10 @@ STATIC_INLINE jl_value_t *jl_gc_big_alloc_inner(jl_ptls_t ptls, size_t sz) JL_CA
     memset(v, 0xee, allocsz);
 #endif
     v->sz = allocsz;
+#ifdef _OS_WASI_
+    static_assert(sizeof(v->wasi_links) / sizeof(*v->wasi_links) == GC_WASI_NWORKLISTS, "");
+    memset(v->wasi_links, 0, sizeof(v->wasi_links));
+#endif
 #ifndef NDEBUG
     v->header = 0; // must be initialized (and not gc_bigval_sentinel_tag) or gc_big_object_link assertions will get confused
 #endif
@@ -754,11 +907,16 @@ void jl_gc_reset_alloc_count(void)
     reset_thread_gc_counts();
 }
 
+#ifdef _OS_WASI_
+static size_t jl_gc_free_malloced_buffer(char *d, int flags) JL_NOTSAFEPOINT
+{
+#else
 static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
 {
     assert(jl_is_genericmemory(m));
     assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
     char *d = (char*)m->ptr;
+#endif
     int isaligned = flags & GC_MALLOCD_ALIGNED;
     if (flags & GC_MALLOCD_OFFSET)
         d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
@@ -770,6 +928,13 @@ static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOIN
         free(d);
     return freed_bytes;
 }
+
+#ifdef _OS_WASI_
+static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
+{
+    return jl_gc_free_malloced_buffer((char*)m->ptr, flags);
+}
+#endif
 
 // Free the unmarked malloc'd buffers owned by `ptls2`. May run on any collector
 // thread in parallel with others (each list is only touched by one thread).
@@ -803,6 +968,13 @@ static void gc_account_freed_malloced_memory(size_t freed, size_t nfreed) JL_NOT
     jl_atomic_fetch_add_relaxed((_Atomic(int64_t) *)&gc_num.freed, freed);
     jl_atomic_fetch_add_relaxed((_Atomic(uint64_t) *)&gc_num.freecall, nfreed);
 }
+
+#ifdef _OS_WASI_
+void jl_gc_wasi_discard_memory(char *data, int flags)
+{
+    gc_account_freed_malloced_memory(jl_gc_free_malloced_buffer(data, flags), 1);
+}
+#endif
 
 // pool allocation
 STATIC_INLINE jl_taggedvalue_t *gc_reset_page(jl_ptls_t ptls2, const jl_gc_pool_t *p, jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
@@ -1030,13 +1202,29 @@ inline jl_value_t *jl_gc_alloc_(jl_ptls_t ptls, size_t sz, void *ty)
 
 int jl_gc_classify_pools(size_t sz, int *osize)
 {
+#ifdef _OS_WASI_
+    return jl_gc_classify_stock_pools(sz, osize);
+#else
     if (sz > GC_MAX_SZCLASS)
         return -1;
     size_t allocsz = sz + sizeof(jl_taggedvalue_t);
     int klass = jl_gc_szclass(allocsz);
     *osize = jl_gc_sizeclasses[klass];
     return (int)(intptr_t)(&((jl_ptls_t)0)->gc_tls.heap.norm_pools[klass]);
+#endif
 }
+
+#ifdef _OS_WASI_
+JL_HIDDEN uint64_t jl_runtime_layout_fingerprint(void) JL_NOTSAFEPOINT;
+
+JL_HIDDEN void jl_check_runtime_layout(uint64_t expected)
+{
+    if (jl_runtime_layout_fingerprint() != expected) {
+        fputs("Julia image runtime layout does not match the linked runtime\n", stderr);
+        abort();
+    }
+}
+#endif
 
 // sweep phase
 
@@ -1280,7 +1468,11 @@ static void sweep_live_task_stacks(jl_ptls_t ptls2) JL_NOTSAFEPOINT
             size_t bufsz = t->ctx.bufsz;
             if (stkbuf) {
                 t->ctx.stkbuf = NULL;
+#ifdef JL_TASK_SWITCH_WASM
+                jl_free_unreachable_task_stack(ptls2, t, stkbuf, bufsz);
+#else
                 _jl_free_stack(ptls2, stkbuf, bufsz);
+#endif
             }
 #ifdef _COMPILER_TSAN_ENABLED_
             if (t->ctx.tsan_state) {
@@ -1410,6 +1602,7 @@ static void gc_pool_sync_nfree(jl_gc_pagemeta_t *pg, jl_taggedvalue_t *last) JL_
     pg->nfree = nfree;
 }
 
+#ifndef _OS_WASI_
 // pre-scan pages to check whether there are enough pages so that's worth parallelizing
 // also sweeps pages that don't need to be linearly scanned
 static int gc_sweep_prescan(jl_ptls_t ptls, jl_gc_padded_page_stack_t *new_gc_allocd_scratch) JL_NOTSAFEPOINT
@@ -1567,6 +1760,7 @@ static void gc_sweep_pool_parallel(jl_ptls_t ptls) JL_NOTSAFEPOINT
     }
     jl_atomic_fetch_add(&gc_n_threads_sweeping_pools, -1);
 }
+#endif
 
 // Number of lazily freed pages to keep mapped, set by each sweep for the
 // following call to gc_free_pages (which may run on the concurrent sweep thread)
@@ -1649,18 +1843,38 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     uint64_t t_page_walk_start = jl_hrtime();
     {
         // the actual sweeping
+#ifdef _OS_WASI_
+        gc_reset_fragmentation_data_for_size_classes();
+        gc_page_profiler_serializer_t serializer = gc_page_serializer_create();
+        for (int t_i = 0; t_i < n_threads; t_i++) {
+            jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+            if (ptls2 == NULL)
+                continue;
+            jl_gc_page_stack_t *dest = &ptls2->wasi_swept_pages;
+            assert(jl_atomic_load_relaxed(&dest->bottom) == NULL);
+            jl_gc_pagemeta_t *pg;
+            while ((pg = pop_lf_back_nosync(&ptls2->gc_tls.page_metadata_allocd)) != NULL)
+                gc_sweep_pool_page(&serializer, dest, pg);
+            ptls2->gc_tls.page_metadata_allocd = *dest;
+            jl_atomic_store_relaxed(&dest->bottom, NULL);
+        }
+        gc_page_serializer_destroy(&serializer);
+#else
         jl_gc_padded_page_stack_t *new_gc_allocd_scratch = (jl_gc_padded_page_stack_t *) calloc_s(n_threads * sizeof(jl_gc_padded_page_stack_t));
         jl_ptls_t ptls = jl_current_task->ptls;
         gc_reset_fragmentation_data_for_size_classes();
         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
         gc_sweep_pool_parallel(ptls);
         gc_sweep_wait_for_all_pages();
+#endif
 
         // reset half-pages pointers
         for (int t_i = 0; t_i < n_threads; t_i++) {
             jl_ptls_t ptls2 = gc_all_tls_states[t_i];
             if (ptls2 != NULL) {
+#ifndef _OS_WASI_
                 ptls2->gc_tls.page_metadata_allocd = new_gc_allocd_scratch[t_i].stack;
+#endif
                 for (int i = 0; i < JL_GC_N_POOLS; i++) {
                     jl_gc_pool_t *p = &ptls2->gc_tls.heap.norm_pools[i];
                     p->newpages = NULL;
@@ -1708,7 +1922,9 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         jl_atomic_store_relaxed(&gc_partial_pages_epoch, epoch ^ 1);
 
         // cleanup
+#ifndef _OS_WASI_
         free(new_gc_allocd_scratch);
+#endif
     }
     uint64_t t_page_walk_end = jl_hrtime();
     gc_num.total_sweep_page_walk_time += t_page_walk_end - t_page_walk_start;
@@ -1746,6 +1962,20 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT void jl_gc_queue_root(const jl_value_t *ptr)
 {
+#ifdef _OS_WASI_
+    jl_taggedvalue_t *tag = jl_astaggedvalue(ptr);
+    if (tag->bits.perm) {
+        if (tag->header & GC_PERM_NOT_REMSET) {
+            assert(image_remset.len < image_remset.max);
+            image_remset.items[image_remset.len++] = (void*)ptr;
+            tag->header &= ~(uintptr_t)GC_PERM_NOT_REMSET;
+        }
+    }
+    else if (tag->bits.gc == GC_OLD_MARKED) {
+        gc_wasi_work_push(GC_WASI_REMEMBERED, (jl_value_t*)ptr);
+        tag->bits.gc = GC_MARKED;
+    }
+#else
     jl_ptls_t ptls = jl_current_task->ptls;
     jl_taggedvalue_t *o = jl_astaggedvalue(ptr);
     // The modification of the `gc_bits` needs to be atomic.
@@ -1777,6 +2007,7 @@ JL_DLLEXPORT void jl_gc_queue_root(const jl_value_t *ptr)
             }
         }
     }
+#endif
 }
 
 JL_DLLEXPORT void jl_gc_wb_cold(const void *parent, void *slot JL_UNUSED, const void *ptr) JL_NOTSAFEPOINT
@@ -1862,6 +2093,10 @@ STATIC_INLINE void gc_mark_push_remset(jl_ptls_t ptls, jl_value_t *obj,
                                        uintptr_t nptr) JL_NOTSAFEPOINT
 {
     if (__unlikely((nptr & 0x3) == 0x3)) {
+#ifdef _OS_WASI_
+        if (!jl_astaggedvalue(obj)->bits.perm)
+            gc_wasi_work_push(GC_WASI_REMEMBERED, obj);
+#else
         ptls->gc_tls.heap.remset_nptr += nptr >> 2;
         arraylist_t *remset = &ptls->gc_tls.heap.remset;
         size_t len = remset->len;
@@ -1872,6 +2107,7 @@ STATIC_INLINE void gc_mark_push_remset(jl_ptls_t ptls, jl_value_t *obj,
             remset->len = len + 1;
             remset->items[len] = obj;
         }
+#endif
     }
 }
 
@@ -1882,10 +2118,17 @@ STATIC_INLINE void gc_ptr_queue_push(jl_gc_markqueue_t *mq, jl_value_t *obj) JL_
     if (obj == gc_findval)
         jl_raise_debugger();
 #endif
+#ifdef _OS_WASI_
+    // Remembered objects are scanned directly (gc_queue_remset), so no entry carries a tag.
+    assert(!((uintptr_t)obj & GC_REMSET_PTR_TAG));
+    if (__unlikely(!ws_queue_try_push(&mq->ptr_queue, &obj, sizeof(jl_value_t*))))
+        gc_wasi_work_push(GC_WASI_PENDING, obj);
+#else
     ws_array_t *old_a = ws_queue_push(&mq->ptr_queue, &obj, sizeof(jl_value_t*));
     // Put `old_a` in `reclaim_set` to be freed after the mark phase
     if (__unlikely(old_a != NULL))
         arraylist_push(&mq->reclaim_set, old_a);
+#endif
 }
 
 // Pop from the mark queue
@@ -1896,6 +2139,10 @@ STATIC_INLINE jl_value_t *gc_ptr_queue_pop(jl_gc_markqueue_t *mq) JL_NOTSAFEPOIN
         ws_queue_pop_nosteal(&mq->ptr_queue, &v, sizeof(jl_value_t*));
     else
         ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+#ifdef _OS_WASI_
+    if (v == NULL)
+        v = gc_wasi_work_pop(GC_WASI_PENDING);
+#endif
     return v;
 }
 
@@ -1910,10 +2157,14 @@ STATIC_INLINE jl_value_t *gc_ptr_queue_steal_from(jl_gc_markqueue_t *mq2) JL_NOT
 // Push chunk `*c` into chunk queue
 STATIC_INLINE void gc_chunkqueue_push(jl_gc_markqueue_t *mq, jl_gc_chunk_t *c) JL_NOTSAFEPOINT
 {
+#ifdef _OS_WASI_
+    jl_unreachable();
+#else
     ws_array_t *old_a = ws_queue_push(&mq->chunk_queue, c, sizeof(jl_gc_chunk_t));
     // Put `old_a` in `reclaim_set` to be freed after the mark phase
     if (__unlikely(old_a != NULL))
         arraylist_push(&mq->reclaim_set, old_a);
+#endif
 }
 
 // Pop chunk from chunk queue
@@ -2122,7 +2373,11 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             }
         }
     }
+#ifdef _OS_WASI_
+    const size_t too_big = 0;
+#else
     size_t too_big = (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > step; // use this order of operations to avoid idiv
+#endif
     jl_value_t **scan_end = obj_end;
     int pushed_chunk = 0;
     if (too_big) {
@@ -2199,7 +2454,11 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
                 break;
         }
     }
+#ifdef _OS_WASI_
+    const size_t too_big = 0;
+#else
     size_t too_big = (ary8_end - ary8_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
+#endif
     jl_value_t **scan_end = ary8_end;
     int pushed_chunk = 0;
     if (too_big) {
@@ -2278,7 +2537,11 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
                 break;
         }
     }
+#ifdef _OS_WASI_
+    const size_t too_big = 0;
+#else
     size_t too_big = (ary16_end - ary16_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
+#endif
     jl_value_t **scan_end = ary16_end;
     int pushed_chunk = 0;
     if (too_big) {
@@ -2448,12 +2711,14 @@ static void gc_mark_finlist_(jl_gc_markqueue_t *mq, jl_value_t *fl_parent, jl_va
 {
     jl_value_t *new_obj;
     // Decide whether need to chunk finlist
+#ifndef _OS_WASI_
     size_t nrefs = (fl_end - fl_begin);
     if (nrefs > GC_CHUNK_BATCH_SIZE) {
         jl_gc_chunk_t c = {GC_finlist_chunk, NULL, fl_begin + GC_CHUNK_BATCH_SIZE, fl_end, 0, 0, 0, 0};
         gc_chunkqueue_push(mq, &c);
         fl_end = fl_begin + GC_CHUNK_BATCH_SIZE;
     }
+#endif
     size_t i = 0;
     for (; fl_begin < fl_end; fl_begin++) {
         jl_value_t **slot = fl_begin;
@@ -2620,7 +2885,7 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
                     gc_invoke_callbacks(jl_gc_cb_task_scanner_t, gc_cblist_task_scanner,
                                         (ta, tid >= 0 && tid < gc_n_threads && ta == gc_all_tls_states[tid]->root_task));
                 }
-        #ifdef COPY_STACKS
+        #if defined(COPY_STACKS) || defined(JL_TASK_SWITCH_WASM)
                 void *stkbuf = ta->ctx.stkbuf;
                 if (stkbuf && ta->ctx.copy_stack) {
                     gc_setmark_buf(ptls, stkbuf, bits, ta->ctx.bufsz);
@@ -2635,7 +2900,7 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
                 uintptr_t offset = 0;
                 uintptr_t lb = 0;
                 uintptr_t ub = (uintptr_t)-1;
-        #ifdef COPY_STACKS
+        #if defined(COPY_STACKS) || defined(JL_TASK_SWITCH_WASM)
                 if (stkbuf && ta->ctx.copy_stack && !ta->ptls) {
                     int16_t tid = jl_atomic_load_relaxed(&ta->tid);
                     assert(tid >= 0);
@@ -3115,6 +3380,37 @@ static void gc_queue_bt_buf(jl_gc_markqueue_t *mq, jl_ptls_t ptls2) JL_NOTSAFEPO
 
 static void gc_queue_remset(jl_gc_markqueue_t *mq, jl_ptls_t ptls2) JL_NOTSAFEPOINT
 {
+#ifdef _OS_WASI_
+    // Scanning a remembered object can remember it again, so each page or big object leaves the
+    // detached set before its objects are scanned and can rejoin the new one.
+    jl_gc_pagemeta_t *page = wasi_work_pages[GC_WASI_REMEMBERED];
+    wasi_work_pages[GC_WASI_REMEMBERED] = NULL;
+    while (page != NULL) {
+        gc_wasi_page_work_t *work = &page->wasi_work[GC_WASI_REMEMBERED];
+        jl_gc_pagemeta_t *next = work->next == page ? NULL : work->next;
+        work->next = NULL;
+        for (size_t i = 0; i < GC_WASI_BITMAP_WORDS; i++) {
+            uint64_t bits = work->bits[i];
+            work->bits[i] = 0;
+            for (; bits != 0; bits &= bits - 1) {
+                size_t cell = i * 64 + __builtin_ctzll(bits);
+                jl_value_t *obj = jl_valueof(page->data + GC_PAGE_OFFSET + cell * page->osize);
+                jl_astaggedvalue(obj)->bits.gc = GC_OLD_MARKED;
+                gc_mark_outrefs(ptls2, mq, (void*)((uintptr_t)obj | GC_REMSET_PTR_TAG));
+            }
+        }
+        page = next;
+    }
+    bigval_t *big = wasi_work_big[GC_WASI_REMEMBERED];
+    wasi_work_big[GC_WASI_REMEMBERED] = NULL;
+    while (big != NULL) {
+        bigval_t *next = big->wasi_links[GC_WASI_REMEMBERED];
+        big->wasi_links[GC_WASI_REMEMBERED] = NULL;
+        big->bits.gc = GC_OLD_MARKED;
+        gc_mark_outrefs(ptls2, mq, (void*)((uintptr_t)jl_valueof(&big->header) | GC_REMSET_PTR_TAG));
+        big = next == big ? NULL : next;
+    }
+#else
     void **items = ptls2->gc_tls.heap.remset.items;
     size_t len = ptls2->gc_tls.heap.remset.len;
     for (size_t i = 0; i < len; i++) {
@@ -3129,6 +3425,7 @@ static void gc_queue_remset(jl_gc_markqueue_t *mq, jl_ptls_t ptls2) JL_NOTSAFEPO
     // Don't forget to clear the remset
     ptls2->gc_tls.heap.remset.len = 0;
     ptls2->gc_tls.heap.remset_nptr = 0;
+#endif
 }
 
 static void gc_queue_image_remset(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
@@ -3138,7 +3435,11 @@ static void gc_queue_image_remset(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     for (size_t i = 0; i < len; i++) {
         void *_v = items[i];
         jl_value_t *v = (jl_value_t *)((uintptr_t)_v | GC_REMSET_PTR_TAG);
+#ifdef _OS_WASI_
+        gc_mark_outrefs(jl_current_task->ptls, mq, v);
+#else
         gc_ptr_queue_push(mq, v);
+#endif
     }
 }
 
@@ -3192,6 +3493,11 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_heap_snapshot_record_gc_roots((jl_value_t*)_jl_debug_method_invalidation, "debug_method_invalidation");
     gc_try_claim_and_push(mq, jl_ext_backinterferences, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_ext_backinterferences, "ext_backinterferences");
+    // the callables the runtime calls back into: the setters store any object
+    gc_try_claim_and_push(mq, jl_typeinf_func, NULL);
+    gc_heap_snapshot_record_gc_roots(jl_typeinf_func, "typeinf_func");
+    gc_try_claim_and_push(mq, jl_write_compiler_output_func, NULL);
+    gc_heap_snapshot_record_gc_roots(jl_write_compiler_output_func, "write_compiler_output_func");
     // constants
     gc_try_claim_and_push(mq, jl_emptytuple_type, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_emptytuple_type, "emptytuple_type");
@@ -3416,11 +3722,19 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         gc_check_all_remsets_are_empty();
         // 1.4. in a full sweep, enqueue image remset
         // (image objects are a third, "permanent" GC generation)
+#ifndef _OS_WASI_
         if (prev_sweep_full)
+#endif
             gc_queue_image_remset(mq);
 
         // 2. walk roots
         gc_mark_roots(mq);
+#ifdef _OS_WASI_
+        if (gc_wasi_running_finalizers != 0) {
+            jl_value_t **begin = (jl_value_t**)to_finalize.items;
+            gc_mark_finlist_(mq, NULL, begin, begin + gc_wasi_running_finalizers);
+        }
+#endif
         if (gc_cblist_root_scanner) {
             gc_invoke_callbacks(jl_gc_cb_root_scanner_t,
                 gc_cblist_root_scanner, (collection));
@@ -3474,11 +3788,18 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         // `to_finalize` list. These objects are only reachable from this list
         // and should not be referenced by any old objects so this won't break
         // the GC invariant.
+#ifdef _OS_WASI_
+        gc_mark_finlist(mq, &to_finalize, gc_wasi_running_finalizers);
+#else
         gc_mark_finlist(mq, &to_finalize, 0);
+#endif
         gc_mark_and_steal(ptls);
         mark_reset_age = 0;
         gc_sync_all_caches(ptls);
     }
+#ifdef _OS_WASI_
+    assert(wasi_work_pages[GC_WASI_PENDING] == NULL && wasi_work_big[GC_WASI_PENDING] == NULL);
+#endif
 
     JL_PROBE_GC_MARK_END(scanned_bytes, perm_scanned_bytes);
     if (GC_TIME_ENABLED || GC_FINAL_STATS_ENABLED)
@@ -3733,6 +4054,9 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         jl_ptls_t ptls2 = gc_all_tls_states[t_i];
         if (ptls2 == NULL)
             continue;
+#ifdef _OS_WASI_
+        gc_wasi_finish_remset(sweep_full);
+#else
         if (!sweep_full) {
             for (int i = 0; i < ptls2->gc_tls.heap.remset.len; i++) {
                 void *ptr = ptls2->gc_tls.heap.remset.items[i];
@@ -3742,6 +4066,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         else {
             ptls2->gc_tls.heap.remset.len = 0;
         }
+#endif
         // free empty GC state for threads that have exited
         if (jl_atomic_load_relaxed(&ptls2->current_task) == NULL) {
             // GC threads should never exit
@@ -3980,6 +4305,9 @@ void gc_mark_queue_all_roots(jl_ptls_t ptls, jl_gc_markqueue_t *mq)
 // Per-thread initialization
 void jl_init_thread_heap(jl_ptls_t ptls)
 {
+#ifdef _OS_WASI_
+    jl_atomic_store_relaxed(&ptls->wasi_swept_pages.bottom, NULL);
+#endif
     jl_thread_heap_common_t *common_heap = &ptls->gc_tls_common.heap;
     jl_thread_heap_t *heap = &ptls->gc_tls.heap;
     jl_gc_pool_t *p = heap->norm_pools;
@@ -3991,7 +4319,11 @@ void jl_init_thread_heap(jl_ptls_t ptls)
     small_arraylist_new(&common_heap->weak_refs, 0);
     small_arraylist_new(&common_heap->live_tasks, 0);
     for (int i = 0; i < JL_N_STACK_POOLS; i++)
+#ifdef _OS_WASI_
+        small_arraylist_new(&common_heap->free_stacks[i], MAX_LOCAL_STACKS_PER_POOL);
+#else
         small_arraylist_new(&common_heap->free_stacks[i], 0);
+#endif
     small_arraylist_new(&common_heap->mallocarrays, 0);
     small_arraylist_new(&heap->old_weak_refs, 0);
     heap->young_generation_of_bigvals = (bigval_t*)calloc_s(sizeof(bigval_t)); // sentinel
@@ -4008,7 +4340,11 @@ void jl_init_thread_heap(jl_ptls_t ptls)
     // Initialize GC mark-queue
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
     ws_queue_t *cq = &mq->chunk_queue;
+#ifdef _OS_WASI_
+    ws_array_t *wsa = create_ws_array(1, sizeof(jl_gc_chunk_t));
+#else
     ws_array_t *wsa = create_ws_array(GC_CHUNK_QUEUE_INIT_SIZE, sizeof(jl_gc_chunk_t));
+#endif
     jl_atomic_store_relaxed(&cq->top, 0);
     jl_atomic_store_relaxed(&cq->bottom, 0);
     jl_atomic_store_relaxed(&cq->array, wsa);
@@ -4017,7 +4353,11 @@ void jl_init_thread_heap(jl_ptls_t ptls)
     jl_atomic_store_relaxed(&q->top, 0);
     jl_atomic_store_relaxed(&q->bottom, 0);
     jl_atomic_store_relaxed(&q->array, wsa2);
+#ifdef _OS_WASI_
+    arraylist_new(&mq->reclaim_set, 0);
+#else
     arraylist_new(&mq->reclaim_set, 32);
+#endif
     // Initialize `lazily_freed_mtarraylist_buffers`
     small_arraylist_new(&ptls->lazily_freed_mtarraylist_buffers, 0);
 
@@ -4062,10 +4402,12 @@ STATIC_INLINE int may_mark(void) JL_NOTSAFEPOINT
     return (jl_atomic_load(&gc_n_threads_marking) > 0);
 }
 
+#ifndef _OS_WASI_
 STATIC_INLINE int may_sweep(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
     return (jl_atomic_load(&ptls->gc_tls.gc_sweeps_requested) > 0);
 }
+#endif
 
 STATIC_INLINE int may_sweep_per_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
@@ -4095,7 +4437,11 @@ void jl_parallel_gc_threadfun(void *arg)
 
     while (1) {
         uv_mutex_lock(&gc_threads_lock);
+#ifdef _OS_WASI_
+        while (!may_mark() && !may_sweep_per_thread(ptls)) {
+#else
         while (!may_mark() && !may_sweep(ptls) && !may_sweep_per_thread(ptls)) {
+#endif
             uv_cond_wait(&gc_threads_cond, &gc_threads_lock);
         }
         uv_mutex_unlock(&gc_threads_lock);
@@ -4106,11 +4452,13 @@ void jl_parallel_gc_threadfun(void *arg)
             sweep_per_thread_loop();
             jl_atomic_fetch_add(&ptls->gc_tls.gc_per_thread_sweep_requested, -1);
         }
+#ifndef _OS_WASI_
         if (may_sweep(ptls)) {
             assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_PARALLEL_COLLECTOR_THREAD);
             gc_sweep_pool_parallel(ptls);
             jl_atomic_fetch_add(&ptls->gc_tls.gc_sweeps_requested, -1);
         }
+#endif
     }
 }
 
@@ -4167,7 +4515,9 @@ void jl_gc_init(void)
     arraylist_new(&finalizer_list_marked, 0);
     arraylist_new(&to_finalize, 0);
     uv_mutex_init(&gc_big_sweep_lock);
+#ifndef _OS_WASI_
     arraylist_new(&remset_weak_refs, 0);
+#endif
     jl_init_shared_free_stacks();
     jl_atomic_store_relaxed(&gc_heap_stats.heap_target, default_collect_interval);
     if (jl_options.hard_heap_limit != 0) {
@@ -4329,7 +4679,8 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
     DWORD last_error = GetLastError();
 #endif
     size_t offs = 0;
-    #ifdef MADV_HUGEPAGE
+    // (linear memory has no huge pages)
+    #if defined(MADV_HUGEPAGE) && !defined(_OS_WASI_)
         void *b = NULL;
         if (allocsz >= 1u<<18u) {
             if (flags != NULL) {
@@ -4356,6 +4707,12 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
     #else
         void *b = malloc_cache_align(allocsz);
     #endif
+#ifdef _OS_WASI_
+    if (b == NULL && jl_gc_is_enabled()) {
+        jl_gc_collect(JL_GC_FULL);
+        b = malloc_cache_align(allocsz);
+    }
+#endif
     if (b == NULL)
         jl_throw(jl_memory_exception);
 
@@ -4486,7 +4843,15 @@ jl_value_t *jl_gc_permobj(jl_ptls_t _ptls, size_t sz, void *ty, unsigned align) 
     // like an image object, a mutable one keeps its `objectid` in the word before its header
     jl_datatype_t *dt = (jl_datatype_t*)ty;
     size_t idsz = dt && jl_is_datatype(dt) && dt->name && dt->name->mutabl ? sizeof(void*) : 0;
+#ifdef _OS_WASI_
+    if (ty != NULL && !jl_gc_wasi_try_reserve_image_remset(1))
+        jl_throw(jl_memory_exception);
+#endif
     char *p = (char*)jl_gc_perm_alloc(allocsz + idsz, 0, align, (idsz + sizeof(void*)) % align);
+#ifdef _OS_WASI_
+    if (p == NULL)
+        jl_throw(jl_memory_exception);
+#endif
     jl_value_t *v = jl_valueof(p + idsz);
     if (idsz)
         ((uintptr_t*)v)[-2] = inthash((uintptr_t)v);
@@ -4619,6 +4984,16 @@ JL_DLLEXPORT size_t jl_gc_max_internal_obj_size(void)
 
 JL_DLLEXPORT void jl_gc_schedule_foreign_sweepfunc(jl_ptls_t ptls, jl_value_t *obj)
 {
+#ifdef _OS_WASI_
+    arraylist_t *list = &ptls->gc_tls.sweep_objs;
+    if (__unlikely(!arraylist_try_reserve(list, list->len + 1))) {
+        JL_GC_PUSH1(&obj);
+        jl_gc_collect(JL_GC_FULL);
+        if (!arraylist_try_reserve(list, list->len + 1))
+            jl_throw(jl_memory_exception);
+        JL_GC_POP();
+    }
+#endif
     arraylist_push(&ptls->gc_tls.sweep_objs, obj);
 }
 

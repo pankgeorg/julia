@@ -774,6 +774,9 @@ static jl_value_t *jl_arrayref(jl_array_t *a, size_t i) JL_CANSAFEPOINT
 
 JL_CALLABLE(jl_f__apply_iterate)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_CALLBACK_ENGINE);
+#endif
     JL_NARGSV(_apply_iterate, 2);
     jl_value_t *iterate = args[0];
     jl_value_t *f = args[1];
@@ -1001,6 +1004,9 @@ JL_CALLABLE(jl_f__apply_iterate)
 // this is like a regular call, but always runs in the newest world
 JL_CALLABLE(jl_f_invokelatest)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_CALLBACK_ENGINE);
+#endif
     JL_NARGSV(invokelatest, 1);
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
@@ -1015,6 +1021,9 @@ JL_CALLABLE(jl_f_invokelatest)
 // If world > jl_atomic_load_acquire(&jl_world_counter), run in the latest world.
 JL_CALLABLE(jl_f_invoke_in_world)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_CALLBACK_ENGINE);
+#endif
     JL_NARGSV(invoke_in_world, 2);
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
@@ -1032,6 +1041,9 @@ JL_CALLABLE(jl_f_invoke_in_world)
 
 JL_CALLABLE(jl_f__call_in_world_total)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_CALLBACK_ENGINE);
+#endif
     JL_NARGSV(_call_in_world_total, 2);
     JL_TYPECHK(_call_in_world_total, ulong, args[0]);
     jl_task_t *ct = jl_current_task;
@@ -2076,6 +2088,9 @@ JL_CALLABLE(jl_f_applicable)
 
 JL_CALLABLE(jl_f_invoke)
 {
+#if defined(JL_TASK_SWITCH_WASM)
+    JL_WASM_ENGINE_FRAME(JL_WASM_CALLBACK_ENGINE);
+#endif
     JL_NARGSV(invoke, 2);
     jl_value_t *argtypes = args[1];
     if (jl_is_method(argtypes)) {

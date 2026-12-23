@@ -5,6 +5,15 @@ using Libdl
 
 @test isempty(Test.detect_closure_boxes(Libdl))
 
+if Sys.KERNEL === :WASI
+    @testset "Statically linked libraries" begin
+        @test isempty(Libdl.dllist())
+        @test_throws ArgumentError("statically linked libraries on WASI have no library file") Libdl.dlpath("libzstd")
+        @test_throws ArgumentError("statically linked libraries on WASI have no library file") Libdl.dlpath("libjulia-internal")
+        @test_skip "WASI has no dynamic library files to enumerate or load by path"
+    end
+else
+
 # these could fail on an embedded installation
 # but for now, we don't handle that case
 dlls = Libdl.dllist()
@@ -102,15 +111,6 @@ let dl = C_NULL
     end
 end
 
-let dl = C_NULL
-    try
-        dl = Libdl.dlopen("./foo"; throw_error=false)
-        @test dl === nothing
-    finally
-        Libdl.dlclose(dl)
-    end
-end
-
 # unqualified names present in DL_LOAD_PATH
 let dl = C_NULL
     try
@@ -183,6 +183,17 @@ let dl = C_NULL
     end
 end
 
+end
+
+let dl = C_NULL
+    try
+        dl = Libdl.dlopen("./foo"; throw_error=false)
+        @test dl === nothing
+    finally
+        Libdl.dlclose(dl)
+    end
+end
+
 # opening a library that does not exist throws an ErrorException
 @test_throws ErrorException Libdl.dlopen("./foo")
 
@@ -192,15 +203,21 @@ err = @test_throws ErrorException Libdl.dlopen("./foo.$(Libdl.dlext).0")
 err = @test_throws ErrorException Libdl.dlopen("./foo.$(Libdl.dlext).0.22.1")
 @test !occursin("foo.$(Libdl.dlext).0.22.1.$(Libdl.dlext)", err.value.msg)
 
+test_library, test_symbol = if Sys.KERNEL === :WASI
+    "libzstd", :ZSTD_versionNumber
+else
+    abspath(joinpath(private_libdir, "libccalltest")), :set_verbose
+end
+
 # test dlsym
 let dl = C_NULL
     try
-        dl = Libdl.dlopen(abspath(joinpath(private_libdir, "libccalltest")))
-        fptr = Libdl.dlsym(dl, :set_verbose)
+        dl = Libdl.dlopen(test_library)
+        fptr = Libdl.dlsym(dl, test_symbol)
         @test fptr !== nothing
         @test_throws ErrorException Libdl.dlsym(dl, :foo)
 
-        fptr = Libdl.dlsym_e(dl, :set_verbose)
+        fptr = Libdl.dlsym_e(dl, test_symbol)
         @test fptr != C_NULL
         fptr = Libdl.dlsym_e(dl, :foo)
         @test fptr == C_NULL
@@ -210,12 +227,17 @@ let dl = C_NULL
 end
 
 # test do-block dlopen
-Libdl.dlopen(abspath(joinpath(private_libdir, "libccalltest"))) do dl
-    fptr = Libdl.dlsym(dl, :set_verbose)
+Libdl.dlopen(test_library) do dl
+    fptr = Libdl.dlsym(dl, test_symbol)
     @test fptr !== nothing
+    if Sys.KERNEL === :WASI
+        @test Libdl.dlsym(dl, test_symbol; throw_error=false) == fptr
+        @test Libdl.dlsym(dl, :foo; throw_error=false) === nothing
+        @test_throws ArgumentError("statically linked libraries on WASI have no library file") Libdl.dlpath(dl)
+    end
     @test_throws ErrorException Libdl.dlsym(dl, :foo)
 
-    fptr = Libdl.dlsym_e(dl, :set_verbose)
+    fptr = Libdl.dlsym_e(dl, test_symbol)
     @test fptr != C_NULL
     fptr = Libdl.dlsym_e(dl, :foo)
     @test fptr == C_NULL
@@ -228,13 +250,18 @@ let dl = C_NULL
     @test -1 == ccall(:jl_dlclose, Cint, (Ptr{Cvoid},), dl)
     @test !Libdl.dlclose(dl)
 
-    dl = Libdl.dlopen("libccalltest"; throw_error=false)
-    @test dl !== nothing
+    if Sys.KERNEL === :WASI
+        @test Libdl.dlclose(Libdl.dlopen(test_library))
+    else
+        dl = Libdl.dlopen("libccalltest"; throw_error=false)
+        @test dl !== nothing
 
-    @test Libdl.dlclose(dl)
-    @test_skip !Libdl.dlclose(dl)   # Syscall doesn't fail on Win32
+        @test Libdl.dlclose(dl)
+        @test_skip !Libdl.dlclose(dl)   # Syscall doesn't fail on Win32
+    end
 end
 
+if Sys.KERNEL !== :WASI
 # test DL_LOAD_PATH handling and @executable_path expansion
 mktempdir() do dir
     # Create a `libdcalltest` in a directory that is not on our load path
@@ -285,6 +312,8 @@ mktempdir() do dir
     end
 end
 
+end
+
 ## Tests for LazyLibrary
 # Path piece whose `string()` records that it was resolved, to check that `show` stays lazy
 mutable struct ResolvingPiece
@@ -293,7 +322,15 @@ end
 Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
 
 @testset "LazyLibrary" begin
-    lclf_path = joinpath(private_libdir, "libccalllazyfoo.$(Libdl.dlext)")
+    if Sys.KERNEL === :WASI
+        lclf_path = test_library
+        lazy_dir, lazy_file = "dir", test_library
+        libname = LazyLibraryPath(lazy_dir, lazy_file)
+        lazy_name_lazy_lib = LazyLibrary(libname)
+        @test_skip "The LazyLibrary file-loading fixture requires dynamic libraries"
+    else
+    lazy_dir, lazy_file = private_libdir, "libccalllazyfoo.$(Libdl.dlext)"
+    lclf_path = joinpath(lazy_dir, lazy_file)
     lclb_path = joinpath(private_libdir, "libccalllazybar.$(Libdl.dlext)")
 
     # Ensure that our modified copy of `libccalltest` is not currently loaded
@@ -362,13 +399,15 @@ Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
     close_libs()
 
     # Test that we can use lazily-evaluated library names:
-    libname = LazyLibraryPath(private_libdir, "libccalllazyfoo.$(Libdl.dlext)")
+    libname = LazyLibraryPath(lazy_dir, lazy_file)
     lazy_name_lazy_lib = LazyLibrary(libname)
     @test dlpath(lazy_name_lazy_lib) == realpath(string(libname))
 
-    # Test that `show` is compact and does not resolve the lazy path
     @test repr(libccalllazyfoo) == "LazyLibrary($(repr(lclf_path)))"
-    @test repr(libname) == "LazyLibraryPath($(repr(private_libdir)), $(repr("libccalllazyfoo.$(Libdl.dlext)")))"
+    end
+
+    # Test that `show` is compact and does not resolve the lazy path
+    @test repr(libname) == "LazyLibraryPath($(repr(lazy_dir)), $(repr(lazy_file)))"
     @test repr(lazy_name_lazy_lib) == "LazyLibrary($(repr(libname)))"
     @test repr(LazyLibrary(BundledLazyLibraryPath("libfoo.$(Libdl.dlext)"))) ==
         "LazyLibrary($(repr("libfoo.$(Libdl.dlext)")))"
@@ -389,6 +428,9 @@ Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
         @test_throws ErrorException dlopen(missing_lib)
     end
 
+    if Sys.KERNEL === :WASI
+        @test_skip "The parallel library-loading fixture requires a threaded process"
+    else
     # Test parallel loading doesn't return C_NULL (issue #60378)
     script = """
     using Libdl
@@ -401,6 +443,7 @@ Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
     @assert all(h -> h == handles[1], handles) "Handles were not all equal"
     """
     @test success(run(`$(Base.julia_cmd()) -t4 -e $script $lclf_path`))
+    end
 end
 
 @testset "Docstrings" begin

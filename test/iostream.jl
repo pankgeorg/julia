@@ -203,3 +203,41 @@ end
         @test_throws ArgumentError write(file, "x")
     end
 end
+
+@testset "reinit_stdio after stdout is redirected to devnull" begin
+    code = """
+        redirect_stdout(devnull)
+        Base.reinit_stdio()
+        print(stderr, typeof(stdout isa IOContext ? stdout.io : stdout))
+        """
+    err = IOBuffer()
+    run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    @test String(take!(err)) == "IOStream"
+end
+
+@testset "uninit_stdio releases a C stdio stream that refers to an IOStream" begin
+    # The stdio sequence of a process that writes an image, with stdout a file: its display
+    # stack is empty, a workload redirects stdout and restores it, and the stdio objects are
+    # dropped before the image is written.
+    code = """
+        empty!(Base.Multimedia.displays)
+        Base.reinit_stdio()
+        io = stdout isa IOContext ? stdout.io : stdout
+        io isa IOStream || error("stdout is not a file")
+        dropped = io.handle
+        io = nothing
+        redirect_stdout(() -> nothing, devnull)
+        print(stdout, "buffered-")
+        Base.uninit_stdio()
+        GC.gc(true); GC.gc(true)
+        print(stderr, Core.io_pointer(Core.stdout) == dropped)
+        Core.println("after uninit_stdio")
+        """
+    mktemp() do path, out
+        err = IOBuffer()
+        run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stdout=out, stderr=err))
+        close(out)
+        @test String(take!(err)) == "false"
+        @test read(path, String) == "buffered-after uninit_stdio\n"
+    end
+end

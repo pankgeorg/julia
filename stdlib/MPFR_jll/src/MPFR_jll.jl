@@ -27,13 +27,19 @@ function eager_mode()
     end
     dlopen(libmpfr)
 end
-is_available() = true
+@static if Sys.KERNEL === :WASI
+    is_available() = dlopen("libmpfr"; throw_error=false) !== nothing
+    availability_reason() = is_available() ? nothing : "libmpfr is not linked into this WASI image"
+else
+    is_available() = true
+end
 
 # JLLWrappers path compatibility accessor
 get_libmpfr_path() = libmpfr_path
 
 function __init__()
     global libmpfr_path = string(libmpfr.path)
+    Sys.KERNEL === :WASI && return nothing
     global artifact_dir = dirname(Sys.BINDIR)
     LIBPATH[] = dirname(libmpfr_path)
     push!(LIBPATH_list, LIBPATH[])

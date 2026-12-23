@@ -96,6 +96,16 @@ typedef struct _jl_gc_chunk_t {
 
 #define GC_REMSET_PTR_TAG (0x1)             // lowest bit of `jl_value_t *` is tagged if it's in the remset
 
+#ifdef _OS_WASI_
+enum { GC_WASI_PENDING, GC_WASI_REMEMBERED, GC_WASI_NWORKLISTS };
+#define GC_WASI_BITMAP_WORDS (GC_PAGE_SZ / sizeof(void*) / 64)
+
+typedef struct {
+    struct _jl_gc_pagemeta_t *next;
+    uint64_t bits[GC_WASI_BITMAP_WORDS];
+} gc_wasi_page_work_t;
+#endif
+
 // Metadata structure that is paired with each pool-allocated page
 typedef struct _jl_gc_pagemeta_t {
     // Pointer to the next metadata structure in the linked list
@@ -137,6 +147,9 @@ typedef struct _jl_gc_pagemeta_t {
     uint16_t thread_n;        // Thread id of the heap that owns this page (the last owner
                               // while the page waits to be adopted, see `gc_adopt_page`)
     char *data;               // Pointer to the start of the regions where objects are allocated
+#ifdef _OS_WASI_
+    gc_wasi_page_work_t wasi_work[GC_WASI_NWORKLISTS];
+#endif
 } jl_gc_pagemeta_t;
 
 extern jl_gc_page_stack_t global_page_pool_lazily_freed;
@@ -362,22 +375,41 @@ STATIC_INLINE void gc_alloc_map_set(char *_data, uint8_t v) JL_NOTSAFEPOINT
     r0->meta[i] = v;
 }
 
+#ifdef _OS_WASI_
+STATIC_INLINE int gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
+#else
 STATIC_INLINE void gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
+#endif
 {
     uintptr_t data = ((uintptr_t)_data);
     unsigned i;
     i = REGION_INDEX(data);
     pagetable1_t *r1 = alloc_map.meta1[i];
     if (r1 == NULL) {
+#ifdef _OS_WASI_
+        r1 = (pagetable1_t*)calloc(1, sizeof(pagetable1_t));
+        if (r1 == NULL)
+            return 0;
+#else
         r1 = (pagetable1_t*)calloc_s(sizeof(pagetable1_t));
+#endif
         alloc_map.meta1[i] = r1;
     }
     i = REGION1_INDEX(data);
     pagetable0_t *r0 = r1->meta0[i];
     if (r0 == NULL) {
+#ifdef _OS_WASI_
+        r0 = (pagetable0_t*)calloc(1, sizeof(pagetable0_t));
+        if (r0 == NULL)
+            return 0;
+#else
         r0 = (pagetable0_t*)calloc_s(sizeof(pagetable0_t));
+#endif
         r1->meta0[i] = r0;
     }
+#ifdef _OS_WASI_
+    return 1;
+#endif
 }
 
 /*

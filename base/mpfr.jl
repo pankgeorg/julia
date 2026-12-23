@@ -36,7 +36,9 @@ import ..FastMath.sincos_fast
 import .Base.Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
 
 const libmpfr = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libmpfr"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libmpfr-6.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libmpfr.6.dylib")

@@ -1,0 +1,4 @@
+HOST_WASI_BRANCH := main
+HOST_WASI_SHA1 := 6f2f8462f08629019bfd8d0ed2c4464b5eb9827b
+HOST_WASI_SOURCE_URL := https://github.com/pankgeorg/julia-wasi-host.git
+HOST_WASI_GIT_URL := $(or $(WASI_HOST_GIT_URL),$(HOST_WASI_SOURCE_URL))

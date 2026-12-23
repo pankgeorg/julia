@@ -354,7 +354,7 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
         if (auto gep = dyn_cast<GetElementPtrInst>(inst)) {
             uint64_t next_offset = cur.offset;
             if (cur.offset != UINT32_MAX) {
-                APInt apoffset(sizeof(void*) * 8, cur.offset, true);
+                APInt apoffset(required.DL.getIndexTypeSizeInBits(gep->getType()), cur.offset, true);
                 if (!gep->accumulateConstantOffset(required.DL, apoffset) || apoffset.isNegative()) {
                     next_offset = UINT32_MAX;
                     LLVM_DEBUG(dbgs() << "GEP inst has unknown offset\n");

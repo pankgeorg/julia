@@ -62,8 +62,17 @@ JL_DLLEXPORT void jl_emit_codeinsts_to_jit_fallback(jl_code_instance_t **codeins
         jl_code_instance_t *codeinst = codeinsts[i];
         jl_code_info_t *src = srcs[i];
         jl_value_t *inferred = jl_atomic_load_relaxed(&codeinst->inferred);
+#if defined(_CPU_WASM_)
+        // An opaque closure's wrapper is asked for with no source (opaque_closure.c);
+        // without a code generator the closure is interpreted instead.
+        if (src == NULL)
+            continue;
+        if (inferred != NULL && jl_is_code_info(inferred))
+            continue;
+#else
         if (jl_is_code_info(inferred))
             continue;
+#endif
         if (jl_is_svec(src->edges)) {
             jl_gc_write_atomic(codeinst, codeinst->edges, jl_svec_t, (jl_svec_t*)src->edges, release);
         }
@@ -140,7 +149,16 @@ JL_DLLEXPORT void jl_jit_unregister_ci_fallback(jl_code_instance_t *ci)
 {
 }
 
+#ifdef _OS_WASI_
+JL_DLLEXPORT void *jl_create_native_fallback(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots, jl_array_t *foreign_link_policy)
+{
+    if (external_linkage)
+        jl_error("Package precompilation requires a code generator");
+    jl_errorf("%s: not available in this build of Julia", __func__);
+}
+#else
 JL_DLLEXPORT void *jl_create_native_fallback(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots, jl_array_t *foreign_link_policy) UNAVAILABLE
+#endif
 JL_DLLEXPORT void *jl_emit_native_fallback(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) UNAVAILABLE
 
 JL_DLLEXPORT void jl_dump_compiles_fallback(void *s)
@@ -163,8 +181,16 @@ JL_DLLEXPORT jl_value_t *jl_dump_fptr_asm_fallback(uint64_t fptr, char emit_mc, 
 
 JL_DLLEXPORT jl_value_t *jl_dump_function_asm_fallback(jl_llvmf_dump_t* dump, char emit_mc, const char* asm_variant, const char *debuginfo, char binary, char raw) UNAVAILABLE
 
+#ifdef _OS_WASI_
+// Without a code generator no image has native code, so no code instance has a function id.
+JL_DLLEXPORT void jl_get_function_id_fallback(void *native_code, jl_code_instance_t *ncode,
+        int32_t *func_idx, int32_t *specfunc_idx)
+{
+}
+#else
 JL_DLLEXPORT void jl_get_function_id_fallback(void *native_code, jl_code_instance_t *ncode,
         int32_t *func_idx, int32_t *specfunc_idx) UNAVAILABLE
+#endif
 
 
 JL_DLLEXPORT void *jl_get_llvm_function_fallback(void *native_code, uint32_t idx) UNAVAILABLE

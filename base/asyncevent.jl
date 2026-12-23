@@ -54,8 +54,14 @@ function run_callback_task(cb::Function, async)
             isopen(async) || return
         end
     end
-    # here we are mimicking parts of _trywait, in coordination with task `t`
     preserve_handle(async)
+    @static if Sys.KERNEL === :WASI
+        if async isa SignalCondition
+            schedule(t)
+            return async
+        end
+    end
+    # here we are mimicking parts of _trywait, in coordination with task `t`
     @lock async.cond begin
         if async.set
             schedule(t)
@@ -187,7 +193,16 @@ function _trywait(s::SignalCondition)
     try
         while !s.set && isopen(s)
             locked = false
-            wait(s.cond)
+            @static if Sys.KERNEL === :WASI
+                ccall(:jl_wasi_signal_wait_begin, Cvoid, ())
+                try
+                    wait(s.cond)
+                finally
+                    ccall(:jl_wasi_signal_wait_end, Cvoid, ())
+                end
+            else
+                wait(s.cond)
+            end
             locked = true
         end
         set = s.set

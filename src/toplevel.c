@@ -377,6 +377,41 @@ JL_DLLEXPORT jl_module_t *jl_base_relative_to(jl_module_t *m)
     return jl_top_module;
 }
 
+#ifdef _OS_WASI_
+// Lowering represents Base.llvmcall and Core.Intrinsics.llvmcall as calls
+// through the SSA result of getproperty. Never execute getproperty here.
+static jl_value_t *wasm_qualified_llvmcall(jl_value_t *f, jl_array_t *body) JL_CANSAFEPOINT
+{
+    size_t world = jl_current_task->world_age;
+    jl_sym_t *name = jl_symbol("llvmcall");
+    jl_sym_t *intrinsics = jl_symbol("Intrinsics");
+    for (int nested = 0; nested <= 1; nested++) {
+        if (!jl_is_expr(f) || ((jl_expr_t*)f)->head != jl_call_sym || jl_expr_nargs(f) != 3)
+            return NULL;
+        jl_value_t *get = jl_exprarg(f, 0);
+        jl_value_t *key = jl_exprarg(f, 2);
+        if (!jl_is_globalref(get) || jl_globalref_mod(get) != jl_base_module ||
+            jl_globalref_name(get) != jl_symbol("getproperty") || !jl_is_quotenode(key) ||
+            jl_quotenode_value(key) != (jl_value_t*)(nested ? intrinsics : name))
+            return NULL;
+        f = jl_exprarg(f, 1);
+        if (jl_is_ssavalue(f))
+            f = jl_array_ptr_ref(body, ((jl_ssavalue_t*)f)->id - 1);
+        if (!nested && jl_is_expr(f))
+            continue;
+        if (jl_is_globalref(f) && jl_globalref_is_const((jl_globalref_t*)f))
+            f = jl_get_globalref_value((jl_globalref_t*)f, world);
+        if (!nested && f == (jl_value_t*)jl_base_module && jl_base_module)
+            return jl_get_global_value(jl_base_module, name, world);
+        jl_value_t *mod = jl_get_global_value(jl_core_module, intrinsics, world);
+        if (mod && f == (nested ? (jl_value_t*)jl_core_module : mod))
+            return jl_get_global_value((jl_module_t*)mod, name, world);
+        break;
+    }
+    return NULL;
+}
+#endif
+
 static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int *has_defs, int *needs_resolve) JL_CANSAFEPOINT
 {
     if (!jl_is_expr(v))
@@ -400,6 +435,13 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
     else if (jl_is_toplevel_only_expr(v)) {
         *has_defs = 1;
     }
+#if defined(_CPU_WASM_)
+    else if (head == jl_cfunction_sym || head == jl_foreigncall_sym) {
+        // the interpreter makes these calls, once their types are resolved
+        *needs_resolve = 1;
+        return;
+    }
+#else
     else if (head == jl_cfunction_sym) {
         *has_ccall = 1;
         return;
@@ -408,6 +450,7 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
         *has_ccall = 1;
         return;
     }
+#endif
     else if (head == jl_new_opaque_closure_sym || head == jl_foreignglobal_sym) {
         // the interpreter can run these, but only after definition effects are resolved
         *needs_resolve = 1;
@@ -428,6 +471,11 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
         else if (jl_is_quotenode(f)) {
             called = jl_quotenode_value(f);
         }
+#ifdef _OS_WASI_
+        else if (jl_is_expr(f)) {
+            called = wasm_qualified_llvmcall(f, body);
+        }
+#endif
         if (called != NULL) {
             if (jl_is_intrinsic(called) && jl_unbox_int32(called) == (int)llvmcall) {
                 *has_ccall = 1;
@@ -755,12 +803,17 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
     jl_method_instance_t *mfunc = NULL;
     jl_value_t *result;
     JL_GC_PUSH1(&mfunc);
+#if defined(_OS_WASI_) && defined(JL_NO_JIT)
+    // Interpreted top-level thunks need their own world-age handling.
+    if (has_ccall) {
+#else
     if (has_ccall ||
             ((forced_compile || (!has_defs && fast && has_loops)) &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
             jl_options.compile_enabled != JL_OPTIONS_COMPILE_MIN &&
             jl_get_module_compile(m) != JL_OPTIONS_COMPILE_OFF &&
             jl_get_module_compile(m) != JL_OPTIONS_COMPILE_MIN)) {
+#endif
         // use codegen
         mfunc = jl_method_instance_for_thunk(thk, m);
         jl_resolve_definition_effects_in_ir((jl_array_t *)thk->code, m, NULL, NULL, 0);

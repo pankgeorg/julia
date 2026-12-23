@@ -37,7 +37,9 @@ struct GMPOnLoad <: LazyLibraryCallback end
 import .Base.Math: libgcc_s
 
 const libgmp = LazyLibrary(
-    if Sys.iswindows()
+    if Sys.KERNEL === :WASI
+        "libgmp"
+    elseif Sys.iswindows()
         BundledLazyLibraryPath("libgmp-10.dll")
     elseif Sys.isapple()
         BundledLazyLibraryPath("libgmp.10.dylib")

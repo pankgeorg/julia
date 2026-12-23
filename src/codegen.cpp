@@ -147,8 +147,14 @@ typedef Instruction TerminatorInst;
 #endif
 
 #include "jitlayers.h"
+#ifdef _OS_WASI_
+#include "aotcompile.h"
+#endif
 #include "processor.h"
 #include "julia_assert.h"
+#if defined(_CPU_WASM_)
+#include "wasm-limits.h"
+#endif
 
 #undef DEBUG_TYPE //LLVM occasionally likes to set DEBUG_TYPE in a header...
 #define DEBUG_TYPE "julia_irgen_codegen"
@@ -242,11 +248,13 @@ STATISTIC(GeneratedCCallables, "Number of C-callable functions generated");
 STATISTIC(GeneratedInvokeWrappers, "Number of invoke wrappers generated");
 STATISTIC(EmittedFunctions, "Number of functions emitted");
 
+#ifndef JL_NO_JIT
 extern "C" JL_DLLEXPORT_CODEGEN
 void jl_dump_emitted_mi_name_impl(void *s)
 {
     **jl_ExecutionEngine->get_dump_emitted_mi_name_stream() = (ios_t*)s;
 }
+#endif
 
 // Prefix rewrites (from, to) registered by Base, mapping source paths recorded in the
 // build tree onto the installed sources for JIT debug info.
@@ -1466,6 +1474,36 @@ static const auto jlfieldisdefinedchecked_func = new JuliaFunction<TypeFnContext
             Attributes(C, {}),
             {}); },
 };
+#ifdef _CPU_WASM_
+static const auto jlinterpretcfunction_func = new JuliaFunction<>{
+    XSTR(jl_interpret_cfunction),
+    [](LLVMContext &C) {
+        auto T_pjlvalue = getPointerTy(C);
+        auto T_prjlvalue = PointerType::get(C, AddressSpace::Tracked);
+        return FunctionType::get(T_prjlvalue,
+            {
+                T_pjlvalue, // result type
+                T_prjlvalue, // f (object)
+                T_pjlvalue, // declared return type
+                T_pjlvalue, // argument types
+                T_pjlvalue, // calling convention
+            }, false);
+    },
+    [](LLVMContext &C) { return AttributeList::get(C,
+            AttributeSet(),
+            Attributes(C, {Attribute::NonNull}),
+            {}); },
+};
+static const auto jlcfunctionwithsparams_func = new JuliaFunction<>{
+    XSTR(jl_cfunction_with_sparams),
+    [](LLVMContext &C) {
+        auto ptr = getPointerTy(C);
+        auto tracked = JuliaType::get_prjlvalue_ty(C);
+        return FunctionType::get(tracked, {ptr, tracked, ptr, ptr, ptr, tracked}, false);
+    },
+    nullptr,
+};
+#endif
 static const auto jlgetcfunctiontrampoline_func = new JuliaFunction<>{
     XSTR(jl_get_cfunction_trampoline),
     [](LLVMContext &C) {
@@ -2192,6 +2230,20 @@ struct jl_varinfo_t {
 };
 }  // anonymous namespace
 
+#if defined(_CPU_WASM_)
+// The output that code generation on this thread writes to, while a scope is open.
+static thread_local jl_codegen_output_t *jl_wasm_current_output = nullptr;
+namespace {
+struct jl_wasm_output_scope {
+    jl_codegen_output_t *prev;
+    jl_wasm_output_scope(jl_codegen_output_t &out) : prev(jl_wasm_current_output) { jl_wasm_current_output = &out; }
+    jl_wasm_output_scope(const jl_wasm_output_scope &) = delete;
+    jl_wasm_output_scope &operator=(const jl_wasm_output_scope &) = delete;
+    ~jl_wasm_output_scope() { jl_wasm_current_output = prev; }
+};
+}  // anonymous namespace
+
+#endif
 // information about the context of a piece of code: its enclosing
 // function and module, and visible local variables and labels.
 namespace {
@@ -2199,6 +2251,9 @@ class JL_GC_TRACKED_TYPE jl_codectx_t {
 public:
     IRBuilder<> builder;
     jl_codegen_output_t &emission_context;
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope{emission_context};
+#endif
     Function *f = NULL;
     MDNode* LoopID = NULL;
     // local var info. globals are not in here.
@@ -2235,6 +2290,11 @@ public:
 
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;
+#ifdef _CPU_WASM_
+    // wasm: this function's record in the task's frame chain (emit_wasm_frame_record)
+    AllocaInst *wasm_frame = NULL;
+    LoadInst *wasm_frame_prev = NULL;
+#endif
     Value *world_age_at_entry = NULL;
 
     // `AllocaInst *` used as stack temporaries. This opts in to optimization via LLVM's StackColoring pass.
@@ -3247,6 +3307,11 @@ std::unique_ptr<Module> jl_create_llvm_module(StringRef name, LLVMContext &conte
         }
     }
 
+#ifdef _CPU_WASM_
+    if (triple.isWasm() && !m->getModuleFlag("julia.runtime.layout"))
+        addJuliaRuntimeLayout(*m);
+#endif
+
     // Set default Julia flags
     if (m->getDwarfVersion() == 0) {
         m->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
@@ -3316,6 +3381,38 @@ void jl_init_function(Function *F, const jl_codegen_output_t &params) JL_NOTSAFE
     F->addFnAttrs(attr);
 }
 
+#if defined(_CPU_WASM_)
+// Whether the specialized signature of `sig` returning `rettype` lowers, for the
+// target of the code being generated on this thread, to more parameters than
+// JL_WASM_MAX_SPECSIG_PARAMS. Engines refuse a function type of more than
+// JL_WASM_MAX_FUNCTION_PARAMS parameters, so such a specialization takes the
+// generic convention (an argument array) instead. uses_specsig asks this, so
+// every definition, call site, invoke wrapper, cfunction adapter and opaque
+// closure agrees on the convention. An opaque closure's call sites see its type
+// as the first parameter, and its definition the tuple type of its captures; for
+// either the first parameter is counted as the closure object it is passed as, so
+// both decide alike (a callable tuple is counted so too, which never gives fewer
+// values). Vectors are counted as without SIMD, which never gives fewer values.
+static bool specsig_exceeds_target_limit(jl_value_t *sig, jl_value_t *rettype) JL_CANSAFEPOINT
+{
+    jl_codegen_output_t *out = jl_wasm_current_output;
+    assert(out && "uses_specsig outside of code generation");
+    if (!out->TargetTriple.isWasm())
+        return false;
+    JL_GC_PUSH2(&sig, &rettype);
+    jl_value_t *first = jl_tparam0(sig);
+    bool is_opaque_closure = jl_is_opaque_closure_type(first) || jl_is_tuple_type(first);
+    Module *M = &out->get_module();
+    Value *proto = ConstantPointerNull::get(PointerType::get(M->getContext(), 0));
+    jl_returninfo_t returninfo = get_specsig_function(*out, M, proto, "", sig, rettype, is_opaque_closure);
+    bool gcstack_arg = out->params->gcstack_arg;
+    uint64_t nparams = jl_wasm_lowered_params(returninfo.decl.getFunctionType(),
+                                              gcstack_arg && out->use_swiftcc, gcstack_arg, /*simd128*/false);
+    JL_GC_POP();
+    return nparams > JL_WASM_MAX_SPECSIG_PARAMS;
+}
+
+#endif
 static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
 {
     if (needsparams)
@@ -3328,6 +3425,10 @@ static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype,
         return false;
     if (jl_vararg_kind(jl_tparam(sig, jl_nparams(sig) - 1)) == JL_VARARG_UNBOUND)
         return false;
+#if defined(_CPU_WASM_)
+    if (specsig_exceeds_target_limit(sig, rettype))
+        return false;
+#endif
     // not invalid, consider if specialized signature is worthwhile
     // n.b. sig is sometimes wrong for OC (tparam0 might be the captures type of the specialization, even though what gets passed in that slot is an OC object), so prefer_specsig is always set (instead of recomputing tparam0 using get_oc_type)
     if (prefer_specsig)
@@ -6373,6 +6474,13 @@ static jl_cgval_t emit_call(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt, bo
 
     // handle calling an OpaqueClosure
     if (jl_is_concrete_type(f.typ) && jl_subtype(f.typ, (jl_value_t*)jl_opaque_closure_type)) {
+#if defined(_CPU_WASM_)
+        // Interpreted closures, including those restored from an image, have no specptr.
+        if (!f.constant || jl_generating_output() || !((jl_opaque_closure_t*)f.constant)->specptr) {
+            Value *callval = emit_jlcall(ctx, jlapplygeneric_func, nullptr, argv, n_generic_args, julia_call);
+            return mark_julia_type(ctx, callval, true, rt);
+        }
+#endif
         jl_value_t *oc_argt = jl_tparam0(f.typ);
         jl_value_t *oc_rett = jl_tparam1(f.typ);
         if (jl_is_datatype(oc_argt) && jl_tupletype_length_compat(oc_argt, nargs-1)) {
@@ -7192,7 +7300,12 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
     std::string name;
     std::string oc;
 
+#if defined(_CPU_WASM_)
+    // A target over the parameter limit has no specialized signature to declare.
+    StringRef protoname = specsig ? ctx.emission_context.get_call_target(ci, true, false) : StringRef();
+#else
     StringRef protoname = ctx.emission_context.get_call_target(ci, true, false);
+#endif
     StringRef proto_oc = ctx.emission_context.get_call_target(ci, false, false);
 
     // Get the fptr1 OC
@@ -7487,8 +7600,16 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
                     jl_cgval_t fptr;
                     if (specF)
                         fptr = mark_julia_type(ctx, specF, false, jl_voidpointer_type);
+#if defined(_CPU_WASM_)
+                    // As jl_new_opaque_closure stores a jl_fptr_args entry point:
+                    // in both fields, which is how jl_f_opaque_closure_call tells
+                    // it from a jl_callptr_t, the type a call through it must have.
+                    else
+                        fptr = jlcall_ptr;
+#else
                     else
                         fptr = mark_julia_type(ctx, Constant::getNullValue(ctx.types().T_size), false, jl_voidpointer_type);
+#endif
 
                     // TODO: Inline the env at the end of the opaque closure and generate a descriptor for GC
                     jl_cgval_t env = emit_new_struct(ctx, env_t, ncapture_args, ArrayRef<jl_cgval_t>(argv).drop_front(nargs-ncapture_args));
@@ -7634,6 +7755,84 @@ static Value *get_current_task(jl_codectx_t &ctx)
     return get_current_task_from_pgcstack(ctx.builder, ctx.pgcstack);
 }
 
+#ifdef _CPU_WASM_
+// On wasm the engine's stack can be neither walked nor guarded. Each function
+// compiled from a CodeInstance links a record into the task's chain of GC
+// frames for as long as it runs: a frame of kind JL_GCFRAME_INTERP holding the
+// CodeInstance as its one root, preceded by a word holding (pc << 1) | 1, pc
+// being the statement running, 1 on entry (stackwalk.c). Before anything is
+// written to its linear frame, the function calls jl_wasm_stack_check (task.c),
+// which compares the bottom of the whole frame with the stack limit
+// (julia_internal.h). The record's alloca carries !julia.wasm_frame: once the
+// function is compiled to wasm it is grown so that the linear frame meters the
+// function's engine frame (wasm-frames.cpp).
+static void emit_wasm_frame_record(jl_codectx_t &ctx, jl_code_instance_t *ci)
+{
+    Type *T_size = ctx.types().T_size;
+    unsigned ptrsz = ctx.types().sizeof_ptr;
+    Align align(ptrsz);
+    AllocaInst *rec = emit_static_alloca(ctx, ArrayType::get(T_size, 4), align, false);
+    setName(ctx.emission_context, rec, "wasm_frame");
+    rec->setMetadata("julia.wasm_frame", MDNode::get(ctx.builder.getContext(), {}));
+    ctx.wasm_frame = rec;
+    auto slot = [&](unsigned i) { return ctx.builder.CreateConstInBoundsGEP1_32(T_size, rec, i); };
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 1) | 1), slot(0), align);
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (1 << 2) | JL_GCFRAME_INTERP), slot(1), align);
+    Type *T_ptr = ctx.builder.getPtrTy();
+    ctx.wasm_frame_prev = ctx.builder.CreateAlignedLoad(T_ptr, ctx.pgcstack, align, "wasm_frame_prev");
+    ctx.builder.CreateAlignedStore(ctx.wasm_frame_prev, slot(2), align);
+    Value *code = literal_pointer_val(ctx, (jl_value_t*)ci);
+    ctx.builder.CreateAlignedStore(code, slot(3), align);
+    ctx.builder.CreateAlignedStore(slot(1), ctx.pgcstack, align);
+    // How to build the record again where the optimizer removes it
+    // (wasm-loop-poll.cpp): where the CodeInstance is found, and the frame's kind.
+    LLVMContext &C = ctx.builder.getContext();
+    Metadata *ref = nullptr;
+    const char *how = nullptr;
+    auto *load = dyn_cast<LoadInst>(code);
+    if (load && isa<GlobalVariable>(load->getPointerOperand())) {
+        ref = ValueAsMetadata::get(load->getPointerOperand());
+        how = "load";
+    }
+    else if (auto *constant = dyn_cast<Constant>(code)) {
+        ref = ValueAsMetadata::get(constant);
+        how = "value";
+    }
+    if (ref)
+        ctx.f->setMetadata("julia.wasm_frame_record",
+                           MDNode::get(C, {ref, MDString::get(C, how),
+                                           ConstantAsMetadata::get(ConstantInt::get(T_size, (1 << 2) | JL_GCFRAME_INTERP))}));
+}
+
+static void emit_wasm_frame_pc(jl_codectx_t &ctx, size_t pc)
+{
+    if (!ctx.wasm_frame)
+        return;
+    Type *T_size = ctx.types().T_size;
+    ctx.builder.CreateAlignedStore(ConstantInt::get(T_size, (pc << 1) | 1), ctx.wasm_frame, Align(ctx.types().sizeof_ptr));
+}
+
+// Pops the record at each return (a throw restores the chain with the
+// handler's state) and checks the stack first thing in the function.
+static void finish_wasm_frame_record(jl_codectx_t &ctx)
+{
+    if (!ctx.wasm_frame)
+        return;
+    Align align(ctx.types().sizeof_ptr);
+    for (auto &BB : *ctx.f) {
+        if (auto *ret = dyn_cast_or_null<ReturnInst>(getTerminatorOrNull(&BB))) {
+            IRBuilder<> b(ret);
+            b.CreateAlignedStore(ctx.wasm_frame_prev, ctx.pgcstack, align);
+        }
+    }
+    Module *M = ctx.f->getParent();
+    BasicBlock &entry = ctx.f->getEntryBlock();
+    IRBuilder<> b(&entry, entry.getFirstNonPHIOrDbgOrAlloca());
+    FunctionCallee check = M->getOrInsertFunction("jl_wasm_stack_check", FunctionType::get(b.getVoidTy(), false));
+    b.CreateCall(check);
+}
+#endif
+
 // Get PTLS through current task.
 static Value *get_current_ptls(jl_codectx_t &ctx)
 {
@@ -7727,7 +7926,11 @@ static std::string get_function_name(bool specsig, bool needsparams, const char 
 }
 
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
+#ifdef _CPU_WASM_
+        Module *M, jl_codegen_output_t &out, bool callptr_sig = false) JL_CANSAFEPOINT;
+#else
         Module *M, jl_codegen_output_t &out) JL_CANSAFEPOINT;
+#endif
 
 Function *get_or_emit_fptr1(StringRef preal_decl, Module *M)
 {
@@ -8482,6 +8685,10 @@ static Function *gen_cfun_wrapper(
     JL_GC_POP();
     assert(AI == cw->arg_end());
 
+#ifdef _CPU_WASM_
+    if (!nest && !sigt)
+        emit_tls_world_age_store(ctx, emit_world_counter_load(ctx, AtomicOrdering::Monotonic));
+#endif
     // Create the call
     jl_cgval_t retval = emit_abi_call(ctx, declrt, sigt, inputargs, nargs + 1);
     bool jlfunc_sret = retval.V && isa<AllocaInst>(retval.V) && !retval.TIndex && retval.inline_roots.empty();
@@ -8562,6 +8769,18 @@ static const char *derive_sigt_name(jl_value_t *jargty)
     jl_sym_t *name = ((jl_typename_t*)tn)->singletonname;
     return jl_symbol_name(name);
 }
+#ifdef _CPU_WASM_
+
+// A Ref to a mutable type always carries the object itself. Ref{Any} carries
+// a pointer to an object slot, and immutable values may need to be boxed.
+static bool wasm_cfunction_boxed_ref(jl_value_t *arg)
+{
+    if (!jl_is_abstract_ref_type(arg))
+        return false;
+    jl_value_t *element = jl_tparam0(arg);
+    return jl_is_typevar(element) && jl_is_mutable_datatype(jl_unwrap_unionall(((jl_tvar_t*)element)->ub));
+}
+#endif
 
 // Get the LLVM Function* for the C-callable entry point for a certain function
 // and argument types.
@@ -8576,6 +8795,16 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         sparam_vals = ctx.linfo->sparam_vals;
 
     jl_value_t *rt = declrt;
+#ifdef _CPU_WASM_
+    jl_value_t *written_rt = declrt;
+    if (unionall_env && sparam_vals && jl_has_typevar_from_unionall(declrt, unionall_env)) {
+        declrt = jl_instantiate_type_in_env(declrt, unionall_env, jl_svec_data(sparam_vals));
+        JL_GC_PUSH1(&declrt);
+        jl_temporary_root(ctx, declrt);
+        JL_GC_POP();
+        written_rt = rt = declrt;
+    }
+#endif
     if (jl_is_abstract_ref_type(declrt)) {
         declrt = jl_tparam0(declrt);
         if (!verify_ref_type(ctx, declrt, unionall_env, 0, "cfunction")) {
@@ -8595,6 +8824,55 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     jl_value_t *sigt = NULL; // dispatch-sig = type signature with Ref{} annotations removed and applied to the env
     jl_svec_t *argt_inst = NULL;
     JL_GC_PUSH5(&declrt, &sigt, &rt, &closure_types, &argt_inst);
+#ifdef _CPU_WASM_
+    bool boxed_ref_dispatch = false;
+    if (unionall_env && !sparam_vals) {
+        bool dynamic_rt = jl_has_typevar_from_unionall(written_rt, unionall_env);
+        bool dynamic_at = false;
+        bool static_wrapper = fexpr_val.constant && !dynamic_rt;
+        for (size_t i = 0; i < nargt; i++) {
+            jl_value_t *arg = jl_svecref(argt, i);
+            if (jl_has_typevar_from_unionall(arg, unionall_env)) {
+                dynamic_at = true;
+                static_wrapper &= wasm_cfunction_boxed_ref(arg);
+            }
+        }
+        if (dynamic_rt || dynamic_at) {
+            if (!ctx.spvals_ptr) {
+                emit_error(ctx, Twine("@cfunction: no static parameter values in ") + ctx.name);
+                JL_GC_POP();
+                return jl_cgval_t();
+            }
+            if (!static_wrapper) {
+                Value *F = ctx.builder.CreateCall(prepare_call(jlcfunctionwithsparams_func), {
+                        literal_pointer_val(ctx, output_type),
+                        boxed(ctx, fexpr_val),
+                        literal_pointer_val(ctx, written_rt),
+                        literal_pointer_val(ctx, (jl_value_t*)argt),
+                        literal_pointer_val(ctx, (jl_value_t*)unionall_env),
+                        ctx.spvals_ptr
+                    });
+                JL_GC_POP();
+                return mark_julia_type(ctx, F, true, output_type);
+            }
+            argt_inst = jl_svec_copy(argt);
+            for (size_t i = 0; i < nargt; i++) {
+                jl_value_t *arg = jl_svecref(argt, i);
+                if (!jl_has_typevar_from_unionall(arg, unionall_env))
+                    continue;
+                jl_unionall_t *env = unionall_env;
+                for (size_t j = 0; jl_is_unionall(env); j++, env = (jl_unionall_t*)env->body) {
+                    if (jl_has_typevar(arg, env->var))
+                        emit_sparam(ctx, j);
+                }
+                jl_svecset(argt_inst, i, (jl_value_t*)jl_any_type);
+            }
+            argt = argt_inst;
+            unionall_env = NULL;
+            boxed_ref_dispatch = true;
+        }
+    }
+#endif
     // Substitute known static-parameter values into the declared argument
     // types up front: the ABI and argument-unpacking decisions below must be
     // made on the same types the call sites use, and `gen_cfun_wrapper` cannot
@@ -8613,6 +8891,21 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         if (argt_inst)
             argt = argt_inst;
     }
+#ifdef _CPU_WASM_
+    if (jl_wasm_julia_signature(written_rt, argt)) {
+        if (argt_inst)
+            jl_temporary_root(ctx, (jl_value_t*)argt_inst);
+        Value *F = ctx.builder.CreateCall(prepare_call(jlinterpretcfunction_func), {
+                literal_pointer_val(ctx, output_type),
+                boxed(ctx, fexpr_val),
+                literal_pointer_val(ctx, written_rt),
+                literal_pointer_val(ctx, (jl_value_t*)argt),
+                literal_pointer_val(ctx, (jl_value_t*)jl_symbol("ccall"))
+            });
+        JL_GC_POP();
+        return mark_julia_type(ctx, F, true, output_type);
+    }
+#endif
     Type *lrt;
     bool retboxed;
     bool static_rt;
@@ -8634,6 +8927,9 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 
     function_sig_t sig(lrt, rt, retboxed, false, argt, unionall_env, false, CallingConv::C, false, /*cfunction*/true, &ctx.emission_context);
     assert(sig.fargt.size() + sig.sret == sig.fargt_sig.size());
+#if defined(_CPU_WASM_)
+    sig.check_wasm_limit("cfunction: the C function");
+#endif
     if (!sig.err_msg.empty()) {
         emit_error(ctx, sig.err_msg);
         JL_GC_POP();
@@ -8642,6 +8938,9 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
 
     // compute+verify the dispatch signature, and see if it depends on the environment sparams
     bool approx = false;
+#ifdef _CPU_WASM_
+    approx = boxed_ref_dispatch;
+#endif
     sigt = (jl_value_t*)jl_alloc_svec(nargt + 1);
     jl_svecset(sigt, 0, fexpr_val.typ);
     if (!fexpr_val.constant && (!jl_is_concrete_type(fexpr_val.typ) || jl_is_kind(fexpr_val.typ)))
@@ -8672,8 +8971,34 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     if (sigt && !(unionall_env && jl_has_typevar_from_unionall(rt, unionall_env))) {
         unionall_env = NULL;
     }
+#ifdef _CPU_WASM_
+    // The wasm wrapper reaches here only with a fully resolved C signature.
+    unionall_env = NULL;
+#endif
 
     bool nest = (!fexpr_val.constant || unionall_env);
+#ifdef _CPU_WASM_
+    if (nest && ctx.emission_context.TargetTriple.isWasm()) {
+        // Without writable code, a closure takes a callback from the runtime's
+        // pool of linked functions of its wasm type.
+        if (unionall_env) {
+            emit_error(ctx, "cfunction: closures with static parameters are not supported on this platform");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
+        if (argt_inst)
+            jl_temporary_root(ctx, (jl_value_t*)argt_inst);
+        Value *F = ctx.builder.CreateCall(prepare_call(jlinterpretcfunction_func), {
+                literal_pointer_val(ctx, output_type),
+                boxed(ctx, fexpr_val),
+                literal_pointer_val(ctx, written_rt),
+                literal_pointer_val(ctx, (jl_value_t*)argt),
+                literal_pointer_val(ctx, (jl_value_t*)jl_symbol("ccall"))
+            });
+        JL_GC_POP();
+        return mark_julia_type(ctx, F, true, output_type);
+    }
+#endif
     if (ctx.emission_context.TargetTriple.isAArch64() || ctx.emission_context.TargetTriple.isARM() || ctx.emission_context.TargetTriple.isPPC64()) {
         if (nest) {
             emit_error(ctx, "cfunction: closures are not supported on this platform");
@@ -8720,6 +9045,10 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         outboxed = true;
     }
     else {
+#ifdef _OS_WASI_
+        if (ctx.emission_context.TargetTriple.isWasm())
+            emit_wasm_register_function(ctx, cast<Function>(F));
+#endif
         F = ctx.builder.CreatePtrToInt(F, ctx.types().T_size);
         outboxed = (output_type != (jl_value_t*)jl_voidpointer_type);
         if (outboxed) {
@@ -8779,6 +9108,9 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
     { // scope block for sig
         function_sig_t sig(lcrt, crt, toboxed, false,
                            argtypes, NULL, false, CallingConv::C, false, /*cfunction*/true, &out);
+#if defined(_CPU_WASM_)
+        sig.check_wasm_limit((std::string("@ccallable: ") + name).c_str());
+#endif
         if (sig.err_msg.empty()) {
             //Safe b/c out holds context lock
             Function *cw = gen_cfun_wrapper(&out.get_module(), out, sig, ff, name, declrt, sigt, NULL, NULL, NULL);
@@ -8799,11 +9131,24 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 
 // generate a julia-callable function that calls f (AKA lam)
 // if is_opaque_closure, then generate the OC invoke, rather than a real invoke
+#ifdef _CPU_WASM_
+// callptr_sig: the wrapper has the type of jl_callptr_t (with the CodeInstance, unused)
+// rather than that of jl_fptr_args_t.
+#endif
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
+#ifdef _CPU_WASM_
+        Module *M, jl_codegen_output_t &out, bool callptr_sig)
+#else
         Module *M, jl_codegen_output_t &out)
+#endif
 {
     ++GeneratedInvokeWrappers;
+#ifdef _CPU_WASM_
+    Function *w = Function::Create(callptr_sig ? get_func2_sig(M->getContext()) : get_func_sig(M->getContext()),
+                                   GlobalVariable::ExternalLinkage, funcName, M);
+#else
     Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, funcName, M);
+#endif
     jl_init_function(w, out);
     jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
@@ -8813,7 +9158,12 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
     Value *funcArg = &*AI++;
     Value *argArray = &*AI++;
     Value *argCount = &*AI++; (void)argCount; // unused
+#ifdef _CPU_WASM_
+    if (callptr_sig)
+        ++AI; // the CodeInstance, unused
+#else
     //Value *mfunc = &*AI++; (void)mfunc; // unused
+#endif
     assert(AI == w->arg_end());
 
     jl_codectx_t ctx(out);
@@ -9439,9 +9789,18 @@ static jl_llvm_functions_t
 
         declarations.invoke_api = JL_INVOKE_SPECSIG;
         auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name);
+#ifdef _CPU_WASM_
+        // The runtime calls `invoke` as jl_callptr_t; a WebAssembly indirect call must
+        // have the callee's exact type.
+#endif
         gen_invoke_wrapper(lam, abi, jlrettype, jlrettype, returninfo, retarg,
+#ifdef _CPU_WASM_
+                           ctx.is_opaque_closure, invoke_name, M,
+                           ctx.emission_context, ctx.emission_context.TargetTriple.isWasm());
+#else
                            ctx.is_opaque_closure, invoke_name, M,
                            ctx.emission_context);
+#endif
         declarations.invoke = M->getFunction(invoke_name);
         // TODO: add attributes: maybe_mark_argument_dereferenceable(Arg, argType)
         // TODO: add attributes: dereferenceable<sizeof(void*) * nreq>
@@ -9661,6 +10020,10 @@ static jl_llvm_functions_t
 
     // step 6b. Setup the GC frame and entry safepoint before any loads
     allocate_gc_frame(ctx, b0);
+#ifdef _CPU_WASM_
+    if (ctx.emission_context.TargetTriple.isWasm() && codeinst != nullptr)
+        emit_wasm_frame_record(ctx, codeinst);
+#endif
     if (out.safepoint_on_entry && JL_FEAT_TEST(ctx, safepoint_on_entry))
         emit_gc_safepoint(ctx.builder, ctx.types().T_size, get_current_ptls(ctx), ctx.tbaa().tbaa_const);
 
@@ -10331,6 +10694,9 @@ static jl_llvm_functions_t
                 ctx.builder.SetCurrentDebugLocation(new_lineinfo.back().loc);
             coverageVisitStmt();
         }
+#ifdef _CPU_WASM_
+        emit_wasm_frame_pc(ctx, cursor + 1);
+#endif
         ctx.noalias().aliasscope.current = aliasscopes[cursor];
         jl_value_t *stmt = jl_array_ptr_ref(stmts, cursor);
         if (jl_is_returnnode(stmt)) {
@@ -10804,6 +11170,10 @@ static jl_llvm_functions_t
         PN->eraseFromParent();
     }
 
+#ifdef _CPU_WASM_
+    finish_wasm_frame_record(ctx);
+
+#endif
     // step 12. Perform any delayed instantiations
 
     // Lifetime markers must be emitted late so that SSA promotion has happened
@@ -10896,6 +11266,9 @@ jl_llvm_functions_t jl_emit_codedecls(jl_codegen_output_t &out,
 {
     jl_llvm_functions_t decls{};
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope(out);
+#endif
     bool specsig, needsparams;
     std::tie(specsig, needsparams) = uses_specsig(
         get_ci_abi(codeinst), mi, codeinst->rettype, out.params->prefer_specsig);
@@ -10924,8 +11297,12 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
     std::optional<jl_llvm_functions_t> ret;
     JL_TIMING(CODEGEN, CODEGEN_LLVM);
     jl_timing_show_func_sig((jl_value_t *)li->specTypes, JL_TIMING_DEFAULT_BLOCK);
+#if defined(_CPU_WASM_)
+    jl_codegen_output_t *wasm_output = jl_wasm_current_output;
+#endif
     JL_TRY {
         jl_llvm_functions_t decls = emit_function(out, li, src, abi_at, abi_rt, codeinst);
+#ifndef JL_NO_JIT
         auto stream = *jl_ExecutionEngine->get_dump_emitted_mi_name_stream();
         if (stream) {
             ios_printf(stream, "%s\t", decls.specptr->getName().str().c_str());
@@ -10937,9 +11314,14 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
             jl_static_show(stream, li->specTypes);
             ios_printf(stream, "\n");
         }
+#endif
         ret = decls;
     }
     JL_CATCH {
+#if defined(_CPU_WASM_)
+        // A throw skips the destructors of the output scopes it leaves.
+        jl_wasm_current_output = wasm_output;
+#endif
         // Something failed! This is very, very bad.
         // Try to pretend that it isn't and attempt to recover.
         std::string mname = out.get_module().getModuleIdentifier();
@@ -10955,6 +11337,9 @@ std::optional<jl_llvm_functions_t> jl_emit_code(
 static jl_llvm_functions_t jl_emit_oc_wrapper(jl_codegen_output_t &out, jl_method_instance_t *mi, jl_value_t *rettype) JL_CANSAFEPOINT
 {
     jl_llvm_functions_t declarations{JL_INVOKE_ARGS};
+#if defined(_CPU_WASM_)
+    jl_wasm_output_scope wasm_output_scope(out);
+#endif
     if (uses_specsig(mi->specTypes, false, rettype, true)) {
         Module *M = &out.get_module();
         jl_codectx_t ctx(out);
@@ -11157,7 +11542,11 @@ static void init_jit_functions(void)
     add_named_global(jluboundserror_func, &jl_bounds_error_unboxed_int);
     add_named_global(jlnew_func, &jl_new_structv);
     add_named_global(jlsplatnew_func, &jl_new_structt);
+#ifndef JL_NO_JIT
+    // Taking the address of setjmp is not supported by every SjLj lowering (WebAssembly's);
+    // only a JIT needs the address.
     add_named_global(setjmp_func, &jl_setjmp_f);
+#endif
     add_named_global(memcmp_func, &memcmp);
     add_named_global(jltypeerror_func, &jl_type_error);
     add_named_global(jltypeerror_global_func, &jl_type_error_global);
@@ -11312,6 +11701,7 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
                        (uint64_t)(sinfo.freeswap * sinfo.mem_unit >> 20),
                        (uint64_t)(sinfo.totalswap * sinfo.mem_unit >> 20));
 #endif
+#if !defined(_OS_WASI_)
     struct rusage rusage;
     if (getrusage(RUSAGE_SELF, &rusage) == 0)
 #if defined(_OS_DARWIN_)
@@ -11322,40 +11712,32 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
                        (uint64_t)rusage.ru_maxrss >> 10); // KiB elsewhere
 #endif
 #endif
+#endif
     abort();
 }
 
-extern "C" void jl_init_llvm(void)
+void jl_init_llvm_codegen_options(int debug_level, unsigned fp_convert_bits,
+                                 ArrayRef<const char *> args, const char *env)
 {
-    jl_page_size = jl_getpagesize();
-    install_bad_alloc_error_handler(jl_report_llvm_bad_alloc);
-    jl_default_debug_info_kind = jl_default_cgparams.debug_info_kind = (int) DICompileUnit::DebugEmissionKind::FullDebug;
-    jl_default_cgparams.debug_info_level = (int) jl_options.debug_level;
-    // Backtraces rebuild inlined frames from the CodeInstance debuginfo, using the
-    // statement index in the DWARF column, so code only needs a line table for the
-    // outermost frame, which saves most of its DWARF. Assert builds keep the inline
-    // scopes, and so does the JIT when a debugger or profiler listens to it.
-#ifdef JL_NDEBUG
-    jl_default_cgparams.debug_info_inline_scopes = 0;
-#else
-    jl_default_cgparams.debug_info_inline_scopes = 1;
-#endif
-    InitializeNativeTarget();
-    InitializeNativeTargetAsmPrinter();
-    InitializeNativeTargetAsmParser();
-    InitializeNativeTargetDisassembler();
-
     // Initialize passes
     PassRegistry &Registry = *PassRegistry::getPassRegistry();
     initializeCore(Registry);
+#ifndef _OS_WASI_
     initializeScalarOpts(Registry);
     initializeVectorization(Registry);
+#endif
     initializeAnalysis(Registry);
     initializeTransformUtils(Registry);
+#ifndef JL_NO_JIT
+#ifdef _OS_WASI_
+    initializeScalarOpts(Registry);
+    initializeVectorization(Registry);
+#endif
     initializeInstCombine(Registry);
     // TODO: initializeAggressiveInstCombine(Registry);
     // TODO: initializeInstrumentation(Registry);
     initializeTarget(Registry);
+#endif
 #ifdef USE_POLLY
     polly::initializePollyPasses(Registry);
 #endif
@@ -11376,20 +11758,17 @@ extern "C" void jl_init_llvm(void)
             cl::value_desc("filename"));
     }
 
-    const char *const argv[1] = {"julia"};
-    cl::ParseCommandLineOptions(1, argv, "",
-                                /*Errs=*/nullptr,
-                                /*VFS=*/nullptr,
-                                "JULIA_LLVM_ARGS");
+    cl::ParseCommandLineOptions(args.size(), args.data(), "", nullptr, nullptr, env);
 
-    // Set preferred non-default options
+    // Set preferred non-default options. Without a JIT the optimizer and backend that
+    // define most of them are not linked, so each may be absent.
     cl::Option *clopt;
     clopt = llvmopts.lookup("enable-tail-merge"); // NOO TOUCHIE; NO TOUCH! See #922
-    if (clopt->getNumOccurrences() == 0)
+    if (clopt && clopt->getNumOccurrences() == 0)
         cl::ProvidePositionalOption(clopt, "0", 1);
     // For parity with LoopUnswitch
     clopt = llvmopts.lookup("unswitch-threshold");
-    if (clopt->getNumOccurrences() == 0)
+    if (clopt && clopt->getNumOccurrences() == 0)
         cl::ProvidePositionalOption(clopt, "100", 1);
     // if the patch adding this option has been applied, lower its limit to provide
     // better DAGCombiner performance.
@@ -11401,13 +11780,8 @@ extern "C" void jl_init_llvm(void)
     // __fixdfti) up to the widest integer type the platform supports natively
     // in C (_BitInt excluded). Wider FP conversions must be expanded inline.
     clopt = llvmopts.lookup("expand-fp-convert-bits");
-    if (clopt && clopt->getNumOccurrences() == 0) {
-#ifdef _HAS_INT128_
-        cl::ProvidePositionalOption(clopt, "128", 1);
-#else
-        cl::ProvidePositionalOption(clopt, "64", 1);
-#endif
-    }
+    if (clopt && clopt->getNumOccurrences() == 0)
+        cl::ProvidePositionalOption(clopt, fp_convert_bits == 128 ? "128" : "64", 1);
 
     // LLVM 23 enabled at-point dereferenceability (llvm/llvm-project#204795).
     // Keep the previous behavior until LLVM can account for Julia's GC lifetimes.
@@ -11419,7 +11793,7 @@ extern "C" void jl_init_llvm(void)
     // the instruction-referencing LiveDebugValues analysis (the x86-64 default) to
     // track, but it still solves its dataflow problem for every function.
     clopt = llvmopts.lookup("experimental-debug-variable-locations");
-    if (clopt && clopt->getNumOccurrences() == 0 && jl_options.debug_level < 2)
+    if (clopt && clopt->getNumOccurrences() == 0 && debug_level < 2)
         cl::ProvidePositionalOption(clopt, "false", 1);
 
     clopt = llvmopts.lookup("time-passes");
@@ -11437,7 +11811,40 @@ extern "C" void jl_init_llvm(void)
             jl_timing_trace_file = static_cast<cl::opt<std::string>*>(clopt)->getValue();
         timeTraceProfilerInitialize(jl_timing_trace_granularity, "julia");
     }
+}
 
+extern "C" void jl_init_llvm(void)
+{
+    jl_page_size = jl_getpagesize();
+    install_bad_alloc_error_handler(jl_report_llvm_bad_alloc);
+    jl_default_debug_info_kind = jl_default_cgparams.debug_info_kind = (int) DICompileUnit::DebugEmissionKind::FullDebug;
+    jl_default_cgparams.debug_info_level = (int) jl_options.debug_level;
+    // Backtraces rebuild inlined frames from the CodeInstance debuginfo, using the
+    // statement index in the DWARF column, so code only needs a line table for the
+    // outermost frame, which saves most of its DWARF. Assert builds keep the inline
+    // scopes, and so does the JIT when a debugger or profiler listens to it.
+#ifdef JL_NDEBUG
+    jl_default_cgparams.debug_info_inline_scopes = 0;
+#else
+    jl_default_cgparams.debug_info_inline_scopes = 1;
+#endif
+#ifndef JL_NO_JIT
+    InitializeNativeTarget();
+    InitializeNativeTargetAsmPrinter();
+    InitializeNativeTargetAsmParser();
+    InitializeNativeTargetDisassembler();
+#endif
+
+    const char *const argv[] = {"julia"};
+#ifdef _HAS_INT128_
+    constexpr unsigned fp_convert_bits = 128;
+#else
+    constexpr unsigned fp_convert_bits = 64;
+#endif
+    jl_init_llvm_codegen_options(jl_options.debug_level, fp_convert_bits, argv, "JULIA_LLVM_ARGS");
+
+    // Without a JIT, code is only emitted as bitcode for the process's own target.
+#ifndef JL_NO_JIT
     jl_ExecutionEngine = new JuliaOJIT();
 
     bool jl_using_gdb_jitevents = false;
@@ -11507,6 +11914,7 @@ extern "C" void jl_init_llvm(void)
 #endif
     if (jit_listener && !jl_generating_output())
         jl_default_cgparams.debug_info_inline_scopes = 1;
+#endif
 
     cl::PrintOptionValues();
 }
@@ -11520,12 +11928,14 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_init_codegen_impl(void)
 
 extern "C" JL_DLLEXPORT_CODEGEN void jl_teardown_codegen_impl() JL_NOTSAFEPOINT
 {
+#ifndef JL_NO_JIT
     if (jl_ExecutionEngine) {
         jl_ExecutionEngine->shutdown();
         // output LLVM timings and statistics
         // Guard against exits before we have initialized the ExecutionEngine
         jl_ExecutionEngine->printTimers();
     }
+#endif
     PrintStatistics();
 }
 
@@ -11561,6 +11971,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_dump_llvm_debugloc(void *v)
     llvm_dump((DebugLoc*)v);
 }
 
+#ifndef JL_NO_JIT
 extern "C" JL_DLLEXPORT_CODEGEN void jl_dump_llvm_mbb(void *v)
 {
     errs() << *(llvm::MachineBasicBlock*)v;
@@ -11570,6 +11981,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_dump_llvm_mfunction(void *m, void *v)
     llvm::printMIR(errs(), *(llvm::MachineModuleInfo*)v,
                 *(llvm::MachineFunction*)v);
 }
+#endif
 
 extern "C" JL_DLLEXPORT_CODEGEN void jl_write_bitcode_func(void *F, char *fname) {
     std::error_code EC;
@@ -11585,7 +11997,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_write_bitcode_module(void *M, char *fnam
 
 #ifdef _OS_WINDOWS_
 #include <psapi.h>
-#else
+#elif !defined(_OS_WASI_)
 #include <dlfcn.h>
 #endif
 
@@ -11607,6 +12019,8 @@ extern "C" JL_DLLEXPORT_CODEGEN jl_value_t *jl_get_libllvm_impl(void) JL_NOTSAFE
     if (uv_utf16_to_wtf8((uint16_t*)path16, n16, &path8_ptr, &path8_len))
         return jl_nothing;
     return (jl_value_t*) jl_symbol(path8);
+#elif defined(_OS_WASI_)
+    return jl_linked_library_open("libLLVM") ? (jl_value_t*)jl_symbol("libLLVM") : jl_nothing;
 #else
     Dl_info dli;
     if (!dladdr((void*)LLVMContextCreate, &dli))

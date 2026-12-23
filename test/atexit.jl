@@ -3,10 +3,10 @@
 using Test
 
 @testset "atexit.jl" begin
-    function _atexit_tests_gen_cmd_eval(expr::String)
+    function _atexit_tests_gen_cmd_eval(expr::String, flags::Cmd=``; threads=2)
         # We run the atexit tests with 2 threads, for the parallelism tests at the end.
         cmd_eval = ```
-        $(Base.julia_cmd()) -t2 -e $(expr)
+        $(Base.julia_cmd()) $flags -t$threads -e $(expr)
         ```
         return cmd_eval
     end
@@ -172,6 +172,136 @@ using Test
             wait(p_script)
             @test p_eval.exitcode == expected_exit_code
             @test p_script.exitcode == expected_exit_code
+        end
+    end
+    @testset "buffered stdout at exit" begin
+        # The draining reader observes pending output, while a full pipe must not hold exit open.
+        buffered = """
+            Base.buffer_writes(stdout isa IOContext ? stdout.io : stdout, 4096)
+            print("buffered")
+            atexit(() -> print("+hook"))
+            """
+        cmd = _atexit_tests_gen_cmd_eval(buffered * "exit(23)")
+        output = read(ignorestatus(cmd), String)
+        if Sys.iswindows()
+            # A bounded flush of Windows console and pipe handles is unverified.
+            @test_broken output == "buffered+hook"
+        else
+            @test output == "buffered+hook"
+        end
+        if Sys.isunix()
+            err = Pipe()
+            run(pipeline(ignorestatus(_atexit_tests_gen_cmd_eval("""
+                Base.buffer_writes(stderr isa IOContext ? stderr.io : stderr, 4096)
+                write(stderr, "buffered")
+                atexit(() -> println(stderr, "+hook"))
+                exit(23)
+                """)); stderr=err))
+            close(err.in)
+            @test read(err, String) == "buffered+hook\n"
+            close(err)
+            wrapped = _atexit_tests_gen_cmd_eval("""
+                struct PipeWriter <: Base.AbstractPipe
+                    sink::IO
+                end
+                Base.pipe_writer(io::PipeWriter) = io.sink
+                redirect_stdout(PipeWriter(stdout isa IOContext ? stdout.io : stdout))
+                Base.buffer_writes(stdout, 4096)
+                print("wrapped")
+                exit(23)
+                """)
+            @test read(ignorestatus(wrapped), String) == "wrapped"
+            @test success(_atexit_tests_gen_cmd_eval("""
+                pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+                Base.buffer_writes(pipe.in, 4096)
+                write(pipe.in, "pending")
+                status = pipe.in.status
+                pipe.in.status = Base.StatusClosing
+                Base._flush_atexit_buffer(pipe)
+                @assert bytesavailable(pipe.in.sendbuf) == 7
+                pipe.in.status = status
+                flush(pipe.in)
+                @assert read(pipe.out, 7) == b"pending"
+
+                Base.buffer_writes(pipe.out, 4096)
+                write(pipe.out.sendbuf, "pending")
+                Base._flush_atexit_buffer(pipe.out)
+                @assert bytesavailable(pipe.out.sendbuf) == 7
+                close(pipe)
+                """))
+            for close_stdout in ("close(out)", "finalize(out)")
+                err, out = Pipe(), Pipe()
+                run(pipeline(ignorestatus(_atexit_tests_gen_cmd_eval("""
+                    out = stdout isa IOContext ? stdout.io : stdout
+                    Base.buffer_writes(out, 4096)
+                    print("buffered")
+                    $close_stdout
+                    Base.buffer_writes(stderr isa IOContext ? stderr.io : stderr, 4096)
+                    print(stderr, "stderr")
+                    exit(23)
+                    """)); stderr=err, stdout=out))
+                close(out.in)
+                close(out)
+                close(err.in)
+                @test read(err, String) == "stderr"
+                close(err)
+            end
+        end
+        if !Sys.iswindows()
+            pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+            ready = joinpath(atexit_temp_dir, "buffered-exit-ready")
+            child = _atexit_tests_gen_cmd_eval(buffered * "touch($(repr(ready))); exit(23)")
+            try
+                fd = Base._fd(pipe.in)
+                bytes = zeros(UInt8, 4096)
+                for n in (length(bytes), 1)
+                    while ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), fd, bytes, n) > 0
+                    end
+                    @test Base.Libc.errno() == Base.Libc.EAGAIN
+                end
+                proc = run(pipeline(ignorestatus(child); stdout=pipe.in); wait=false)
+                try
+                    @test timedwait(() -> isfile(ready) || process_exited(proc), 30) == :ok
+                    @test isfile(ready)
+                    @test timedwait(() -> process_exited(proc), 2) == :ok
+                    @test process_exited(proc) && proc.exitcode == 23
+                finally
+                    if process_running(proc)
+                        kill(proc, Base.SIGKILL)
+                    end
+                    wait(proc)
+                end
+            finally
+                close(pipe.in)
+                close(pipe.out)
+            end
+        end
+        if Sys.isunix()
+            commands = (cmd,)
+            if Sys.KERNEL !== :WASI
+                default_sigpipe = _atexit_tests_gen_cmd_eval("""
+                    ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), Base.SIGPIPE, C_NULL)
+                    """ * buffered * "exit(23)", `--handle-signals=no`; threads=1)
+                commands = (cmd, default_sigpipe)
+            end
+            for child in commands
+                pipe = Base.link_pipe!(Pipe(); writer_supports_async=true)
+                close(pipe.out)
+                try
+                    proc = run(pipeline(ignorestatus(child); stdout=pipe.in); wait=false)
+                    try
+                        @test timedwait(() -> process_exited(proc), 30) == :ok
+                        @test process_exited(proc) && proc.exitcode == 23
+                    finally
+                        if process_running(proc)
+                            kill(proc, Base.SIGKILL)
+                        end
+                        wait(proc)
+                    end
+                finally
+                    close(pipe.in)
+                end
+            end
         end
     end
     @testset "test calling atexit() in parallel with running atexit hooks." begin

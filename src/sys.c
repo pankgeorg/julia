@@ -24,14 +24,18 @@
 // try secondary location for _SC_NPROCESSORS_ONLN, or for HW_AVAILCPU on BSDs
 #include <sys/sysctl.h>
 #endif
+#if !defined(_OS_WASI_)
 #include <sys/wait.h>
 #include <sys/ptrace.h>
+#endif
 #include <sys/mman.h>
 #include <dlfcn.h>
+#if !defined(_OS_WASI_)
 #include <grp.h>
 
 // For `struct termios`
 #include <termios.h>
+#endif
 #endif
 
 #ifndef _OS_WINDOWS_
@@ -45,7 +49,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/nlist.h>
 #include <sys/types.h> // for jl_raise_debugger
-#elif !defined(_OS_WINDOWS_)
+#elif !defined(_OS_WINDOWS_) && !defined(_OS_WASI_)
 #include <link.h>
 #endif
 
@@ -305,8 +309,10 @@ JL_DLLEXPORT double jl_stat_ctime(char *statbuf)
 
 JL_DLLEXPORT unsigned long jl_getuid(void)
 {
-#ifdef _OS_WINDOWS_
+#if defined(_OS_WINDOWS_)
     return -1;
+#elif defined(_OS_WASI_)
+    return UV_WASI_SYNTHETIC_ID;
 #else
     return getuid();
 #endif
@@ -314,8 +320,10 @@ JL_DLLEXPORT unsigned long jl_getuid(void)
 
 JL_DLLEXPORT unsigned long jl_geteuid(void)
 {
-#ifdef _OS_WINDOWS_
+#if defined(_OS_WINDOWS_)
     return -1;
+#elif defined(_OS_WASI_)
+    return UV_WASI_SYNTHETIC_ID;
 #else
     return geteuid();
 #endif
@@ -323,8 +331,10 @@ JL_DLLEXPORT unsigned long jl_geteuid(void)
 
 JL_DLLEXPORT unsigned long jl_getegid(void)
 {
-#ifdef _OS_WINDOWS_
+#if defined(_OS_WINDOWS_)
     return -1;
+#elif defined(_OS_WASI_)
+    return UV_WASI_SYNTHETIC_ID;
 #else
     return getegid();
 #endif
@@ -600,11 +610,16 @@ JL_DLLEXPORT int jl_effective_threads(void) JL_NOTSAFEPOINT
 
 static uv_once_t jl_precompile_jobserver_once = UV_ONCE_INIT;
 static uv_mutex_t jl_precompile_jobserver_lock;
+#ifndef _OS_WASI_
 static unsigned jl_precompile_jobserver_counter = 0;
+#endif
 static char jl_precompile_jobserver_name[64];
 #ifdef _OS_WINDOWS_
 static HANDLE jl_precompile_jobserver_sem = NULL;
 #define JL_PRECOMPILE_JOBSERVER_ACTIVE() (jl_precompile_jobserver_sem != NULL)
+#elif defined(_OS_WASI_)
+// WASI has no named semaphores, which the jobserver is shared through
+#define JL_PRECOMPILE_JOBSERVER_ACTIVE() 0
 #else
 #include <semaphore.h>
 static sem_t *jl_precompile_jobserver_sem = SEM_FAILED;
@@ -644,7 +659,7 @@ JL_DLLEXPORT const char *jl_precompile_jobserver_create(int ntokens) JL_NOTSAFEP
             }
             CloseHandle(sem);
         }
-#else
+#elif !defined(_OS_WASI_)
         unsigned counter = ++jl_precompile_jobserver_counter;
         // Name must start with '/' and stay short (macOS limits names to ~31 chars).
         snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
@@ -681,7 +696,7 @@ JL_DLLEXPORT void jl_precompile_jobserver_destroy(void) JL_NOTSAFEPOINT
         CloseHandle(jl_precompile_jobserver_sem);
         jl_precompile_jobserver_sem = NULL;
     }
-#else
+#elif !defined(_OS_WASI_)
     if (jl_precompile_jobserver_sem != SEM_FAILED) {
         sem_close(jl_precompile_jobserver_sem);
         sem_unlink(jl_precompile_jobserver_name);
@@ -705,7 +720,7 @@ JL_DLLEXPORT int jl_precompile_jobserver_acquire(void) JL_NOTSAFEPOINT
 #ifdef _OS_WINDOWS_
     else
         ret = WaitForSingleObject(jl_precompile_jobserver_sem, 0) == WAIT_OBJECT_0;
-#else
+#elif !defined(_OS_WASI_)
     else
         ret = sem_trywait(jl_precompile_jobserver_sem) == 0;
 #endif
@@ -721,7 +736,7 @@ JL_DLLEXPORT void jl_precompile_jobserver_release(void) JL_NOTSAFEPOINT
     if (JL_PRECOMPILE_JOBSERVER_ACTIVE()) {
 #ifdef _OS_WINDOWS_
         ReleaseSemaphore(jl_precompile_jobserver_sem, 1, NULL);
-#else
+#elif !defined(_OS_WASI_)
         sem_post(jl_precompile_jobserver_sem);
 #endif
     }
@@ -747,7 +762,7 @@ JL_DLLEXPORT JL_STREAM *jl_stdout_stream(void) { return JL_STDOUT; }
 JL_DLLEXPORT JL_STREAM *jl_stderr_stream(void) { return JL_STDERR; }
 
 JL_DLLEXPORT int jl_termios_size(void) {
-#if defined(_OS_WINDOWS_)
+#if defined(_OS_WINDOWS_) || defined(_OS_WASI_)
     return 0;
 #else
     return sizeof(struct termios);
@@ -953,6 +968,9 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
     dl_iterate_phdr(&dlinfo_helper, &data);
     return data.result;
 
+#elif defined(_OS_WASI_)
+    return jl_linked_library_path(handle);
+
 #else // Linux, FreeBSD, ...
 
     struct link_map *map;
@@ -971,7 +989,7 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
     return NULL;
 }
 
-#if !defined(_OS_WINDOWS_) && !defined(__APPLE__) && !defined(__GLIBC__)
+#if !defined(_OS_WINDOWS_) && !defined(__APPLE__) && !defined(__GLIBC__) && !defined(_OS_WASI_)
 struct sym_phdr_query {
     uintptr_t   addr;
     const char *name;        // matched dlpi_name
@@ -1037,6 +1055,9 @@ JL_DLLEXPORT const char *jl_pathname_for_symbol(void *symbol) JL_NOTSAFEPOINT
     msan_unpoison(map, sizeof(struct link_map));
     msan_unpoison_string(map->l_name);
     return map->l_name; // the empty string for the main executable
+#elif defined(_OS_WASI_)
+    // everything is linked into the one module, which plays the main executable
+    return "";
 #else
     // Other libc: walk the program headers and test PT_LOAD containment.
     struct sym_phdr_query q = { (uintptr_t)symbol, NULL, 0, 0, 0 };
@@ -1075,6 +1096,8 @@ static int jl_symbol_in_executable(void *symbol) JL_NOTSAFEPOINT
     msan_unpoison(map, sizeof(struct link_map));
     msan_unpoison_string(map->l_name);
     return map->l_name[0] == '\0';
+#elif defined(_OS_WASI_)
+    return 1;
 #else
     // Other libc: dl_iterate_phdr reports the main program first.
     struct sym_phdr_query q = { (uintptr_t)symbol, NULL, 0, 0, 0 };
@@ -1119,6 +1142,13 @@ JL_DLLEXPORT int jl_dllist(jl_array_t *list)
     }
     free(hMods);
     return TRUE;
+}
+#elif defined(_OS_WASI_)
+// One module and no shared objects besides it.
+JL_DLLEXPORT int jl_dllist(jl_array_t *list)
+{
+    (void)list;
+    return 1;
 }
 #elif !defined(__APPLE__)
 struct dllist_data {
@@ -1170,6 +1200,8 @@ JL_DLLEXPORT void jl_raise_debugger(void)
 #if defined(_OS_WINDOWS_)
     if (IsDebuggerPresent() == 1)
         DebugBreak();
+#elif defined(_OS_WASI_)
+    // a WASI module has no debugger to stop in, and SIGTRAP would end it
 #else
     raise(SIGTRAP);
 #endif // _OS_WINDOWS_
@@ -1226,6 +1258,145 @@ void jl_init_rand(void)
     jl_srand(rngseed);
     srand(rngseed);
 }
+
+#ifdef _OS_WASI_
+// POSIX functions that Base and the runtime call by name and that the WASI C
+// library does not define. Weak, so that a C library defining them prevails.
+
+extern int uv__wasi_mkstemp(char *path);
+struct rlimit;
+
+JL_DLLEXPORT __attribute__((weak)) int mkstemp(char *path)
+{
+    return uv__wasi_mkstemp(path);
+}
+
+static int wasi_unavailable(void)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int mkfifo(const char *path, mode_t mode)
+{
+    (void)path;
+    (void)mode;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) mode_t umask(mode_t mask)
+{
+    (void)mask;
+    return (mode_t)wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int getrlimit(int resource, struct rlimit *limit)
+{
+    (void)resource;
+    (void)limit;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int setrlimit(int resource, const struct rlimit *limit)
+{
+    (void)resource;
+    (void)limit;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int flock(int fd, int operation)
+{
+    (void)fd;
+    (void)operation;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int shm_open(const char *name, int oflag, mode_t mode)
+{
+    (void)name;
+    (void)oflag;
+    (void)mode;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int shm_unlink(const char *name)
+{
+    (void)name;
+    return wasi_unavailable();
+}
+
+JL_DLLEXPORT __attribute__((weak)) int madvise(void *addr, size_t length, int advice)
+{
+    (void)addr;
+    (void)length;
+    (void)advice;
+    return wasi_unavailable();
+}
+
+// The synthetic WASI identity conveys no filesystem privileges.
+JL_DLLEXPORT __attribute__((weak)) uid_t getuid(void)
+{
+    return UV_WASI_SYNTHETIC_ID;
+}
+
+JL_DLLEXPORT __attribute__((weak)) uid_t geteuid(void)
+{
+    return UV_WASI_SYNTHETIC_ID;
+}
+
+JL_DLLEXPORT __attribute__((weak)) gid_t getgid(void)
+{
+    return UV_WASI_SYNTHETIC_ID;
+}
+
+JL_DLLEXPORT __attribute__((weak)) gid_t getegid(void)
+{
+    return UV_WASI_SYNTHETIC_ID;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int gethostname(char *name, size_t len)
+{
+    int r = uv_os_gethostname(name, &len);
+    if (r != 0) {
+        errno = r == UV_ENOBUFS ? ENAMETOOLONG : -r;
+        return -1;
+    }
+    return 0;
+}
+
+// WASI preview1 cannot duplicate a descriptor; libuv asks the host to.
+JL_DLLEXPORT __attribute__((weak)) int dup(int fd)
+{
+    int r = uv_wasi_dup(fd);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    return r;
+}
+
+JL_DLLEXPORT __attribute__((weak)) int dup2(int fd, int newfd)
+{
+    int r = uv_wasi_dup2(fd, newfd);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    return r;
+}
+
+// times == NULL sets both times to now
+JL_DLLEXPORT __attribute__((weak)) int futimes(int fd, const struct timeval times[2])
+{
+    if (times == NULL)
+        return futimens(fd, NULL);
+    struct timespec ts[2] = {
+        { times[0].tv_sec, (long)times[0].tv_usec * 1000 },
+        { times[1].tv_sec, (long)times[1].tv_usec * 1000 },
+    };
+    return futimens(fd, ts);
+}
+#endif
 
 #ifdef __cplusplus
 }

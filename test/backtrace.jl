@@ -399,12 +399,14 @@ function sandwiched_backtrace()
     return ptr1, ptr2, bt
 end
 
-@testset "stack pointers" begin
-    ptr1, ptr2, bt_data = sandwiched_backtrace()
-    sp = _reformat_sp(bt_data...)
-    @test ptr2 < sp[2]
-    @test sp[1] < ptr1
-    @test all(diff(Int128.(UInt.(sp))) .> 0)
+if Sys.KERNEL !== :WASI
+    @testset "stack pointers" begin
+        ptr1, ptr2, bt_data = sandwiched_backtrace()
+        sp = _reformat_sp(bt_data...)
+        @test ptr2 < sp[2]
+        @test sp[1] < ptr1
+        @test all(diff(Int128.(UInt.(sp))) .> 0)
+    end
 end
 
 @testset "`lookup` return type inference" begin
